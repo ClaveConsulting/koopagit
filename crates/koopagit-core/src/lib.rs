@@ -7,6 +7,7 @@
 pub mod blame;
 pub mod commands;
 pub mod commit;
+pub mod compare;
 pub mod conflict;
 pub mod diff;
 pub mod error;
