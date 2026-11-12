@@ -5,6 +5,8 @@ import { DialogKeys } from "keys.slint";
 import { EditCombo, KeyMenu } from "remote_widgets.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
+import { Splitter } from "splitter.slint";
+import { DiffPaneView } from "diffpane.slint";
 
 export component FileDiffDialog inherits KoopaWindow {
     in property <string> dialog-title: "Changed Files - KoopaGit";
@@ -33,7 +35,7 @@ export component FileDiffDialog inherits KoopaWindow {
     in-out property <bool> opt-ancestor;
     in-out property <bool> patch-visible;
     // Width of the file list column (remembered per window).
-    in-out property <length> list-width: 360px;
+    in-out property <length> list-width: 520px;
     in property <string> patch-text;
     callback rev-entered();
     // The "Reference Browser" / "Log" / "RefLog" menu button of version 1 or 2
@@ -72,6 +74,7 @@ export component FileDiffDialog inherits KoopaWindow {
         VerticalBox {
             HorizontalBox {
                 padding: 0;
+                vertical-stretch: 0;
                 Text { text: "Difference between"; vertical-alignment: center; horizontal-stretch: 1; }
                 options-btn := Button {
                     text: "Diff Options";
@@ -87,6 +90,7 @@ export component FileDiffDialog inherits KoopaWindow {
                 Button { text: "⇅"; width: 36px; enabled: root.swap-enabled; clicked => { root.swap(); } }
             }
             GroupBox {
+                vertical-stretch: 0;
                 title: root.rev1-group;
                 VerticalLayout {
                     spacing: 4px;
@@ -107,6 +111,7 @@ export component FileDiffDialog inherits KoopaWindow {
                 }
             }
             GroupBox {
+                vertical-stretch: 0;
                 title: root.rev2-group;
                 VerticalLayout {
                     spacing: 4px;
@@ -128,6 +133,7 @@ export component FileDiffDialog inherits KoopaWindow {
             }
             HorizontalLayout {
                 spacing: 6px;
+                vertical-stretch: 0;
                 // Escape in a non-empty filter clears it instead of closing.
                 FocusScope {
                     horizontal-stretch: 1;
@@ -149,40 +155,54 @@ export component FileDiffDialog inherits KoopaWindow {
                 }
                 Button { text: "Refresh"; clicked => { root.rev-entered(); } }
             }
-            Rectangle {
-                vertical-stretch: 3;
-                list := FileList {
-                    width: 100%;
-                    height: 100%;
-                    checkable: false;
-                    list-id: 1;
-                    menu-enabled: true;
-                    path-header: "File";
-                    status-header: "Action";
-                    rows: root.rows;
-                    current <=> root.current-row;
-                    activated(i) => { root.row-activated(i); }
+            // KoopaGit: the selected file's diff beside the list (docs/divergences.md).
+            body := HorizontalLayout {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    width: root.list-width;
+                    spacing: 4px;
+                    Rectangle {
+                        vertical-stretch: 3;
+                        list := FileList {
+                            width: 100%;
+                            height: 100%;
+                            checkable: false;
+                            list-id: 1;
+                            menu-enabled: true;
+                            path-header: "File";
+                            status-header: "Action";
+                            rows: root.rows;
+                            current <=> root.current-row;
+                            activated(i) => { root.row-activated(i); }
+                        }
+                        if root.list-text != "": Text {
+                            text: root.list-text;
+                            color: Theme.faint;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.patch-visible: TextEdit {
+                        vertical-stretch: 2;
+                        text: root.patch-text;
+                        read-only: true;
+                        wrap: no-wrap;
+                        font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        LinkLabel {
+                            text: root.patch-visible ? "Hide Patch<<" : "View Patch>>";
+                            clicked => { root.toggle-patch(); }
+                        }
+                    }
                 }
-                if root.list-text != "": Text {
-                    text: root.list-text;
-                    color: Theme.faint;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                Splitter {
+                    position <=> root.list-width;
+                    minimum: 200px;
+                    maximum: body.width - 300px;
                 }
-            }
-            if root.patch-visible: TextEdit {
-                vertical-stretch: 2;
-                text: root.patch-text;
-                read-only: true;
-                wrap: no-wrap;
-                font-size: 12px;
-            }
-            HorizontalLayout {
-                alignment: end;
-                LinkLabel {
-                    text: root.patch-visible ? "Hide Patch<<" : "View Patch>>";
-                    clicked => { root.toggle-patch(); }
-                }
+                DiffPaneView { horizontal-stretch: 1; }
             }
         }
       }

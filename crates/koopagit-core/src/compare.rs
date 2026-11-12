@@ -151,6 +151,24 @@ impl Repo {
         Ok(files)
     }
 
+    /// The pane title of `path` at `side`: `path: <short id>` like the
+    /// KoopaGitMerge titles, resolved in-process.
+    pub fn side_title(&self, side: &Side, path: &str) -> String {
+        match side {
+            Side::EmptyTree => format!("{path}: (none)"),
+            Side::WorkingTree => format!("{path}: Working Tree"),
+            Side::Commit(rev) => {
+                let short = self
+                    .gix()
+                    .rev_parse_single(rev.as_str())
+                    .ok()
+                    .and_then(|id| id.shorten().ok())
+                    .map_or_else(|| rev.clone(), |p| p.to_string());
+                format!("{path}: {short}")
+            }
+        }
+    }
+
     /// One file at one side.
     pub fn read_side(&self, side: &Side, path: &str) -> Result<Content> {
         match side {
@@ -421,6 +439,23 @@ mod tests {
             wt.iter()
                 .any(|f| f.path == "a.txt" && f.action == Action::Modified)
         );
+    }
+
+    #[test]
+    fn side_titles() {
+        let (_dir, repo) = fixture();
+        let id = head(&repo.git());
+        let t = repo.side_title(&Side::Commit(id.clone()), "a.txt");
+        assert!(
+            t.starts_with("a.txt: ") && id.starts_with(&t["a.txt: ".len()..]),
+            "{t}"
+        );
+        assert!(t.len() < "a.txt: ".len() + 12, "{t}");
+        assert_eq!(
+            repo.side_title(&Side::WorkingTree, "a.txt"),
+            "a.txt: Working Tree"
+        );
+        assert_eq!(repo.side_title(&Side::EmptyTree, "a.txt"), "a.txt: (none)");
     }
 
     #[test]

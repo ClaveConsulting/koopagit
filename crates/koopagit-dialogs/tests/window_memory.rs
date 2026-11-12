@@ -92,7 +92,7 @@ fn garbage_geometry_still_opens_at_default_size() {
     )
     .unwrap();
     assert!(dlg.window().is_visible());
-    assert_eq!(dlg.get_list_width(), 360.0);
+    assert_eq!(dlg.get_list_width(), 520.0);
 }
 
 #[test]
