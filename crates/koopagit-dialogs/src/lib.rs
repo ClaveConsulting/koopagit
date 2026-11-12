@@ -16,6 +16,7 @@ pub mod filelist_actions;
 pub mod filelist_menu;
 pub mod fileops;
 pub mod format;
+pub mod geometry;
 pub mod msgbox;
 pub mod osopen;
 pub mod pick;
