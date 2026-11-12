@@ -32,6 +32,8 @@ export component FileDiffDialog inherits KoopaWindow {
     in-out property <bool> opt-blank;
     in-out property <bool> opt-ancestor;
     in-out property <bool> patch-visible;
+    // Width of the file list column (remembered per window).
+    in-out property <length> list-width: 360px;
     in property <string> patch-text;
     callback rev-entered();
     // The "Reference Browser" / "Log" / "RefLog" menu button of version 1 or 2

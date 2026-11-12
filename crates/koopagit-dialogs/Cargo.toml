@@ -11,14 +11,11 @@ repository.workspace = true
 koopagit-core.workspace = true
 koopagit-shell.workspace = true
 koopagit-ui.workspace = true
-slint = "1.18"
+# The winit accessor reads the monitors for window memory's on-screen check.
+slint = { version = "1.18", features = ["unstable-winit-030"] }
 arboard = { version = "3.6", default-features = false }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
 trash = "5.2"
-
-# platform::init sets the activation policy through winit's event loop builder.
-[target.'cfg(target_os = "macos")'.dependencies]
-slint = { version = "1.18", features = ["unstable-winit-030"] }
 
 # Not used directly: caps the zbus Slint uses. Slint 1.18.1 treats a missing D-Bus
 # session bus (WSLg, bare compositors) as normal only for zbus < 5.19's error variants;
