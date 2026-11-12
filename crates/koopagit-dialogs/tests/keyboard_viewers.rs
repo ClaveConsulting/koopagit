@@ -274,3 +274,38 @@ fn blame_keys_move_copy_and_exit() {
     ctrl(w, "q");
     assert_eq!(closed.get(), 2);
 }
+
+#[test]
+fn viewer_style_takes_the_configured_font() {
+    use koopagit_core::settings::Settings;
+    init();
+    let dlg = UDiffViewer::new().unwrap();
+    let mut s = Settings::default();
+    viewers::set_style_from(
+        &dlg,
+        &s,
+        "UDiffFontName",
+        "UDiffFontSize",
+        "Cascadia Code",
+        13.0,
+    );
+    let g = dlg.global::<ViewerStyle>();
+    assert_eq!(
+        (g.get_mono().as_str(), g.get_font_size()),
+        ("Cascadia Code", 13.0)
+    );
+    s.set("UDiffFontName", "Fira Code");
+    s.set("UDiffFontSize", 15);
+    viewers::set_style_from(
+        &dlg,
+        &s,
+        "UDiffFontName",
+        "UDiffFontSize",
+        "Cascadia Code",
+        13.0,
+    );
+    assert_eq!(
+        (g.get_mono().as_str(), g.get_font_size()),
+        ("Fira Code", 15.0)
+    );
+}

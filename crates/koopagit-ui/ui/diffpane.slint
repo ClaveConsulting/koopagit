@@ -11,7 +11,9 @@ export global ViewerStyle {
     // The conflict editor, unified-diff and blame viewers' font and rows; the
     // diff pane has its own (`DiffPane.font-family`, `DiffPane.row-height`).
     in-out property <string> mono: "Menlo";
-    out property <length> row-height: 18px;
+    // The configured size (`set_style`); rows follow it.
+    in-out property <length> font-size: 12px;
+    out property <length> row-height: max(18px, font-size * 1.45);
     out property <color> removed-bg: Theme.diff-del-line;
     out property <color> added-bg: Theme.diff-add-line;
     out property <color> changed-bg: Theme.diff-changed;
@@ -50,7 +52,8 @@ export global SyntaxColors {
 
 export component MonoText inherits Text {
     font-family: ViewerStyle.mono;
-    font-size: 12px;
+    font-size: ViewerStyle.font-size;
+    color: Theme.diff-fg;
     vertical-alignment: center;
 }
 
