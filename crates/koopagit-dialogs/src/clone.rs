@@ -142,7 +142,7 @@ pub fn run(cwd: &Path, inv: &Invocation, settings: &Settings) -> DialogResult<i3
     settings.push_history(r"History\repoURLS", "url", &o.url, 25);
     settings.set(r"TortoiseProc\CloneDir", &o.directory);
     settings.set_bool(r"TortoiseProc\CloneRecursive", o.recursive);
-    save(&settings);
+    save(&mut settings);
 
     let target = PathBuf::from(&o.directory);
     let target = if target.is_absolute() {

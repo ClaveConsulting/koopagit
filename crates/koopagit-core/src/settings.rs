@@ -44,6 +44,10 @@ pub mod keys {
 pub struct Settings {
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
+    /// The values as last loaded from or written to disk; `save` writes only
+    /// the keys that differ from it, so concurrent processes don't undo
+    /// each other's changes.
+    baseline: BTreeMap<String, String>,
 }
 
 impl Settings {
@@ -69,47 +73,58 @@ impl Settings {
         match Self::default_path() {
             Some(p) => Self::load(&p).unwrap_or_else(|_| Settings {
                 path: Some(p),
-                values: BTreeMap::new(),
+                ..Settings::default()
             }),
             None => Settings::default(),
         }
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let mut values = BTreeMap::new();
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                for line in text.lines() {
-                    let line = line.trim_start();
-                    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                        continue;
-                    }
-                    if let Some((k, v)) = line.split_once('=') {
-                        values.insert(k.trim().to_owned(), unescape(v.trim()));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        let values = read_values(path)?;
         Ok(Settings {
             path: Some(path.to_owned()),
+            baseline: values.clone(),
             values,
         })
     }
 
-    pub fn save(&self) -> Result<()> {
+    /// Writes the keys this copy changed (set or removed) since it was loaded
+    /// into the file as it is on disk now, atomically. Keys other processes
+    /// changed meanwhile are kept, and this copy then sees them too.
+    pub fn save(&mut self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut out = String::from("# KoopaGit settings (TortoiseGit registry values)\n");
+        let mut merged = read_values(path)?;
         for (k, v) in &self.values {
+            if self.baseline.get(k) != Some(v) {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        for k in self.baseline.keys() {
+            if !self.values.contains_key(k) {
+                merged.remove(k);
+            }
+        }
+        let mut out = String::from("# KoopaGit settings (TortoiseGit registry values)\n");
+        for (k, v) in &merged {
             out.push_str(&format!("{k} = {}\n", escape(v)));
         }
-        std::fs::write(path, out)?;
+        let tmp = path.with_file_name(format!(
+            "{}.tmp-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, out)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        self.baseline = merged.clone();
+        self.values = merged;
         Ok(())
     }
 
@@ -205,6 +220,26 @@ impl Settings {
     }
 }
 
+fn read_values(path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            for line in text.lines() {
+                let line = line.trim_start();
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    values.insert(k.trim().to_owned(), unescape(v.trim()));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(values)
+}
+
 /// Per-working-tree key component TortoiseGit uses (`C:\src\repo` -> `C_\src\repo`).
 pub fn workdir_key(workdir: &Path) -> String {
     workdir.to_string_lossy().replace(':', "_")
@@ -265,5 +300,58 @@ mod tests {
         s.remove_prefix("History");
         assert!(s.history(r"History\commit", "logmsgs").is_empty());
         assert_eq!(workdir_key(Path::new(r"C:\src\r")), r"C_\src\r");
+    }
+
+    #[test]
+    fn two_copies_saving_in_turn_keep_both_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let mut seed = Settings::load(&path).unwrap();
+        seed.set("Keep", 1);
+        seed.set("Gone", 1);
+        seed.save().unwrap();
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.set(r"TortoiseProc\ResizableState\LogDlg", "1,2,800,600,0");
+        a.save().unwrap();
+        b.set(r"TortoiseProc\ResizableState\CommitDlg", "3,4,700,500,1");
+        b.remove("Gone");
+        b.save().unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.get(r"TortoiseProc\ResizableState\LogDlg"),
+            Some("1,2,800,600,0")
+        );
+        assert_eq!(
+            s.get(r"TortoiseProc\ResizableState\CommitDlg"),
+            Some("3,4,700,500,1")
+        );
+        assert_eq!(s.get("Keep"), Some("1"));
+        assert_eq!(s.get("Gone"), None);
+        // b now sees a's key too.
+        assert_eq!(
+            b.get(r"TortoiseProc\ResizableState\LogDlg"),
+            Some("1,2,800,600,0")
+        );
+    }
+
+    #[test]
+    fn unchanged_keys_do_not_overwrite_newer_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let mut a = Settings::load(&path).unwrap();
+        let mut b = Settings::load(&path).unwrap();
+        a.set("X", 1);
+        a.save().unwrap();
+        b.set("Y", 2);
+        b.save().unwrap(); // b never touched X
+        assert_eq!(Settings::load(&path).unwrap().get("X"), Some("1"));
+        assert!(
+            !dir.path().read_dir().unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-"))
+        );
     }
 }

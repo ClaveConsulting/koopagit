@@ -468,7 +468,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
             d.get_push_option().trim(),
             25,
         );
-        save(&s);
+        save(&mut s);
     }
 
     let mut commands_list = Vec::new();

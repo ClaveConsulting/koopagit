@@ -522,7 +522,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         dlg.get_url().trim(),
         25,
     );
-    save(&st.settings);
+    save(&mut st.settings);
     Ok(0)
 }
 
