@@ -13,6 +13,8 @@ export global ViewerStyle {
     in-out property <string> mono: "Menlo";
     // The configured size (`set_style`); rows follow it.
     in-out property <length> font-size: 12px;
+    // Width of `n` monospace characters (generous: fonts differ in advance).
+    public pure function col(n: int) -> length { return font-size * 0.65 * n; }
     out property <length> row-height: max(18px, font-size * 1.45);
     out property <color> removed-bg: Theme.diff-del-line;
     out property <color> added-bg: Theme.diff-add-line;

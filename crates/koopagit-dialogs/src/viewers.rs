@@ -37,16 +37,8 @@ pub fn set_style_from<C>(
     C: ComponentHandle,
     for<'a> ViewerStyle<'a>: slint::Global<'a, C>,
 {
-    let family = s
-        .get(family_key)
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .unwrap_or(default_family);
-    let size = s
-        .get(size_key)
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| (4.0..=72.0).contains(v))
-        .unwrap_or(default_size);
+    let (family, size) =
+        crate::diffpane::font_setting(s, family_key, size_key, default_family, default_size);
     let g = c.global::<ViewerStyle>();
     g.set_mono(family.into());
     g.set_font_size(size);
