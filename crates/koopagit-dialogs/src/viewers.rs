@@ -219,6 +219,7 @@ pub fn run_diff(
     // Block menus and editing (spec-menus.md §8.3/§8.4, two-pane).
     let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
     let (left_writable, right_writable) = (writable(left), writable(right));
+    // The menus get list rows; the hunk is found from the diff row shown there.
     let hunk_at_row = {
         let pane = pane.clone();
         let doc = doc.clone();
@@ -226,7 +227,7 @@ pub fn run_diff(
         move |row: i32| -> Option<Hunk> {
             let d = weak.upgrade()?;
             let fd = pane.current_diff();
-            let r = fd.rows.get(usize::try_from(row).ok()?)?;
+            let r = fd.rows.get(pane.file_row(usize::try_from(row).ok()?)?)?;
             if r.kind == RowKind::Equal {
                 return None;
             }
@@ -237,12 +238,18 @@ pub fn run_diff(
         let hunk_at_row = hunk_at_row.clone();
         let doc = doc.clone();
         let menu_cache = menu_cache.clone();
-        dlg.global::<DiffPane>().on_pane_menu(move |row, pane| {
+        let model = pane.clone();
+        dlg.global::<DiffPane>().on_pane_menu(move |row, side| {
             let hunk = hunk_at_row(row);
             let marked = hunk.is_some_and(|h| doc.borrow().is_marked(h));
-            menu_cache.get(row * 2 + pane, || {
+            // Keyed by diff row: opening a fold moves the list rows.
+            let key = usize::try_from(row)
+                .ok()
+                .and_then(|i| model.file_row(i))
+                .map_or(-1, |k| k as i32);
+            menu_cache.get(key * 2 + side, || {
                 vmenu::two_pane(
-                    if pane == 0 { Pane::Left } else { Pane::Right },
+                    if side == 0 { Pane::Left } else { Pane::Right },
                     &DiffMenuInput {
                         in_block: hunk.is_some(),
                         left_writable,
@@ -315,12 +322,17 @@ pub fn run_diff(
     // is the writable target and a difference is selected.
     {
         let weak = dlg.as_weak();
+        let pane = pane.clone();
         dlg.on_use_left_block(move || {
             let Some(d) = weak.upgrade() else { return };
-            if right_writable && d.get_current() >= 0 {
+            // `current` is a diff row; the menu action takes a list row.
+            let row = usize::try_from(d.get_current())
+                .ok()
+                .and_then(|c| pane.view_row_of(c));
+            if let (true, Some(row)) = (right_writable, row) {
                 let id = crate::menus::ActionId::id(ViewAction::UseLeftBlock);
                 d.global::<DiffPane>()
-                    .invoke_pane_menu_action(d.get_current(), 1, id);
+                    .invoke_pane_menu_action(row as i32, 1, id);
             }
         });
     }

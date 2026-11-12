@@ -1,6 +1,8 @@
 //! What the built-in diff pane shows for one file: aligned display lines and
 //! difference blocks, or a one-line placeholder.
 
+use std::collections::BTreeSet;
+
 pub use crate::compare::Content;
 use crate::compare::MAX_DIFF_LINES;
 use crate::diff::{
@@ -93,10 +95,171 @@ pub fn line_stats(d: &FileDiff) -> Option<(u32, u32)> {
     Some((added, removed))
 }
 
+/// Unchanged lines kept visible next to each change when folding.
+pub const CONTEXT_LINES: usize = 3;
+/// Fewest hidden lines worth a fold bar; shorter runs stay open.
+pub const MIN_FOLD: usize = 4;
+
+/// One row of the pane's view: a row of `FileDiff::rows`, or a bar standing
+/// for `count` hidden unchanged rows from `first`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewRow {
+    Row(usize),
+    Fold { first: usize, count: usize },
+}
+
+/// Collapses runs of Equal rows keeping CONTEXT_LINES next to each change;
+/// `expanded` holds Fold.first values to keep open. A file without changes is
+/// shown whole: there is nothing to keep context for.
+pub fn fold(rows: &[AlignedRow], whole_file: bool, expanded: &BTreeSet<usize>) -> Vec<ViewRow> {
+    let n = rows.len();
+    let equal = |i: usize| rows[i].kind == RowKind::Equal;
+    if whole_file || (0..n).all(equal) {
+        return (0..n).map(ViewRow::Row).collect();
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if !equal(i) {
+            out.push(ViewRow::Row(i));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && equal(i) {
+            i += 1;
+        }
+        let head = if start == 0 { 0 } else { CONTEXT_LINES };
+        let tail = if i == n { 0 } else { CONTEXT_LINES };
+        let count = (i - start).saturating_sub(head + tail);
+        let first = start + head;
+        if count >= MIN_FOLD && !expanded.contains(&first) {
+            out.extend((start..first).map(ViewRow::Row));
+            out.push(ViewRow::Fold { first, count });
+            out.extend((first + count..i).map(ViewRow::Row));
+        } else {
+            out.extend((start..i).map(ViewRow::Row));
+        }
+    }
+    out
+}
+
+/// A run of differences on the overview ruler, as fractions of the file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub start: f32,
+    pub len: f32,
+    pub kind: RowKind,
+}
+
+/// One mark per run of same-kind non-Equal rows.
+pub fn ruler_marks(rows: &[AlignedRow]) -> Vec<Mark> {
+    let n = rows.len() as f32;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let kind = rows[i].kind;
+        let start = i;
+        while i < rows.len() && rows[i].kind == kind {
+            i += 1;
+        }
+        if kind != RowKind::Equal {
+            out.push(Mark {
+                start: start as f32 / n,
+                len: (i - start) as f32 / n,
+                kind,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diff::RowKind;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn folds_long_unchanged_runs_with_context() {
+        // 20 equal, 1 changed, 20 equal
+        let rows: Vec<AlignedRow> = (0..41)
+            .map(|i| AlignedRow {
+                left: Some(i),
+                right: Some(i),
+                kind: if i == 20 {
+                    RowKind::Changed
+                } else {
+                    RowKind::Equal
+                },
+            })
+            .collect();
+        let v = fold(&rows, false, &BTreeSet::new());
+        assert_eq!(
+            v.first(),
+            Some(&ViewRow::Fold {
+                first: 0,
+                count: 17
+            })
+        );
+        assert_eq!(
+            v[1..8].to_vec(),
+            (17..24).map(ViewRow::Row).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            v.last(),
+            Some(&ViewRow::Fold {
+                first: 24,
+                count: 17
+            })
+        );
+        assert_eq!(fold(&rows, true, &BTreeSet::new()).len(), 41);
+        // First fold open: rows 0..=23 plus the trailing fold.
+        assert_eq!(fold(&rows, false, &BTreeSet::from([0])).len(), 25);
+    }
+
+    #[test]
+    fn short_runs_are_not_folded() {
+        let rows: Vec<AlignedRow> = (0..9)
+            .map(|i| AlignedRow {
+                left: Some(i),
+                right: Some(i),
+                kind: if i == 4 {
+                    RowKind::Added
+                } else {
+                    RowKind::Equal
+                },
+            })
+            .collect();
+        assert!(
+            fold(&rows, false, &BTreeSet::new())
+                .iter()
+                .all(|r| matches!(r, ViewRow::Row(_)))
+        );
+    }
+
+    #[test]
+    fn ruler_marks_are_fractions() {
+        let rows: Vec<AlignedRow> = (0..10)
+            .map(|i| AlignedRow {
+                left: Some(i),
+                right: Some(i),
+                kind: if (5..7).contains(&i) {
+                    RowKind::Removed
+                } else {
+                    RowKind::Equal
+                },
+            })
+            .collect();
+        assert_eq!(
+            ruler_marks(&rows),
+            [Mark {
+                start: 0.5,
+                len: 0.2,
+                kind: RowKind::Removed
+            }]
+        );
+    }
 
     #[test]
     fn crlf_against_lf_is_identical() {

@@ -17,8 +17,8 @@ export global ViewerStyle {
     out property <color> header-bg: Theme.diff-header;
     out property <color> current-border: Theme.accent;
     out property <color> gutter: Theme.gutter;
-    out property <color> removed-char-bg: Theme.deleted.with-alpha(0.35);
-    out property <color> added-char-bg: Theme.renamed.with-alpha(0.35);
+    out property <color> removed-char-bg: Theme.diff-del-char;
+    out property <color> added-char-bg: Theme.diff-add-char;
 }
 
 // Syntax colours by `TokenClass` (koopagit-core highlight): VS Code Dark Modern
@@ -66,10 +66,22 @@ export struct DiffRow {
     fold: int,
 }
 
+// A run of differences on the overview ruler, as fractions of the whole file
+// (folded lines included). `kind` as in DiffRow (1 removed, 2 added, 3 changed).
+export struct RulerMark { start: float, len: float, kind: int }
+
 export global DiffPane {
+    // The rows shown: the diff's rows with unchanged runs folded into bars.
     in-out property <[DiffRow]> rows;
-    // Row of the current difference block, -1 for none.
+    // Row of the diff (not of `rows`) where the current difference starts,
+    // -1 for none.
     in-out property <int> current: -1;
+    // `rows` indices of the current block, drawn highlighted (end exclusive).
+    in property <int> current-start: -1;
+    in property <int> current-end: -1;
+    // Show every line instead of folding unchanged runs.
+    in-out property <bool> whole-file;
+    in property <[RulerMark]> marks;
     in-out property <length> scroll-y;
     // Width of one character of the pane font; measured by DiffPaneView.
     in-out property <length> char-width: 7px;
@@ -87,6 +99,12 @@ export global DiffPane {
     callback pane-menu-action(int, int, int);
     callback next-change();
     callback previous-change();
+    // A fold bar (`rows` index) was clicked: show its lines.
+    callback expand-fold(int);
+    // `whole-file` was changed from the UI; Rust rebuilds the rows.
+    callback whole-file-changed();
+    // The `rows` index nearest to a fraction of the whole file (ruler clicks).
+    pure callback ruler-row(float) -> int;
 }
 
 // One side of a row: line number, then the spans over their change backgrounds.
@@ -124,13 +142,22 @@ export component DiffPaneView inherits VerticalLayout {
     spacing: 4px;
     // The pane font's character width, for placing spans by column.
     property <length> measured: measure.preferred-width / 10;
+    property <bool> whole-file: DiffPane.whole-file;
+    changed whole-file => { DiffPane.whole-file-changed(); }
     init => { DiffPane.char-width = self.measured; }
     changed measured => { DiffPane.char-width = self.measured; }
-    // Width of one side's text area (line-number gutter and splitter excluded).
+    // Width of one side's text area (line-number gutter and splitter excluded;
+    // the list already leaves out the overview ruler).
     property <length> text-width: max(0px, (list.width - 2px) / 2 - 50px);
     property <length> content-width: DiffPane.max-cols * DiffPane.char-width;
     property <length> max-offset: max(0px, content-width - text-width);
     changed max-offset => { DiffPane.h-offset = min(DiffPane.h-offset, max-offset); }
+    property <length> ruler-width: 14px;
+    // Scrolls `rows[i]` to the middle of the list, within the scroll range.
+    function show-row(i: int) {
+        DiffPane.scroll-y = max(min(0px, list.visible-height - list.content-height),
+            min(0px, list.visible-height / 2 - i * ViewerStyle.row-height));
+    }
 
     HorizontalLayout {
         spacing: 4px;
@@ -147,18 +174,25 @@ export component DiffPaneView inherits VerticalLayout {
                 DiffPane.h-offset = max(0px, min(root.max-offset, DiffPane.h-offset - d));
                 return accept;
             }
+            // Over the ruler, beside the list: scroll the list.
+            if (self.mouse-x >= list.width) {
+                DiffPane.scroll-y = max(min(0px, list.visible-height - list.content-height),
+                    min(0px, DiffPane.scroll-y + e.delta-y));
+                return accept;
+            }
             return reject;
         }
         measure := MonoText { text: "0000000000"; width: 0px; height: 0px; visible: false; }
         list := ListView {
-            width: 100%;
+            x: 0;
+            width: max(0px, parent.width - root.ruler-width);
             height: 100%;
             visible: DiffPane.placeholder == "";
             content-y <=> DiffPane.scroll-y;
             for row[i] in DiffPane.rows: Rectangle {
                 height: ViewerStyle.row-height;
-                border-width: i == DiffPane.current ? 1px : 0px;
-                border-color: ViewerStyle.current-border;
+                // The whole current block, not just its first row.
+                background: i >= DiffPane.current-start && i < DiffPane.current-end ? Theme.diff-current : transparent;
                 HorizontalLayout {
                     DiffSide {
                         background: row.kind == 1 ? ViewerStyle.removed-bg : row.kind == 2 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
@@ -167,7 +201,7 @@ export component DiffPaneView inherits VerticalLayout {
                         segs: row.lsegs;
                         seg-bg: ViewerStyle.removed-char-bg;
                     }
-                    Rectangle { width: 2px; background: ViewerStyle.gutter; }
+                    Rectangle { width: 2px; background: row.kind == 4 ? transparent : ViewerStyle.gutter; }
                     DiffSide {
                         background: row.kind == 2 ? ViewerStyle.added-bg : row.kind == 1 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
                         lno: row.rno;
@@ -176,19 +210,79 @@ export component DiffPaneView inherits VerticalLayout {
                         seg-bg: ViewerStyle.added-char-bg;
                     }
                 }
+                // Unchanged lines folded away: one bar across both sides,
+                // fixed while the text scrolls sideways.
+                if row.kind == 4: Rectangle {
+                    background: Theme.diff-hunk;
+                    accessible-role: button;
+                    accessible-label: "⌄ " + row.fold + " unchanged lines";
+                    accessible-action-default => { DiffPane.expand-fold(i); }
+                    MonoText {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        text: "⌄ " + row.fold + " unchanged lines";
+                        color: Theme.muted;
+                        overflow: elide;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { DiffPane.expand-fold(i); }
+                    }
+                }
                 // Per-pane context menus (TortoiseGitMerge left/right view menus).
-                if DiffPane.menu-enabled: DynMenuArea {
+                if DiffPane.menu-enabled && row.kind != 4: DynMenuArea {
                     x: 0;
                     width: parent.width / 2;
                     blocks() => { return DiffPane.pane-menu(i, 0); }
                     chosen(id) => { DiffPane.pane-menu-action(i, 0, id); }
                 }
-                if DiffPane.menu-enabled: DynMenuArea {
+                if DiffPane.menu-enabled && row.kind != 4: DynMenuArea {
                     x: parent.width / 2;
                     width: parent.width / 2;
                     blocks() => { return DiffPane.pane-menu(i, 1); }
                     chosen(id) => { DiffPane.pane-menu-action(i, 1, id); }
                 }
+            }
+        }
+        // Overview ruler: where the differences are in the whole file, and
+        // roughly which part the list shows. Clicking or dragging scrolls there.
+        if DiffPane.placeholder == "": Rectangle {
+            x: parent.width - root.ruler-width;
+            width: root.ruler-width;
+            height: 100%;
+            background: ViewerStyle.gutter.with-alpha(0.08);
+            for m in DiffPane.marks: Rectangle {
+                x: 2px;
+                width: parent.width - 4px;
+                y: m.start * parent.height;
+                height: max(2px, m.len * parent.height);
+                // Changed lines: removed half left, added half right.
+                Rectangle {
+                    x: 0;
+                    width: m.kind == 3 ? parent.width / 2 : parent.width;
+                    background: m.kind == 2 ? Theme.diff-add-char : Theme.diff-del-char;
+                }
+                if m.kind == 3: Rectangle {
+                    x: parent.width / 2;
+                    width: parent.width / 2;
+                    background: Theme.diff-add-char;
+                }
+            }
+            // Fractions of the shown rows: approximate while lines are folded.
+            if list.content-height > list.visible-height: Rectangle {
+                y: -DiffPane.scroll-y / list.content-height * parent.height;
+                height: max(6px, list.visible-height / list.content-height * parent.height);
+                background: ViewerStyle.gutter.with-alpha(0.2);
+                border-width: 1px;
+                border-color: ViewerStyle.gutter.with-alpha(0.6);
+            }
+            TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        root.show-row(DiffPane.ruler-row(self.mouse-y / self.height));
+                    }
+                }
+                moved => { root.show-row(DiffPane.ruler-row(self.mouse-y / self.height)); }
             }
         }
         if DiffPane.placeholder != "": Text {
