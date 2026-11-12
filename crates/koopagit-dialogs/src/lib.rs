@@ -35,6 +35,7 @@ pub mod sync;
 pub mod trashcan;
 pub mod viewers;
 pub mod window;
+pub mod worker;
 pub mod workingtree;
 pub mod worktree;
 
