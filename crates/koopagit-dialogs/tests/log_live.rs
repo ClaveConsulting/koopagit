@@ -175,4 +175,51 @@ fn log_selection_loads_in_the_background() {
     }));
     settle(50);
     assert_eq!(first_title(&dlg), "Compare with base");
+
+    // A file picked before the new selection's files arrive: the list and
+    // diff follow the new selection (not the old pair), keeping the pick.
+    // Each side's text, rows joined.
+    let files_now = |d: &LogDialog, want: &[&str], path: &str, left: &str, right: &str| {
+        let g = d.global::<DiffPane>();
+        let rows = g.get_rows();
+        let side = |f: fn(&koopagit_dialogs::DiffRow) -> String| {
+            rows.iter().map(|r| f(&r)).collect::<String>()
+        };
+        file_paths(d) == want
+            && g.get_path_name() == path
+            && side(|r| side_text(&r.lspans)) == left
+            && side(|r| side_text(&r.rspans)) == right
+    };
+    // "two" shows [a.txt, b.txt]; select "three" ([b.txt]) and, while it
+    // loads, click b.txt in the old list.
+    click_row(1, false);
+    dlg.global::<FileListBridge>()
+        .invoke_pressed(1, 1, false, false);
+    assert!(spin_until({
+        let weak = weak.clone();
+        move || {
+            weak.upgrade()
+                .is_some_and(|d| files_now(&d, &["b.txt"], "b.txt", "b1", "b2"))
+        }
+    }));
+    settle(150);
+    assert!(
+        files_now(&dlg, &["b.txt"], "b.txt", "b1", "b2"),
+        "the old pair's diff never lands later"
+    );
+    assert_eq!(dlg.get_current_row(), 1);
+    // Back to "two" and a whitespace/case change while it loads: the new
+    // list keeps b.txt (now its second row) under the new pair.
+    click_row(2, false);
+    dlg.global::<DiffPane>().invoke_options_changed();
+    assert!(spin_until({
+        let weak = weak.clone();
+        move || {
+            weak.upgrade().is_some_and(|d| {
+                files_now(&d, &["a.txt", "b.txt"], "b.txt", "", "b1") && d.get_files_current() == 1
+            })
+        }
+    }));
+    settle(150);
+    assert!(files_now(&dlg, &["a.txt", "b.txt"], "b.txt", "", "b1"));
 }

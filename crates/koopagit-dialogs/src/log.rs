@@ -920,6 +920,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     crate::diffpane::setup_builtin(&dlg, &settings);
     // Set while Rust selects the shown file, so that doesn't start a load.
     let selecting = Rc::new(std::cell::Cell::new(false));
+    // Set from submitting a selection until its file list is shown: the
+    // file list and `st.pair` still belong to the previous selection, so a
+    // file pick or an options change reloads the selection instead.
+    let pending = Rc::new(std::cell::Cell::new(false));
     let worker: Rc<LatestWorker<LogWork>> = {
         let state = state.clone();
         let weak = dlg.as_weak();
@@ -927,6 +931,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let files_menu = files_menu.clone();
         let pane = pane.clone();
         let selecting = selecting.clone();
+        let pending = pending.clone();
         let workdir = workdir.clone();
         Rc::new(LatestWorker::spawn(
             move || LogWorker {
@@ -944,6 +949,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         keep,
                         trace,
                     } => {
+                        pending.set(false);
                         let mut st = state.borrow_mut();
                         let current = st.sel.current().and_then(|c| st.entry(c).cloned());
                         let single = st.sel.len() == 1;
@@ -1075,9 +1081,22 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let worker = worker.clone();
         let pane = pane.clone();
         let selecting = selecting.clone();
+        let pending = pending.clone();
+        let files_refresh = files_refresh.clone();
         let weak = dlg.as_weak();
         Rc::new(move |current| {
             if selecting.get() {
+                return;
+            }
+            if pending.get() {
+                // The list still shows the previous selection's files: load
+                // the new selection again, keeping the picked file (by path)
+                // and the current options. A file request built from the old
+                // pair would supersede it and leave the old files showing.
+                let reload = files_refresh.borrow().clone();
+                if let Some(reload) = reload {
+                    reload();
+                }
                 return;
             }
             let Some(i) = current else {
@@ -1277,6 +1296,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let files_menu = files_menu.clone();
         let worker = worker.clone();
         let pane = pane.clone();
+        let pending = pending.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
@@ -1306,6 +1326,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 d.set_info_text(info_text(&st).into());
                 drop(st);
                 worker.cancel();
+                pending.set(false);
                 pane.clear();
                 files_menu.set_current_version(None);
                 files_menu.after_rebuild();
@@ -1338,6 +1359,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 trace,
             };
             drop(st);
+            pending.set(true);
             worker.submit(LogWork::Selection(req));
         })
     };
