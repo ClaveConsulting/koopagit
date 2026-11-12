@@ -8,15 +8,17 @@ use std::rc::Rc;
 use koopagit_core::Repo;
 use koopagit_core::blame::{Blame, BlameOptions};
 use koopagit_core::conflict::{self, Choice, Segment};
-use koopagit_core::diff::{self, AlignedRow, DiffOptions, RowKind, Whitespace};
+use koopagit_core::diff::{self, DiffOptions, RowKind, Whitespace};
+use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::diffpane::DiffPaneModel;
 use crate::menus::viewers::{self as vmenu, DiffMenuInput, Pane, ViewAction};
 
 use crate::{
-    BlameRow, BlameViewer, ConflictRow, ConflictViewer, DialogResult, DiffRow, DiffViewer,
+    BlameRow, BlameViewer, ConflictRow, ConflictViewer, DialogResult, DiffPane, DiffViewer,
     UDiffLine, UDiffViewer, ViewerStyle, spawn_launcher,
 };
 
@@ -122,34 +124,16 @@ fn notice_buttons(choices: &[(&'static str, SaveChoice)]) -> ModelRc<SharedStrin
 // ---------------------------------------------------------------------------
 // Two-way diff
 
-/// Builds the rows of the side-by-side view.
-pub fn diff_rows(left: &[&str], right: &[&str], rows: &[AlignedRow]) -> Vec<DiffRow> {
-    rows.iter()
-        .map(|r| DiffRow {
-            lno: r
-                .left
-                .map(|i| (i + 1).to_string())
-                .unwrap_or_default()
-                .into(),
-            ltext: r.left.map(|i| display(left[i])).unwrap_or_default().into(),
-            rno: r
-                .right
-                .map(|i| (i + 1).to_string())
-                .unwrap_or_default()
-                .into(),
-            rtext: r
-                .right
-                .map(|i| display(right[i]))
-                .unwrap_or_default()
-                .into(),
-            kind: match r.kind {
-                RowKind::Equal => 0,
-                RowKind::Removed => 1,
-                RowKind::Added => 2,
-                RowKind::Changed => 3,
-            },
-        })
-        .collect()
+/// The pane content for two sides' lines (as KoopaGitMerge edits them).
+pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff {
+    let rows = diff::align(&diff::diff_lines(left, right, opts));
+    FileDiff {
+        left: left.iter().map(|l| display(l)).collect(),
+        right: right.iter().map(|l| display(l)).collect(),
+        blocks: diff::difference_blocks(&rows),
+        rows,
+        placeholder: None,
+    }
 }
 
 /// Shows two files side by side. `line` scrolls to that (1-based) right-hand line.
@@ -171,14 +155,12 @@ pub fn run_diff(
     dlg.set_left_title(left_title.into());
     dlg.set_right_title(right_title.into());
 
-    let blocks: Rc<RefCell<(Vec<usize>, Vec<AlignedRow>)>> = Rc::default();
-    let model = Rc::new(VecModel::<DiffRow>::default());
-    dlg.set_rows(ModelRc::from(model.clone()));
+    let pane = DiffPaneModel::attach(&dlg);
     let menu_cache = Rc::new(crate::menus::MenuCache::default());
 
     let recompute = {
         let weak = dlg.as_weak();
-        let blocks = blocks.clone();
+        let pane = pane.clone();
         let doc = doc.clone();
         let menu_cache = menu_cache.clone();
         move || {
@@ -189,23 +171,22 @@ pub fn run_diff(
             d.set_can_save(doc.left_modified || doc.right_modified);
             let a: Vec<&str> = doc.left.iter().map(String::as_str).collect();
             let b: Vec<&str> = doc.right.iter().map(String::as_str).collect();
-            let rows = diff::align(&diff::diff_lines(&a, &b, &opts));
-            let starts = diff::difference_blocks(&rows);
-            model.set_vec(diff_rows(&a, &b, &rows));
+            let fd = lines_diff(&a, &b, &opts);
+            let differences = fd.blocks.len();
+            pane.replace(Rc::new(fd));
             d.set_status_text(
-                if starts.is_empty() {
+                if differences == 0 {
                     "The files are identical".to_owned()
                 } else {
                     format!(
                         "{} difference(s)  -  Left: {} lines  Right: {} lines",
-                        starts.len(),
+                        differences,
                         a.len(),
                         b.len()
                     )
                 }
                 .into(),
             );
-            *blocks.borrow_mut() = (starts, rows);
         }
     };
     recompute();
@@ -217,13 +198,13 @@ pub fn run_diff(
     let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
     let (left_writable, right_writable) = (writable(left), writable(right));
     let hunk_at_row = {
-        let blocks = blocks.clone();
+        let pane = pane.clone();
         let doc = doc.clone();
         let weak = dlg.as_weak();
         move |row: i32| -> Option<Hunk> {
             let d = weak.upgrade()?;
-            let b = blocks.borrow();
-            let r = b.1.get(usize::try_from(row).ok()?)?;
+            let fd = pane.current_diff();
+            let r = fd.rows.get(usize::try_from(row).ok()?)?;
             if r.kind == RowKind::Equal {
                 return None;
             }
@@ -234,7 +215,7 @@ pub fn run_diff(
         let hunk_at_row = hunk_at_row.clone();
         let doc = doc.clone();
         let menu_cache = menu_cache.clone();
-        dlg.on_pane_menu(move |row, pane| {
+        dlg.global::<DiffPane>().on_pane_menu(move |row, pane| {
             let hunk = hunk_at_row(row);
             let marked = hunk.is_some_and(|h| doc.borrow().is_marked(h));
             menu_cache.get(row * 2 + pane, || {
@@ -254,54 +235,59 @@ pub fn run_diff(
         let doc = doc.clone();
         let recompute = recompute.clone();
         let weak = dlg.as_weak();
-        dlg.on_pane_menu_action(move |row, pane, id| {
-            let Some(d) = weak.upgrade() else { return };
-            let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
-                return;
-            };
-            let hunk = hunk_at_row(row);
-            let opts = diff_options(&d);
-            let mut doc = doc.borrow_mut();
-            let op = |h: Option<Hunk>, op: BlockOp, doc: &mut DiffDoc| {
-                if let Some(h) = h {
-                    doc.apply(h, op);
-                }
-            };
-            match action {
-                ViewAction::UseLeftBlock => op(hunk, BlockOp::UseLeftBlock, &mut doc),
-                ViewAction::UseBothLeftFirst => op(hunk, BlockOp::UseBothLeftFirst, &mut doc),
-                ViewAction::UseBothRightFirst => op(hunk, BlockOp::UseBothRightFirst, &mut doc),
-                ViewAction::PrependRightToLeft => op(hunk, BlockOp::PrependRightToLeft, &mut doc),
-                ViewAction::ReplaceLeftByRight => op(hunk, BlockOp::ReplaceLeftByRight, &mut doc),
-                ViewAction::AppendRightToLeft => op(hunk, BlockOp::AppendRightToLeft, &mut doc),
-                ViewAction::UseLeftFile => doc.use_left_file(),
-                ViewAction::UseRightFile => doc.use_right_file(),
-                ViewAction::MarkBlock => {
-                    if let Some(h) = hunk {
-                        doc.mark(h, true);
+        dlg.global::<DiffPane>()
+            .on_pane_menu_action(move |row, pane, id| {
+                let Some(d) = weak.upgrade() else { return };
+                let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
+                    return;
+                };
+                let hunk = hunk_at_row(row);
+                let opts = diff_options(&d);
+                let mut doc = doc.borrow_mut();
+                let op = |h: Option<Hunk>, op: BlockOp, doc: &mut DiffDoc| {
+                    if let Some(h) = h {
+                        doc.apply(h, op);
                     }
-                }
-                ViewAction::UnmarkBlock => {
-                    if let Some(h) = hunk {
-                        doc.mark(h, false);
+                };
+                match action {
+                    ViewAction::UseLeftBlock => op(hunk, BlockOp::UseLeftBlock, &mut doc),
+                    ViewAction::UseBothLeftFirst => op(hunk, BlockOp::UseBothLeftFirst, &mut doc),
+                    ViewAction::UseBothRightFirst => op(hunk, BlockOp::UseBothRightFirst, &mut doc),
+                    ViewAction::PrependRightToLeft => {
+                        op(hunk, BlockOp::PrependRightToLeft, &mut doc)
                     }
-                }
-                ViewAction::LeaveOnlyMarked => doc.leave_only_marked(&opts),
-                ViewAction::Copy => {
-                    if let Some(h) = hunk {
-                        let lines = if pane == 0 {
-                            &doc.left[h.left..h.left + h.left_len]
-                        } else {
-                            &doc.right[h.right..h.right + h.right_len]
-                        };
-                        let _ = crate::clipboard::copy(&lines.join("\n"));
+                    ViewAction::ReplaceLeftByRight => {
+                        op(hunk, BlockOp::ReplaceLeftByRight, &mut doc)
                     }
+                    ViewAction::AppendRightToLeft => op(hunk, BlockOp::AppendRightToLeft, &mut doc),
+                    ViewAction::UseLeftFile => doc.use_left_file(),
+                    ViewAction::UseRightFile => doc.use_right_file(),
+                    ViewAction::MarkBlock => {
+                        if let Some(h) = hunk {
+                            doc.mark(h, true);
+                        }
+                    }
+                    ViewAction::UnmarkBlock => {
+                        if let Some(h) = hunk {
+                            doc.mark(h, false);
+                        }
+                    }
+                    ViewAction::LeaveOnlyMarked => doc.leave_only_marked(&opts),
+                    ViewAction::Copy => {
+                        if let Some(h) = hunk {
+                            let lines = if pane == 0 {
+                                &doc.left[h.left..h.left + h.left_len]
+                            } else {
+                                &doc.right[h.right..h.right + h.right_len]
+                            };
+                            let _ = crate::clipboard::copy(&lines.join("\n"));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            drop(doc);
-            recompute();
-        });
+                drop(doc);
+                recompute();
+            });
     }
     // F12 / Alt+Right (ID_EDIT_USELEFTBLOCK): enabled only when the right view
     // is the writable target and a difference is selected.
@@ -311,7 +297,8 @@ pub fn run_diff(
             let Some(d) = weak.upgrade() else { return };
             if right_writable && d.get_current() >= 0 {
                 let id = crate::menus::ActionId::id(ViewAction::UseLeftBlock);
-                d.invoke_pane_menu_action(d.get_current(), 1, id);
+                d.global::<DiffPane>()
+                    .invoke_pane_menu_action(d.get_current(), 1, id);
             }
         });
     }
@@ -412,50 +399,29 @@ pub fn run_diff(
             }
         });
     }
-    let jump = {
-        let weak = dlg.as_weak();
-        move |row: usize| {
-            if let Some(d) = weak.upgrade() {
-                d.set_current(row as i32);
-                d.set_scroll_y(-(row.saturating_sub(3) as f32) * row_height());
-            }
-        }
-    };
     {
-        let blocks = blocks.clone();
-        let weak = dlg.as_weak();
-        let jump = jump.clone();
+        let pane = pane.clone();
         dlg.on_next_difference(move || {
-            let Some(d) = weak.upgrade() else { return };
-            let cur = usize::try_from(d.get_current()).ok();
-            if let Some(n) = diff::next_block(&blocks.borrow().0, cur) {
-                jump(n);
-            }
+            pane.next_change();
         });
     }
     {
-        let blocks = blocks.clone();
-        let weak = dlg.as_weak();
-        let jump = jump.clone();
+        let pane = pane.clone();
         dlg.on_previous_difference(move || {
-            let Some(d) = weak.upgrade() else { return };
-            let cur = usize::try_from(d.get_current()).ok();
-            if let Some(n) = diff::prev_block(&blocks.borrow().0, cur) {
-                jump(n);
-            }
+            pane.previous_change();
         });
     }
     // Initial position: the requested line, else the first difference.
+    let fd = pane.current_diff();
     let start = match line {
-        Some(l) => blocks
-            .borrow()
-            .1
+        Some(l) => fd
+            .rows
             .iter()
             .position(|r| r.right == Some(l.saturating_sub(1))),
-        None => blocks.borrow().0.first().copied(),
+        None => fd.blocks.first().copied(),
     };
     if let Some(r) = start {
-        jump(r);
+        pane.jump(r);
     }
     crate::window::run(&dlg, crate::window::names::MERGE_DIFF)?;
     Ok(())
@@ -1196,8 +1162,7 @@ mod tests {
     fn diff_row_texts() {
         let a = diff::split_lines("x\n\ty\n");
         let b = diff::split_lines("x\nz\nw\n");
-        let rows = diff::align(&diff::diff_lines(&a, &b, &DiffOptions::default()));
-        let r = diff_rows(&a, &b, &rows);
+        let r = crate::diffpane::diff_rows(&lines_diff(&a, &b, &DiffOptions::default()));
         assert_eq!(r.len(), 3);
         assert_eq!(
             (r[1].ltext.as_str(), r[1].rtext.as_str(), r[1].kind),

@@ -1,0 +1,120 @@
+// The side-by-side diff body shared by KoopaGitMerge, Compare Revisions and
+// the Log: titles row plus a virtualized list of aligned rows. Each window
+// has its own `DiffPane` global, driven from Rust (diffpane.rs).
+import { ListView } from "std-widgets.slint";
+import { DynMenuArea, MenuBlock } from "dynmenu.slint";
+import { Theme } from "theme.slint";
+
+export global ViewerStyle {
+    in-out property <string> mono: "Menlo";
+    out property <length> row-height: 18px;
+    out property <color> removed-bg: Theme.modern ? Theme.diff-del : #d73a4930;
+    out property <color> added-bg: Theme.modern ? Theme.diff-add : #28a74530;
+    out property <color> changed-bg: Theme.diff-changed;
+    out property <color> empty-bg: Theme.diff-empty;
+    out property <color> conflict-bg: Theme.diff-conflict;
+    out property <color> resolved-bg: Theme.diff-resolved;
+    out property <color> header-bg: Theme.diff-header;
+    out property <color> current-border: Theme.accent;
+    out property <color> gutter: Theme.gutter;
+}
+
+export component MonoText inherits Text {
+    font-family: ViewerStyle.mono;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export struct DiffRow {
+    lno: string,
+    ltext: string,
+    rno: string,
+    rtext: string,
+    // 0 equal, 1 removed (left only), 2 added (right only), 3 changed
+    kind: int,
+}
+
+export global DiffPane {
+    in-out property <[DiffRow]> rows;
+    // Row of the current difference block, -1 for none.
+    in-out property <int> current: -1;
+    in-out property <length> scroll-y;
+    // Shown centred instead of the rows when non-empty (binary, too large...).
+    in-out property <string> placeholder;
+    in-out property <string> left-title;
+    in-out property <string> right-title;
+    // Per-pane block menus (KoopaGitMerge only).
+    in-out property <bool> menu-enabled;
+    pure callback pane-menu(int, int) -> [MenuBlock];
+    callback pane-menu-action(int, int, int);
+    callback next-change();
+    callback previous-change();
+}
+
+export component DiffPaneView inherits VerticalLayout {
+    out property <length> visible-height: list.visible-height;
+    out property <length> content-height: list.content-height;
+    spacing: 4px;
+
+    HorizontalLayout {
+        spacing: 4px;
+        Text { text: DiffPane.left-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
+        Text { text: DiffPane.right-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
+    }
+    Rectangle {
+        vertical-stretch: 1;
+        list := ListView {
+            width: 100%;
+            height: 100%;
+            visible: DiffPane.placeholder == "";
+            content-y <=> DiffPane.scroll-y;
+            for row[i] in DiffPane.rows: Rectangle {
+                height: ViewerStyle.row-height;
+                border-width: i == DiffPane.current ? 1px : 0px;
+                border-color: ViewerStyle.current-border;
+                HorizontalLayout {
+                    Rectangle {
+                        horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                        background: row.kind == 1 ? ViewerStyle.removed-bg : row.kind == 2 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
+                        HorizontalLayout {
+                            MonoText { text: row.lno; width: 44px; color: ViewerStyle.gutter; horizontal-alignment: right; }
+                            Rectangle { width: 6px; }
+                            MonoText { text: row.ltext; }
+                        }
+                    }
+                    Rectangle { width: 2px; background: ViewerStyle.gutter; }
+                    Rectangle {
+                        horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                        background: row.kind == 2 ? ViewerStyle.added-bg : row.kind == 1 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
+                        HorizontalLayout {
+                            MonoText { text: row.rno; width: 44px; color: ViewerStyle.gutter; horizontal-alignment: right; }
+                            Rectangle { width: 6px; }
+                            MonoText { text: row.rtext; }
+                        }
+                    }
+                }
+                // Per-pane context menus (TortoiseGitMerge left/right view menus).
+                if DiffPane.menu-enabled: DynMenuArea {
+                    x: 0;
+                    width: parent.width / 2;
+                    blocks() => { return DiffPane.pane-menu(i, 0); }
+                    chosen(id) => { DiffPane.pane-menu-action(i, 0, id); }
+                }
+                if DiffPane.menu-enabled: DynMenuArea {
+                    x: parent.width / 2;
+                    width: parent.width / 2;
+                    blocks() => { return DiffPane.pane-menu(i, 1); }
+                    chosen(id) => { DiffPane.pane-menu-action(i, 1, id); }
+                }
+            }
+        }
+        if DiffPane.placeholder != "": Text {
+            text: DiffPane.placeholder;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            color: Theme.muted;
+        }
+    }
+}
