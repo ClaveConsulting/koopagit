@@ -1,0 +1,50 @@
+// A draggable divider between two panes of a layout. `vertical: false` is a
+// vertical bar between left/right panes (drags x); `vertical: true` is a
+// horizontal bar between top/bottom panes (drags y). The first pane's size
+// binds to `position`.
+import { Theme } from "theme.slint";
+
+export component Splitter inherits Rectangle {
+    in property <bool> vertical;
+    // Size of the first pane.
+    in-out property <length> position;
+    in property <length> minimum: 120px;
+    // Container size minus the second pane's minimum.
+    in property <length> maximum;
+    // After a drag ends.
+    callback moved();
+
+    min-width: root.vertical ? 0px : 5px;
+    max-width: root.vertical ? 100000px : 5px;
+    min-height: root.vertical ? 5px : 0px;
+    max-height: root.vertical ? 5px : 100000px;
+    horizontal-stretch: root.vertical ? 1 : 0;
+    vertical-stretch: root.vertical ? 0 : 1;
+
+    Rectangle {
+        x: root.vertical ? 0px : 2px;
+        y: root.vertical ? 2px : 0px;
+        width: root.vertical ? parent.width : 1px;
+        height: root.vertical ? 1px : parent.height;
+        background: ta.pressed || ta.has-hover ? Theme.border-strong : Theme.border;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.vertical ? MouseCursor.row-resize : MouseCursor.col-resize;
+        // The bar sits right after the first pane, so it moves with every
+        // step: each move adds the pointer's offset from the press point.
+        moved => {
+            if (self.pressed) {
+                root.position = clamp(
+                    root.position + (root.vertical ? self.mouse-y - self.pressed-y : self.mouse-x - self.pressed-x),
+                    root.minimum,
+                    max(root.minimum, root.maximum));
+            }
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                root.moved();
+            }
+        }
+    }
+}
