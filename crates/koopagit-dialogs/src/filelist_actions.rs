@@ -109,6 +109,8 @@ struct Marked {
 /// A dialog's handler for a row (Enter) and for a row's new check state (Space).
 type RowHook = Rc<dyn Fn(usize)>;
 type ToggleHook = Rc<dyn Fn(usize, bool)>;
+/// A dialog's handler for a new current row (`None`: no current row).
+pub(crate) type CurrentHook = Rc<dyn Fn(Option<usize>)>;
 
 pub struct FileListMenu {
     env: RefCell<FileListEnv>,
@@ -121,6 +123,9 @@ pub struct FileListMenu {
     /// The dialog's per-row activation (Enter) and check-mark change (Space).
     on_activate: RefCell<Option<RowHook>>,
     on_toggle: RefCell<Option<ToggleHook>>,
+    /// Called when the current row changes.
+    on_current: RefCell<Option<CurrentHook>>,
+    last_current: Cell<Option<usize>>,
     me: RefCell<Weak<FileListMenu>>,
 }
 
@@ -136,6 +141,8 @@ impl FileListMenu {
             marked: RefCell::new(None),
             on_activate: RefCell::new(None),
             on_toggle: RefCell::new(None),
+            on_current: RefCell::new(None),
+            last_current: Cell::new(None),
             me: RefCell::new(Weak::new()),
         });
         *menu.me.borrow_mut() = Rc::downgrade(&menu);
@@ -244,6 +251,7 @@ impl FileListMenu {
         self.env.borrow_mut().current_version = rev;
         *self.selection.borrow_mut() = Selection::default();
         self.cache.invalidate();
+        self.notify_current();
     }
 
     /// SyncDlg's two revisions for "Compare revisions".
@@ -430,15 +438,33 @@ impl FileListMenu {
     }
 
     fn apply_selection(&self) {
-        let sel = self.selection.borrow();
-        let model = &self.host.model;
-        for i in 0..model.row_count() {
-            if let Some(mut row) = model.row_data(i) {
-                let want = sel.contains(i);
-                if row.selected != want {
-                    row.selected = want;
-                    model.set_row_data(i, row);
+        {
+            let sel = self.selection.borrow();
+            let model = &self.host.model;
+            for i in 0..model.row_count() {
+                if let Some(mut row) = model.row_data(i) {
+                    let want = sel.contains(i);
+                    if row.selected != want {
+                        row.selected = want;
+                        model.set_row_data(i, row);
+                    }
                 }
+            }
+        }
+        self.notify_current();
+    }
+
+    /// Calls `f` whenever the current row changes (click, keys, select-all, reset).
+    pub fn set_on_current(&self, f: impl Fn(Option<usize>) + 'static) {
+        *self.on_current.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn notify_current(&self) {
+        let current = self.selection.borrow().current();
+        if self.last_current.replace(current) != current {
+            let hook = self.on_current.borrow().clone();
+            if let Some(f) = hook {
+                f(current);
             }
         }
     }

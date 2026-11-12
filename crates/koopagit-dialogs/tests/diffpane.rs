@@ -96,3 +96,45 @@ fn pane_model_sets_rows_and_walks_changes() {
     assert_eq!(g.get_rows().row_count(), 0);
     assert_eq!(g.get_current(), -1);
 }
+
+fn file_rows(n: usize) -> slint::ModelRc<koopagit_dialogs::FileRow> {
+    let rows: Vec<koopagit_dialogs::FileRow> = (0..n)
+        .map(|i| koopagit_dialogs::FileRow {
+            path: format!("f{i}.txt").into(),
+            ..Default::default()
+        })
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(rows))
+}
+
+#[test]
+fn ctrl_arrows_in_a_file_list_are_offered_to_the_dialog() {
+    use koopagit_dialogs::{FileDiffDialog, FileListBridge};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    init();
+    let dlg = FileDiffDialog::new().unwrap();
+    dlg.set_rows(file_rows(3));
+    let bridge = dlg.global::<FileListBridge>();
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let accept = Rc::new(std::cell::Cell::new(true));
+    {
+        let (steps, accept) = (steps.clone(), accept.clone());
+        bridge.on_change_step(move |list, step| {
+            steps.borrow_mut().push((list, step));
+            accept.get()
+        });
+    }
+    bridge.on_key(|_, code, _| if code == 1 { 1 } else { 0 });
+    dlg.show().unwrap();
+    let w = dlg.window();
+    ctrl(w, K::DownArrow);
+    assert_eq!(*steps.borrow(), [(1, 1)]);
+    assert_eq!(dlg.get_current_row(), -1, "the row stays");
+    ctrl(w, K::UpArrow);
+    assert_eq!(*steps.borrow(), [(1, 1), (1, -1)]);
+    // Not taken: the list handles the key as before.
+    accept.set(false);
+    ctrl(w, K::DownArrow);
+    assert_eq!(dlg.get_current_row(), 1);
+}
