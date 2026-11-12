@@ -142,6 +142,8 @@ pub fn run(
         repo: repo.clone(),
         settings: settings.clone(),
         reload: RefCell::new(None),
+        on_current: RefCell::new(None),
+        last_current: std::cell::Cell::new(None),
     });
     menu.install(&dlg.global::<FileListBridge>());
 
@@ -426,19 +428,63 @@ struct FileDiffMenu {
     repo: Rc<Repo>,
     settings: Settings,
     reload: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Called when the current row changes (the built-in diff follows it).
+    on_current: RefCell<Option<crate::filelist_actions::CurrentHook>>,
+    last_current: std::cell::Cell<Option<usize>>,
 }
 
 impl FileDiffMenu {
+    #[allow(dead_code)] // Used by the built-in diff (Task 14).
+    pub(crate) fn set_on_current(&self, f: impl Fn(Option<usize>) + 'static) {
+        *self.on_current.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn notify_current(&self) {
+        let current = self.sel.borrow().current();
+        if self.last_current.replace(current) != current {
+            let hook = self.on_current.borrow().clone();
+            if let Some(f) = hook {
+                f(current);
+            }
+        }
+    }
+
+    fn pressed(&self, row: usize, toggle: bool, range: bool) {
+        self.sel.borrow_mut().click(row, Mods { toggle, range });
+        self.apply_selection();
+    }
+
+    fn right_pressed(&self, row: usize) {
+        self.sel.borrow_mut().right_click(row);
+        self.apply_selection();
+    }
+
+    /// FileListBridge key codes; returns the new current row.
+    fn key(&self, code: i32, shift: bool) -> i32 {
+        let len = self.rows.row_count();
+        let current = {
+            let mut sel = self.sel.borrow_mut();
+            match code {
+                0 => sel.step(-1, len, shift),
+                1 => sel.step(1, len, shift),
+                2 => sel.select_all(len),
+                3 => sel.step(-(len as isize), len, shift),
+                4 => sel.step(len as isize, len, shift),
+                _ => {}
+            }
+            sel.current()
+        };
+        self.apply_selection();
+        current.map_or(-1, |c| c as i32)
+    }
+
     fn install(self: &Rc<Self>, bridge: &FileListBridge<'_>) {
         let me = Rc::downgrade(self);
         {
             let me = me.clone();
             bridge.on_pressed(move |_, row, toggle, range| {
                 if let Some(m) = me.upgrade() {
-                    m.sel
-                        .borrow_mut()
-                        .click(row as usize, Mods { toggle, range });
-                    m.apply_selection();
+                    m.pressed(row as usize, toggle, range);
                 }
             });
         }
@@ -446,8 +492,7 @@ impl FileDiffMenu {
             let me = me.clone();
             bridge.on_right_pressed(move |_, row, _| {
                 if let Some(m) = me.upgrade() {
-                    m.sel.borrow_mut().right_click(row as usize);
-                    m.apply_selection();
+                    m.right_pressed(row as usize);
                 }
             });
         }
@@ -468,24 +513,7 @@ impl FileDiffMenu {
         }
         {
             let me = me.clone();
-            bridge.on_key(move |_, code, shift| {
-                let Some(m) = me.upgrade() else { return -1 };
-                let len = m.rows.row_count();
-                let current = {
-                    let mut sel = m.sel.borrow_mut();
-                    match code {
-                        0 => sel.step(-1, len, shift),
-                        1 => sel.step(1, len, shift),
-                        2 => sel.select_all(len),
-                        3 => sel.step(-(len as isize), len, shift),
-                        4 => sel.step(len as isize, len, shift),
-                        _ => {}
-                    }
-                    sel.current()
-                };
-                m.apply_selection();
-                current.map_or(-1, |c| c as i32)
-            });
+            bridge.on_key(move |_, code, shift| me.upgrade().map_or(-1, |m| m.key(code, shift)));
         }
         {
             // Enter in the list: diff the selection-mark file, as on double-click.
@@ -523,22 +551,26 @@ impl FileDiffMenu {
     fn reset_selection(&self) {
         *self.sel.borrow_mut() = Selection::default();
         self.cache.invalidate();
+        self.notify_current();
     }
 
     /// Updates the `selected` flags in place, so a row that owns an open
     /// native menu is never destroyed.
     fn apply_selection(&self) {
-        let sel = self.sel.borrow();
-        for i in 0..self.rows.row_count() {
-            if let Some(mut row) = self.rows.row_data(i) {
-                let want = sel.contains(i);
-                if row.selected != want {
-                    row.selected = want;
-                    self.rows.set_row_data(i, row);
+        {
+            let sel = self.sel.borrow();
+            for i in 0..self.rows.row_count() {
+                if let Some(mut row) = self.rows.row_data(i) {
+                    let want = sel.contains(i);
+                    if row.selected != want {
+                        row.selected = want;
+                        self.rows.set_row_data(i, row);
+                    }
                 }
             }
         }
         self.cache.invalidate();
+        self.notify_current();
     }
 
     fn selected(&self) -> Vec<ChangedFile> {
@@ -781,6 +813,54 @@ fn clipboard_text(rows: &[FileRow], all: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_menu(n: usize) -> (tempfile::TempDir, Rc<FileDiffMenu>) {
+        let dir = tempfile::tempdir().unwrap();
+        koopagit_core::git_cli::Git::new(dir.path())
+            .run(["init", "-q"])
+            .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let files: Vec<ChangedFile> = (0..n)
+            .map(|i| cf(&format!("f{i}"), None, Action::Modified))
+            .collect();
+        let rows = Rc::new(VecModel::from(
+            files.iter().map(to_row).collect::<Vec<FileRow>>(),
+        ));
+        let menu = Rc::new(FileDiffMenu {
+            state: Rc::new(RefCell::new(State {
+                rev1: "a".into(),
+                rev2: "b".into(),
+                filtered: (0..n).collect(),
+                files,
+            })),
+            rows,
+            sel: RefCell::new(Selection::default()),
+            cache: MenuCache::default(),
+            repo: Rc::new(repo),
+            settings: Settings::default(),
+            reload: RefCell::new(None),
+            on_current: RefCell::new(None),
+            last_current: std::cell::Cell::new(None),
+        });
+        (dir, menu)
+    }
+
+    #[test]
+    fn current_row_changes_are_reported_once() {
+        let (_dir, m) = test_menu(3);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        {
+            let seen = seen.clone();
+            m.set_on_current(move |c| seen.borrow_mut().push(c));
+        }
+        assert_eq!(m.key(1, false), 0);
+        assert_eq!(*seen.borrow(), [Some(0)]);
+        m.pressed(0, false, false);
+        assert_eq!(*seen.borrow(), [Some(0)], "same row again: no call");
+        m.pressed(2, false, false);
+        m.reset_selection();
+        assert_eq!(*seen.borrow(), [Some(0), Some(2), None]);
+    }
 
     fn cf(path: &str, old: Option<&str>, action: Action) -> ChangedFile {
         ChangedFile {
