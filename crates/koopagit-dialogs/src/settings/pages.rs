@@ -1062,8 +1062,8 @@ fn blame() -> Vec<Opt> {
         color("Older lines", "BlameOldColor", "16777215"),
         button("Restore Default", Action::RestoreDefaults),
         group("Font"),
-        text("Font:", "BlameFontName", "Consolas"),
-        number("Font size:", "BlameFontSize", "10"),
+        text("Font:", "BlameFontName", "Cascadia Code"),
+        number("Font size:", "BlameFontSize", "13"),
         number("Tab size:", "BlameTabSize", "4"),
         group("Blame"),
         combo_index(
@@ -1172,8 +1172,8 @@ fn udiff() -> Vec<Opt> {
         ),
         button("Restore Default", Action::RestoreDefaults),
         group("Font"),
-        text("Font:", "UDiffFontName", "Consolas"),
-        number("Font size:", "UDiffFontSize", "10"),
+        text("Font:", "UDiffFontName", "Cascadia Code"),
+        number("Font size:", "UDiffFontSize", "13"),
         number("Tab size:", "UDiffTabSize", "4"),
         note(
             "Note: These settings also apply to the Patch Viewer dialog.\nTo select whether you would like to use the build-in or any alternative diff viewer program go to \"Diff Viewer\" preferences section in the leftward tree.",
