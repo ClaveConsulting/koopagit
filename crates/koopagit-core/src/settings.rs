@@ -118,8 +118,20 @@ impl Settings {
             path.file_name().unwrap_or_default().to_string_lossy(),
             std::process::id()
         ));
-        std::fs::write(&tmp, out)?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
+        // The file may hold secrets (`http-proxy-password`): the replacement
+        // gets the old file's permissions (e.g. 0600) before any content is
+        // written. A new file keeps the defaults.
+        let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+        let written = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            if let Some(perms) = perms {
+                f.set_permissions(perms)?;
+            }
+            std::io::Write::write_all(&mut f, out.as_bytes())?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -332,6 +344,25 @@ mod tests {
         assert_eq!(
             b.get(r"TortoiseProc\ResizableState\LogDlg"),
             Some("1,2,800,600,0")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut s = Settings::load(&path).unwrap();
+        s.set("http-proxy-password", "secret");
+        s.save().unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            Settings::load(&path).unwrap().get("http-proxy-password"),
+            Some("secret")
         );
     }
 
