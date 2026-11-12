@@ -126,10 +126,13 @@ fn notice_buttons(choices: &[(&'static str, SaveChoice)]) -> ModelRc<SharedStrin
 
 /// The pane content for two sides' lines (as KoopaGitMerge edits them).
 pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff {
-    let rows = diff::align(&diff::diff_lines(left, right, opts));
+    let rows = diff::align(&diff::diff_lines(left, right, opts), left, right);
+    let dl: Vec<String> = left.iter().map(|l| display(l)).collect();
+    let dr: Vec<String> = right.iter().map(|l| display(l)).collect();
     FileDiff {
-        left: left.iter().map(|l| display(l)).collect(),
-        right: right.iter().map(|l| display(l)).collect(),
+        segments: diff::row_segments(&rows, &dl, &dr),
+        left: dl,
+        right: dr,
         blocks: diff::difference_blocks(&rows),
         rows,
         placeholder: None,
@@ -1160,15 +1163,21 @@ mod tests {
 
     #[test]
     fn diff_row_texts() {
-        let a = diff::split_lines("x\n\ty\n");
-        let b = diff::split_lines("x\nz\nw\n");
+        let a = diff::split_lines("x\n\ty = 1\n");
+        let b = diff::split_lines("x\nz = 1\nw\n");
         let r = crate::diffpane::diff_rows(&lines_diff(&a, &b, &DiffOptions::default()));
         assert_eq!(r.len(), 3);
         use crate::diffpane::side_text;
         use slint::Model;
         assert_eq!(
             (side_text(&r[1].lspans), side_text(&r[1].rspans), r[1].kind),
-            ("    y".to_owned(), "z".to_owned(), 3)
+            ("    y = 1".to_owned(), "z = 1".to_owned(), 3)
+        );
+        // Changed tokens are highlighted on both sides (indent + "y" vs "z").
+        let seg = |m: &slint::ModelRc<crate::Seg>| m.row_data(0).map(|s| (s.col, s.len));
+        assert_eq!(
+            (seg(&r[1].lsegs), seg(&r[1].rsegs)),
+            (Some((0, 5)), Some((0, 1)))
         );
         // One plain span per line until syntax colouring; none for padding.
         let s = r[1].lspans.row_data(0).unwrap();

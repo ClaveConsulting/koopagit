@@ -65,8 +65,8 @@ fn splitter_drags_and_clamps() {
 
 fn two_block_diff() -> koopagit_core::diffload::FileDiff {
     use koopagit_core::diffload::{Content, file_diff};
-    let old = Content::Text("a\nb\nc\nd\ne\nf\ng\n".into());
-    let new = Content::Text("a\nB\nc\nd\ne\nF\ng\n".into());
+    let old = Content::Text("line a\nline b\nline c\nline d\nline e\nline f\nline g\n".into());
+    let new = Content::Text("line a\nline B\nline c\nline d\nline e\nline F\nline g\n".into());
     let d = file_diff(&old, &new, &Default::default());
     assert_eq!(d.blocks.len(), 2);
     d

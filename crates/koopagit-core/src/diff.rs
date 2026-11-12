@@ -149,26 +149,114 @@ pub fn display_line(line: &str) -> String {
     out
 }
 
+/// Minimum Dice similarity for two lines to be shown as one changed row.
+const PAIR_THRESHOLD: f64 = 0.5;
+/// Above this many candidate pairs in one block, pair positionally instead.
+const MAX_PAIRING_CELLS: usize = 10_000;
+
+fn bigrams(line: &str) -> Vec<(char, char)> {
+    let chars: Vec<char> = line.trim().chars().collect();
+    let mut v: Vec<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+    v.sort_unstable();
+    v
+}
+
+/// Dice coefficient over character bigrams (two empty lines score 1.0).
+fn similarity(a: &str, b: &str, ba: &[(char, char)], bb: &[(char, char)]) -> f64 {
+    let (ta, tb) = (a.trim(), b.trim());
+    if ta == tb {
+        return 1.0;
+    }
+    if ba.is_empty() || bb.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut common) = (0, 0, 0usize);
+    while i < ba.len() && j < bb.len() {
+        match ba[i].cmp(&bb[j]) {
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    2.0 * common as f64 / (ba.len() + bb.len()) as f64
+}
+
+/// Order-preserving pairs `(index into dels, index into ins)` maximizing total
+/// similarity; only pairs scoring at least `PAIR_THRESHOLD` count.
+fn pair_block(dels: &[usize], ins: &[usize], a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+    let (n, m) = (dels.len(), ins.len());
+    if n == 0 || m == 0 {
+        return Vec::new();
+    }
+    if n * m > MAX_PAIRING_CELLS {
+        return (0..n.min(m)).map(|k| (k, k)).collect();
+    }
+    let ba: Vec<_> = dels.iter().map(|&i| bigrams(a[i])).collect();
+    let bb: Vec<_> = ins.iter().map(|&j| bigrams(b[j])).collect();
+    let mut dp = vec![vec![0.0f64; m + 1]; n + 1];
+    let mut sim = vec![vec![0.0f64; m]; n];
+    for i in 0..n {
+        for j in 0..m {
+            sim[i][j] = similarity(a[dels[i]], b[ins[j]], &ba[i], &bb[j]);
+            let mut best = dp[i][j + 1].max(dp[i + 1][j]);
+            if sim[i][j] >= PAIR_THRESHOLD {
+                best = best.max(dp[i][j] + sim[i][j]);
+            }
+            dp[i + 1][j + 1] = best;
+        }
+    }
+    let (mut i, mut j) = (n, m);
+    let mut pairs = Vec::new();
+    while i > 0 && j > 0 {
+        if sim[i - 1][j - 1] >= PAIR_THRESHOLD && dp[i][j] == dp[i - 1][j - 1] + sim[i - 1][j - 1] {
+            pairs.push((i - 1, j - 1));
+            i -= 1;
+            j -= 1;
+        } else if dp[i][j] == dp[i - 1][j] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    pairs.reverse();
+    pairs
+}
+
 /// Aligns an edit script into side-by-side rows: within each block of
-/// deletions/insertions, lines are paired as "changed" and the rest padded.
-pub fn align(edits: &[Edit]) -> Vec<AlignedRow> {
+/// deletions/insertions, lines are paired as "changed" by similarity (order
+/// preserved) and the rest padded. `a` and `b` are the lines the edits index.
+pub fn align(edits: &[Edit], a: &[&str], b: &[&str]) -> Vec<AlignedRow> {
     let mut rows = Vec::with_capacity(edits.len());
     let mut dels = Vec::new();
     let mut ins = Vec::new();
     let flush = |rows: &mut Vec<AlignedRow>, dels: &mut Vec<usize>, ins: &mut Vec<usize>| {
-        let n = dels.len().max(ins.len());
-        for k in 0..n {
-            let (l, r) = (dels.get(k).copied(), ins.get(k).copied());
-            let kind = match (l, r) {
-                (Some(_), Some(_)) => RowKind::Changed,
-                (Some(_), None) => RowKind::Removed,
-                _ => RowKind::Added,
-            };
+        let mut emit = |l: Option<usize>, r: Option<usize>, kind| {
             rows.push(AlignedRow {
                 left: l,
                 right: r,
                 kind,
             });
+        };
+        let (mut di, mut ii) = (0, 0);
+        let pairs = pair_block(dels, ins, a, b);
+        for (pd, pi) in pairs.into_iter().chain([(dels.len(), ins.len())]) {
+            while di < pd {
+                emit(Some(dels[di]), None, RowKind::Removed);
+                di += 1;
+            }
+            while ii < pi {
+                emit(None, Some(ins[ii]), RowKind::Added);
+                ii += 1;
+            }
+            if pd < dels.len() {
+                emit(Some(dels[pd]), Some(ins[pi]), RowKind::Changed);
+                di += 1;
+                ii += 1;
+            }
         }
         dels.clear();
         ins.clear();
@@ -189,6 +277,104 @@ pub fn align(edits: &[Edit]) -> Vec<AlignedRow> {
     }
     flush(&mut rows, &mut dels, &mut ins);
     rows
+}
+
+/// Splits a line into runs of word chars, runs of whitespace and single other
+/// chars, as `(char range, text)`.
+fn tokens(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Class {
+        Word,
+        Space,
+        Other,
+    }
+    let class = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            Class::Word
+        } else if c.is_whitespace() {
+            Class::Space
+        } else {
+            Class::Other
+        }
+    };
+    let mut out = Vec::new();
+    let mut start: Option<(usize, usize, Class)> = None; // (char idx, byte idx, class)
+    let mut n = 0;
+    for (bi, c) in s.char_indices() {
+        let cl = class(c);
+        match start {
+            Some((_, _, sc)) if sc == cl && cl != Class::Other => {}
+            _ => {
+                if let Some((ci, sb, _)) = start {
+                    out.push((ci..n, &s[sb..bi]));
+                }
+                start = Some((n, bi, cl));
+            }
+        }
+        n += 1;
+    }
+    if let Some((ci, sb, _)) = start {
+        out.push((ci..n, &s[sb..]));
+    }
+    out
+}
+
+fn merge_ranges(mut v: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::with_capacity(v.len());
+    for r in v.drain(..) {
+        match out.last_mut() {
+            Some(l) if l.end == r.start => l.end = r.end,
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// The changed character ranges (char indices) of a left/right line pair.
+pub fn changed_segments(
+    left: &str,
+    right: &str,
+) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+    use gix::diff::blob::{Algorithm, Diff, InternedInput};
+
+    let (lt, rt) = (tokens(left), tokens(right));
+    let mut input: InternedInput<&str> = InternedInput::default();
+    input.update_before(lt.iter().map(|t| t.1));
+    input.update_after(rt.iter().map(|t| t.1));
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    for h in diff.hunks() {
+        if let (Some(f), Some(e)) = (
+            lt.get(h.before.start as usize),
+            h.before.end.checked_sub(1).and_then(|e| lt.get(e as usize)),
+        ) {
+            l.push(f.0.start..e.0.end);
+        }
+        if let (Some(f), Some(e)) = (
+            rt.get(h.after.start as usize),
+            h.after.end.checked_sub(1).and_then(|e| rt.get(e as usize)),
+        ) {
+            r.push(f.0.start..e.0.end);
+        }
+    }
+    (merge_ranges(l), merge_ranges(r))
+}
+
+/// Changed-character ranges (char indices) of a left/right line pair.
+pub type Segments = (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>);
+
+/// Per-row segments for `Changed` rows (`None` for the others), over display lines.
+pub fn row_segments(
+    rows: &[AlignedRow],
+    left: &[String],
+    right: &[String],
+) -> Vec<Option<Segments>> {
+    rows.iter()
+        .map(|r| match (r.kind, r.left, r.right) {
+            (RowKind::Changed, Some(l), Some(rr)) => Some(changed_segments(&left[l], &right[rr])),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Start row of every block of differences (for next/previous difference).
@@ -333,23 +519,26 @@ mod tests {
             .filter(|e| !matches!(e, Edit::Equal(..)))
             .count();
         assert_eq!(changes, 3);
-        let rows = align(&edits);
+        let rows = align(&edits, &a, &b);
         assert_eq!(
             rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
             [
                 RowKind::Equal,
-                RowKind::Changed,
+                // "b" and "B" share no bigrams (similarity 0 < 0.5), so they
+                // are no longer paired as one changed row.
+                RowKind::Removed,
+                RowKind::Added,
                 RowKind::Equal,
                 RowKind::Equal,
                 RowKind::Added
             ]
         );
         let blocks = difference_blocks(&rows);
-        assert_eq!(blocks, [1, 4]);
+        assert_eq!(blocks, [1, 5]);
         assert_eq!(next_block(&blocks, None), Some(1));
-        assert_eq!(next_block(&blocks, Some(1)), Some(4));
-        assert_eq!(next_block(&blocks, Some(4)), None);
-        assert_eq!(prev_block(&blocks, Some(4)), Some(1));
+        assert_eq!(next_block(&blocks, Some(1)), Some(5));
+        assert_eq!(next_block(&blocks, Some(5)), None);
+        assert_eq!(prev_block(&blocks, Some(5)), Some(1));
     }
 
     #[test]
@@ -405,5 +594,46 @@ mod tests {
     fn display_line_expands_tabs_and_drops_cr() {
         assert_eq!(display_line("\tfoo\r"), "    foo");
         assert_eq!(display_line("ab\tc"), "ab  c");
+    }
+
+    #[test]
+    fn pairs_by_similarity_not_position() {
+        let a = ["fn foo() {", "    let x = 1;"];
+        let b = ["    let x = 2;"];
+        let rows = align(&diff_lines(&a, &b, &DiffOptions::default()), &a, &b);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.left, r.right, r.kind))
+                .collect::<Vec<_>>(),
+            [
+                (Some(0), None, RowKind::Removed),
+                (Some(1), Some(0), RowKind::Changed)
+            ]
+        );
+    }
+
+    #[test]
+    fn dissimilar_lines_are_not_paired() {
+        let a = ["alpha beta gamma"];
+        let b = ["}"];
+        let rows = align(&diff_lines(&a, &b, &DiffOptions::default()), &a, &b);
+        assert_eq!(
+            rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [RowKind::Removed, RowKind::Added]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn segments_use_char_columns() {
+        assert_eq!(
+            changed_segments("let x = 1;", "let x = 2;"),
+            (vec![8..9], vec![8..9])
+        );
+        // multi-byte and expanded tabs: "æøå" are 3 chars, 6 bytes
+        assert_eq!(
+            changed_segments("    æøå = 1", "    æøå = 22"),
+            (vec![10..11], vec![10..12])
+        );
     }
 }
