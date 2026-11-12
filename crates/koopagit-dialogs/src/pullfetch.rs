@@ -320,7 +320,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
         s.push_history(r"History\PullRemoteBranch", "br", &typed_branch, 25);
         s.set_bool(&format!(r"{}\ffonly", i.opt_key), d.get_ff_only());
         s.set_bool(&format!(r"{}\rebase", i.opt_key), d.get_rebase());
-        save(&s);
+        save(&mut s);
     }
 
     let o = PullFetchOptions {

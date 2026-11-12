@@ -74,7 +74,7 @@ pub fn tri(v: i32) -> koopagit_core::commands::TriState {
     }
 }
 
-pub fn save(settings: &Settings) {
+pub fn save(settings: &mut Settings) {
     if let Err(e) = settings.save() {
         eprintln!("koopagit: could not save settings: {e}");
     }
