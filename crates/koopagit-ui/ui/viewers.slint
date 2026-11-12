@@ -437,10 +437,10 @@ export component BlameViewer inherits KoopaWindow {
                     HorizontalLayout {
                         spacing: 6px;
                         padding-left: 4px;
-                        MonoText { text: row.first-of-group ? row.commit : ""; width: 70px; color: Theme.link; }
-                        MonoText { text: row.first-of-group ? row.author : ""; width: 140px; }
-                        MonoText { text: row.first-of-group ? row.date : ""; width: 120px; color: Theme.diff-lno; }
-                        MonoText { text: row.line-no; width: 44px; horizontal-alignment: right; color: Theme.diff-lno; }
+                        MonoText { text: row.first-of-group ? row.commit : ""; width: ViewerStyle.col(9); color: Theme.link; }
+                        MonoText { text: row.first-of-group ? row.author : ""; width: ViewerStyle.col(18); }
+                        MonoText { text: row.first-of-group ? row.date : ""; width: ViewerStyle.col(17); color: Theme.diff-lno; }
+                        MonoText { text: row.line-no; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
                         Rectangle { width: 1px; background: Theme.diff-sep; }
                         MonoText { text: row.text; horizontal-stretch: 1; min-width: 0px; }
                     }

@@ -308,4 +308,17 @@ fn viewer_style_takes_the_configured_font() {
         (g.get_mono().as_str(), g.get_font_size()),
         ("Fira Code", 15.0)
     );
+    // A garbage or out-of-range size falls back to the default.
+    for bad in ["abc", "0"] {
+        s.set("UDiffFontSize", bad);
+        viewers::set_style_from(
+            &dlg,
+            &s,
+            "UDiffFontName",
+            "UDiffFontSize",
+            "Cascadia Code",
+            13.0,
+        );
+        assert_eq!(g.get_font_size(), 13.0, "{bad}");
+    }
 }

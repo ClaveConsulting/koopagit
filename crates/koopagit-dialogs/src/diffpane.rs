@@ -23,16 +23,29 @@ const FONT_SIZE: &str = r"TortoiseGitMerge\LogFontSize";
 /// The pane font: `TortoiseGitMerge\LogFontName` and `LogFontSize` (in
 /// pixels), defaulting to the bundled Cascadia Code at 13.
 pub fn font_from_settings(s: &Settings) -> (String, f32) {
+    font_setting(s, FONT_NAME, FONT_SIZE, "Cascadia Code", 13.0)
+}
+
+/// A font from settings: the family under `name_key` and the pixel size
+/// (4 to 72) under `size_key`, each falling back to its default when missing,
+/// blank or invalid.
+pub fn font_setting(
+    s: &Settings,
+    name_key: &str,
+    size_key: &str,
+    default_name: &str,
+    default_size: f32,
+) -> (String, f32) {
     let name = s
-        .get(FONT_NAME)
+        .get(name_key)
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .unwrap_or("Cascadia Code");
+        .unwrap_or(default_name);
     let size = s
-        .get(FONT_SIZE)
+        .get(size_key)
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| (4.0..=72.0).contains(v))
-        .unwrap_or(13.0);
+        .unwrap_or(default_size);
     (name.to_owned(), size)
 }
 
