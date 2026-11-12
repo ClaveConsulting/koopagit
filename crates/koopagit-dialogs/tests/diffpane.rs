@@ -300,3 +300,57 @@ fn clicking_a_fold_bar_expands_it() {
     pane.set_whole_file(false);
     assert_eq!(g.get_rows().row_count(), 9);
 }
+
+#[test]
+fn ruler_thumb_and_marks_share_whole_file_fractions() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer, ViewerStyle};
+    use slint::Model;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    // 200 lines, changes at lines 5 and 190: most of the file folds away, so
+    // shown-row fractions and whole-file fractions differ widely.
+    let old: String = (0..200).map(|i| format!("line {i}\n")).collect();
+    let new = old
+        .replace("line 5\n", "line 5x\n")
+        .replace("line 190\n", "line 190x\n");
+    let d = file_diff(
+        &Content::Text(old),
+        &Content::Text(new),
+        &Default::default(),
+    );
+    pane.set(std::rc::Rc::new(d), "l", "r");
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_rows().row_count(), 18, "folded");
+    let marks: Vec<_> = g.get_marks().iter().collect();
+    assert_eq!(marks.len(), 2);
+    // A list five rows tall.
+    let height = 5.0 * dlg.global::<ViewerStyle>().get_row_height();
+    let thumb = || {
+        let y = g.get_scroll_y();
+        (g.invoke_thumb_start(y), g.invoke_thumb_end(y, height))
+    };
+    let brackets = |(top, bottom): (f32, f32), m: &koopagit_dialogs::RulerMark| {
+        top <= m.start && m.start + m.len <= bottom
+    };
+
+    // At the first change the box sits on its mark.
+    let t = thumb();
+    assert!(brackets(t, &marks[0]), "{t:?} around {:?}", marks[0]);
+    assert!(!brackets(t, &marks[1]));
+
+    // At the late change too, though it is near the middle of the shown rows.
+    assert!(pane.next_change());
+    assert_eq!(g.get_current(), 190);
+    let t = thumb();
+    assert!(brackets(t, &marks[1]), "{t:?} around {:?}", marks[1]);
+    assert!(t.0 > marks[0].start + marks[0].len);
+    assert!(t.1 - t.0 < 0.05, "the box covers only the rows in view");
+
+    // A fold bar at the top spans the lines it hides.
+    g.set_scroll_y(-9.0 * dlg.global::<ViewerStyle>().get_row_height());
+    assert_eq!(g.invoke_thumb_start(g.get_scroll_y()), 9.0 / 200.0);
+    assert_eq!(g.invoke_ruler_fraction(9, true), 187.0 / 200.0);
+}
