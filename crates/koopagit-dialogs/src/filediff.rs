@@ -561,7 +561,7 @@ fn patch_text(repo: &Repo, st: &State, only: Option<&str>) -> String {
 }
 
 /// `CFileDiffDlg::DoDiff`: two-way diff of one row.
-fn do_diff(
+pub(crate) fn do_diff(
     repo: &Repo,
     settings: &Settings,
     rev1: &str,

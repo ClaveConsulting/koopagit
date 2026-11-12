@@ -74,6 +74,9 @@ platform forces a change.
 |---|---|---|---|
 | Copy to clipboard | Win32 clipboard. | `pbcopy` / `clip` / `wl-copy`, `xclip`, `xsel`; if none works the text is shown in a copyable field. | Slint has no portable clipboard API. |
 | Reset dialog | Modal from Log/RefLog/Browse References (no `/command:`). | Non-blocking window from the same places, with the same Branch/Tag/Commit picker. | Avoids nested event loops in Slint. |
+| Log diff column | The Log shows the commit list, message and changed files; a file opens in TortoiseGitMerge. | The selected file's diff is a column on the right of the Log (Ctrl+D or the Diff button hides it); the commit list, message and file list stack on the left with draggable dividers. Divider positions and the column's visibility are remembered. Enter on a file still opens KoopaGitMerge. | Browsing commits and their files in one window, without a window per file. |
+| Log file list for several commits | The file list follows the focused commit only. | It follows the whole selection: a Shift range shows oldest^..newest (the oldest commit's own changes included); two Ctrl-clicked commits show older..newer; other selections show the inclusive range with a note that commits in between are included. The working tree with one commit compares that commit to the working tree. Files and line counts load off the UI thread. | Reviewing a range or two commits without the Compare revisions dialog. |
+| Ctrl+Up/Down in the Log | Ctrl+Up/Down move the focus in the lists. | In the commit list and the file list they jump to the previous/next change in the diff column. | Stepping through changes without leaving the list. |
 
 ## Reflog, refs, rebase and viewer menus
 
