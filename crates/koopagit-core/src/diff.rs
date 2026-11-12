@@ -168,7 +168,24 @@ fn similarity(a: &str, b: &str, ba: &[(char, char)], bb: &[(char, char)]) -> f64
         return 1.0;
     }
     if ba.is_empty() || bb.is_empty() {
-        return 0.0;
+        // Too short for bigrams: Dice over single characters instead.
+        let mut ca: Vec<char> = ta.chars().collect();
+        let mut cb: Vec<char> = tb.chars().collect();
+        ca.sort_unstable();
+        cb.sort_unstable();
+        let (mut i, mut j, mut common) = (0, 0, 0usize);
+        while i < ca.len() && j < cb.len() {
+            match ca[i].cmp(&cb[j]) {
+                std::cmp::Ordering::Equal => {
+                    common += 1;
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        return 2.0 * common as f64 / (ca.len() + cb.len()) as f64;
     }
     let (mut i, mut j, mut common) = (0, 0, 0usize);
     while i < ba.len() && j < bb.len() {
@@ -610,6 +627,18 @@ mod tests {
                 (Some(1), Some(0), RowKind::Changed)
             ]
         );
+    }
+
+    #[test]
+    fn short_lines_pair_by_character_overlap() {
+        let kinds = |a: &[&str], b: &[&str]| {
+            align(&diff_lines(a, b, &DiffOptions::default()), a, b)
+                .iter()
+                .map(|r| r.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&["}"], &["};"]), [RowKind::Changed]);
+        assert_eq!(kinds(&["x"], &["y"]), [RowKind::Removed, RowKind::Added]);
     }
 
     #[test]
