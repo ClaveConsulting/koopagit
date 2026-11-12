@@ -25,7 +25,6 @@ export component MonoText inherits Text {
     font-family: ViewerStyle.mono;
     font-size: 12px;
     vertical-alignment: center;
-    overflow: elide;
 }
 
 // A run of text on one side of a row. `col` is the char column after tab
@@ -56,6 +55,8 @@ export global DiffPane {
     in-out property <length> char-width: 7px;
     // Horizontal scroll of both sides' text.
     in-out property <length> h-offset;
+    // Longest display line in chars (tabs expanded); set from Rust.
+    in-out property <int> max-cols;
     // Shown centred instead of the rows when non-empty (binary, too large...).
     in-out property <string> placeholder;
     in-out property <string> left-title;
@@ -104,14 +105,29 @@ export component DiffPaneView inherits VerticalLayout {
     property <length> measured: measure.preferred-width / 10;
     init => { DiffPane.char-width = self.measured; }
     changed measured => { DiffPane.char-width = self.measured; }
+    // Width of one side's text area (line-number gutter and splitter excluded).
+    property <length> text-width: max(0px, (list.width - 2px) / 2 - 50px);
+    property <length> content-width: DiffPane.max-cols * DiffPane.char-width;
+    property <length> max-offset: max(0px, content-width - text-width);
+    changed max-offset => { DiffPane.h-offset = min(DiffPane.h-offset, max-offset); }
 
     HorizontalLayout {
         spacing: 4px;
         Text { text: DiffPane.left-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
         Text { text: DiffPane.right-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
     }
-    Rectangle {
+    TouchArea {
         vertical-stretch: 1;
+        // Shift+wheel and the horizontal wheel scroll both sides; a plain
+        // wheel is left to the list.
+        scroll-event(e) => {
+            if (e.modifiers.shift || e.delta-x != 0px) {
+                let d = e.delta-x != 0px ? e.delta-x : e.delta-y;
+                DiffPane.h-offset = max(0px, min(root.max-offset, DiffPane.h-offset - d));
+                return accept;
+            }
+            return reject;
+        }
         measure := MonoText { text: "0000000000"; width: 0px; height: 0px; visible: false; }
         list := ListView {
             width: 100%;
@@ -160,6 +176,28 @@ export component DiffPaneView inherits VerticalLayout {
             vertical-alignment: center;
             wrap: word-wrap;
             color: Theme.muted;
+        }
+    }
+    Rectangle {
+        height: root.max-offset > 0px ? 8px : 0px;
+        visible: root.max-offset > 0px;
+        background: ViewerStyle.gutter.with-alpha(0.15);
+        Rectangle {
+            property <length> thumb: max(16px, parent.width * root.text-width / root.content-width);
+            width: thumb;
+            x: (parent.width - thumb) * DiffPane.h-offset / root.max-offset;
+            border-radius: 4px;
+            background: ViewerStyle.gutter.with-alpha(0.6);
+        }
+        TouchArea {
+            property <length> grab;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) { self.grab = DiffPane.h-offset; }
+            }
+            moved => {
+                let track = max(1px, parent.width - max(16px, parent.width * root.text-width / root.content-width));
+                DiffPane.h-offset = max(0px, min(root.max-offset, self.grab + (self.mouse-x - self.pressed-x) * root.max-offset / track));
+            }
         }
     }
 }

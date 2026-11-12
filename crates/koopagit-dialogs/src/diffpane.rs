@@ -61,6 +61,16 @@ pub fn side_text(spans: &ModelRc<TextSpan>) -> String {
     out
 }
 
+/// Chars in the longest display line of `diff`.
+fn max_cols(diff: &FileDiff) -> i32 {
+    let longest = diff
+        .left
+        .iter()
+        .chain(&diff.right)
+        .map(|l| l.chars().count());
+    longest.max().unwrap_or(0) as i32
+}
+
 /// What the model needs from the window that holds the pane.
 trait Access {
     fn current(&self) -> i32;
@@ -69,6 +79,8 @@ trait Access {
     fn set_titles(&self, left: &str, right: &str);
     fn set_placeholder(&self, text: &str);
     fn row_height(&self) -> f32;
+    fn set_max_cols(&self, cols: i32);
+    fn reset_h_offset(&self);
 }
 
 struct Window<C: ComponentHandle>(slint::Weak<C>);
@@ -111,6 +123,16 @@ where
             .upgrade()
             .map_or(18.0, |c| c.global::<ViewerStyle>().get_row_height())
     }
+    fn set_max_cols(&self, cols: i32) {
+        if let Some(c) = self.0.upgrade() {
+            c.global::<DiffPane>().set_max_cols(cols);
+        }
+    }
+    fn reset_h_offset(&self) {
+        if let Some(c) = self.0.upgrade() {
+            c.global::<DiffPane>().set_h_offset(0.0);
+        }
+    }
 }
 
 /// The pane of one window.
@@ -143,6 +165,7 @@ impl DiffPaneModel {
         self.window.set_titles(left_title, right_title);
         let first = diff.blocks.first().copied();
         self.show(diff);
+        self.window.reset_h_offset();
         self.window.set_current(-1);
         match first {
             Some(row) => self.jump(row),
@@ -163,6 +186,7 @@ impl DiffPaneModel {
     fn show(&self, diff: Rc<FileDiff>) {
         self.window
             .set_placeholder(diff.placeholder.unwrap_or_default());
+        self.window.set_max_cols(max_cols(&diff));
         self.model.set_vec(diff_rows(&diff));
         *self.diff.borrow_mut() = diff;
     }
