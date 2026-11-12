@@ -149,7 +149,7 @@ pub fn run_diff(
     line: Option<usize>,
 ) -> DialogResult {
     let dlg = DiffViewer::new()?;
-    set_style!(dlg);
+    crate::diffpane::apply_font(&dlg, &koopagit_core::settings::Settings::load_default());
     let left_raw = read_text(left);
     let right_raw = read_text(right);
     let doc = Rc::new(RefCell::new(DiffDoc::new(&left_raw, &right_raw)));
@@ -212,9 +212,12 @@ pub fn run_diff(
         }
     };
     recompute();
+    // The pane toolbar's options and the window's own callback (Slint has
+    // no callback aliases to globals) recompute alike.
     {
         let recompute = recompute.clone();
-        dlg.on_options_changed(recompute);
+        dlg.on_options_changed(recompute.clone());
+        dlg.global::<DiffPane>().on_options_changed(recompute);
     }
     // Block menus and editing (spec-menus.md §8.3/§8.4, two-pane).
     let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
@@ -374,6 +377,12 @@ pub fn run_diff(
     {
         let save = save.clone();
         dlg.on_save(move || {
+            save(true, true);
+        });
+    }
+    {
+        let save = save.clone();
+        dlg.global::<DiffPane>().on_save(move || {
             save(true, true);
         });
     }

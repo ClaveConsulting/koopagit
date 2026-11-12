@@ -69,7 +69,7 @@ fn compare_revisions_browses_diffs_in_place() {
         move || {
             weak.upgrade().is_some_and(|d| {
                 let g = d.global::<DiffPane>();
-                g.get_right_title().starts_with(name) && g.get_rows().row_count() > 0
+                g.get_path_name() == name && g.get_rows().row_count() > 0
             })
         }
     };

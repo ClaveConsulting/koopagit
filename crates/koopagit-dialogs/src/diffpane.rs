@@ -6,12 +6,124 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use koopagit_core::Repo;
+use koopagit_core::compare::RevPair;
 use koopagit_core::diff::{self, RowKind};
 use koopagit_core::diffload::{FileDiff, ViewRow, fold, ruler_marks};
 use koopagit_core::highlight::{Span, highlight_until};
+use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::{DiffPane, DiffRow, RulerMark, Seg, TextSpan, ViewerStyle};
+use crate::{DiffPane, DiffRow, RulerMark, Seg, TextSpan};
+
+/// TortoiseGitMerge's font settings, which the pane uses.
+const FONT_NAME: &str = r"TortoiseGitMerge\LogFontName";
+const FONT_SIZE: &str = r"TortoiseGitMerge\LogFontSize";
+
+/// The pane font: `TortoiseGitMerge\LogFontName` and `LogFontSize` (in
+/// pixels), defaulting to the bundled Cascadia Code at 13.
+pub fn font_from_settings(s: &Settings) -> (String, f32) {
+    let name = s
+        .get(FONT_NAME)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Cascadia Code");
+    let size = s
+        .get(FONT_SIZE)
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| (4.0..=72.0).contains(v))
+        .unwrap_or(13.0);
+    (name.to_owned(), size)
+}
+
+/// Gives `c`'s pane the font from `s`.
+pub fn apply_font<C>(c: &C, s: &Settings)
+where
+    C: ComponentHandle,
+    for<'a> DiffPane<'a>: slint::Global<'a, C>,
+{
+    let (name, size) = font_from_settings(s);
+    let g = c.global::<DiffPane>();
+    g.set_font_family(name.into());
+    g.set_font_size(size);
+}
+
+/// Sets up the pane of a built-in diff (Compare Revisions, the Log): its
+/// font from `s`, and no editing.
+pub fn setup_builtin<C>(c: &C, s: &Settings)
+where
+    C: ComponentHandle,
+    for<'a> DiffPane<'a>: slint::Global<'a, C>,
+{
+    apply_font(c, s);
+    c.global::<DiffPane>().set_read_only(true);
+}
+
+/// The diff options of the pane toolbar's whitespace and case choices, on
+/// top of `base` (whose whitespace choice applies when it ignores more).
+pub fn pane_options<C>(c: &C, base: diff::DiffOptions) -> diff::DiffOptions
+where
+    C: ComponentHandle,
+    for<'a> DiffPane<'a>: slint::Global<'a, C>,
+{
+    let g = c.global::<DiffPane>();
+    let pane = match g.get_whitespace() {
+        1 => diff::Whitespace::IgnoreChanges,
+        2 => diff::Whitespace::IgnoreAll,
+        _ => diff::Whitespace::Compare,
+    };
+    let rank = |w: diff::Whitespace| match w {
+        diff::Whitespace::Compare => 0,
+        diff::Whitespace::IgnoreChanges => 1,
+        diff::Whitespace::IgnoreAll => 2,
+    };
+    diff::DiffOptions {
+        whitespace: if rank(pane) > rank(base.whitespace) {
+            pane
+        } else {
+            base.whitespace
+        },
+        ignore_case: base.ignore_case || g.get_ignore_case(),
+        ..base
+    }
+}
+
+/// The header labels of a built-in pane: each side's revision, the left one
+/// with its old path when the file was renamed.
+pub fn side_labels(repo: &Repo, pair: &RevPair, old_path: &str, path: &str) -> (String, String) {
+    let left = if old_path == path {
+        repo.side_label(&pair.base)
+    } else {
+        repo.side_title(&pair.base, old_path)
+    };
+    (left, repo.side_label(&pair.target))
+}
+
+/// `path` split for the pane header: the folder with its trailing `/`, and
+/// the file name.
+pub fn split_path(path: &str) -> (&str, &str) {
+    match path.rfind(['/', '\\']) {
+        Some(i) => path.split_at(i + 1),
+        None => ("", path),
+    }
+}
+
+/// "change 2 of 12" for the current difference (`current` a diff row),
+/// "12 changes" when none is current, empty without differences.
+pub fn change_text(blocks: &[usize], rows: &[diff::AlignedRow], current: Option<usize>) -> String {
+    let n = blocks.len();
+    if n == 0 {
+        return String::new();
+    }
+    let at = current
+        .filter(|&c| rows.get(c).is_some_and(|r| r.kind != RowKind::Equal))
+        .and_then(|c| blocks.iter().rposition(|&b| b <= c));
+    match at {
+        Some(i) => format!("change {} of {n}", i + 1),
+        None if n == 1 => "1 change".to_owned(),
+        None => format!("{n} changes"),
+    }
+}
 
 /// One side's spans: coloured runs when `hl` has them for this line, else a
 /// single plain span; none for padding and empty lines.
@@ -220,6 +332,9 @@ trait Access {
     fn scroll_y(&self) -> f32;
     fn set_scroll_y(&self, y: f32);
     fn set_titles(&self, left: &str, right: &str);
+    fn set_infos(&self, left: &str, right: &str);
+    fn set_path(&self, path: &str);
+    fn set_change_text(&self, text: &str);
     fn set_placeholder(&self, text: &str);
     fn row_height(&self) -> f32;
     fn set_max_cols(&self, cols: i32);
@@ -246,7 +361,6 @@ impl<C> Access for Window<C>
 where
     C: ComponentHandle,
     for<'a> DiffPane<'a>: slint::Global<'a, C>,
-    for<'a> ViewerStyle<'a>: slint::Global<'a, C>,
 {
     fn current(&self) -> i32 {
         self.0
@@ -276,13 +390,29 @@ where
             g.set_right_title(right.into());
         });
     }
+    fn set_infos(&self, left: &str, right: &str) {
+        self.pane(|g| {
+            g.set_left_info(left.into());
+            g.set_right_info(right.into());
+        });
+    }
+    fn set_path(&self, path: &str) {
+        let (dir, name) = split_path(path);
+        self.pane(|g| {
+            g.set_path_dir(dir.into());
+            g.set_path_name(name.into());
+        });
+    }
+    fn set_change_text(&self, text: &str) {
+        self.pane(|g| g.set_change_text(text.into()));
+    }
     fn set_placeholder(&self, text: &str) {
         self.pane(|g| g.set_placeholder(text.into()));
     }
     fn row_height(&self) -> f32 {
         self.0
             .upgrade()
-            .map_or(18.0, |c| c.global::<ViewerStyle>().get_row_height())
+            .map_or(19.0, |c| c.global::<DiffPane>().get_row_height())
     }
     fn set_max_cols(&self, cols: i32) {
         self.pane(|g| g.set_max_cols(cols));
@@ -320,12 +450,12 @@ pub struct DiffPaneModel {
 }
 
 impl DiffPaneModel {
-    /// Gives `c`'s pane its row model and handles its fold bars and ruler.
+    /// Gives `c`'s pane its row model and handles its fold bars, ruler and
+    /// toolbar steps.
     pub fn attach<C>(c: &C) -> Rc<Self>
     where
         C: ComponentHandle + 'static,
         for<'a> DiffPane<'a>: slint::Global<'a, C>,
-        for<'a> ViewerStyle<'a>: slint::Global<'a, C>,
     {
         let model = Rc::new(VecModel::<DiffRow>::default());
         let g = c.global::<DiffPane>();
@@ -349,6 +479,18 @@ impl DiffPaneModel {
         g.on_whole_file_changed(move || {
             if let Some(p) = weak.upgrade() {
                 p.refresh_whole_file();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        g.on_next_change(move || {
+            if let Some(p) = weak.upgrade() {
+                p.next_change();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        g.on_previous_change(move || {
+            if let Some(p) = weak.upgrade() {
+                p.previous_change();
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -395,9 +537,21 @@ impl DiffPaneModel {
         self.update_current_range();
     }
 
+    /// The file the pane shows, for its header (empty for none).
+    pub fn set_path(&self, path: &str) {
+        self.window.set_path(path);
+    }
+
     fn show(&self, diff: Rc<FileDiff>) {
         self.window
             .set_placeholder(diff.placeholder.unwrap_or_default());
+        let lines = |n: usize| match (diff.placeholder, n) {
+            (Some(_), _) => String::new(),
+            (None, 1) => "1 line".to_owned(),
+            (None, n) => format!("{n} lines"),
+        };
+        self.window
+            .set_infos(&lines(diff.left.len()), &lines(diff.right.len()));
         self.window.set_max_cols(max_cols(&diff));
         self.window.set_marks(marks(&diff));
         *self.diff.borrow_mut() = diff;
@@ -438,6 +592,9 @@ impl DiffPaneModel {
             });
         let (start, end) = range.unwrap_or((-1, -1));
         self.window.set_current_range(start, end);
+        let current = usize::try_from(self.window.current()).ok();
+        self.window
+            .set_change_text(&change_text(&diff.blocks, &diff.rows, current));
     }
 
     /// The list row showing diff row `row`; `None` while it is folded away.
@@ -544,6 +701,7 @@ impl DiffPaneModel {
     /// An empty pane.
     pub fn clear(&self) {
         self.window.set_titles("", "");
+        self.window.set_path("");
         self.expanded.borrow_mut().clear();
         self.window.set_current(-1);
         self.show(Rc::default());
@@ -594,6 +752,44 @@ mod tests {
         v.iter()
             .map(|s| (s.text.to_string(), s.col, s.cls))
             .collect()
+    }
+
+    #[test]
+    fn font_comes_from_the_merge_settings_with_koopagit_defaults() {
+        use koopagit_core::settings::Settings;
+        let mut s = Settings::default();
+        assert_eq!(font_from_settings(&s), ("Cascadia Code".to_owned(), 13.0));
+        s.set(r"TortoiseGitMerge\LogFontName", "DejaVu Sans Mono");
+        s.set(r"TortoiseGitMerge\LogFontSize", 15);
+        assert_eq!(
+            font_from_settings(&s),
+            ("DejaVu Sans Mono".to_owned(), 15.0)
+        );
+        // Unusable values fall back to the defaults.
+        s.set(r"TortoiseGitMerge\LogFontName", "");
+        s.set(r"TortoiseGitMerge\LogFontSize", "big");
+        assert_eq!(font_from_settings(&s), ("Cascadia Code".to_owned(), 13.0));
+    }
+
+    #[test]
+    fn header_path_and_change_text() {
+        assert_eq!(
+            split_path("crates/core/src/git_cli.rs"),
+            ("crates/core/src/", "git_cli.rs")
+        );
+        assert_eq!(split_path("Cargo.lock"), ("", "Cargo.lock"));
+        use koopagit_core::diffload::{Content, file_diff};
+        let old = Content::Text("a\nb\nc\nd\ne\n".into());
+        let new = Content::Text("a\nB\nc\nd\nE\n".into());
+        let d = file_diff(&old, &new, &Default::default());
+        assert_eq!(change_text(&d.blocks, &d.rows, None), "2 changes");
+        assert_eq!(
+            change_text(&d.blocks, &d.rows, Some(d.blocks[1])),
+            "change 2 of 2"
+        );
+        // An unchanged row is no change.
+        assert_eq!(change_text(&d.blocks, &d.rows, Some(0)), "2 changes");
+        assert_eq!(change_text(&[], &[], None), "");
     }
 
     #[test]

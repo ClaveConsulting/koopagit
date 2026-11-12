@@ -1,6 +1,6 @@
 // Viewer windows: TortoiseGitMerge (2-way diff, conflict editor),
 // TortoiseGitUDiff (unified diff) and TortoiseGitBlame.
-import { Button, CheckBox, ComboBox, ListView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Button, ListView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
@@ -24,11 +24,11 @@ global ViewerKeys {
     public pure function ends(k: string) -> bool {
         k == Key.End || k == "Ctrl+" + Key.End
     }
-    // New content-y of a scroll view for a key that `scrolls`.
-    public pure function scrolled(k: string, y: length, visible: length, content: length) -> length {
+    // New content-y of a scroll view with rows `step` tall for a key that `scrolls`.
+    public pure function scrolled(k: string, y: length, visible: length, content: length, step: length) -> length {
         max(min(0px, visible - content), min(0px,
-            k == Key.UpArrow ? y + ViewerStyle.row-height
-            : k == Key.DownArrow ? y - ViewerStyle.row-height
+            k == Key.UpArrow ? y + step
+            : k == Key.DownArrow ? y - step
             : k == Key.PageUp ? y + visible
             : k == Key.PageDown ? y - visible
             : k == Key.Home || k == "Ctrl+" + Key.Home ? 0px
@@ -58,9 +58,11 @@ export component DiffViewer inherits KoopaWindow {
     in property <string> status-text;
     in-out property <int> current <=> DiffPane.current;
     in-out property <length> scroll-y <=> DiffPane.scroll-y;
-    in-out property <int> whitespace;
-    in-out property <bool> ignore-case;
-    in property <bool> can-save;
+    // The pane toolbar's options; its Save and option changes reach the
+    // pane's `save` / `options-changed` callbacks (wired to these from Rust).
+    in-out property <int> whitespace <=> DiffPane.whitespace;
+    in-out property <bool> ignore-case <=> DiffPane.ignore-case;
+    in-out property <bool> can-save <=> DiffPane.can-save;
     callback next-difference();
     callback previous-difference();
     callback options-changed();
@@ -81,7 +83,6 @@ export component DiffViewer inherits KoopaWindow {
     min-width: 600px;
     min-height: 300px;
     forward-focus: keys;
-    init => { DiffPane.menu-enabled = true; }
 
     // TortoiseGitMerge IDR_MAINFRAME accelerators that apply to a two-pane diff.
     // F8/Shift+F8 (conflicts) and the "use mine/theirs" keys only act on the
@@ -100,7 +101,7 @@ export component DiffViewer inherits KoopaWindow {
             }
             if (ViewerKeys.chord(e) == Key.F12 || ViewerKeys.chord(e) == "Alt+" + Key.RightArrow) { root.use-left-block(); return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
-                DiffPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), DiffPane.scroll-y, pane.visible-height, pane.content-height);
+                DiffPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), DiffPane.scroll-y, pane.visible-height, pane.content-height, DiffPane.row-height);
                 return accept;
             }
             reject
@@ -109,25 +110,12 @@ export component DiffViewer inherits KoopaWindow {
         // release it has, so jump again to land on the exact end.
         key-released(e) => {
             if (ViewerKeys.ends(ViewerKeys.chord(e))) {
-                DiffPane.scroll-y = ViewerKeys.scrolled(Key.End, DiffPane.scroll-y, pane.visible-height, pane.content-height);
+                DiffPane.scroll-y = ViewerKeys.scrolled(Key.End, DiffPane.scroll-y, pane.visible-height, pane.content-height, DiffPane.row-height);
             }
             reject
         }
-        VerticalBox {
-            HorizontalBox {
-                padding: 0;
-                Button { text: "Previous Difference"; clicked => { root.previous-difference(); } }
-                Button { text: "Next Difference"; clicked => { root.next-difference(); } }
-                Text { text: "Whitespaces:"; vertical-alignment: center; }
-                ComboBox {
-                    model: ["Compare whitespaces", "Ignore whitespace changes", "Ignore all whitespaces"];
-                    current-index <=> root.whitespace;
-                    selected => { root.options-changed(); }
-                }
-                CheckBox { text: "Ignore case"; checked <=> root.ignore-case; toggled => { root.options-changed(); } }
-                Rectangle { horizontal-stretch: 1; }
-                Button { text: "Save"; enabled: root.can-save; clicked => { root.save(); } }
-            }
+        // The pane fills the window; its toolbar replaces the old button row.
+        VerticalLayout {
             pane := DiffPaneView { vertical-stretch: 1; }
             // Only while asking, so the list keeps its height otherwise.
             if root.notice-text != "": NoticeBar {
@@ -135,7 +123,17 @@ export component DiffViewer inherits KoopaWindow {
                 buttons: root.notice-buttons;
                 clicked(i) => { root.notice-clicked(i); }
             }
-            Text { text: root.status-text; }
+            Rectangle {
+                background: Theme.diff-toolbar-bg;
+                Rectangle { y: 0; height: 1px; background: Theme.diff-sep; }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    Text { text: root.status-text; font-size: 11px; color: Theme.diff-fold-fg; overflow: elide; }
+                }
+            }
         }
     }
 }
@@ -207,7 +205,7 @@ export component ConflictViewer inherits KoopaWindow {
             if (ViewerKeys.chord(e) == "Ctrl+Shift+" + Key.F9) { root.choose-current(4); return accept; }
             if (ViewerKeys.chord(e) == "Ctrl+Shift+" + Key.F10) { root.choose-current(3); return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
-                list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height);
+                list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height, ViewerStyle.row-height);
                 return accept;
             }
             reject
@@ -216,7 +214,7 @@ export component ConflictViewer inherits KoopaWindow {
         // release it has, so jump again to land on the exact end.
         key-released(e) => {
             if (ViewerKeys.ends(ViewerKeys.chord(e))) {
-                list.content-y = ViewerKeys.scrolled(Key.End, list.content-y, list.visible-height, list.content-height);
+                list.content-y = ViewerKeys.scrolled(Key.End, list.content-y, list.visible-height, list.content-height, ViewerStyle.row-height);
             }
             reject
         }
@@ -325,7 +323,7 @@ export component UDiffViewer inherits KoopaWindow {
         key-pressed(e) => {
             if (ViewerKeys.chord(e) == Key.Escape || ViewerKeys.chord(e) == "Ctrl+w") { root.close-viewer(); return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
-                list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height);
+                list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height, ViewerStyle.row-height);
                 return accept;
             }
             reject
@@ -334,7 +332,7 @@ export component UDiffViewer inherits KoopaWindow {
         // release it has, so jump again to land on the exact end.
         key-released(e) => {
             if (ViewerKeys.ends(ViewerKeys.chord(e))) {
-                list.content-y = ViewerKeys.scrolled(Key.End, list.content-y, list.visible-height, list.content-height);
+                list.content-y = ViewerKeys.scrolled(Key.End, list.content-y, list.visible-height, list.content-height, ViewerStyle.row-height);
             }
             reject
         }
