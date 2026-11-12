@@ -235,19 +235,24 @@ export component ConflictViewer inherits KoopaWindow {
                 Text { text: root.left-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
                 Text { text: root.right-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
             }
-            list := ListView {
+            Rectangle {
                 vertical-stretch: 3;
+                background: Theme.diff-bg;
+                list := ListView {
                 content-y <=> root.scroll-y;
                 for row[i] in root.rows: Rectangle {
                     height: ViewerStyle.row-height;
-                    background: row.kind == 2 ? ViewerStyle.header-bg : row.kind == 1 ? (row.resolved ? ViewerStyle.resolved-bg : ViewerStyle.conflict-bg) : transparent;
+                    background: row.kind == 2 ? ViewerStyle.header-bg : row.kind == 1 && row.resolved ? ViewerStyle.resolved-bg : transparent;
                     border-width: row.kind != 0 && row.block == root.current-block ? 1px : 0px;
                     border-color: ViewerStyle.current-border;
                     TouchArea { clicked => { if (row.kind != 0) { root.current-block = row.block; } } }
+                    // An open conflict: 'theirs' on the left, 'mine' on the right.
+                    if row.kind == 1 && !row.resolved: Rectangle { x: 0; width: parent.width / 2; background: Theme.diff-del-line; }
+                    if row.kind == 1 && !row.resolved: Rectangle { x: parent.width / 2; background: Theme.diff-add-line; }
                     if row.kind == 2: MonoText { x: 6px; text: row.header; font-weight: 600; }
                     if row.kind != 2: HorizontalLayout {
                         MonoText { text: row.ltext; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
-                        Rectangle { width: 2px; background: ViewerStyle.gutter; }
+                        Rectangle { width: 2px; background: Theme.diff-sep; }
                         Rectangle { width: 6px; }
                         MonoText { text: row.rtext; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
                     }
@@ -264,6 +269,7 @@ export component ConflictViewer inherits KoopaWindow {
                         chosen(id) => { root.pane-menu-action(i, 1, id); }
                     }
                 }
+            }
             }
             Text { text: root.merged-title; font-weight: 600; }
             DynMenuArea {
@@ -338,11 +344,13 @@ export component UDiffViewer inherits KoopaWindow {
         }
 
         VerticalBox {
-            list := ListView {
+            Rectangle {
                 vertical-stretch: 1;
+                background: Theme.diff-bg;
+                list := ListView {
                 for line in root.lines: Rectangle {
                     height: ViewerStyle.row-height;
-                    background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? ViewerStyle.header-bg : transparent;
+                    background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : transparent;
                     MonoText {
                         x: 6px;
                         width: parent.width - 12px;
@@ -351,6 +359,7 @@ export component UDiffViewer inherits KoopaWindow {
                         color: line.kind == 3 ? Theme.diff-hunk-fg : Palette.foreground;
                     }
                 }
+            }
             }
             Text { text: root.status-text; }
         }
@@ -403,11 +412,13 @@ export component BlameViewer inherits KoopaWindow {
         }
 
         VerticalBox {
-            list := ListView {
+            Rectangle {
                 vertical-stretch: 1;
+                background: Theme.diff-bg;
+                list := ListView {
                 for row[i] in root.rows: Rectangle {
                     height: ViewerStyle.row-height;
-                    background: i == root.current ? Theme.selection : row.shade ? ViewerStyle.empty-bg : transparent;
+                    background: i == root.current ? Theme.selection : row.shade ? Theme.diff-pad-stripe : transparent;
                     DynMenuArea {
                         blocks() => { return root.line-menu(i); }
                         chosen(id) => { root.line-menu-action(i, id); }
@@ -428,12 +439,13 @@ export component BlameViewer inherits KoopaWindow {
                         padding-left: 4px;
                         MonoText { text: row.first-of-group ? row.commit : ""; width: 70px; color: Theme.link; }
                         MonoText { text: row.first-of-group ? row.author : ""; width: 140px; }
-                        MonoText { text: row.first-of-group ? row.date : ""; width: 120px; color: ViewerStyle.gutter; }
-                        MonoText { text: row.line-no; width: 44px; horizontal-alignment: right; color: ViewerStyle.gutter; }
-                        Rectangle { width: 1px; background: ViewerStyle.gutter; }
+                        MonoText { text: row.first-of-group ? row.date : ""; width: 120px; color: Theme.diff-lno; }
+                        MonoText { text: row.line-no; width: 44px; horizontal-alignment: right; color: Theme.diff-lno; }
+                        Rectangle { width: 1px; background: Theme.diff-sep; }
                         MonoText { text: row.text; horizontal-stretch: 1; min-width: 0px; }
                     }
                 }
+            }
             }
             Text { text: root.status-text; wrap: word-wrap; }
         }

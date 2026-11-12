@@ -12,6 +12,7 @@ use koopagit_core::diff::{self, DiffOptions, RowKind, Whitespace};
 use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
+use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
@@ -23,22 +24,48 @@ use crate::{
     UDiffLine, UDiffViewer, ViewerStyle, spawn_launcher,
 };
 
-/// Monospace font family per platform.
-fn mono_font() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else if cfg!(windows) {
-        "Consolas"
-    } else {
-        "DejaVu Sans Mono"
-    }
+/// Gives a viewer window the font in `s`: `family_key`/`size_key` (size in
+/// pixels), else the defaults. The rows follow the size.
+pub fn set_style_from<C>(
+    c: &C,
+    s: &Settings,
+    family_key: &str,
+    size_key: &str,
+    default_family: &str,
+    default_size: f32,
+) where
+    C: ComponentHandle,
+    for<'a> ViewerStyle<'a>: slint::Global<'a, C>,
+{
+    let family = s
+        .get(family_key)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(default_family);
+    let size = s
+        .get(size_key)
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| (4.0..=72.0).contains(v))
+        .unwrap_or(default_size);
+    let g = c.global::<ViewerStyle>();
+    g.set_mono(family.into());
+    g.set_font_size(size);
 }
 
-/// Applies the platform monospace font to a viewer window.
-macro_rules! set_style {
-    ($dlg:expr) => {
-        $dlg.global::<ViewerStyle>().set_mono(mono_font().into())
-    };
+/// [`set_style_from`] with the user's settings.
+fn set_style<C>(c: &C, family_key: &str, size_key: &str, default_family: &str, default_size: f32)
+where
+    C: ComponentHandle,
+    for<'a> ViewerStyle<'a>: slint::Global<'a, C>,
+{
+    set_style_from(
+        c,
+        &Settings::load_default(),
+        family_key,
+        size_key,
+        default_family,
+        default_size,
+    );
 }
 
 /// Reads a text file, tolerating invalid UTF-8 and a missing file.
@@ -51,10 +78,6 @@ fn read_text(p: &Path) -> String {
 /// Expands tabs to 4 columns for display.
 fn display(line: &str) -> String {
     koopagit_core::diff::display_line(line)
-}
-
-fn row_height() -> f32 {
-    18.0
 }
 
 /// The diff options chosen in the viewer's toolbar.
@@ -579,7 +602,13 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
         .filter(|s| matches!(s, Segment::Conflict(_)))
         .count();
     let dlg = ConflictViewer::new()?;
-    set_style!(dlg);
+    set_style(
+        &dlg,
+        r"TortoiseGitMerge\LogFontName",
+        r"TortoiseGitMerge\LogFontSize",
+        "Cascadia Code",
+        13.0,
+    );
     dlg.set_dialog_title(format!("{} - KoopaGitMerge", args.merged_title).into());
     dlg.set_left_title(args.theirs_title.clone().into());
     dlg.set_right_title(args.mine_title.clone().into());
@@ -629,7 +658,8 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
             if let Some(d) = weak.upgrade() {
                 d.set_current_block(block as i32);
                 if let Some(r) = header_row(block) {
-                    d.set_scroll_y(-(r.saturating_sub(2) as f32) * row_height());
+                    let row_height = d.global::<ViewerStyle>().get_row_height();
+                    d.set_scroll_y(-(r.saturating_sub(2) as f32) * row_height);
                 }
             }
         }
@@ -925,7 +955,13 @@ pub fn udiff_kind(line: &str) -> i32 {
 /// Shows a unified diff (TortoiseGitUDiff).
 pub fn run_udiff(title: &str, text: &str) -> DialogResult {
     let dlg = UDiffViewer::new()?;
-    set_style!(dlg);
+    set_style(
+        &dlg,
+        "UDiffFontName",
+        "UDiffFontSize",
+        "Cascadia Code",
+        13.0,
+    );
     dlg.set_dialog_title(format!("{title} - KoopaGitUDiff").into());
     let lines: Vec<UDiffLine> = text
         .lines()
@@ -1001,7 +1037,13 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
         },
     )?;
     let dlg = BlameViewer::new()?;
-    set_style!(dlg);
+    set_style(
+        &dlg,
+        "BlameFontName",
+        "BlameFontSize",
+        "Cascadia Code",
+        13.0,
+    );
     let abs = repo.workdir().join(rel);
     dlg.set_dialog_title(
         format!(
