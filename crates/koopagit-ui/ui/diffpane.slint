@@ -17,6 +17,8 @@ export global ViewerStyle {
     out property <color> header-bg: Theme.diff-header;
     out property <color> current-border: Theme.accent;
     out property <color> gutter: Theme.gutter;
+    out property <color> removed-char-bg: Theme.deleted.with-alpha(0.35);
+    out property <color> added-char-bg: Theme.renamed.with-alpha(0.35);
 }
 
 export component MonoText inherits Text {
@@ -26,13 +28,23 @@ export component MonoText inherits Text {
     overflow: elide;
 }
 
+// A run of text on one side of a row. `col` is the char column after tab
+// expansion; `cls` a syntax class (0 = plain).
+export struct TextSpan { text: string, col: int, cls: int }
+// Changed characters drawn with a stronger background: `len` chars from `col`.
+export struct Seg { col: int, len: int }
+
 export struct DiffRow {
     lno: string,
-    ltext: string,
     rno: string,
-    rtext: string,
-    // 0 equal, 1 removed (left only), 2 added (right only), 3 changed
+    // 0 equal, 1 removed (left only), 2 added (right only), 3 changed, 4 fold bar
     kind: int,
+    lspans: [TextSpan],
+    rspans: [TextSpan],
+    lsegs: [Seg],
+    rsegs: [Seg],
+    // Lines hidden behind a fold bar (kind 4).
+    fold: int,
 }
 
 export global DiffPane {
@@ -40,6 +52,10 @@ export global DiffPane {
     // Row of the current difference block, -1 for none.
     in-out property <int> current: -1;
     in-out property <length> scroll-y;
+    // Width of one character of the pane font; measured by DiffPaneView.
+    in-out property <length> char-width: 7px;
+    // Horizontal scroll of both sides' text.
+    in-out property <length> h-offset;
     // Shown centred instead of the rows when non-empty (binary, too large...).
     in-out property <string> placeholder;
     in-out property <string> left-title;
@@ -52,10 +68,42 @@ export global DiffPane {
     callback previous-change();
 }
 
+// One side of a row: line number, then the spans over their change backgrounds.
+component DiffSide inherits Rectangle {
+    in property <string> lno;
+    in property <[TextSpan]> spans;
+    in property <[Seg]> segs;
+    in property <color> seg-bg;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    MonoText { x: 0; width: 44px; text: root.lno; color: ViewerStyle.gutter; horizontal-alignment: right; }
+    Rectangle {
+        x: 50px;
+        width: max(0px, parent.width - 50px);
+        clip: true;
+        for g in root.segs: Rectangle {
+            x: g.col * DiffPane.char-width - DiffPane.h-offset;
+            width: g.len * DiffPane.char-width;
+            background: root.seg-bg;
+        }
+        for s in root.spans: MonoText {
+            x: s.col * DiffPane.char-width - DiffPane.h-offset;
+            width: self.preferred-width;
+            text: s.text;
+            overflow: clip;
+        }
+    }
+}
+
 export component DiffPaneView inherits VerticalLayout {
     out property <length> visible-height: list.visible-height;
     out property <length> content-height: list.content-height;
     spacing: 4px;
+    // The pane font's character width, for placing spans by column.
+    property <length> measured: measure.preferred-width / 10;
+    init => { DiffPane.char-width = self.measured; }
+    changed measured => { DiffPane.char-width = self.measured; }
 
     HorizontalLayout {
         spacing: 4px;
@@ -64,6 +112,7 @@ export component DiffPaneView inherits VerticalLayout {
     }
     Rectangle {
         vertical-stretch: 1;
+        measure := MonoText { text: "0000000000"; width: 0px; height: 0px; visible: false; }
         list := ListView {
             width: 100%;
             height: 100%;
@@ -74,24 +123,20 @@ export component DiffPaneView inherits VerticalLayout {
                 border-width: i == DiffPane.current ? 1px : 0px;
                 border-color: ViewerStyle.current-border;
                 HorizontalLayout {
-                    Rectangle {
-                        horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                    DiffSide {
                         background: row.kind == 1 ? ViewerStyle.removed-bg : row.kind == 2 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
-                        HorizontalLayout {
-                            MonoText { text: row.lno; width: 44px; color: ViewerStyle.gutter; horizontal-alignment: right; }
-                            Rectangle { width: 6px; }
-                            MonoText { text: row.ltext; }
-                        }
+                        lno: row.lno;
+                        spans: row.lspans;
+                        segs: row.lsegs;
+                        seg-bg: ViewerStyle.removed-char-bg;
                     }
                     Rectangle { width: 2px; background: ViewerStyle.gutter; }
-                    Rectangle {
-                        horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                    DiffSide {
                         background: row.kind == 2 ? ViewerStyle.added-bg : row.kind == 1 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
-                        HorizontalLayout {
-                            MonoText { text: row.rno; width: 44px; color: ViewerStyle.gutter; horizontal-alignment: right; }
-                            Rectangle { width: 6px; }
-                            MonoText { text: row.rtext; }
-                        }
+                        lno: row.rno;
+                        spans: row.rspans;
+                        segs: row.rsegs;
+                        seg-bg: ViewerStyle.added-char-bg;
                     }
                 }
                 // Per-pane context menus (TortoiseGitMerge left/right view menus).

@@ -6,33 +6,59 @@ use std::rc::Rc;
 
 use koopagit_core::diff::{self, RowKind};
 use koopagit_core::diffload::FileDiff;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::{DiffPane, DiffRow, ViewerStyle};
+use crate::{DiffPane, DiffRow, TextSpan, ViewerStyle};
+
+/// One side's spans: a single plain span for a line, none for padding.
+fn line_spans(lines: &[String], i: Option<usize>) -> ModelRc<TextSpan> {
+    let spans: Vec<TextSpan> = i
+        .and_then(|i| lines.get(i))
+        .filter(|l| !l.is_empty())
+        .map(|l| TextSpan {
+            text: l.as_str().into(),
+            col: 0,
+            cls: 0,
+        })
+        .into_iter()
+        .collect();
+    ModelRc::new(VecModel::from(spans))
+}
 
 /// The pane's rows for `diff`.
 pub fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
-    let text = |lines: &[String], i: Option<usize>| {
-        i.and_then(|i| lines.get(i))
-            .map(|l| l.as_str().into())
-            .unwrap_or_default()
-    };
     let number = |i: Option<usize>| i.map(|i| (i + 1).to_string()).unwrap_or_default().into();
     diff.rows
         .iter()
         .map(|r| DiffRow {
             lno: number(r.left),
-            ltext: text(&diff.left, r.left),
             rno: number(r.right),
-            rtext: text(&diff.right, r.right),
             kind: match r.kind {
                 RowKind::Equal => 0,
                 RowKind::Removed => 1,
                 RowKind::Added => 2,
                 RowKind::Changed => 3,
             },
+            lspans: line_spans(&diff.left, r.left),
+            rspans: line_spans(&diff.right, r.right),
+            lsegs: ModelRc::default(),
+            rsegs: ModelRc::default(),
+            fold: 0,
         })
         .collect()
+}
+
+/// The text one side of a row shows, spans placed at their columns.
+pub fn side_text(spans: &ModelRc<TextSpan>) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for s in spans.iter() {
+        let at = usize::try_from(s.col).unwrap_or(0);
+        out.extend(std::iter::repeat_n(' ', at.saturating_sub(col)));
+        out.push_str(&s.text);
+        col = at.max(col) + s.text.chars().count();
+    }
+    out
 }
 
 /// What the model needs from the window that holds the pane.
