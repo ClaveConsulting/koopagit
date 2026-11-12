@@ -353,6 +353,11 @@ impl DiffPaneModel {
         });
         let weak = Rc::downgrade(&pane);
         g.on_ruler_row(move |f| weak.upgrade().map_or(0, |p| p.ruler_row(f)));
+        let weak = Rc::downgrade(&pane);
+        g.on_ruler_fraction(move |i, end| {
+            weak.upgrade()
+                .map_or(f32::from(u8::from(end)), |p| p.ruler_fraction(i, end))
+        });
         pane
     }
 
@@ -493,6 +498,23 @@ impl DiffPaneModel {
         }
         let row = ((fraction.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
         locate(&self.view.borrow(), row).map_or(0, |r| r.unwrap_or_else(|f| f) as i32)
+    }
+
+    /// Where list row `i` (clamped to the list) starts, or ends with `end`,
+    /// as a fraction of the whole diff; a fold bar spans the rows it hides.
+    fn ruler_fraction(&self, i: i32, end: bool) -> f32 {
+        let n = self.diff.borrow().rows.len();
+        let view = self.view.borrow();
+        if n == 0 || view.is_empty() {
+            return f32::from(u8::from(end));
+        }
+        let i = usize::try_from(i).unwrap_or(0).min(view.len() - 1);
+        let (first, count) = match view[i] {
+            ViewRow::Row(k) => (k, 1),
+            ViewRow::Fold { first, count } => (first, count),
+        };
+        let row = if end { first + count } else { first };
+        row as f32 / n as f32
     }
 
     /// Colours the rows of the current diff in place (only the spans change,

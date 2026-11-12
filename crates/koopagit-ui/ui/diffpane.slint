@@ -105,6 +105,21 @@ export global DiffPane {
     callback whole-file-changed();
     // The `rows` index nearest to a fraction of the whole file (ruler clicks).
     pure callback ruler-row(float) -> int;
+    // Where `rows[i]` starts (`false`) or ends (`true`) as a fraction of the
+    // whole file; a fold bar spans the lines it hides.
+    pure callback ruler-fraction(int, bool) -> float;
+
+    // The ruler's viewport box for a list scrolled to `y` and `height` tall,
+    // in the same whole-file fractions as the marks and clicks.
+    public pure function thumb-start(y: length) -> float {
+        // Reading the row count re-evaluates the box when folds open or close.
+        if (rows.length == 0) { return 0; }
+        ruler-fraction(floor(max(0px, -y) / ViewerStyle.row-height), false)
+    }
+    public pure function thumb-end(y: length, height: length) -> float {
+        if (rows.length == 0) { return 1; }
+        ruler-fraction(ceil((max(0px, -y) + height) / ViewerStyle.row-height) - 1, true)
+    }
 }
 
 // One side of a row: line number, then the spans over their change backgrounds.
@@ -268,10 +283,12 @@ export component DiffPaneView inherits VerticalLayout {
                     background: Theme.diff-add-char;
                 }
             }
-            // Fractions of the shown rows: approximate while lines are folded.
+            // From the first to the last row in view, in whole-file fractions.
             if list.content-height > list.visible-height: Rectangle {
-                y: -DiffPane.scroll-y / list.content-height * parent.height;
-                height: max(6px, list.visible-height / list.content-height * parent.height);
+                property <float> top: DiffPane.thumb-start(DiffPane.scroll-y);
+                property <float> bottom: DiffPane.thumb-end(DiffPane.scroll-y, list.visible-height);
+                y: self.top * parent.height;
+                height: max(6px, (self.bottom - self.top) * parent.height);
                 background: ViewerStyle.gutter.with-alpha(0.2);
                 border-width: 1px;
                 border-color: ViewerStyle.gutter.with-alpha(0.6);
