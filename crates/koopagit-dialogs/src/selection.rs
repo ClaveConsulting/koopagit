@@ -17,6 +17,8 @@ pub struct Selection {
     rows: BTreeSet<usize>,
     anchor: Option<usize>,
     current: Option<usize>,
+    /// A toggle (Ctrl/Cmd) click shaped the current selection.
+    toggled: bool,
 }
 
 impl Selection {
@@ -44,8 +46,15 @@ impl Selection {
         self.current
     }
 
+    /// Whether a toggle (Ctrl/Cmd) click shaped the current selection, as
+    /// opposed to a plain click or a Shift range.
+    pub fn toggled(&self) -> bool {
+        self.toggled
+    }
+
     /// Left click with modifiers.
     pub fn click(&mut self, row: usize, mods: Mods) {
+        self.toggled = mods.toggle;
         if mods.range {
             let anchor = self.anchor.unwrap_or(row);
             if !mods.toggle {
@@ -82,11 +91,13 @@ impl Selection {
         self.rows.insert(row);
         self.anchor = Some(row);
         self.current = Some(row);
+        self.toggled = false;
     }
 
     /// Ctrl/Cmd+A.
     pub fn select_all(&mut self, len: usize) {
         self.rows = (0..len).collect();
+        self.toggled = false;
         self.clamp(len);
     }
 
@@ -173,5 +184,28 @@ mod tests {
         assert_eq!(s.current(), Some(2));
         s.clamp(2);
         assert!(s.rows().all(|r| r < 2));
+    }
+
+    #[test]
+    fn toggled_tracks_ctrl_clicks() {
+        let mut s = Selection::default();
+        s.click(1, PLAIN);
+        s.click(3, CTRL);
+        assert!(s.toggled());
+        s.click(5, SHIFT);
+        assert!(!s.toggled());
+        s.click(
+            2,
+            Mods {
+                toggle: true,
+                range: true,
+            },
+        );
+        assert!(s.toggled());
+        s.step(1, 10, false);
+        assert!(!s.toggled());
+        s.click(4, CTRL);
+        s.select_all(10);
+        assert!(!s.toggled());
     }
 }
