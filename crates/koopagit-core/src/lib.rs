@@ -10,6 +10,7 @@ pub mod commit;
 pub mod compare;
 pub mod conflict;
 pub mod diff;
+pub mod diffload;
 pub mod error;
 pub mod extras;
 pub mod fileops;
