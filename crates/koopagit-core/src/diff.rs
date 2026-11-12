@@ -1,8 +1,8 @@
 //! Line-based diffing for the side-by-side viewer (TortoiseGitMerge).
 //!
-//! Myers' O((N+M)D) algorithm on lines, after stripping the common prefix and
-//! suffix, followed by an alignment pass that pairs removed/added runs into
-//! "changed" rows so both panes scroll together.
+//! A histogram diff on lines (gix's imara-diff), followed by an alignment
+//! pass that pairs removed/added runs into "changed" rows so both panes
+//! scroll together.
 
 /// Whitespace handling (TortoiseGitMerge's "Ignore whitespace" options).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,104 +94,59 @@ fn normalize(line: &str, o: &DiffOptions) -> String {
     s
 }
 
-/// Computes a minimal edit script turning `a` into `b`.
+/// Computes an edit script turning `a` into `b` (histogram diff, with git's
+/// slider post-processing so hunks sit where a reader expects them).
 pub fn diff_lines(a: &[&str], b: &[&str], o: &DiffOptions) -> Vec<Edit> {
-    let na: Vec<String> = a.iter().map(|l| normalize(l, o)).collect();
-    let nb: Vec<String> = b.iter().map(|l| normalize(l, o)).collect();
+    use gix::diff::blob::{Algorithm, Diff, InternedInput};
 
-    let mut prefix = 0;
-    while prefix < na.len() && prefix < nb.len() && na[prefix] == nb[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < na.len() - prefix
-        && suffix < nb.len() - prefix
-        && na[na.len() - 1 - suffix] == nb[nb.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
+    let mut input: InternedInput<String> = InternedInput::default();
+    input.update_before(a.iter().map(|l| normalize(l, o)));
+    input.update_after(b.iter().map(|l| normalize(l, o)));
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
 
-    let mut edits: Vec<Edit> = (0..prefix).map(|i| Edit::Equal(i, i)).collect();
-    let mid_a = &na[prefix..na.len() - suffix];
-    let mid_b = &nb[prefix..nb.len() - suffix];
-    for e in myers(mid_a, mid_b) {
-        edits.push(match e {
-            Edit::Equal(i, j) => Edit::Equal(i + prefix, j + prefix),
-            Edit::Delete(i) => Edit::Delete(i + prefix),
-            Edit::Insert(j) => Edit::Insert(j + prefix),
-        });
+    let mut edits = Vec::with_capacity(a.len().max(b.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    for h in diff.hunks() {
+        let (bs, be) = (h.before.start as usize, h.before.end as usize);
+        let (as_, ae) = (h.after.start as usize, h.after.end as usize);
+        while i < bs {
+            edits.push(Edit::Equal(i, j));
+            i += 1;
+            j += 1;
+        }
+        edits.extend((bs..be).map(Edit::Delete));
+        edits.extend((as_..ae).map(Edit::Insert));
+        (i, j) = (be, ae);
     }
-    for k in 0..suffix {
-        edits.push(Edit::Equal(na.len() - suffix + k, nb.len() - suffix + k));
+    while i < a.len() {
+        edits.push(Edit::Equal(i, j));
+        i += 1;
+        j += 1;
     }
     edits
 }
 
-fn myers(a: &[String], b: &[String]) -> Vec<Edit> {
-    let (n, m) = (a.len() as isize, b.len() as isize);
-    if n == 0 {
-        return (0..b.len()).map(Edit::Insert).collect();
-    }
-    if m == 0 {
-        return (0..a.len()).map(Edit::Delete).collect();
-    }
-    let max = (n + m) as usize;
-    let offset = max as isize;
-    let mut v = vec![0isize; 2 * max + 2];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    'outer: for d in 0..=max as isize {
-        trace.push(v.clone());
-        let mut k = -d;
-        while k <= d {
-            let idx = (k + offset) as usize;
-            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
-                v[idx + 1]
-            } else {
-                v[idx - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
+/// A line as the viewers show it: no `\r`, tabs expanded to 4-column stops.
+pub fn display_line(line: &str) -> String {
+    const TAB: usize = 4;
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0;
+    for c in line.chars() {
+        match c {
+            '\r' => {}
+            '\t' => {
+                let n = TAB - col % TAB;
+                out.extend(std::iter::repeat_n(' ', n));
+                col += n;
             }
-            v[idx] = x;
-            if x >= n && y >= m {
-                break 'outer;
-            }
-            k += 2;
-        }
-    }
-    // Backtrack through the saved V arrays.
-    let mut edits = Vec::new();
-    let (mut x, mut y) = (n, m);
-    for d in (0..trace.len() as isize).rev() {
-        let v = &trace[d as usize];
-        let k = x - y;
-        let prev_k =
-            if k == -d || (k != d && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]) {
-                k + 1
-            } else {
-                k - 1
-            };
-        let prev_x = v[(prev_k + offset) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
-            edits.push(Edit::Equal(x as usize, y as usize));
-        }
-        if d > 0 {
-            if x == prev_x {
-                y -= 1;
-                edits.push(Edit::Insert(y as usize));
-            } else {
-                x -= 1;
-                edits.push(Edit::Delete(x as usize));
+            c => {
+                out.push(c);
+                col += 1;
             }
         }
     }
-    edits.reverse();
-    edits
+    out
 }
 
 /// Aligns an edit script into side-by-side rows: within each block of
@@ -424,5 +379,31 @@ mod tests {
             unified(&a, &b, &e, "a/f", "b/f", 3),
             "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n 1\n-2\n+2x\n 3\n"
         );
+    }
+
+    #[test]
+    fn large_rewrites_stay_fast_and_small() {
+        let a: Vec<String> = (0..20_000).map(|i| format!("line {i}")).collect();
+        let b: Vec<String> = (0..20_000).map(|i| format!("LINE {i}")).collect();
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        let b: Vec<&str> = b.iter().map(String::as_str).collect();
+        let t = std::time::Instant::now();
+        let e = diff_lines(&a, &b, &DiffOptions::default());
+        assert_eq!(
+            e.iter().filter(|e| matches!(e, Edit::Delete(_))).count(),
+            20_000
+        );
+        assert_eq!(apply(&a, &b, &e), b);
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn display_line_expands_tabs_and_drops_cr() {
+        assert_eq!(display_line("\tfoo\r"), "    foo");
+        assert_eq!(display_line("ab\tc"), "ab  c");
     }
 }

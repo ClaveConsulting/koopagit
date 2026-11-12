@@ -47,7 +47,7 @@ fn read_text(p: &Path) -> String {
 
 /// Expands tabs to 4 columns for display.
 fn display(line: &str) -> String {
-    line.trim_end_matches('\r').replace('\t', "    ")
+    koopagit_core::diff::display_line(line)
 }
 
 fn row_height() -> f32 {
