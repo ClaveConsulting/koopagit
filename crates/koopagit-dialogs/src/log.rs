@@ -403,6 +403,7 @@ enum LogMsg {
     Diff {
         index: usize,
         diff: FileDiff,
+        pair: RevPair,
         path: String,
         titles: (String, String),
         trace: Trace,
@@ -588,6 +589,7 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
     LogMsg::Diff {
         index: req.index,
         diff,
+        pair: req.pair,
         path: req.path,
         titles,
         trace: req.trace,
@@ -1040,13 +1042,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     LogMsg::Diff {
                         index,
                         diff,
+                        pair,
                         path,
                         titles,
                         trace,
                     } => {
                         if files_menu.current_row() == Some(index) {
-                            pane.set_path(&path);
-                            pane.set(Rc::new(diff), &titles.0, &titles.1);
+                            pane.show_file(&pair, &path, Rc::new(diff), &titles.0, &titles.1);
                             trace.stage("model set");
                         }
                     }
