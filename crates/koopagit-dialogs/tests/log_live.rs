@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use koopagit_core::git_cli::Git;
-use koopagit_dialogs::{DiffPane, LogDialog, log};
+use koopagit_dialogs::{DiffPane, FileListBridge, LogDialog, log};
 use slint::{ComponentHandle, Model};
 
 /// Runs the event loop until `done` holds (or a few seconds pass).
@@ -136,4 +136,38 @@ fn log_selection_loads_in_the_background() {
     assert!(dlg.get_diff_visible());
     ctrl(w, "d");
     assert!(!dlg.get_diff_visible());
+    ctrl(w, "d");
+
+    // File-list menus: two commits get the two-revision Changed Files menu,
+    // one commit keeps the single-version menu.
+    let first_title = |d: &LogDialog| -> String {
+        let blocks = d.global::<FileListBridge>().invoke_menu(1, 0);
+        blocks
+            .row_data(0)
+            .and_then(|b| b.items.row_data(0))
+            .map(|i| i.title.to_string())
+            .unwrap_or_default()
+    };
+    // Rows: working tree, three, two, one. Select "three", Ctrl-click "one".
+    let click_row = |row: i32, toggle: bool| dlg.invoke_row_pressed(row, toggle, false);
+    click_row(1, false);
+    click_row(3, true);
+    assert!(spin_until({
+        let weak = weak.clone();
+        move || {
+            weak.upgrade()
+                .is_some_and(|d| file_paths(&d) == ["a.txt", "b.txt"])
+        }
+    }));
+    assert_eq!(first_title(&dlg), "&Compare revisions");
+    click_row(2, false);
+    assert!(spin_until({
+        let weak = weak.clone();
+        move || {
+            weak.upgrade()
+                .is_some_and(|d| file_paths(&d) == ["a.txt", "b.txt"] && d.get_current_row() == 2)
+        }
+    }));
+    settle(50);
+    assert_eq!(first_title(&dlg), "Compare with base");
 }

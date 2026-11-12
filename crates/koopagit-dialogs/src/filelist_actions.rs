@@ -112,6 +112,119 @@ type ToggleHook = Rc<dyn Fn(usize, bool)>;
 /// A dialog's handler for a new current row (`None`: no current row).
 pub(crate) type CurrentHook = Rc<dyn Fn(Option<usize>)>;
 
+/// What a FileListBridge callback set needs from one list's controller.
+pub trait FileListHandler {
+    fn pressed(&self, row: usize, toggle: bool, range: bool);
+    fn right_pressed(&self, row: usize, shift: bool);
+    fn menu(&self, row: i32) -> ModelRc<MenuBlock>;
+    fn chosen(&self, id: i32);
+    /// FileListBridge key codes; returns the new current row (-1 = none).
+    fn key(&self, code: i32, shift: bool) -> i32;
+    /// Enter; `false` lets the list activate its current row itself.
+    fn activate(&self) -> bool;
+    fn space(&self) {}
+    fn copy(&self, with_status: bool);
+    fn delete(&self, _permanent: bool) {}
+}
+
+/// Finds the handler of a list by `list-id`.
+pub type Route = Rc<dyn Fn(i32) -> Option<Rc<dyn FileListHandler>>>;
+
+/// Installs bridge callbacks that route to `route(list_id)`.
+pub fn install_routed(bridge: &FileListBridge<'_>, route: Route) {
+    {
+        let route = route.clone();
+        bridge.on_pressed(move |list, row, toggle, range| {
+            if let Some(h) = route(list) {
+                h.pressed(row as usize, toggle, range);
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_right_pressed(move |list, row, shift| {
+            if let Some(h) = route(list) {
+                h.right_pressed(row as usize, shift);
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_menu(move |list, row| match route(list) {
+            Some(h) => h.menu(row),
+            None => ModelRc::default(),
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_chosen(move |list, _row, id| {
+            if let Some(h) = route(list) {
+                h.chosen(id);
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_key(move |list, code, shift| route(list).map_or(-1, |h| h.key(code, shift)));
+    }
+    {
+        let route = route.clone();
+        bridge.on_activate(move |list| route(list).is_some_and(|h| h.activate()));
+    }
+    {
+        let route = route.clone();
+        bridge.on_space(move |list| {
+            if let Some(h) = route(list) {
+                h.space();
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_copy(move |list, with_status| {
+            if let Some(h) = route(list) {
+                h.copy(with_status);
+            }
+        });
+    }
+    bridge.on_delete(move |list, permanent| {
+        if let Some(h) = route(list) {
+            h.delete(permanent);
+        }
+    });
+}
+
+impl FileListHandler for FileListMenu {
+    fn pressed(&self, row: usize, toggle: bool, range: bool) {
+        self.click(row, Mods { toggle, range });
+    }
+    fn right_pressed(&self, row: usize, shift: bool) {
+        self.shift.set(shift);
+        self.right_click(row);
+    }
+    fn menu(&self, row: i32) -> ModelRc<MenuBlock> {
+        FileListMenu::menu(self, row)
+    }
+    fn chosen(&self, id: i32) {
+        self.run(id);
+    }
+    fn key(&self, code: i32, shift: bool) -> i32 {
+        FileListMenu::key(self, code, shift)
+    }
+    fn activate(&self) -> bool {
+        FileListMenu::activate(self)
+    }
+    fn space(&self) {
+        FileListMenu::space(self);
+    }
+    fn copy(&self, with_status: bool) {
+        FileListMenu::copy(self, with_status);
+    }
+    fn delete(&self, permanent: bool) {
+        self.delete_key(permanent);
+    }
+}
+
 pub struct FileListMenu {
     env: RefCell<FileListEnv>,
     host: FileListHost,
@@ -151,79 +264,22 @@ impl FileListMenu {
 
     /// Routes the window's `FileListBridge` events to `lists` by `list-id`.
     pub fn install(bridge: &FileListBridge<'_>, lists: &[Rc<FileListMenu>]) {
-        let find = {
-            let lists: Vec<Weak<FileListMenu>> = lists.iter().map(Rc::downgrade).collect();
+        let lists: Vec<Weak<FileListMenu>> = lists.iter().map(Rc::downgrade).collect();
+        install_routed(
+            bridge,
             Rc::new(move |id: i32| {
                 lists
                     .iter()
                     .filter_map(Weak::upgrade)
                     .find(|l| l.env.borrow().list_id == id)
-            })
-        };
-        {
-            let find = find.clone();
-            bridge.on_pressed(move |list, row, toggle, range| {
-                if let Some(l) = find(list) {
-                    l.click(row as usize, Mods { toggle, range });
-                }
-            });
-        }
-        {
-            let find = find.clone();
-            bridge.on_right_pressed(move |list, row, shift| {
-                if let Some(l) = find(list) {
-                    l.shift.set(shift);
-                    l.right_click(row as usize);
-                }
-            });
-        }
-        {
-            let find = find.clone();
-            bridge.on_menu(move |list, row| match find(list) {
-                Some(l) => l.menu(row),
-                None => ModelRc::default(),
-            });
-        }
-        {
-            let find = find.clone();
-            bridge.on_chosen(move |list, _row, id| {
-                if let Some(l) = find(list) {
-                    l.run(id);
-                }
-            });
-        }
-        {
-            let find = find.clone();
-            bridge.on_key(move |list, code, shift| match find(list) {
-                Some(l) => l.key(code, shift),
-                None => -1,
-            });
-        }
-        {
-            let find = find.clone();
-            bridge.on_activate(move |list| find(list).is_some_and(|l| l.activate()));
-        }
-        {
-            let find = find.clone();
-            bridge.on_space(move |list| {
-                if let Some(l) = find(list) {
-                    l.space();
-                }
-            });
-        }
-        {
-            let find = find.clone();
-            bridge.on_copy(move |list, with_status| {
-                if let Some(l) = find(list) {
-                    l.copy(with_status);
-                }
-            });
-        }
-        bridge.on_delete(move |list, permanent| {
-            if let Some(l) = find(list) {
-                l.delete_key(permanent);
-            }
-        });
+                    .map(|l| l as Rc<dyn FileListHandler>)
+            }),
+        );
+    }
+
+    /// The selection (for a handler that shares this list's rows).
+    pub(crate) fn selection(&self) -> Selection {
+        self.selection.borrow().clone()
     }
 
     /// Enter runs `f` on every selected row (`OnNMReturn`). Without it the list

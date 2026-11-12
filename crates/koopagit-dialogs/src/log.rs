@@ -24,7 +24,9 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::DiffPaneModel;
 use crate::filelist::{self, Item};
-use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh};
+use crate::filelist_actions::{
+    FileListEnv, FileListHandler, FileListHost, FileListMenu, LateRefresh,
+};
 use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
@@ -273,6 +275,76 @@ fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
         out.insert(id.trim().to_owned(), (paths, notes.trim().to_owned()));
     }
     out
+}
+
+/// The Log's file list: the single-version menu, or for several commits
+/// the two-revision Changed Files menu; selection and keys stay with the
+/// single-version controller so the diff column follows one selection.
+struct LogFilesRoute {
+    files: Rc<FileListMenu>,
+    changes: Rc<crate::filediff::ChangedFilesMenu>,
+    multi: Rc<std::cell::Cell<bool>>,
+}
+
+impl LogFilesRoute {
+    fn route(self: Rc<Self>) -> crate::filelist_actions::Route {
+        let me = Rc::downgrade(&self);
+        // The bridge holds the only strong reference.
+        let keep = self;
+        Rc::new(move |id| {
+            let _ = &keep;
+            (id == 1)
+                .then(|| me.upgrade())
+                .flatten()
+                .map(|r| r as Rc<dyn FileListHandler>)
+        })
+    }
+}
+
+impl FileListHandler for LogFilesRoute {
+    fn pressed(&self, row: usize, toggle: bool, range: bool) {
+        self.files.pressed(row, toggle, range);
+    }
+    fn right_pressed(&self, row: usize, shift: bool) {
+        self.files.right_pressed(row, shift);
+    }
+    fn menu(&self, row: i32) -> ModelRc<MenuBlock> {
+        if self.multi.get() {
+            // Right-clicking an unselected row selects only it first.
+            if let Ok(r) = usize::try_from(row)
+                && !self.files.selection().contains(r)
+            {
+                self.files.right_pressed(r, false);
+            }
+            self.changes.set_selection(self.files.selection());
+            FileListHandler::menu(&*self.changes, row)
+        } else {
+            FileListHandler::menu(&*self.files, row)
+        }
+    }
+    fn chosen(&self, id: i32) {
+        if self.multi.get() {
+            self.changes.set_selection(self.files.selection());
+            self.changes.chosen(id);
+        } else {
+            self.files.chosen(id);
+        }
+    }
+    fn key(&self, code: i32, shift: bool) -> i32 {
+        self.files.key(code, shift)
+    }
+    fn activate(&self) -> bool {
+        self.files.activate()
+    }
+    fn space(&self) {
+        self.files.space();
+    }
+    fn copy(&self, with_status: bool) {
+        self.files.copy(with_status);
+    }
+    fn delete(&self, permanent: bool) {
+        self.files.delete(permanent);
+    }
 }
 
 /// Rows whose selected flag differs between two selections.
@@ -783,9 +855,39 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             },
         )
     };
-    FileListMenu::install(
+    // A range or two commits get the two-revision Changed Files menu
+    // (`menus/filediff.rs`) on the same rows; everything else keeps the
+    // single-version menu.
+    let changes_state = Rc::new(RefCell::new(crate::filediff::ChangedFilesState {
+        rev1: String::new(),
+        rev2: String::new(),
+        files: Vec::new(),
+        filtered: Vec::new(),
+    }));
+    let changes_menu = crate::filediff::ChangedFilesMenu::new(
+        changes_state.clone(),
+        files_model.clone(),
+        Rc::new(Repo::discover_including_bare(&workdir)?),
+        settings.clone(),
+    );
+    {
+        let files_refresh = files_refresh.clone();
+        changes_menu.set_reload(Rc::new(move || {
+            let f = files_refresh.borrow().clone();
+            if let Some(f) = f {
+                f();
+            }
+        }));
+    }
+    let multi = Rc::new(std::cell::Cell::new(false));
+    crate::filelist_actions::install_routed(
         &dlg.global::<FileListBridge>(),
-        std::slice::from_ref(&files_menu),
+        Rc::new(LogFilesRoute {
+            files: files_menu.clone(),
+            changes: changes_menu.clone(),
+            multi: multi.clone(),
+        })
+        .route(),
     );
 
     // The diff column: selections and files load on a worker thread; only
@@ -868,6 +970,23 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                             }) => Some(id.clone()),
                             _ => None,
                         };
+                        {
+                            let mut cs = changes_state.borrow_mut();
+                            match (&pair, &st.changes) {
+                                (Some(p), Some(list)) if !single => {
+                                    cs.rev1 = p.base.rev();
+                                    cs.rev2 = p.target.rev();
+                                    cs.files = list.clone();
+                                    cs.filtered = (0..list.len()).collect();
+                                    multi.set(true);
+                                }
+                                _ => {
+                                    cs.files.clear();
+                                    cs.filtered.clear();
+                                    multi.set(false);
+                                }
+                            }
+                        }
                         st.pair = pair;
                         d.set_info_text(info_text(&st).into());
                         drop(st);

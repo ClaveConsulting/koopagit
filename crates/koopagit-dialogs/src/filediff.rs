@@ -19,6 +19,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffcmd::{rev_title, start_diff, wt_title};
 use crate::diffpane::DiffPaneModel;
+use crate::filelist_actions::FileListHandler;
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
@@ -98,11 +99,13 @@ fn parse_shown(text: &str) -> String {
     }
 }
 
-struct State {
-    rev1: String,
-    rev2: String,
-    files: Vec<ChangedFile>,
-    filtered: Vec<usize>,
+/// The revisions and files of a Changed Files list.
+pub(crate) struct ChangedFilesState {
+    pub(crate) rev1: String,
+    pub(crate) rev2: String,
+    pub(crate) files: Vec<ChangedFile>,
+    /// Indices into `files` of the rows shown.
+    pub(crate) filtered: Vec<usize>,
 }
 
 /// Shows the dialog for `rev1` (base) against `rev2`; `filter` is the
@@ -229,7 +232,7 @@ fn build(
     dlg.set_refs(crate::remote_util::strings(&refs));
     dlg.set_filter_text(filter.into());
 
-    let state = Rc::new(RefCell::new(State {
+    let state = Rc::new(RefCell::new(ChangedFilesState {
         rev1: norm(rev1),
         rev2: norm(rev2),
         files: Vec::new(),
@@ -240,7 +243,7 @@ fn build(
     let repo = Rc::new(repo);
     let rows_model = Rc::new(VecModel::<FileRow>::default());
     dlg.set_rows(ModelRc::from(rows_model.clone()));
-    let menu = Rc::new(FileDiffMenu {
+    let menu = Rc::new(ChangedFilesMenu {
         state: state.clone(),
         rows: rows_model.clone(),
         sel: RefCell::new(Selection::default()),
@@ -545,7 +548,7 @@ fn build(
 }
 
 /// The unified diff shown in the patch pane.
-fn patch_text(repo: &Repo, st: &State, only: Option<&str>) -> String {
+fn patch_text(repo: &Repo, st: &ChangedFilesState, only: Option<&str>) -> String {
     let mut args = vec!["diff".to_owned(), "--no-color".to_owned(), "-M".to_owned()];
     match (st.rev1.is_empty(), st.rev2.is_empty()) {
         (false, false) => args.extend([st.rev1.clone(), st.rev2.clone()]),
@@ -612,9 +615,39 @@ pub fn from_context(ctx: &Context, rev1: &str, rev2: &str) -> DialogResult<i32> 
     )
 }
 
+impl FileListHandler for ChangedFilesMenu {
+    fn pressed(&self, row: usize, toggle: bool, range: bool) {
+        ChangedFilesMenu::pressed(self, row, toggle, range);
+    }
+    fn right_pressed(&self, row: usize, _shift: bool) {
+        ChangedFilesMenu::right_pressed(self, row);
+    }
+    fn menu(&self, row: i32) -> ModelRc<MenuBlock> {
+        ChangedFilesMenu::menu(self, row)
+    }
+    fn chosen(&self, id: i32) {
+        if let Some(a) = FileDiffAction::from_id(id) {
+            self.run(a);
+        }
+    }
+    fn key(&self, code: i32, shift: bool) -> i32 {
+        ChangedFilesMenu::key(self, code, shift)
+    }
+    fn activate(&self) -> bool {
+        self.activate_current();
+        true
+    }
+    // Ctrl+C / Ctrl+Insert: `CopySelectionToClipboard()` (paths), with or without Shift.
+    fn copy(&self, _with_status: bool) {
+        if !self.sel.borrow().is_empty() {
+            self.run(FileDiffAction::CopyPaths);
+        }
+    }
+}
+
 /// Selection and context menu of the Changed Files list (spec-menus §1.7).
-struct FileDiffMenu {
-    state: Rc<RefCell<State>>,
+pub(crate) struct ChangedFilesMenu {
+    state: Rc<RefCell<ChangedFilesState>>,
     rows: Rc<VecModel<FileRow>>,
     sel: RefCell<Selection>,
     cache: MenuCache,
@@ -626,7 +659,38 @@ struct FileDiffMenu {
     last_current: std::cell::Cell<Option<usize>>,
 }
 
-impl FileDiffMenu {
+impl ChangedFilesMenu {
+    /// A menu over `rows` (shared with the list) and `state`.
+    pub(crate) fn new(
+        state: Rc<RefCell<ChangedFilesState>>,
+        rows: Rc<VecModel<FileRow>>,
+        repo: Rc<Repo>,
+        settings: Settings,
+    ) -> Rc<Self> {
+        Rc::new(ChangedFilesMenu {
+            state,
+            rows,
+            sel: RefCell::new(Selection::default()),
+            cache: MenuCache::default(),
+            repo,
+            settings,
+            reload: RefCell::new(None),
+            on_current: RefCell::new(None),
+            last_current: std::cell::Cell::new(None),
+        })
+    }
+
+    /// Takes over the selection of a list that shares the rows.
+    pub(crate) fn set_selection(&self, sel: Selection) {
+        self.last_current.set(sel.current());
+        *self.sel.borrow_mut() = sel;
+        self.cache.invalidate();
+    }
+
+    pub(crate) fn set_reload(&self, f: Rc<dyn Fn()>) {
+        *self.reload.borrow_mut() = Some(f);
+    }
+
     pub(crate) fn set_on_current(&self, f: impl Fn(Option<usize>) + 'static) {
         *self.on_current.borrow_mut() = Some(Rc::new(f));
     }
@@ -684,71 +748,28 @@ impl FileDiffMenu {
 
     fn install(self: &Rc<Self>, bridge: &FileListBridge<'_>) {
         let me = Rc::downgrade(self);
-        {
-            let me = me.clone();
-            bridge.on_pressed(move |_, row, toggle, range| {
-                if let Some(m) = me.upgrade() {
-                    m.pressed(row as usize, toggle, range);
-                }
-            });
-        }
-        {
-            let me = me.clone();
-            bridge.on_right_pressed(move |_, row, _| {
-                if let Some(m) = me.upgrade() {
-                    m.right_pressed(row as usize);
-                }
-            });
-        }
-        {
-            let me = me.clone();
-            bridge.on_menu(move |_, row| match me.upgrade() {
-                Some(m) => m.menu(row),
-                None => ModelRc::default(),
-            });
-        }
-        {
-            let me = me.clone();
-            bridge.on_chosen(move |_, _, id| {
-                if let (Some(m), Some(a)) = (me.upgrade(), FileDiffAction::from_id(id)) {
-                    m.run(a);
-                }
-            });
-        }
-        {
-            let me = me.clone();
-            bridge.on_key(move |_, code, shift| me.upgrade().map_or(-1, |m| m.key(code, shift)));
-        }
-        {
-            // Enter in the list: diff the selection-mark file, as on double-click.
-            let me = me.clone();
-            bridge.on_activate(move |_| {
-                let Some(m) = me.upgrade() else { return false };
-                let current = m.sel.borrow().current();
-                let file = current.and_then(|r| {
-                    let st = m.state.borrow();
-                    st.filtered.get(r).map(|&i| st.files[i].clone())
-                });
-                if let Some(f) = file {
-                    let (rev1, rev2) = {
-                        let st = m.state.borrow();
-                        (st.rev1.clone(), st.rev2.clone())
-                    };
-                    if let Err(e) = do_diff(&m.repo, &m.settings, &rev1, &rev2, &f) {
-                        msgbox::ask_async("KoopaGit", &e.to_string(), &["OK"], |_| {});
-                    }
-                }
-                true
-            });
-        }
-        // Ctrl+C / Ctrl+Insert: `CopySelectionToClipboard()` (paths), with or without Shift.
-        bridge.on_copy(move |_, _| {
-            if let Some(m) = me.upgrade()
-                && !m.sel.borrow().is_empty()
-            {
-                m.run(FileDiffAction::CopyPaths);
-            }
+        crate::filelist_actions::install_routed(
+            bridge,
+            Rc::new(move |_| me.upgrade().map(|m| m as Rc<dyn FileListHandler>)),
+        );
+    }
+
+    /// Enter in the list: diff the selection-mark file, as on double-click.
+    fn activate_current(&self) {
+        let current = self.sel.borrow().current();
+        let file = current.and_then(|r| {
+            let st = self.state.borrow();
+            st.filtered.get(r).map(|&i| st.files[i].clone())
         });
+        if let Some(f) = file {
+            let (rev1, rev2) = {
+                let st = self.state.borrow();
+                (st.rev1.clone(), st.rev2.clone())
+            };
+            if let Err(e) = do_diff(&self.repo, &self.settings, &rev1, &rev2, &f) {
+                msgbox::ask_async("KoopaGit", &e.to_string(), &["OK"], |_| {});
+            }
+        }
     }
 
     /// Called after the rows were rebuilt (reload or filter).
@@ -1018,7 +1039,7 @@ fn clipboard_text(rows: &[FileRow], all: bool) -> String {
 mod tests {
     use super::*;
 
-    fn test_menu(n: usize) -> (tempfile::TempDir, Rc<FileDiffMenu>) {
+    fn test_menu(n: usize) -> (tempfile::TempDir, Rc<ChangedFilesMenu>) {
         let dir = tempfile::tempdir().unwrap();
         koopagit_core::git_cli::Git::new(dir.path())
             .run(["init", "-q"])
@@ -1030,8 +1051,8 @@ mod tests {
         let rows = Rc::new(VecModel::from(
             files.iter().map(to_row).collect::<Vec<FileRow>>(),
         ));
-        let menu = Rc::new(FileDiffMenu {
-            state: Rc::new(RefCell::new(State {
+        let menu = Rc::new(ChangedFilesMenu {
+            state: Rc::new(RefCell::new(ChangedFilesState {
                 rev1: "a".into(),
                 rev2: "b".into(),
                 filtered: (0..n).collect(),
