@@ -27,6 +27,7 @@ pub mod settings;
 pub mod state;
 pub mod status;
 pub mod tools;
+pub mod trace;
 // Worker E: remaining commands.
 pub mod bugtraq;
 pub mod hooks;
