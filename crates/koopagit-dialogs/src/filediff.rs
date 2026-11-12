@@ -18,7 +18,7 @@ use koopagit_core::trace::Trace;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffcmd::{rev_title, start_diff, wt_title};
-use crate::diffpane::DiffPaneModel;
+use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::filelist_actions::FileListHandler;
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
@@ -154,16 +154,19 @@ struct FileReq {
     trace: Trace,
 }
 
-/// Its diff, ready for the pane.
-struct Loaded {
-    diff: FileDiff,
-    left_title: String,
-    right_title: String,
-    trace: Trace,
+/// What the worker reports for one file: its diff, then its colouring.
+enum Loaded {
+    Diff {
+        diff: FileDiff,
+        left_title: String,
+        right_title: String,
+        trace: Trace,
+    },
+    Highlight(Highlight, Trace),
 }
 
 /// Reads both sides and diffs them (on the worker thread).
-fn load_file(repo: &Repo, req: FileReq) -> Loaded {
+fn load_file(repo: &Repo, req: FileReq) -> (Loaded, HighlightJob, Trace) {
     let read = |side: &Side, path: &str| repo.read_side(side, path).map_err(|_| ());
     let (old, new) = (
         read(&req.pair.base, &req.old_path),
@@ -178,12 +181,14 @@ fn load_file(repo: &Repo, req: FileReq) -> Loaded {
         },
     };
     req.trace.stage("diff computed");
-    Loaded {
+    let job = HighlightJob::of(&req.path, &diff);
+    let loaded = Loaded::Diff {
         diff,
         left_title: repo.side_title(&req.pair.base, &req.old_path),
         right_title: repo.side_title(&req.pair.target, &req.path),
-        trace: req.trace,
-    }
+        trace: req.trace.clone(),
+    };
+    (loaded, job, req.trace)
 }
 
 /// A launcher revision as a pane side (empty = the working tree).
@@ -265,12 +270,28 @@ fn build(
             move || Repo::discover(&workdir).ok(),
             |repo: &mut Option<Repo>, req: FileReq, emit: &Emit<Loaded>| {
                 if let Some(repo) = repo {
-                    emit.send(load_file(repo, req));
+                    // The uncoloured diff shows first; colouring follows.
+                    let (loaded, job, trace) = load_file(repo, req);
+                    emit.send(loaded);
+                    if let Some(hl) = job.run(|| emit.is_stale()) {
+                        emit.send(Loaded::Highlight(hl, trace));
+                    }
                 }
             },
-            move |l: Loaded| {
-                pane.set(Rc::new(l.diff), &l.left_title, &l.right_title);
-                l.trace.stage("model set");
+            move |l: Loaded| match l {
+                Loaded::Diff {
+                    diff,
+                    left_title,
+                    right_title,
+                    trace,
+                } => {
+                    pane.set(Rc::new(diff), &left_title, &right_title);
+                    trace.stage("model set");
+                }
+                Loaded::Highlight(hl, trace) => {
+                    pane.set_highlight(&hl);
+                    trace.stage("highlighted");
+                }
             },
         ))
     };

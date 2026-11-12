@@ -49,8 +49,16 @@ fn compare_revisions_browses_diffs_in_place() {
     git.run(["init", "-q", "-b", "main"]).unwrap();
     git.run(["config", "user.name", "T"]).unwrap();
     git.run(["config", "user.email", "t@example.com"]).unwrap();
-    let c1 = commit(&git, &[("a.txt", "a1\nsame\n"), ("b.txt", "b1\n")], "one");
-    let c2 = commit(&git, &[("a.txt", "a2\nsame\n"), ("b.txt", "b2\n")], "two");
+    let c1 = commit(
+        &git,
+        &[("a.rs", "let x = 1;\nsame\n"), ("b.txt", "b1\n")],
+        "one",
+    );
+    let c2 = commit(
+        &git,
+        &[("a.rs", "let x = 2;\nsame\n"), ("b.txt", "b2\n")],
+        "two",
+    );
 
     let dlg = filediff::open_for_test(dir.path().to_owned(), &c1, &c2).unwrap();
     dlg.show().unwrap();
@@ -66,14 +74,28 @@ fn compare_revisions_browses_diffs_in_place() {
         }
     };
     assert!(
-        spin_until(shows("a.txt")),
+        spin_until(shows("a.rs")),
         "the first file's diff shows on open"
     );
     assert_eq!(dlg.get_current_row(), 0);
     let g = dlg.global::<DiffPane>();
-    // "a1" and "a2" are too dissimilar to pair, so row 0 is the removal and
-    // the addition follows it.
-    assert_eq!(side_text(&g.get_rows().row_data(1).unwrap().rspans), "a2");
+    let row = g.get_rows().row_data(0).unwrap();
+    assert_eq!(side_text(&row.rspans), "let x = 2;");
+    // The colouring arrives after the plain diff, from the worker: `let` is a
+    // keyword (class 1), and the text is unchanged.
+    let weak = dlg.as_weak();
+    assert!(
+        spin_until(move || {
+            weak.upgrade().is_some_and(|d| {
+                let r = d.global::<DiffPane>().get_rows().row_data(0).unwrap();
+                r.rspans.iter().any(|s| s.cls == 1)
+            })
+        }),
+        "syntax colouring follows the plain diff"
+    );
+    let row = g.get_rows().row_data(0).unwrap();
+    assert_eq!(side_text(&row.rspans), "let x = 2;");
+    assert_eq!(side_text(&row.lspans), "let x = 1;");
 
     press(w, K::DownArrow);
     assert!(spin_until(shows("b.txt")), "second file's diff replaces it");

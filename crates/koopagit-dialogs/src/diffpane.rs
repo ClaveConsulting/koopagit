@@ -6,27 +6,101 @@ use std::rc::Rc;
 
 use koopagit_core::diff::{self, RowKind};
 use koopagit_core::diffload::FileDiff;
+use koopagit_core::highlight::{Span, highlight_until};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{DiffPane, DiffRow, Seg, TextSpan, ViewerStyle};
 
-/// One side's spans: a single plain span for a line, none for padding.
-fn line_spans(lines: &[String], i: Option<usize>) -> ModelRc<TextSpan> {
-    let spans: Vec<TextSpan> = i
-        .and_then(|i| lines.get(i))
-        .filter(|l| !l.is_empty())
-        .map(|l| TextSpan {
-            text: l.as_str().into(),
+/// One side's spans: coloured runs when `hl` has them for this line, else a
+/// single plain span; none for padding and empty lines.
+fn line_spans(
+    lines: &[String],
+    i: Option<usize>,
+    hl: Option<&Vec<Vec<Span>>>,
+) -> ModelRc<TextSpan> {
+    let Some((i, line)) = i.and_then(|i| lines.get(i).map(|l| (i, l))) else {
+        return ModelRc::new(VecModel::default());
+    };
+    if line.is_empty() {
+        return ModelRc::new(VecModel::default());
+    }
+    let mut out = Vec::new();
+    match hl.and_then(|h| h.get(i)).filter(|s| !s.is_empty()) {
+        None => out.push(TextSpan {
+            text: line.as_str().into(),
             col: 0,
             cls: 0,
-        })
-        .into_iter()
-        .collect();
-    ModelRc::new(VecModel::from(spans))
+        }),
+        Some(spans) => {
+            // Byte offset of every char column, plus the end.
+            let mut at: Vec<usize> = line.char_indices().map(|(b, _)| b).collect();
+            let chars = at.len();
+            at.push(line.len());
+            let mut push = |col: usize, len: usize, cls: i32| {
+                let end = (col + len).min(chars);
+                if col >= end {
+                    return;
+                }
+                out.push(TextSpan {
+                    text: line[at[col]..at[end]].into(),
+                    col: col as i32,
+                    cls,
+                });
+            };
+            let mut col = 0;
+            for s in spans {
+                if s.col > col {
+                    push(col, s.col - col, 0);
+                }
+                push(s.col, s.len, s.class as i32);
+                col = col.max(s.col + s.len);
+            }
+            if col < chars {
+                push(col, chars - col, 0);
+            }
+        }
+    }
+    ModelRc::new(VecModel::from(out))
+}
+
+/// Syntax colouring of both sides of a diff, by display line.
+#[derive(Debug, Clone, Default)]
+pub struct Highlight {
+    pub left: Option<Vec<Vec<Span>>>,
+    pub right: Option<Vec<Vec<Span>>>,
+}
+
+/// What the worker needs to colour a diff after it has been sent.
+pub struct HighlightJob {
+    path: String,
+    left: Vec<String>,
+    right: Vec<String>,
+}
+
+impl HighlightJob {
+    pub fn of(path: &str, diff: &FileDiff) -> Self {
+        HighlightJob {
+            path: path.to_owned(),
+            left: diff.left.clone(),
+            right: diff.right.clone(),
+        }
+    }
+
+    /// Colours both sides (slow for big files: worker thread only). `None`
+    /// when the file type is unknown or `cancelled` fired.
+    pub fn run(self, cancelled: impl Fn() -> bool) -> Option<Highlight> {
+        let left = highlight_until(&self.path, &self.left, &cancelled);
+        let right = highlight_until(&self.path, &self.right, &cancelled);
+        (left.is_some() || right.is_some()).then_some(Highlight { left, right })
+    }
 }
 
 /// The pane's rows for `diff`.
 pub fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
+    rows_with(diff, &Highlight::default())
+}
+
+fn rows_with(diff: &FileDiff, hl: &Highlight) -> Vec<DiffRow> {
     let number = |i: Option<usize>| i.map(|i| (i + 1).to_string()).unwrap_or_default().into();
     let segs = |v: Option<&Vec<std::ops::Range<usize>>>| {
         let v: Vec<Seg> = v
@@ -51,8 +125,8 @@ pub fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
                 RowKind::Added => 2,
                 RowKind::Changed => 3,
             },
-            lspans: line_spans(&diff.left, r.left),
-            rspans: line_spans(&diff.right, r.right),
+            lspans: line_spans(&diff.left, r.left, hl.left.as_ref()),
+            rspans: line_spans(&diff.right, r.right, hl.right.as_ref()),
             lsegs: segs(diff.segments.get(k).and_then(|s| s.as_ref()).map(|s| &s.0)),
             rsegs: segs(diff.segments.get(k).and_then(|s| s.as_ref()).map(|s| &s.1)),
             fold: 0,
@@ -203,6 +277,27 @@ impl DiffPaneModel {
         *self.diff.borrow_mut() = diff;
     }
 
+    /// Colours the rows of the current diff in place (only the spans change,
+    /// so scroll position and selection stay). Ignored when `hl` was computed
+    /// for a different diff.
+    pub fn set_highlight(&self, hl: &Highlight) {
+        let diff = self.diff.borrow().clone();
+        let fits = |h: &Option<Vec<Vec<Span>>>, lines: &[String]| {
+            h.as_ref().is_none_or(|h| h.len() == lines.len())
+        };
+        if !fits(&hl.left, &diff.left) || !fits(&hl.right, &diff.right) {
+            return;
+        }
+        for (k, r) in diff.rows.iter().enumerate() {
+            let Some(mut row) = self.model.row_data(k) else {
+                break;
+            };
+            row.lspans = line_spans(&diff.left, r.left, hl.left.as_ref());
+            row.rspans = line_spans(&diff.right, r.right, hl.right.as_ref());
+            self.model.set_row_data(k, row);
+        }
+    }
+
     /// An empty pane.
     pub fn clear(&self) {
         self.window.set_titles("", "");
@@ -237,5 +332,47 @@ impl DiffPaneModel {
 
     pub fn current_diff(&self) -> Rc<FileDiff> {
         self.diff.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koopagit_core::highlight::TokenClass;
+
+    fn spans(v: &ModelRc<TextSpan>) -> Vec<(String, i32, i32)> {
+        v.iter()
+            .map(|s| (s.text.to_string(), s.col, s.cls))
+            .collect()
+    }
+
+    #[test]
+    fn coloured_spans_cover_the_line_with_plain_gaps() {
+        let lines = vec!["let æ = 1;".to_string()];
+        let hl = vec![vec![
+            Span {
+                col: 0,
+                len: 3,
+                class: TokenClass::Keyword,
+            },
+            Span {
+                col: 8,
+                len: 1,
+                class: TokenClass::Number,
+            },
+        ]];
+        let got = spans(&line_spans(&lines, Some(0), Some(&hl)));
+        assert_eq!(
+            got,
+            [
+                ("let".to_string(), 0, 1),
+                (" æ = ".to_string(), 3, 0),
+                ("1".to_string(), 8, 4),
+                (";".to_string(), 9, 0),
+            ]
+        );
+        // Without colouring: one plain span; padding and empty lines: none.
+        assert_eq!(spans(&line_spans(&lines, Some(0), None)).len(), 1);
+        assert!(line_spans(&lines, None, None).row_count() == 0);
     }
 }
