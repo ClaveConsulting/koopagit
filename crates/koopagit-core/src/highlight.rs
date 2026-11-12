@@ -54,13 +54,7 @@ fn find_syntax<'a>(set: &'a SyntaxSet, path: &str, first: &str) -> Option<&'a Sy
                 "yml" => by_ext("yaml"),
                 _ => None,
             });
-    found.or_else(|| {
-        if ext.is_empty() || name.starts_with('.') || first.starts_with("#!") {
-            set.find_syntax_by_first_line(first)
-        } else {
-            None
-        }
-    })
+    found.or_else(|| set.find_syntax_by_first_line(first))
 }
 
 fn starts(stack: &[Scope], prefix: &str) -> bool {
@@ -106,14 +100,23 @@ fn classify(stack: &[Scope]) -> TokenClass {
     }
 }
 
+/// Longer lines (minified bundles) stay plain: parsing them is slow and
+/// cannot be cancelled in the middle.
+pub const MAX_LINE_CHARS: usize = 4096;
+
+/// Cancellation is polled after this many bytes of text.
+const POLL_BYTES: usize = 64 * 1024;
+
 /// Highlights every display line of a file; `None` for an unknown file type.
 pub fn highlight(path: &str, lines: &[String]) -> Option<Vec<Vec<Span>>> {
     highlight_until(path, lines, || false)
 }
 
 /// Like [`highlight`], but gives up (returning `None`) as soon as `cancelled`
-/// says so; it is polled every few hundred lines, so a worker can drop a
-/// superseded file instead of finishing it.
+/// says so; it is polled about every 64 KB of text, so a worker can drop a
+/// superseded file instead of finishing it. Lines over [`MAX_LINE_CHARS`] are
+/// not parsed (one Plain span each; the parse state is not advanced by them,
+/// so a multi-line construct spanning such a line may drift).
 pub fn highlight_until(
     path: &str,
     lines: &[String],
@@ -124,9 +127,23 @@ pub fn highlight_until(
     let mut state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();
     let mut out = Vec::with_capacity(lines.len());
-    for (n, line) in lines.iter().enumerate() {
-        if n % 256 == 0 && cancelled() {
+    let mut since_poll = 0usize;
+    for line in lines {
+        if since_poll == 0 && cancelled() {
             return None;
+        }
+        since_poll += line.len() + 1;
+        if since_poll >= POLL_BYTES {
+            since_poll = 0;
+        }
+        let line_chars = line.chars().count();
+        if line_chars > MAX_LINE_CHARS {
+            out.push(vec![Span {
+                col: 0,
+                len: line_chars,
+                class: TokenClass::Plain,
+            }]);
+            continue;
         }
         let mut text = String::with_capacity(line.len() + 1);
         text.push_str(line);
@@ -154,7 +171,7 @@ pub fn highlight_until(
                     continue;
                 }
                 let start = to_col(range.start);
-                let end = to_col(range.end).min(line.chars().count());
+                let end = to_col(range.end).min(line_chars);
                 if end <= start {
                     continue;
                 }
@@ -212,5 +229,33 @@ mod tests {
                 .iter()
                 .any(|s| s.class == TokenClass::String && s.col == 10 && s.len == 3)
         );
+    }
+
+    #[test]
+    fn long_lines_stay_plain_and_neighbours_highlight() {
+        let long = format!("let s = \"{}\";", "x".repeat(5000));
+        let lines = vec!["let a = 1;".to_string(), long.clone(), "let b = 2;".into()];
+        let out = highlight("a.rs", &lines).unwrap();
+        assert_eq!(
+            out[1],
+            [Span {
+                col: 0,
+                len: long.chars().count(),
+                class: TokenClass::Plain
+            }]
+        );
+        for i in [0, 2] {
+            assert!(out[i].iter().any(|s| s.class == TokenClass::Keyword), "{i}");
+        }
+    }
+
+    #[test]
+    fn first_line_picks_the_syntax_when_the_extension_is_unknown() {
+        let sh = highlight(
+            "foo.unknownext",
+            &["#!/bin/bash".into(), "echo \"x\"".into()],
+        );
+        assert!(sh.is_some());
+        assert!(highlight("a.unknownext", &["x".into()]).is_none());
     }
 }
