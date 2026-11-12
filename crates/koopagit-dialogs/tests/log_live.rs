@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use koopagit_core::git_cli::Git;
+use koopagit_dialogs::diffpane::side_text;
 use koopagit_dialogs::{DiffPane, FileListBridge, LogDialog, log};
 use slint::{ComponentHandle, Model};
 
@@ -102,11 +103,13 @@ fn log_selection_loads_in_the_background() {
         "a stale load never lands later"
     );
     assert_eq!(
-        dlg.global::<DiffPane>()
-            .get_rows()
-            .row_data(0)
-            .unwrap()
-            .rtext,
+        side_text(
+            &dlg.global::<DiffPane>()
+                .get_rows()
+                .row_data(0)
+                .unwrap()
+                .rspans
+        ),
         "a1"
     );
 
@@ -128,7 +131,9 @@ fn log_selection_loads_in_the_background() {
                 d.global::<DiffPane>()
                     .get_rows()
                     .row_data(0)
-                    .is_some_and(|r| r.rtext == "a2" && r.ltext.is_empty())
+                    .is_some_and(|r| {
+                        side_text(&r.rspans) == "a2" && side_text(&r.lspans).is_empty()
+                    })
             })
         }
     }));

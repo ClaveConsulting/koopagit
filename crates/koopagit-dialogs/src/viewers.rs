@@ -1164,10 +1164,16 @@ mod tests {
         let b = diff::split_lines("x\nz\nw\n");
         let r = crate::diffpane::diff_rows(&lines_diff(&a, &b, &DiffOptions::default()));
         assert_eq!(r.len(), 3);
+        use crate::diffpane::side_text;
+        use slint::Model;
         assert_eq!(
-            (r[1].ltext.as_str(), r[1].rtext.as_str(), r[1].kind),
-            ("    y", "z", 3)
+            (side_text(&r[1].lspans), side_text(&r[1].rspans), r[1].kind),
+            ("    y".to_owned(), "z".to_owned(), 3)
         );
+        // One plain span per line until syntax colouring; none for padding.
+        let s = r[1].lspans.row_data(0).unwrap();
+        assert_eq!((s.col, s.cls), (0, 0));
+        assert_eq!(r[2].lspans.row_count(), 0);
         assert_eq!(
             (r[2].lno.as_str(), r[2].rno.as_str(), r[2].kind),
             ("", "3", 2)
