@@ -8,6 +8,10 @@ use std::process::Stdio;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
+use koopagit_core::compare::{Picked, RevPair, Side, revision_pair};
+use koopagit_core::diff;
+use koopagit_core::diffload::{FileDiff, file_diff, line_stats};
+use koopagit_core::extras::ChangedFile;
 use koopagit_core::git_cli::Git;
 use koopagit_core::history::{self, FilterFields, GraphRow, LogFilter, LogLimit};
 use koopagit_core::launcher::Invocation;
@@ -15,8 +19,10 @@ use koopagit_core::log::{LogEntry, LogOptions, RefKind, Signature};
 use koopagit_core::settings::{keys, workdir_key};
 use koopagit_core::state::RepoState;
 use koopagit_core::status::{StatusEntry, StatusOptions};
+use koopagit_core::trace::Trace;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::diffpane::DiffPaneModel;
 use crate::filelist::{self, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh};
 use crate::filelist_menu::PopMask;
@@ -25,6 +31,7 @@ use crate::logactions::{self, LogActions, full_refs, is_wc};
 use crate::logtools::{self, JUMP_TYPES, RefMode};
 use crate::menus::{Menu, MenuCache, to_model};
 use crate::selection::{Mods, Selection};
+use crate::worker::{Emit, LatestWorker};
 use crate::{
     Context, DialogResult, FileListBridge, GraphPath, LogDialog, LogRow, MenuBlock, RefChip,
     StatRow, StatisticsDialog, keep_alive, spawn_launcher,
@@ -268,6 +275,229 @@ fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
     out
 }
 
+/// Rows whose selected flag differs between two selections.
+fn changed_rows(old: &Selection, new: &Selection) -> Vec<usize> {
+    let mut rows: Vec<usize> = old
+        .rows()
+        .filter(|r| !new.contains(*r))
+        .chain(new.rows().filter(|r| !old.contains(*r)))
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// The selected commits whose files and diff to show.
+struct LogReq {
+    picked: Vec<Picked>,
+    toggled: bool,
+    contiguous: bool,
+    head: Option<String>,
+    /// The file to keep showing when the new list still has it.
+    keep_file: Option<String>,
+    opts: diff::DiffOptions,
+    trace: Trace,
+}
+
+/// One file of the current list.
+struct FileReqData {
+    pair: RevPair,
+    index: usize,
+    old_path: String,
+    path: String,
+    opts: diff::DiffOptions,
+    trace: Trace,
+}
+
+enum LogWork {
+    Selection(LogReq),
+    File(FileReqData),
+}
+
+/// The file list of a selection.
+enum LogFiles {
+    /// The working-tree row alone: today's status list (staged/unstaged).
+    Status(Vec<StatusEntry>, HashMap<String, (u32, u32)>),
+    Changes(Vec<ChangedFile>),
+}
+
+enum LogMsg {
+    Files {
+        pair: Option<RevPair>,
+        files: LogFiles,
+        notes: Option<String>,
+        keep: Option<usize>,
+        trace: Trace,
+    },
+    Diff {
+        index: usize,
+        diff: FileDiff,
+        titles: (String, String),
+        trace: Trace,
+    },
+    /// Line counts of the listed files, filled in after the diff shows.
+    Stats(Vec<Option<(u32, u32)>>),
+}
+
+/// Line counts still to compute for the current list.
+struct StatsJob {
+    pair: RevPair,
+    files: Vec<(String, String)>,
+    done: Vec<Option<(u32, u32)>>,
+    next: usize,
+}
+
+struct LogWorker {
+    repo: Option<Repo>,
+    stats: Option<StatsJob>,
+}
+
+impl LogWorker {
+    fn work(&mut self, req: LogWork, emit: &Emit<LogMsg>) {
+        let Some(repo) = &self.repo else { return };
+        match req {
+            LogWork::Selection(r) => {
+                self.stats = None;
+                let Some(pair) =
+                    revision_pair(&r.picked, r.toggled, r.contiguous, r.head.as_deref())
+                else {
+                    emit.send(LogMsg::Files {
+                        pair: None,
+                        files: LogFiles::Changes(Vec::new()),
+                        notes: None,
+                        keep: None,
+                        trace: r.trace,
+                    });
+                    return;
+                };
+                let wc_only = matches!(r.picked.as_slice(), [p] if p.wc);
+                let files = if wc_only {
+                    LogFiles::Status(
+                        repo.status(StatusOptions::default(), &[])
+                            .unwrap_or_default(),
+                        repo.numstat("HEAD"),
+                    )
+                } else {
+                    LogFiles::Changes(repo.pair_changes(&pair).unwrap_or_default())
+                };
+                let notes = match r.picked.as_slice() {
+                    [p] if !p.wc => repo.git().run(["notes", "show", &p.id]).ok(),
+                    _ => None,
+                };
+                r.trace.stage("files resolved");
+                let paths: Vec<(String, String)> = match &files {
+                    LogFiles::Status(list, _) => list
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.old_path.clone().unwrap_or_else(|| f.path.clone()),
+                                f.path.clone(),
+                            )
+                        })
+                        .collect(),
+                    LogFiles::Changes(list) => list
+                        .iter()
+                        .map(|f| {
+                            (
+                                f.old_path.clone().unwrap_or_else(|| f.path.clone()),
+                                f.path.clone(),
+                            )
+                        })
+                        .collect(),
+                };
+                let keep = (!paths.is_empty()).then(|| {
+                    r.keep_file
+                        .as_ref()
+                        .and_then(|k| paths.iter().position(|(_, p)| p == k))
+                        .unwrap_or(0)
+                });
+                let missing_stats: Vec<bool> = match &files {
+                    LogFiles::Status(..) => Vec::new(),
+                    LogFiles::Changes(list) => list.iter().map(|f| f.added.is_none()).collect(),
+                };
+                emit.send(LogMsg::Files {
+                    pair: Some(pair.clone()),
+                    files,
+                    notes,
+                    keep,
+                    trace: r.trace.clone(),
+                });
+                if let Some(index) = keep {
+                    let (old_path, path) = paths[index].clone();
+                    let req = FileReqData {
+                        pair: pair.clone(),
+                        index,
+                        old_path,
+                        path,
+                        opts: r.opts,
+                        trace: r.trace,
+                    };
+                    emit.send(load_log_file(repo, req));
+                }
+                if missing_stats.iter().any(|m| *m) {
+                    self.stats = Some(StatsJob {
+                        pair,
+                        done: vec![None; paths.len()],
+                        files: paths,
+                        next: 0,
+                    });
+                }
+                self.run_stats(emit);
+            }
+            LogWork::File(req) => {
+                emit.send(load_log_file(repo, req));
+                self.run_stats(emit);
+            }
+        }
+    }
+
+    /// Computes outstanding line counts until done or superseded.
+    fn run_stats(&mut self, emit: &Emit<LogMsg>) {
+        let (Some(repo), Some(job)) = (&self.repo, &mut self.stats) else {
+            return;
+        };
+        while job.next < job.files.len() {
+            if emit.is_stale() {
+                return;
+            }
+            let (old_path, path) = &job.files[job.next];
+            let old = repo.read_side(&job.pair.base, old_path);
+            let new = repo.read_side(&job.pair.target, path);
+            if let (Ok(old), Ok(new)) = (old, new) {
+                job.done[job.next] = line_stats(&file_diff(&old, &new, &Default::default()));
+            }
+            job.next += 1;
+        }
+        emit.send(LogMsg::Stats(job.done.clone()));
+        self.stats = None;
+    }
+}
+
+/// Reads and diffs one file of the list (on the worker thread).
+fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
+    let old = repo.read_side(&req.pair.base, &req.old_path);
+    let new = repo.read_side(&req.pair.target, &req.path);
+    req.trace.stage("blobs read");
+    let diff = match (old, new) {
+        (Ok(old), Ok(new)) => file_diff(&old, &new, &req.opts),
+        _ => FileDiff {
+            placeholder: Some(
+                "The file could not be read. Press Enter to open it in KoopaGitMerge.",
+            ),
+            ..FileDiff::default()
+        },
+    };
+    req.trace.stage("diff computed");
+    LogMsg::Diff {
+        index: req.index,
+        diff,
+        titles: (
+            repo.side_title(&req.pair.base, &req.old_path),
+            repo.side_title(&req.pair.target, &req.path),
+        ),
+        trace: req.trace,
+    }
+}
+
 struct State {
     /// Loaded rows; index 0 is the working-tree row when present.
     entries: Vec<LogEntry>,
@@ -275,7 +505,13 @@ struct State {
     visible: Vec<usize>,
     head: Option<String>,
     files: Vec<StatusEntry>,
+    /// What the file list compares, and its files when they came from a
+    /// revision pair (not from the working-tree status).
+    pair: Option<RevPair>,
+    changes: Option<Vec<ChangedFile>>,
     sel: Selection,
+    /// The selection the row flags show (only changed rows are updated).
+    shown: Selection,
     /// Visible rows visited, for "Selection History" jumps.
     history: Vec<usize>,
     mode: RefMode,
@@ -311,7 +547,74 @@ struct Setup {
     file_log: Option<PathBuf>,
 }
 
+/// Saves the Log's settings once its window has closed.
+type Finish = Box<dyn FnOnce(&LogDialog)>;
+
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
+    let (dlg, finish) = build(ctx)?;
+    let weak = dlg.as_weak();
+    let length = |key: &'static str,
+                  get: fn(&LogDialog) -> f32,
+                  set: fn(&LogDialog, f32)|
+     -> crate::window::Extra {
+        let (w1, w2) = (weak.clone(), weak.clone());
+        crate::window::Extra::length(
+            key,
+            move || w1.upgrade().map_or(0.0, |d| get(&d)),
+            move |v| {
+                if let Some(d) = w2.upgrade() {
+                    set(&d, v);
+                }
+            },
+        )
+    };
+    let extras = vec![
+        length(
+            "LeftWidth",
+            LogDialog::get_left_width,
+            LogDialog::set_left_width,
+        ),
+        length(
+            "ListHeight",
+            LogDialog::get_list_height,
+            LogDialog::set_list_height,
+        ),
+        length(
+            "MessageHeight",
+            LogDialog::get_message_height,
+            LogDialog::set_message_height,
+        ),
+        {
+            let (w1, w2) = (weak.clone(), weak.clone());
+            crate::window::Extra::flag(
+                "DiffVisible",
+                move || w1.upgrade().is_none_or(|d| d.get_diff_visible()),
+                move |v| {
+                    if let Some(d) = w2.upgrade() {
+                        d.set_diff_visible(v);
+                    }
+                },
+            )
+        },
+    ];
+    crate::window::run_with(&dlg, crate::window::names::LOG, extras)?;
+    finish(&dlg);
+    Ok(0)
+}
+
+/// The Log for `workdir`, ready to show, for tests that drive it without `run`.
+#[doc(hidden)]
+pub fn open_for_test(workdir: PathBuf) -> DialogResult<LogDialog> {
+    let mut ctx = Context {
+        repo: Repo::discover(&workdir)?,
+        settings: koopagit_core::settings::Settings::default(),
+        invocation: Invocation::new("log"),
+        paths: Vec::new(),
+    };
+    Ok(build(&mut ctx)?.0)
+}
+
+fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let dlg = LogDialog::new()?;
     crate::window::apply_theme(&dlg);
     let repo = &ctx.repo;
@@ -413,7 +716,10 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         visible: Vec::new(),
         head: repo.head_id()?,
         files: Vec::new(),
+        pair: None,
+        changes: None,
         sel: Selection::default(),
+        shown: Selection::default(),
         history: Vec::new(),
         mode,
         extra: Extra::new(),
@@ -481,6 +787,178 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         &dlg.global::<FileListBridge>(),
         std::slice::from_ref(&files_menu),
     );
+
+    // The diff column: selections and files load on a worker thread; only
+    // the newest request's results are applied.
+    let pane = DiffPaneModel::attach(&dlg);
+    // Set while Rust selects the shown file, so that doesn't start a load.
+    let selecting = Rc::new(std::cell::Cell::new(false));
+    let worker: Rc<LatestWorker<LogWork>> = {
+        let state = state.clone();
+        let weak = dlg.as_weak();
+        let files_model = files_model.clone();
+        let files_menu = files_menu.clone();
+        let pane = pane.clone();
+        let selecting = selecting.clone();
+        let workdir = workdir.clone();
+        Rc::new(LatestWorker::spawn(
+            move || LogWorker {
+                repo: Repo::discover_including_bare(&workdir).ok(),
+                stats: None,
+            },
+            |w: &mut LogWorker, req: LogWork, emit: &Emit<LogMsg>| w.work(req, emit),
+            move |msg: LogMsg| {
+                let Some(d) = weak.upgrade() else { return };
+                match msg {
+                    LogMsg::Files {
+                        pair,
+                        files,
+                        notes,
+                        keep,
+                        trace,
+                    } => {
+                        let mut st = state.borrow_mut();
+                        let current = st.sel.current().and_then(|c| st.entry(c).cloned());
+                        let single = st.sel.len() == 1;
+                        let (entries, numstat, changes) = match files {
+                            LogFiles::Status(list, numstat) => (list, numstat, None),
+                            LogFiles::Changes(list) => {
+                                let numstat = list
+                                    .iter()
+                                    .filter_map(|f| Some((f.path.clone(), (f.added?, f.removed?))))
+                                    .collect();
+                                (
+                                    list.iter().map(StatusEntry::from).collect(),
+                                    numstat,
+                                    Some(list),
+                                )
+                            }
+                        };
+                        let rows: Vec<crate::FileRow> = entries
+                            .iter()
+                            .map(|f| {
+                                filelist::to_row(
+                                    &Item {
+                                        entry: f.clone(),
+                                        checked: false,
+                                        is_dir: false,
+                                    },
+                                    &numstat,
+                                )
+                            })
+                            .collect();
+                        files_model.set_vec(rows);
+                        st.files = entries;
+                        st.changes = changes;
+                        d.set_files_note(
+                            pair.as_ref()
+                                .and_then(|p| p.note)
+                                .unwrap_or_default()
+                                .into(),
+                        );
+                        if let Some(e) = &current
+                            && single
+                        {
+                            d.set_details(details_text(e, relative, notes.as_deref()).into());
+                        }
+                        let version = match &pair {
+                            Some(RevPair {
+                                target: Side::Commit(id),
+                                ..
+                            }) => Some(id.clone()),
+                            _ => None,
+                        };
+                        st.pair = pair;
+                        d.set_info_text(info_text(&st).into());
+                        drop(st);
+                        selecting.set(true);
+                        files_menu.set_current_version(version);
+                        files_menu.after_rebuild();
+                        match keep {
+                            Some(row) => {
+                                files_menu.select_only(row);
+                                d.set_files_current(row as i32);
+                            }
+                            None => {
+                                d.set_files_current(-1);
+                                pane.clear();
+                            }
+                        }
+                        selecting.set(false);
+                        trace.stage("files shown");
+                    }
+                    LogMsg::Diff {
+                        index,
+                        diff,
+                        titles,
+                        trace,
+                    } => {
+                        if files_menu.current_row() == Some(index) {
+                            pane.set(Rc::new(diff), &titles.0, &titles.1);
+                            trace.stage("model set");
+                        }
+                    }
+                    LogMsg::Stats(stats) => {
+                        if stats.len() != files_model.row_count() {
+                            return;
+                        }
+                        for (i, s) in stats.into_iter().enumerate() {
+                            if let (Some((a, r)), Some(mut row)) = (s, files_model.row_data(i)) {
+                                row.added = a.to_string().into();
+                                row.removed = r.to_string().into();
+                                files_model.set_row_data(i, row);
+                            }
+                        }
+                    }
+                }
+            },
+        ))
+    };
+    {
+        let state = state.clone();
+        let worker = worker.clone();
+        let pane = pane.clone();
+        let selecting = selecting.clone();
+        files_menu.set_on_current(move |current| {
+            if selecting.get() {
+                return;
+            }
+            let Some(i) = current else {
+                pane.clear();
+                return;
+            };
+            let st = state.borrow();
+            let (Some(pair), Some(f)) = (st.pair.clone(), st.files.get(i)) else {
+                return;
+            };
+            let trace = Trace::start("log file");
+            trace.stage("selection");
+            worker.submit(LogWork::File(FileReqData {
+                pair,
+                index: i,
+                old_path: f.old_path.clone().unwrap_or_else(|| f.path.clone()),
+                path: f.path.clone(),
+                opts: diff::DiffOptions::default(),
+                trace,
+            }));
+        });
+    }
+    {
+        let pane = pane.clone();
+        let step = move |step: i32| {
+            if step < 0 {
+                pane.previous_change();
+            } else {
+                pane.next_change();
+            }
+        };
+        let step2 = step.clone();
+        dlg.on_change_step(step);
+        dlg.global::<FileListBridge>().on_change_step(move |_, s| {
+            step2(s);
+            true
+        });
+    }
 
     let ref_history_key = format!(r"History\LogRefs\{wd_key}");
     let ref_history = Rc::new(RefCell::new(settings.history(&ref_history_key, "ref")));
@@ -608,6 +1086,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             rows_model.set_vec(rows);
             st.visible = visible;
             st.sel = Selection::default();
+            st.shown = Selection::default();
             menu_cache.invalidate();
             d.set_info_text(
                 match filter_error {
@@ -619,28 +1098,29 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         })
     };
 
-    // Reflects the selection in the model and shows the current row's details.
+    // Reflects the selection in the model, shows the current row's details
+    // and asks the worker for the selection's files and diff.
     let show_selection = {
         let state = state.clone();
         let files_model = files_model.clone();
         let rows_model = rows_model.clone();
         let weak = dlg.as_weak();
-        let workdir = workdir.clone();
         let menu_cache = menu_cache.clone();
         let files_menu = files_menu.clone();
+        let worker = worker.clone();
+        let pane = pane.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
+            let trace = Trace::start("log select");
             let mut st = state.borrow_mut();
-            for r in 0..rows_model.row_count() {
-                let want = st.sel.contains(r);
-                if let Some(mut row) = rows_model.row_data(r)
-                    && row.selected != want
-                {
-                    row.selected = want;
+            for r in changed_rows(&st.shown, &st.sel) {
+                if let Some(mut row) = rows_model.row_data(r) {
+                    row.selected = st.sel.contains(r);
                     rows_model.set_row_data(r, row);
                 }
             }
+            st.shown = st.sel.clone();
             let current = st.sel.current();
             d.set_current_row(current.map_or(-1, |c| c as i32));
             if let Some(c) = current
@@ -652,50 +1132,45 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 d.set_details("".into());
                 files_model.set_vec(Vec::new());
                 st.files.clear();
+                st.changes = None;
+                st.pair = None;
+                d.set_files_note("".into());
                 d.set_info_text(info_text(&st).into());
+                drop(st);
+                worker.cancel();
+                pane.clear();
                 files_menu.set_current_version(None);
                 files_menu.after_rebuild();
                 return;
             };
-            let repo = Repo::discover_including_bare(&workdir).ok();
-            let notes = if is_wc(&e) {
-                None
-            } else {
-                Git::new(&workdir).run(["notes", "show", &e.id]).ok()
-            };
-            d.set_details(details_text(&e, relative, notes.as_deref()).into());
-            let (files, numstat) = match &repo {
-                Some(r) if is_wc(&e) => (
-                    r.status(StatusOptions::default(), &[]).unwrap_or_default(),
-                    r.numstat("HEAD"),
-                ),
-                Some(r) => (
-                    r.commit_changes(&e.id).unwrap_or_default(),
-                    r.commit_numstat(&e.id),
-                ),
-                None => (Vec::new(), HashMap::new()),
-            };
-            let rows: Vec<crate::FileRow> = files
-                .iter()
-                .map(|f| {
-                    filelist::to_row(
-                        &Item {
-                            entry: f.clone(),
-                            checked: false,
-                            is_dir: false,
-                        },
-                        &numstat,
-                    )
+            // Notes arrive with the files.
+            d.set_details(details_text(&e, relative, None).into());
+            trace.stage("selection");
+            let picked: Vec<Picked> = st
+                .sel
+                .rows()
+                .filter_map(|r| st.entry(r))
+                .map(|e| Picked {
+                    id: e.id.clone(),
+                    parent: e.parents.first().cloned(),
+                    wc: is_wc(e),
                 })
                 .collect();
-            files_model.set_vec(rows);
-            st.files = files;
-            d.set_info_text(info_text(&st).into());
+            let keep_file = files_menu
+                .current_row()
+                .and_then(|i| st.files.get(i))
+                .map(|f| f.path.clone());
+            let req = LogReq {
+                picked,
+                toggled: st.sel.toggled(),
+                contiguous: st.sel.is_contiguous(),
+                head: st.head.clone(),
+                keep_file,
+                opts: diff::DiffOptions::default(),
+                trace,
+            };
             drop(st);
-            // The working-tree row lists working-tree changes; any other row
-            // lists the commit's files against its parent.
-            files_menu.set_current_version((!is_wc(&e)).then(|| e.id.clone()));
-            files_menu.after_rebuild();
+            worker.submit(LogWork::Selection(req));
         })
     };
     *files_refresh.borrow_mut() = Some(show_selection.clone());
@@ -903,8 +1378,32 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     {
         let state = state.clone();
         let workdir = workdir.clone();
+        let settings = settings.clone();
         dlg.on_file_activated(move |i| {
             let st = state.borrow();
+            // A range or two commits: the two-revision diff of the pair.
+            if st.sel.len() > 1
+                && let (Some(pair), Some(f)) = (
+                    &st.pair,
+                    st.changes.as_ref().and_then(|c| c.get(i as usize)),
+                )
+            {
+                let result = Repo::discover(&workdir)
+                    .map_err(Into::into)
+                    .and_then(|repo| {
+                        crate::filediff::do_diff(
+                            &repo,
+                            &settings,
+                            &pair.base.rev(),
+                            &pair.target.rev(),
+                            f,
+                        )
+                    });
+                if let Err(e) = result {
+                    crate::msgbox::ask_async("KoopaGit", &e.to_string(), &["OK"], |_| {});
+                }
+                return;
+            }
             let (Some(e), Some(f)) = (
                 st.sel.current().and_then(|c| st.entry(c)),
                 st.files.get(i as usize),
@@ -1352,33 +1851,36 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
 
     reload();
-    crate::window::run(&dlg, crate::window::names::LOG)?;
-
-    if !forced_whole {
-        settings.set_bool(&whole_key, dlg.get_whole_project());
-    }
-    let mode = state.borrow().mode.clone();
-    settings.set(
-        &all_key,
-        match mode {
-            RefMode::All => 1u32,
-            RefMode::LocalBranches => 2,
-            RefMode::BasicRefs => 3,
-            _ => 0,
-        },
-    );
-    settings.set_bool(&labels_key("ShowTags"), dlg.get_show_tags());
-    settings.set_bool(
-        &labels_key("ShowLocalBranches"),
-        dlg.get_show_local_branches(),
-    );
-    settings.set_bool(
-        &labels_key("ShowRemoteBranches"),
-        dlg.get_show_remote_branches(),
-    );
-    settings.set_bool(&labels_key("ShowOtherRefs"), dlg.get_show_other_refs());
-    let _ = settings.save();
-    Ok(0)
+    let state_for_finish = state.clone();
+    let finish: Finish = Box::new(move |dlg: &LogDialog| {
+        let state = state_for_finish;
+        let labels_key = |k: &str| format!(r"LogDialog\{k}\{wd_key}");
+        if !forced_whole {
+            settings.set_bool(&whole_key, dlg.get_whole_project());
+        }
+        let mode = state.borrow().mode.clone();
+        settings.set(
+            &all_key,
+            match mode {
+                RefMode::All => 1u32,
+                RefMode::LocalBranches => 2,
+                RefMode::BasicRefs => 3,
+                _ => 0,
+            },
+        );
+        settings.set_bool(&labels_key("ShowTags"), dlg.get_show_tags());
+        settings.set_bool(
+            &labels_key("ShowLocalBranches"),
+            dlg.get_show_local_branches(),
+        );
+        settings.set_bool(
+            &labels_key("ShowRemoteBranches"),
+            dlg.get_show_remote_branches(),
+        );
+        settings.set_bool(&labels_key("ShowOtherRefs"), dlg.get_show_other_refs());
+        let _ = settings.save();
+    });
+    Ok((dlg, finish))
 }
 
 /// Builds the menu input for the current selection.
@@ -1554,6 +2056,25 @@ mod tests {
     use super::*;
     use koopagit_core::history::GraphLine;
     use koopagit_core::log::RefLabel;
+
+    #[test]
+    fn changed_rows_is_the_symmetric_difference() {
+        let sel = |rows: &[usize]| {
+            let mut s = Selection::default();
+            for &r in rows {
+                s.click(
+                    r,
+                    Mods {
+                        toggle: true,
+                        range: false,
+                    },
+                );
+            }
+            s
+        };
+        assert_eq!(changed_rows(&sel(&[1, 2, 3]), &sel(&[2, 3, 4])), [1, 4]);
+        assert!(changed_rows(&sel(&[5]), &sel(&[5])).is_empty());
+    }
 
     #[test]
     fn graph_paths_curve_into_lanes() {

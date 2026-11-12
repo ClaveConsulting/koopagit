@@ -454,6 +454,17 @@ impl FileListMenu {
         self.notify_current();
     }
 
+    /// Makes `row` the only selected and current row.
+    pub fn select_only(&self, row: usize) {
+        self.selection.borrow_mut().select_only(row);
+        self.apply_selection();
+    }
+
+    /// The current row, if any.
+    pub fn current_row(&self) -> Option<usize> {
+        self.selection.borrow().current()
+    }
+
     /// Calls `f` whenever the current row changes (click, keys, select-all, reset).
     pub fn set_on_current(&self, f: impl Fn(Option<usize>) + 'static) {
         *self.on_current.borrow_mut() = Some(Rc::new(f));
