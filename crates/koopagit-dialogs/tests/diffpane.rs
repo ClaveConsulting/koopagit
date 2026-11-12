@@ -198,3 +198,105 @@ fn shift_wheel_scrolls_both_sides_horizontally_and_clamps() {
     );
     assert_eq!(g.get_h_offset(), 0.0);
 }
+
+/// 41 lines with line 10 changed: a 7-line fold above the change and a
+/// 27-line fold below it.
+fn one_change_in_41_lines() -> koopagit_core::diffload::FileDiff {
+    use koopagit_core::diffload::{Content, file_diff};
+    let old: String = (0..41).map(|i| format!("line {i}\n")).collect();
+    let new = old.replace("line 10\n", "line ten\n");
+    file_diff(
+        &Content::Text(old),
+        &Content::Text(new),
+        &Default::default(),
+    )
+}
+
+#[test]
+fn clicking_a_fold_bar_expands_it() {
+    use koopagit_core::highlight::{Span, TokenClass};
+    use koopagit_dialogs::diffpane::{DiffPaneModel, Highlight};
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use slint::Model;
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    let d = Rc::new(one_change_in_41_lines());
+    pane.set(d.clone(), "l", "r");
+    let g = dlg.global::<DiffPane>();
+    // Fold(0, 7), rows 7..=13 around the change at 10, Fold(14, 27).
+    assert_eq!(g.get_rows().row_count(), 9);
+    let row = |i: usize| g.get_rows().row_data(i).unwrap();
+    assert_eq!((row(0).kind, row(0).fold), (4, 7));
+    assert_eq!((row(8).kind, row(8).fold), (4, 27));
+    // The current block is FileDiff row 10, view row 4.
+    assert_eq!(g.get_current(), 10);
+    assert_eq!((g.get_current_start(), g.get_current_end()), (4, 5));
+    assert_eq!(g.get_marks().row_count(), 1);
+
+    // Colouring lands on the shown rows and survives an expansion.
+    let keyword = Some(vec![
+        vec![Span {
+            col: 0,
+            len: 4,
+            class: TokenClass::Keyword,
+        }];
+        41
+    ]);
+    pane.set_highlight(&Highlight {
+        left: keyword.clone(),
+        right: keyword,
+    });
+    assert_eq!(row(1).lspans.row_data(0).unwrap().cls, 1);
+
+    // The ruler maps fractions of the whole file to list rows: a fold bar
+    // where that part is folded.
+    assert_eq!(g.invoke_ruler_row(0.0), 0);
+    assert_eq!(g.invoke_ruler_row(10.5 / 41.0), 4);
+    assert_eq!(g.invoke_ruler_row(0.9), 8);
+
+    // Click up the left side from the bottom (left clicks on text rows do
+    // nothing): the bottom bar opens first, then the top one.
+    g.set_scroll_y(0.0);
+    let w = dlg.window();
+    let mut y = 590.0;
+    let mut click_until = |rows: usize| {
+        while y > 0.0 && g.get_rows().row_count() != rows {
+            let at = slint::LogicalPosition::new(300.0, y);
+            let button = PointerEventButton::Left;
+            w.dispatch_event(WindowEvent::PointerMoved { position: at });
+            w.dispatch_event(WindowEvent::PointerPressed {
+                position: at,
+                button,
+            });
+            w.dispatch_event(WindowEvent::PointerReleased {
+                position: at,
+                button,
+            });
+            y -= 6.0;
+        }
+        g.get_rows().row_count()
+    };
+    assert_eq!(click_until(9 - 1 + 27), 35, "the bottom bar opens");
+    assert_eq!(click_until(35 - 1 + 7), 41, "the top bar opens");
+    assert_eq!((row(0).kind, row(0).lno.as_str()), (0, "1"));
+    assert_eq!(row(0).lspans.row_data(0).unwrap().cls, 1);
+    // The current block moved down with the rows above it.
+    assert_eq!(g.get_current(), 10);
+    assert_eq!((g.get_current_start(), g.get_current_end()), (10, 11));
+    assert!(!pane.next_change(), "the only change");
+
+    // A new file starts folded again; the whole-file view folds nothing.
+    pane.set(d.clone(), "l", "r");
+    assert_eq!(g.get_rows().row_count(), 9);
+    pane.set_whole_file(true);
+    assert!(g.get_whole_file());
+    assert_eq!(g.get_rows().row_count(), 41);
+    assert_eq!((g.get_current_start(), g.get_current_end()), (10, 11));
+    pane.set_whole_file(false);
+    assert_eq!(g.get_rows().row_count(), 9);
+}

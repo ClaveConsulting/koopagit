@@ -73,6 +73,11 @@ export global Theme {
     out property <color> diff-header: !modern ? #0366d630 : dark ? #7b93f529 : #3a5ccc1c;
     out property <color> diff-hunk-fg: !modern ? #6f42c1 : dark ? #b693ff : #7a49d6;
     out property <color> gutter: !modern ? #8888 : disabled;
+    // Changed characters, overview ruler marks and the current block.
+    // Provisional values: the look task replaces them with the final palette.
+    out property <color> diff-del-char: deleted.with-alpha(0.35);
+    out property <color> diff-add-char: renamed.with-alpha(0.35);
+    out property <color> diff-current: accent.with-alpha(0.18);
 
     // Log ref labels (Colors 2 page kinds): 0 current, 1 local, 2 remote, 3 tag, 4 stash, 5 other.
     out property <length> chip-height: modern ? 18px : 16px;
