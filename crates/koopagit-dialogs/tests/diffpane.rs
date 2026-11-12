@@ -138,3 +138,63 @@ fn ctrl_arrows_in_a_file_list_are_offered_to_the_dialog() {
     ctrl(w, K::DownArrow);
     assert_eq!(dlg.get_current_row(), 1);
 }
+
+#[test]
+fn shift_wheel_scrolls_both_sides_horizontally_and_clamps() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    let long = "x".repeat(400);
+    let old = Content::Text("a\n".into());
+    let new = Content::Text(format!("a\n{long}\n"));
+    pane.set(
+        std::rc::Rc::new(file_diff(&old, &new, &Default::default())),
+        "l",
+        "r",
+    );
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_max_cols(), 400);
+    assert_eq!(g.get_h_offset(), 0.0);
+    let w = dlg.window();
+    let at = slint::LogicalPosition::new(300.0, 200.0);
+    w.dispatch_event(WindowEvent::KeyPressed {
+        text: slint::platform::Key::Shift.into(),
+    });
+    w.dispatch_event(WindowEvent::PointerMoved { position: at });
+    w.dispatch_event(WindowEvent::PointerScrolled {
+        position: at,
+        delta_x: 0.0,
+        delta_y: -50.0,
+    });
+    let moved = g.get_h_offset();
+    assert!(moved > 0.0, "shift+wheel scrolls right, got {moved}");
+    w.dispatch_event(WindowEvent::PointerScrolled {
+        position: at,
+        delta_x: 0.0,
+        delta_y: 100000.0,
+    });
+    assert_eq!(g.get_h_offset(), 0.0, "clamped at the left edge");
+    w.dispatch_event(WindowEvent::PointerScrolled {
+        position: at,
+        delta_x: 0.0,
+        delta_y: -1000000.0,
+    });
+    let max = g.get_h_offset();
+    assert!(max > moved && max < 400.0 * g.get_char_width());
+    w.dispatch_event(WindowEvent::KeyReleased {
+        text: slint::platform::Key::Shift.into(),
+    });
+    // A new file starts at the left again.
+    pane.set(
+        std::rc::Rc::new(file_diff(&old, &new, &Default::default())),
+        "l",
+        "r",
+    );
+    assert_eq!(g.get_h_offset(), 0.0);
+}
