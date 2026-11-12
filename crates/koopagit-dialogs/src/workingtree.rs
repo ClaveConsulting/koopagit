@@ -206,8 +206,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             }
         });
     }
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::WORKING_TREE)?;
     ctx.settings
         .set_bool("AddBeforeCommit", dlg.get_show_unversioned());
     ctx.settings.set_bool(

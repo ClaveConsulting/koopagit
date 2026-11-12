@@ -450,8 +450,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             }
         });
     }
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::REV_GRAPH)?;
     Ok(0)
 }
 

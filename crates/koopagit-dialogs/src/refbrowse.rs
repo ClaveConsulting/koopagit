@@ -488,8 +488,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             a.pick(&current.map_or_else(|| "HEAD".to_owned(), |c| format!("refs/heads/{c}")));
         });
     }
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::BROWSE_REFS)?;
     Ok(0)
 }
 

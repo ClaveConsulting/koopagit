@@ -65,6 +65,7 @@ platform forces a change.
 | Viewer processes | TortoiseGitUDiff and TortoiseGitBlame are separate executables. | Shown in-process by `koopagit-proc`; only `koopagit-merge` is a separate binary. | Fewer binaries; same command names. |
 | `/diff:<patch>` | Review/apply a patch in TortoiseGitMerge. | Displays the patch in the unified-diff viewer only. | Patch apply not implemented yet. |
 | Image diff | TortoiseGitIDiff. | Not available. | Out of scope for now. |
+| Window size/position memory | `CResizableStandAloneDialog` remembers the TortoiseProc dialogs under `TortoiseProc\ResizableState`; TortoiseGitMerge keeps its own window placement. | Every resizable window, including the KoopaGitMerge, UDiff and Blame windows, stores size, position and maximized state under `TortoiseProc\ResizableState\<name>` (divider positions under `<name>\<divider>`), so "Dialog sizes and positions" on Saved Data clears all of it. Log, Compare Revisions and KoopaGitMerge open larger by default (1400×860, 1240×800, 1240×780). | One store and one Clear button for every window; the old defaults were too small for the built-in diff. |
 
 ## Log, RefLog, Browse References, Reset
 

@@ -508,8 +508,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_push(move || c.push(false));
     }
 
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::SYNC)?;
 
     let mut st = state.borrow_mut();
     st.settings

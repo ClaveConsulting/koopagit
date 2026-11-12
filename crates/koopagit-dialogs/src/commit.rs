@@ -699,8 +699,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         });
     }
 
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::COMMIT)?;
 
     let decision = state.borrow_mut().decision.take();
     carry.backups = list_menu.take_backups();

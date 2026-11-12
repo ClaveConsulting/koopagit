@@ -162,8 +162,7 @@ struct Shared {
 /// Shows the progress dialog and runs the job. Returns whether every command succeeded.
 pub fn run(job: ProgressJob) -> Result<bool, slint::PlatformError> {
     let (dlg, success) = start_inner(job, None)?;
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::PROGRESS)?;
     let ok = *success.lock().unwrap();
     Ok(ok)
 }
@@ -184,7 +183,7 @@ pub fn start(
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ON_DONE.with(|m| m.borrow_mut().insert(id, Box::new(on_done)));
     let (dlg, _) = start_inner(job, Some(id))?;
-    dlg.show()?;
+    crate::window::show(&dlg, crate::window::names::PROGRESS)?;
     Ok(dlg)
 }
 
