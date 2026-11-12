@@ -16,6 +16,8 @@ pub mod extras;
 pub mod fileops;
 pub mod git_cli;
 pub mod gitconfig;
+#[cfg(feature = "highlight")]
+pub mod highlight;
 pub mod history;
 pub mod launcher;
 pub mod listops;

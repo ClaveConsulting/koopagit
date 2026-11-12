@@ -22,7 +22,7 @@ use koopagit_core::status::{StatusEntry, StatusOptions};
 use koopagit_core::trace::Trace;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::diffpane::DiffPaneModel;
+use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::filelist::{self, Item};
 use crate::filelist_actions::{
     FileListEnv, FileListHandler, FileListHost, FileListMenu, LateRefresh,
@@ -406,6 +406,12 @@ enum LogMsg {
         titles: (String, String),
         trace: Trace,
     },
+    /// Syntax colouring of the diff of file `index`, after the diff shows.
+    Highlight {
+        index: usize,
+        highlight: Highlight,
+        trace: Trace,
+    },
     /// Line counts of the listed files, filled in after the diff shows.
     Stats(Vec<Option<(u32, u32)>>),
 }
@@ -503,7 +509,7 @@ impl LogWorker {
                         opts: r.opts,
                         trace: r.trace,
                     };
-                    emit.send(load_log_file(repo, req));
+                    self.send_file(repo, req, emit);
                 }
                 if missing_stats.iter().any(|m| *m) {
                     self.stats = Some(StatsJob {
@@ -516,9 +522,27 @@ impl LogWorker {
                 self.run_stats(emit);
             }
             LogWork::File(req) => {
-                emit.send(load_log_file(repo, req));
+                self.send_file(repo, req, emit);
                 self.run_stats(emit);
             }
+        }
+    }
+
+    /// Sends the file's diff, then its colouring.
+    fn send_file(&self, repo: &Repo, req: FileReqData, emit: &Emit<LogMsg>) {
+        let (index, trace, path) = (req.index, req.trace.clone(), req.path.clone());
+        let msg = load_log_file(repo, req);
+        let job = match &msg {
+            LogMsg::Diff { diff, .. } => Some(HighlightJob::of(&path, diff)),
+            _ => None,
+        };
+        emit.send(msg);
+        if let Some(highlight) = job.and_then(|j| j.run(|| emit.is_stale())) {
+            emit.send(LogMsg::Highlight {
+                index,
+                highlight,
+                trace,
+            });
         }
     }
 
@@ -1015,6 +1039,16 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         if files_menu.current_row() == Some(index) {
                             pane.set(Rc::new(diff), &titles.0, &titles.1);
                             trace.stage("model set");
+                        }
+                    }
+                    LogMsg::Highlight {
+                        index,
+                        highlight,
+                        trace,
+                    } => {
+                        if files_menu.current_row() == Some(index) {
+                            pane.set_highlight(&highlight);
+                            trace.stage("highlighted");
                         }
                     }
                     LogMsg::Stats(stats) => {

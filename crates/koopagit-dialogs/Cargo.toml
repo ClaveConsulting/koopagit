@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-koopagit-core.workspace = true
+koopagit-core = { workspace = true, features = ["highlight"] }
 koopagit-shell.workspace = true
 koopagit-ui.workspace = true
 # The winit accessor reads the monitors for window memory's on-screen check.

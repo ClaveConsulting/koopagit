@@ -14,8 +14,9 @@ use koopagit_core::launcher::Invocation;
 use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::diffpane::DiffPaneModel;
+use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::menus::viewers::{self as vmenu, DiffMenuInput, Pane, ViewAction};
+use crate::worker::LatestWorker;
 
 use crate::{
     BlameRow, BlameViewer, ConflictRow, ConflictViewer, DialogResult, DiffPane, DiffViewer,
@@ -161,9 +162,25 @@ pub fn run_diff(
     let pane = DiffPaneModel::attach(&dlg);
     let menu_cache = Rc::new(crate::menus::MenuCache::default());
 
+    // Syntax colouring runs on a worker after each (re)diff; a newer diff makes
+    // an older colouring stale, so it is dropped.
+    let highlighter = {
+        let pane = pane.clone();
+        LatestWorker::spawn(
+            || (),
+            |_: &mut (), job: HighlightJob, emit| {
+                if let Some(h) = job.run(|| emit.is_stale()) {
+                    emit.send(h);
+                }
+            },
+            move |h: Highlight| pane.set_highlight(&h),
+        )
+    };
+    let highlight_path = right.to_string_lossy().into_owned();
     let recompute = {
         let weak = dlg.as_weak();
         let pane = pane.clone();
+        let highlighter = Rc::new(highlighter);
         let doc = doc.clone();
         let menu_cache = menu_cache.clone();
         move || {
@@ -176,7 +193,9 @@ pub fn run_diff(
             let b: Vec<&str> = doc.right.iter().map(String::as_str).collect();
             let fd = lines_diff(&a, &b, &opts);
             let differences = fd.blocks.len();
+            let job = HighlightJob::of(&highlight_path, &fd);
             pane.replace(Rc::new(fd));
+            highlighter.submit(job);
             d.set_status_text(
                 if differences == 0 {
                     "The files are identical".to_owned()

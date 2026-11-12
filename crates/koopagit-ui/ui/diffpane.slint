@@ -21,6 +21,24 @@ export global ViewerStyle {
     out property <color> added-char-bg: Theme.renamed.with-alpha(0.35);
 }
 
+// Syntax colours by `TokenClass` (koopagit-core highlight): VS Code Dark Modern
+// and Light Modern; the classic theme takes the light values.
+export global SyntaxColors {
+    out property <bool> dark: Theme.modern && Theme.dark;
+    public pure function color(cls: int) -> color {
+        if (dark) {
+            return cls == 1 ? #569cd6 : cls == 2 ? #ce9178 : cls == 3 ? #6a9955 : cls == 4 ? #b5cea8
+                : cls == 5 ? #4ec9b0 : cls == 6 ? #dcdcaa : cls == 7 ? #9cdcfe : cls == 8 ? #4fc1ff
+                : cls == 9 || cls == 10 ? #cccccc : cls == 11 ? #569cd6 : cls == 12 ? #9cdcfe
+                : cls == 13 ? #569cd6 : #cccccc;
+        }
+        return cls == 1 ? #0000ff : cls == 2 ? #a31515 : cls == 3 ? #008000 : cls == 4 ? #098658
+            : cls == 5 ? #267f99 : cls == 6 ? #795e26 : cls == 7 ? #001080 : cls == 8 ? #0070c1
+            : cls == 9 || cls == 10 ? #3b3b3b : cls == 11 ? #800000 : cls == 12 ? #e50000
+            : cls == 13 ? #0451a5 : #3b3b3b;
+    }
+}
+
 export component MonoText inherits Text {
     font-family: ViewerStyle.mono;
     font-size: 12px;
@@ -92,6 +110,7 @@ component DiffSide inherits Rectangle {
             x: s.col * DiffPane.char-width - DiffPane.h-offset;
             width: self.preferred-width;
             text: s.text;
+            color: SyntaxColors.color(s.cls);
             overflow: clip;
         }
     }
