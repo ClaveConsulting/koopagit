@@ -7,16 +7,22 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
+use koopagit_core::compare::{RevPair, Side};
+use koopagit_core::diff;
+use koopagit_core::diffload::{FileDiff, file_diff};
 use koopagit_core::extras::{ChangedFile, DiffOptions, is_working_tree};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
 use koopagit_core::status::Action;
+use koopagit_core::trace::Trace;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffcmd::{rev_title, start_diff, wt_title};
+use crate::diffpane::DiffPaneModel;
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
+use crate::worker::{Emit, LatestWorker};
 use crate::{
     Context, DialogResult, FileDiffDialog, FileListBridge, FileRow, MenuBlock, msgbox,
     spawn_launcher,
@@ -108,6 +114,106 @@ pub fn run(
     rev2: &str,
     filter: &str,
 ) -> DialogResult<i32> {
+    let dlg = build(repo_dir, settings, rev1, rev2, filter)?;
+    let weak = dlg.as_weak();
+    let extras = vec![crate::window::Extra::length(
+        "ListWidth",
+        {
+            let weak = weak.clone();
+            move || weak.upgrade().map_or(520.0, |d| d.get_list_width())
+        },
+        move |v| {
+            if let Some(d) = weak.upgrade() {
+                d.set_list_width(v);
+            }
+        },
+    )];
+    crate::window::run_with(&dlg, crate::window::names::FILE_DIFF, extras)?;
+    Ok(0)
+}
+
+/// The dialog, ready to show, for tests that drive it without `run`.
+#[doc(hidden)]
+pub fn open_for_test(repo_dir: PathBuf, rev1: &str, rev2: &str) -> DialogResult<FileDiffDialog> {
+    build(repo_dir, Settings::default(), rev1, rev2, "")
+}
+
+/// Shown in the diff pane when a side can't be read.
+const READ_ERROR_TEXT: &str =
+    "The file could not be read. Press Enter to open it in KoopaGitMerge.";
+
+/// One file to show in the built-in diff.
+struct FileReq {
+    pair: RevPair,
+    old_path: String,
+    path: String,
+    opts: diff::DiffOptions,
+    trace: Trace,
+}
+
+/// Its diff, ready for the pane.
+struct Loaded {
+    diff: FileDiff,
+    left_title: String,
+    right_title: String,
+    trace: Trace,
+}
+
+/// Reads both sides and diffs them (on the worker thread).
+fn load_file(repo: &Repo, req: FileReq) -> Loaded {
+    let read = |side: &Side, path: &str| repo.read_side(side, path).map_err(|_| ());
+    let (old, new) = (
+        read(&req.pair.base, &req.old_path),
+        read(&req.pair.target, &req.path),
+    );
+    req.trace.stage("blobs read");
+    let diff = match (old, new) {
+        (Ok(old), Ok(new)) => file_diff(&old, &new, &req.opts),
+        _ => FileDiff {
+            placeholder: Some(READ_ERROR_TEXT),
+            ..FileDiff::default()
+        },
+    };
+    req.trace.stage("diff computed");
+    Loaded {
+        diff,
+        left_title: repo.side_title(&req.pair.base, &req.old_path),
+        right_title: repo.side_title(&req.pair.target, &req.path),
+        trace: req.trace,
+    }
+}
+
+/// A launcher revision as a pane side (empty = the working tree).
+fn side_of(rev: &str) -> Side {
+    if rev.is_empty() {
+        Side::WorkingTree
+    } else {
+        Side::Commit(rev.to_owned())
+    }
+}
+
+/// The whitespace options of the Diff Options menu, for the built-in diff.
+fn pane_options(d: &FileDiffDialog) -> diff::DiffOptions {
+    diff::DiffOptions {
+        whitespace: if d.get_opt_all() {
+            diff::Whitespace::IgnoreAll
+        } else if d.get_opt_change() {
+            diff::Whitespace::IgnoreChanges
+        } else {
+            diff::Whitespace::Compare
+        },
+        ignore_case: false,
+        ignore_eol: true,
+    }
+}
+
+fn build(
+    repo_dir: PathBuf,
+    settings: Settings,
+    rev1: &str,
+    rev2: &str,
+    filter: &str,
+) -> DialogResult<FileDiffDialog> {
     let repo = Repo::discover(&repo_dir)?;
     let dlg = FileDiffDialog::new()?;
     dlg.set_dialog_title(crate::window_title(repo.workdir(), "Changed Files").into());
@@ -147,6 +253,75 @@ pub fn run(
     });
     menu.install(&dlg.global::<FileListBridge>());
 
+    // The built-in diff follows the current row, loaded off the UI thread.
+    let pane = DiffPaneModel::attach(&dlg);
+    let worker = {
+        let workdir = repo.workdir().to_owned();
+        let pane = pane.clone();
+        Rc::new(LatestWorker::spawn(
+            move || Repo::discover(&workdir).ok(),
+            |repo: &mut Option<Repo>, req: FileReq, emit: &Emit<Loaded>| {
+                if let Some(repo) = repo {
+                    emit.send(load_file(repo, req));
+                }
+            },
+            move |l: Loaded| {
+                pane.set(Rc::new(l.diff), &l.left_title, &l.right_title);
+                l.trace.stage("model set");
+            },
+        ))
+    };
+    {
+        let state = state.clone();
+        let weak = dlg.as_weak();
+        let pane = pane.clone();
+        let worker = worker.clone();
+        menu.set_on_current(move |current| {
+            let Some(d) = weak.upgrade() else { return };
+            let file = current.and_then(|r| {
+                let st = state.borrow();
+                let f = st.filtered.get(r).map(|&i| st.files[i].clone())?;
+                Some((f, side_of(&st.rev1), side_of(&st.rev2)))
+            });
+            let Some((f, base, target)) = file else {
+                worker.cancel();
+                pane.clear();
+                return;
+            };
+            let trace = Trace::start("compare select");
+            trace.stage("selection");
+            let old_path = match f.action {
+                Action::Renamed | Action::Copied => {
+                    f.old_path.clone().unwrap_or_else(|| f.path.clone())
+                }
+                _ => f.path.clone(),
+            };
+            worker.submit(FileReq {
+                pair: RevPair {
+                    base,
+                    target,
+                    note: None,
+                },
+                old_path,
+                path: f.path,
+                opts: pane_options(&d),
+                trace,
+            });
+        });
+    }
+    {
+        let pane = pane.clone();
+        dlg.global::<FileListBridge>()
+            .on_change_step(move |_, step| {
+                if step < 0 {
+                    pane.previous_change();
+                } else {
+                    pane.next_change();
+                }
+                true
+            });
+    }
+
     let apply_filter = {
         let state = state.clone();
         let weak = dlg.as_weak();
@@ -154,6 +329,7 @@ pub fn run(
         let menu = menu.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
+            let kept = menu.current_path();
             let mut st = state.borrow_mut();
             let filter = d.get_filter_text().to_string();
             st.filtered = (0..st.files.len())
@@ -167,8 +343,21 @@ pub fn run(
             });
             rows_model.set_vec(rows);
             d.set_current_row(-1);
+            // The current file stays current when it is still listed, else
+            // the first one is (nothing when nothing was current).
+            let reselect = kept.map(|path| {
+                st.filtered
+                    .iter()
+                    .position(|&i| st.files[i].path == path)
+                    .unwrap_or(0)
+            });
+            let any = !st.filtered.is_empty();
             drop(st);
             menu.reset_selection();
+            if let Some(row) = reselect.filter(|_| any) {
+                menu.select_row(row);
+                d.set_current_row(row as i32);
+            }
         })
     };
 
@@ -236,6 +425,11 @@ pub fn run(
     };
     *menu.reload.borrow_mut() = Some(reload.clone());
     reload();
+    // Open on the first file so its diff shows straight away.
+    if rows_model.row_count() > 0 {
+        menu.select_row(0);
+        dlg.set_current_row(0);
+    }
 
     {
         let reload = reload.clone();
@@ -347,8 +541,7 @@ pub fn run(
         });
     }
 
-    crate::window::run(&dlg, crate::window::names::FILE_DIFF)?;
-    Ok(0)
+    Ok(dlg)
 }
 
 /// The unified diff shown in the patch pane.
@@ -434,7 +627,6 @@ struct FileDiffMenu {
 }
 
 impl FileDiffMenu {
-    #[allow(dead_code)] // Used by the built-in diff (Task 14).
     pub(crate) fn set_on_current(&self, f: impl Fn(Option<usize>) + 'static) {
         *self.on_current.borrow_mut() = Some(Rc::new(f));
     }
@@ -447,6 +639,18 @@ impl FileDiffMenu {
                 f(current);
             }
         }
+    }
+
+    /// Path of the current row's file.
+    fn current_path(&self) -> Option<String> {
+        let row = self.sel.borrow().current()?;
+        let st = self.state.borrow();
+        st.filtered.get(row).map(|&i| st.files[i].path.clone())
+    }
+
+    fn select_row(&self, row: usize) {
+        self.sel.borrow_mut().select_only(row);
+        self.apply_selection();
     }
 
     fn pressed(&self, row: usize, toggle: bool, range: bool) {

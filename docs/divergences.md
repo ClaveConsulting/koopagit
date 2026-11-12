@@ -66,6 +66,7 @@ platform forces a change.
 | `/diff:<patch>` | Review/apply a patch in TortoiseGitMerge. | Displays the patch in the unified-diff viewer only. | Patch apply not implemented yet. |
 | Image diff | TortoiseGitIDiff. | Not available. | Out of scope for now. |
 | Window size/position memory | `CResizableStandAloneDialog` remembers the TortoiseProc dialogs under `TortoiseProc\ResizableState`; TortoiseGitMerge keeps its own window placement. | Every resizable window, including the KoopaGitMerge, UDiff and Blame windows, stores size, position and maximized state under `TortoiseProc\ResizableState\<name>` (divider positions under `<name>\<divider>`), so "Dialog sizes and positions" on Saved Data clears all of it. Log, Compare Revisions and KoopaGitMerge open larger by default (1400×860, 1240×800, 1240×780). | One store and one Clear button for every window; the old defaults were too small for the built-in diff. |
+| Compare Revisions (Changed Files) | `CFileDiffDlg` lists the files; a double-click or Enter opens each one in TortoiseGitMerge. | The selected file's diff shows beside the list (draggable divider, width remembered), loaded off the UI thread; Up/Down switch files, Ctrl+Up/Down jump between changes. Enter still opens KoopaGitMerge. Binary, very large (over 1 MB or 20,000 lines) and submodule entries show a one-line note instead. | Browsing a range file by file without opening and closing a window per file, which is slow under WSLg. |
 
 ## Log, RefLog, Browse References, Reset
 
