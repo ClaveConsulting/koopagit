@@ -5,20 +5,8 @@ import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
-
-export global ViewerStyle {
-    in-out property <string> mono: "Menlo";
-    out property <length> row-height: 18px;
-    out property <color> removed-bg: Theme.modern ? Theme.diff-del : #d73a4930;
-    out property <color> added-bg: Theme.modern ? Theme.diff-add : #28a74530;
-    out property <color> changed-bg: Theme.diff-changed;
-    out property <color> empty-bg: Theme.diff-empty;
-    out property <color> conflict-bg: Theme.diff-conflict;
-    out property <color> resolved-bg: Theme.diff-resolved;
-    out property <color> header-bg: Theme.diff-header;
-    out property <color> current-border: Theme.accent;
-    out property <color> gutter: Theme.gutter;
-}
+import { ViewerStyle, MonoText, DiffRow, DiffPane, DiffPaneView } from "diffpane.slint";
+export { ViewerStyle, DiffRow, DiffPane }
 
 // Accelerators of the viewer windows (docs/spec/spec-keyboard.md §4). Keys are
 // matched as chord strings: `ViewerKeys.chord(e) == "Ctrl+Shift+" + Key.F9`.
@@ -61,39 +49,22 @@ global ViewerKeys {
     }
 }
 
-component MonoText inherits Text {
-    font-family: ViewerStyle.mono;
-    font-size: 12px;
-    vertical-alignment: center;
-    overflow: elide;
-}
-
-export struct DiffRow {
-    lno: string,
-    ltext: string,
-    rno: string,
-    rtext: string,
-    // 0 equal, 1 removed (left only), 2 added (right only), 3 changed
-    kind: int,
-}
-
 export component DiffViewer inherits KoopaWindow {
     in property <string> dialog-title: "KoopaGitMerge";
-    in property <string> left-title;
-    in property <string> right-title;
-    in property <[DiffRow]> rows;
+    // The side-by-side body is the shared DiffPane; these alias its state.
+    in-out property <string> left-title <=> DiffPane.left-title;
+    in-out property <string> right-title <=> DiffPane.right-title;
+    in-out property <[DiffRow]> rows <=> DiffPane.rows;
     in property <string> status-text;
-    in-out property <int> current: -1;
-    in-out property <length> scroll-y;
+    in-out property <int> current <=> DiffPane.current;
+    in-out property <length> scroll-y <=> DiffPane.scroll-y;
     in-out property <int> whitespace;
     in-out property <bool> ignore-case;
     in property <bool> can-save;
     callback next-difference();
     callback previous-difference();
     callback options-changed();
-    // Block menus: (row, pane 0 left / 1 right).
-    pure callback pane-menu(int, int) -> [MenuBlock];
-    callback pane-menu-action(int, int, int);
+    // Block menus are DiffPane.pane-menu / pane-menu-action.
     callback save();
     // F12 / Alt+Right: the current difference's left block replaces the right one.
     callback use-left-block();
@@ -110,6 +81,7 @@ export component DiffViewer inherits KoopaWindow {
     min-width: 600px;
     min-height: 300px;
     forward-focus: keys;
+    init => { DiffPane.menu-enabled = true; }
 
     // TortoiseGitMerge IDR_MAINFRAME accelerators that apply to a two-pane diff.
     // F8/Shift+F8 (conflicts) and the "use mine/theirs" keys only act on the
@@ -128,7 +100,7 @@ export component DiffViewer inherits KoopaWindow {
             }
             if (ViewerKeys.chord(e) == Key.F12 || ViewerKeys.chord(e) == "Alt+" + Key.RightArrow) { root.use-left-block(); return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
-                list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height);
+                DiffPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), DiffPane.scroll-y, pane.visible-height, pane.content-height);
                 return accept;
             }
             reject
@@ -137,7 +109,7 @@ export component DiffViewer inherits KoopaWindow {
         // release it has, so jump again to land on the exact end.
         key-released(e) => {
             if (ViewerKeys.ends(ViewerKeys.chord(e))) {
-                list.content-y = ViewerKeys.scrolled(Key.End, list.content-y, list.visible-height, list.content-height);
+                DiffPane.scroll-y = ViewerKeys.scrolled(Key.End, DiffPane.scroll-y, pane.visible-height, pane.content-height);
             }
             reject
         }
@@ -156,54 +128,7 @@ export component DiffViewer inherits KoopaWindow {
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Save"; enabled: root.can-save; clicked => { root.save(); } }
             }
-            HorizontalLayout {
-                spacing: 4px;
-                Text { text: root.left-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
-                Text { text: root.right-title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; font-weight: 600; overflow: elide; }
-            }
-            list := ListView {
-                vertical-stretch: 1;
-                content-y <=> root.scroll-y;
-                for row[i] in root.rows: Rectangle {
-                    height: ViewerStyle.row-height;
-                    border-width: i == root.current ? 1px : 0px;
-                    border-color: ViewerStyle.current-border;
-                    HorizontalLayout {
-                        Rectangle {
-                            horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
-                            background: row.kind == 1 ? ViewerStyle.removed-bg : row.kind == 2 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
-                            HorizontalLayout {
-                                MonoText { text: row.lno; width: 44px; color: ViewerStyle.gutter; horizontal-alignment: right; }
-                                Rectangle { width: 6px; }
-                                MonoText { text: row.ltext; }
-                            }
-                        }
-                        Rectangle { width: 2px; background: ViewerStyle.gutter; }
-                        Rectangle {
-                            horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
-                            background: row.kind == 2 ? ViewerStyle.added-bg : row.kind == 1 ? ViewerStyle.empty-bg : row.kind == 3 ? ViewerStyle.changed-bg : transparent;
-                            HorizontalLayout {
-                                MonoText { text: row.rno; width: 44px; color: ViewerStyle.gutter; horizontal-alignment: right; }
-                                Rectangle { width: 6px; }
-                                MonoText { text: row.rtext; }
-                            }
-                        }
-                    }
-                    // Per-pane context menus (TortoiseGitMerge left/right view menus).
-                    DynMenuArea {
-                        x: 0;
-                        width: parent.width / 2;
-                        blocks() => { return root.pane-menu(i, 0); }
-                        chosen(id) => { root.pane-menu-action(i, 0, id); }
-                    }
-                    DynMenuArea {
-                        x: parent.width / 2;
-                        width: parent.width / 2;
-                        blocks() => { return root.pane-menu(i, 1); }
-                        chosen(id) => { root.pane-menu-action(i, 1, id); }
-                    }
-                }
-            }
+            pane := DiffPaneView { vertical-stretch: 1; }
             // Only while asking, so the list keeps its height otherwise.
             if root.notice-text != "": NoticeBar {
                 text: root.notice-text;

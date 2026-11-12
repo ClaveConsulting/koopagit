@@ -62,3 +62,37 @@ fn splitter_drags_and_clamps() {
     assert_eq!(host.get_pos(), 120.0);
     assert_eq!(host.get_moves(), 3);
 }
+
+fn two_block_diff() -> koopagit_core::diffload::FileDiff {
+    use koopagit_core::diffload::{Content, file_diff};
+    let old = Content::Text("a\nb\nc\nd\ne\nf\ng\n".into());
+    let new = Content::Text("a\nB\nc\nd\ne\nF\ng\n".into());
+    let d = file_diff(&old, &new, &Default::default());
+    assert_eq!(d.blocks.len(), 2);
+    d
+}
+
+#[test]
+fn pane_model_sets_rows_and_walks_changes() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use slint::Model;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let d = std::rc::Rc::new(two_block_diff());
+    let blocks = d.blocks.clone();
+    pane.set(d, "left.txt", "right.txt");
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_rows().row_count(), 7);
+    assert_eq!(g.get_right_title(), "right.txt");
+    assert_eq!(g.get_current(), blocks[0] as i32);
+    assert!(pane.next_change());
+    assert_eq!(g.get_current(), blocks[1] as i32);
+    assert!(!pane.next_change());
+    assert!(pane.previous_change());
+    assert_eq!(g.get_current(), blocks[0] as i32);
+    pane.clear();
+    assert_eq!(g.get_rows().row_count(), 0);
+    assert_eq!(g.get_current(), -1);
+}
