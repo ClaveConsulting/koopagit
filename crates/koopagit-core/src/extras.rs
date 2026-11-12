@@ -99,6 +99,18 @@ pub struct ChangedFile {
     pub has_stat: bool,
 }
 
+impl From<&ChangedFile> for crate::status::StatusEntry {
+    /// A committed change as a file-list row (shown as "staged").
+    fn from(f: &ChangedFile) -> Self {
+        crate::status::StatusEntry {
+            path: f.path.clone(),
+            old_path: f.old_path.clone(),
+            staged: Some(f.action),
+            unstaged: None,
+        }
+    }
+}
+
 fn raw_action(code: u8) -> Action {
     match code {
         b'A' => Action::Added,
