@@ -22,9 +22,11 @@ export global ViewerStyle {
 }
 
 // Syntax colours by `TokenClass` (koopagit-core highlight): VS Code Dark Modern
-// and Light Modern; the classic theme takes the light values.
+// and Light Modern; Dark Modern whenever the effective
+// background is dark (Classic on a dark OS palette included), else Light Modern.
 export global SyntaxColors {
-    out property <bool> dark: Theme.modern && Theme.dark;
+    // Theme.dark follows the effective colour scheme (Classic: the OS palette).
+    out property <bool> dark: Theme.dark;
     public pure function color(cls: int) -> color {
         if (dark) {
             return cls == 1 ? #569cd6 : cls == 2 ? #ce9178 : cls == 3 ? #6a9955 : cls == 4 ? #b5cea8
