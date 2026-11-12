@@ -459,6 +459,9 @@ pub struct DiffPaneModel {
     expanded: RefCell<BTreeSet<usize>>,
     /// The `whole-file` setting `view` was built with.
     whole_file: Cell<bool>,
+    /// The comparison and path `show_file` last showed (none after `set`
+    /// or `clear`).
+    file: RefCell<Option<(RevPair, String)>>,
     window: Box<dyn Access>,
 }
 
@@ -480,6 +483,7 @@ impl DiffPaneModel {
             view: RefCell::default(),
             expanded: RefCell::default(),
             whole_file: Cell::new(g.get_whole_file()),
+            file: RefCell::default(),
             window: Box::new(Window(c.as_weak())),
         });
         let weak = Rc::downgrade(&pane);
@@ -516,8 +520,36 @@ impl DiffPaneModel {
         pane
     }
 
+    /// Shows the diff of `path` under `pair`, with its header. Another file
+    /// starts at its first change (`set`); the same file again (diffed anew,
+    /// e.g. after a whitespace/case option changed) keeps the reader's place
+    /// (`replace`).
+    pub fn show_file(
+        &self,
+        pair: &RevPair,
+        path: &str,
+        diff: Rc<FileDiff>,
+        left_title: &str,
+        right_title: &str,
+    ) {
+        let same = self
+            .file
+            .borrow()
+            .as_ref()
+            .is_some_and(|(p, f)| p == pair && f == path);
+        self.set_path(path);
+        if same {
+            self.window.set_titles(left_title, right_title);
+            self.replace(diff);
+        } else {
+            self.set(diff, left_title, right_title);
+        }
+        *self.file.borrow_mut() = Some((pair.clone(), path.to_owned()));
+    }
+
     /// Shows `diff` folded and jumps to its first change.
     pub fn set(&self, diff: Rc<FileDiff>, left_title: &str, right_title: &str) {
+        self.file.borrow_mut().take();
         self.window.set_titles(left_title, right_title);
         let first = diff.blocks.first().copied();
         self.expanded.borrow_mut().clear();
@@ -713,6 +745,7 @@ impl DiffPaneModel {
 
     /// An empty pane.
     pub fn clear(&self) {
+        self.file.borrow_mut().take();
         self.window.set_titles("", "");
         self.window.set_path("");
         self.expanded.borrow_mut().clear();

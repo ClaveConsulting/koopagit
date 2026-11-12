@@ -97,6 +97,45 @@ fn pane_model_sets_rows_and_walks_changes() {
     assert_eq!(g.get_current(), -1);
 }
 
+#[test]
+fn the_same_file_diffed_again_keeps_the_place() {
+    use koopagit_core::compare::{RevPair, Side};
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let g = dlg.global::<DiffPane>();
+    let pair = |id: &str| RevPair {
+        base: Side::EmptyTree,
+        target: Side::Commit(id.into()),
+        note: None,
+    };
+    let d = Rc::new(two_block_diff());
+    let blocks = d.blocks.clone();
+    pane.show_file(&pair("a"), "x.txt", d.clone(), "l", "r");
+    assert_eq!(g.get_path_name(), "x.txt");
+    assert_eq!(g.get_current(), blocks[0] as i32);
+    assert!(pane.next_change());
+    g.set_scroll_y(-40.0);
+    // Diffed again (whitespace/case options changed): the place stays.
+    pane.show_file(&pair("a"), "x.txt", d.clone(), "l", "r");
+    assert_eq!(g.get_current(), blocks[1] as i32);
+    assert_eq!(g.get_scroll_y(), -40.0);
+    // Another file, or the same path under another pair, starts over.
+    pane.show_file(&pair("a"), "y.txt", d.clone(), "l", "r");
+    assert_eq!(g.get_current(), blocks[0] as i32);
+    assert!(pane.next_change());
+    pane.show_file(&pair("b"), "y.txt", d.clone(), "l", "r");
+    assert_eq!(g.get_current(), blocks[0] as i32);
+    // After `clear` nothing counts as the same file.
+    assert!(pane.next_change());
+    pane.clear();
+    pane.show_file(&pair("b"), "y.txt", d, "l", "r");
+    assert_eq!(g.get_current(), blocks[0] as i32);
+}
+
 fn file_rows(n: usize) -> slint::ModelRc<koopagit_dialogs::FileRow> {
     let rows: Vec<koopagit_dialogs::FileRow> = (0..n)
         .map(|i| koopagit_dialogs::FileRow {

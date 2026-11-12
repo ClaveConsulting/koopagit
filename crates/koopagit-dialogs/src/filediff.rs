@@ -157,7 +157,8 @@ struct FileReq {
 /// What the worker reports for one file: its diff, then its colouring.
 enum Loaded {
     Diff {
-        diff: FileDiff,
+        diff: Box<FileDiff>,
+        pair: RevPair,
         path: String,
         left_title: String,
         right_title: String,
@@ -186,7 +187,8 @@ fn load_file(repo: &Repo, req: FileReq) -> (Loaded, HighlightJob, Trace) {
     let (left_title, right_title) =
         crate::diffpane::side_labels(repo, &req.pair, &req.old_path, &req.path);
     let loaded = Loaded::Diff {
-        diff,
+        diff: Box::new(diff),
+        pair: req.pair,
         path: req.path,
         left_title,
         right_title,
@@ -288,13 +290,13 @@ fn build(
             move |l: Loaded| match l {
                 Loaded::Diff {
                     diff,
+                    pair,
                     path,
                     left_title,
                     right_title,
                     trace,
                 } => {
-                    pane.set_path(&path);
-                    pane.set(Rc::new(diff), &left_title, &right_title);
+                    pane.show_file(&pair, &path, Rc::from(diff), &left_title, &right_title);
                     trace.stage("model set");
                 }
                 Loaded::Highlight(hl, trace) => {
