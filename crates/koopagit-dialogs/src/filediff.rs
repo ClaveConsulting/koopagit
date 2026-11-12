@@ -25,7 +25,7 @@ use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
 use crate::worker::{Emit, LatestWorker};
 use crate::{
-    Context, DialogResult, FileDiffDialog, FileListBridge, FileRow, MenuBlock, msgbox,
+    Context, DialogResult, DiffPane, FileDiffDialog, FileListBridge, FileRow, MenuBlock, msgbox,
     spawn_launcher,
 };
 
@@ -158,6 +158,7 @@ struct FileReq {
 enum Loaded {
     Diff {
         diff: FileDiff,
+        path: String,
         left_title: String,
         right_title: String,
         trace: Trace,
@@ -182,10 +183,13 @@ fn load_file(repo: &Repo, req: FileReq) -> (Loaded, HighlightJob, Trace) {
     };
     req.trace.stage("diff computed");
     let job = HighlightJob::of(&req.path, &diff);
+    let (left_title, right_title) =
+        crate::diffpane::side_labels(repo, &req.pair, &req.old_path, &req.path);
     let loaded = Loaded::Diff {
         diff,
-        left_title: repo.side_title(&req.pair.base, &req.old_path),
-        right_title: repo.side_title(&req.pair.target, &req.path),
+        path: req.path,
+        left_title,
+        right_title,
         trace: req.trace.clone(),
     };
     (loaded, job, req.trace)
@@ -200,9 +204,10 @@ fn side_of(rev: &str) -> Side {
     }
 }
 
-/// The whitespace options of the Diff Options menu, for the built-in diff.
+/// The whitespace options of the Diff Options menu and the pane toolbar,
+/// for the built-in diff.
 fn pane_options(d: &FileDiffDialog) -> diff::DiffOptions {
-    diff::DiffOptions {
+    let menu = diff::DiffOptions {
         whitespace: if d.get_opt_all() {
             diff::Whitespace::IgnoreAll
         } else if d.get_opt_change() {
@@ -212,7 +217,8 @@ fn pane_options(d: &FileDiffDialog) -> diff::DiffOptions {
         },
         ignore_case: false,
         ignore_eol: true,
-    }
+    };
+    crate::diffpane::pane_options(d, menu)
 }
 
 fn build(
@@ -263,6 +269,7 @@ fn build(
 
     // The built-in diff follows the current row, loaded off the UI thread.
     let pane = DiffPaneModel::attach(&dlg);
+    crate::diffpane::setup_builtin(&dlg, &settings);
     let worker = {
         let workdir = repo.workdir().to_owned();
         let pane = pane.clone();
@@ -281,10 +288,12 @@ fn build(
             move |l: Loaded| match l {
                 Loaded::Diff {
                     diff,
+                    path,
                     left_title,
                     right_title,
                     trace,
                 } => {
+                    pane.set_path(&path);
                     pane.set(Rc::new(diff), &left_title, &right_title);
                     trace.stage("model set");
                 }
@@ -295,12 +304,12 @@ fn build(
             },
         ))
     };
-    {
+    let show_file: Rc<dyn Fn(Option<usize>)> = {
         let state = state.clone();
         let weak = dlg.as_weak();
         let pane = pane.clone();
         let worker = worker.clone();
-        menu.set_on_current(move |current| {
+        Rc::new(move |current| {
             let Some(d) = weak.upgrade() else { return };
             let file = current.and_then(|r| {
                 let st = state.borrow();
@@ -331,7 +340,17 @@ fn build(
                 opts: pane_options(&d),
                 trace,
             });
-        });
+        })
+    };
+    {
+        let show_file = show_file.clone();
+        menu.set_on_current(move |current| show_file(current));
+    }
+    {
+        // The pane toolbar's whitespace/case choices: diff the file again.
+        let menu = menu.clone();
+        dlg.global::<DiffPane>()
+            .on_options_changed(move || show_file(menu.last_current.get()));
     }
     {
         let pane = pane.clone();

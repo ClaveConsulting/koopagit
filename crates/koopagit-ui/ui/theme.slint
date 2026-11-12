@@ -73,11 +73,25 @@ export global Theme {
     out property <color> diff-header: !modern ? #0366d630 : dark ? #7b93f529 : #3a5ccc1c;
     out property <color> diff-hunk-fg: !modern ? #6f42c1 : dark ? #b693ff : #7a49d6;
     out property <color> gutter: !modern ? #8888 : disabled;
-    // Changed characters, overview ruler marks and the current block.
-    // Provisional values: the look task replaces them with the final palette.
-    out property <color> diff-del-char: deleted.with-alpha(0.35);
-    out property <color> diff-add-char: renamed.with-alpha(0.35);
-    out property <color> diff-current: accent.with-alpha(0.18);
+    // The diff pane (diffpane.slint): VS Code Dark Modern / Light Modern in
+    // the modern looks; Classic keeps the pane's colours from before them.
+    out property <color> diff-bg: !modern ? transparent : dark ? #1e1e1e : #ffffff;
+    out property <color> diff-fg: !modern ? (dark ? #ffffff : #000000e6) : dark ? #cccccc : #3b3b3b;
+    out property <color> diff-lno: !modern ? gutter : dark ? #6e7681 : #8c8c8c;
+    out property <color> diff-del-line: !modern ? #d73a4930 : dark ? #ff000021 : #ffebe9;
+    // Changed characters (and the overview ruler's marks).
+    out property <color> diff-del-char: !modern ? deleted.with-alpha(0.35) : dark ? #ff000061 : #ffc1c0;
+    out property <color> diff-add-line: !modern ? #28a74530 : dark ? #9bb95524 : #e6ffec;
+    out property <color> diff-add-char: !modern ? renamed.with-alpha(0.35) : dark ? #9bb95566 : #abf2bc;
+    // Diagonal stripes of the padding rows (no line on that side).
+    out property <color> diff-pad-stripe: !modern ? #8881 : dark ? #cccccc0f : #0000000a;
+    out property <color> diff-fold-bg: !modern ? diff-hunk : dark ? #252526 : #f3f3f3;
+    out property <color> diff-fold-fg: !modern ? muted : dark ? #8b8b8b : #6e6e6e;
+    // Lines between the sides, toolbar, header and ruler.
+    out property <color> diff-sep: !modern ? gutter : dark ? #2b2b2b : #e5e5e5;
+    out property <color> diff-toolbar-bg: !modern ? transparent : dark ? #181818 : #f8f8f8;
+    // The current block.
+    out property <color> diff-current: !modern ? accent.with-alpha(0.18) : dark ? #ffffff0d : #0000000a;
 
     // Log ref labels (Colors 2 page kinds): 0 current, 1 local, 2 remote, 3 tag, 4 stash, 5 other.
     out property <length> chip-height: modern ? 18px : 16px;

@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use common::*;
 use koopagit_dialogs::*;
+use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 fn sized(win: &slint::Window) {
@@ -89,7 +90,8 @@ fn merge_scroll_keys_move_the_view() {
     dlg.show().unwrap();
     let w = dlg.window();
     press(w, K::DownArrow);
-    assert_eq!(dlg.get_scroll_y(), -18.0);
+    let row = dlg.global::<DiffPane>().get_row_height();
+    assert_eq!(dlg.get_scroll_y(), -row, "one row of the pane font");
     press(w, K::UpArrow);
     press(w, K::UpArrow);
     assert_eq!(dlg.get_scroll_y(), 0.0, "clamped at the top");
@@ -103,6 +105,33 @@ fn merge_scroll_keys_move_the_view() {
     assert_eq!(dlg.get_scroll_y(), bottom, "clamped at the bottom");
     press(w, K::Home);
     assert_eq!(dlg.get_scroll_y(), 0.0);
+}
+
+/// The pane toolbar's ↑/↓ buttons walk the changes like the keys do.
+#[test]
+fn merge_toolbar_buttons_step_through_changes() {
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let (next, on_next) = counter();
+    let (prev, on_prev) = counter();
+    dlg.global::<DiffPane>().on_next_change(on_next);
+    dlg.global::<DiffPane>().on_previous_change(on_prev);
+    sized(dlg.window());
+    dlg.show().unwrap();
+    // The toolbar runs along the top of the 1100px-wide window; from the
+    // right (6px padding, 24px buttons 4px apart): ⋯, ¶, ≡, ↓, ↑.
+    let (y, button) = (15.0, |from_right: f32| {
+        1100.0 - 6.0 - 12.0 - from_right * 28.0
+    });
+    click(dlg.window(), button(3.0), y, PointerEventButton::Left);
+    assert_eq!((next.get(), prev.get()), (1, 0), "↓ is next change");
+    click(dlg.window(), button(4.0), y, PointerEventButton::Left);
+    assert_eq!((next.get(), prev.get()), (1, 1), "↑ is previous change");
+    // The keys still go to the window's own callbacks.
+    let (keys, on_key) = counter();
+    dlg.on_next_difference(on_key);
+    press(dlg.window(), K::F7);
+    assert_eq!((keys.get(), next.get()), (1, 1));
 }
 
 /// Ctrl+End lands on the very bottom whatever the view height, not on the

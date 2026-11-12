@@ -35,8 +35,8 @@ use crate::menus::{Menu, MenuCache, to_model};
 use crate::selection::{Mods, Selection};
 use crate::worker::{Emit, LatestWorker};
 use crate::{
-    Context, DialogResult, FileListBridge, GraphPath, LogDialog, LogRow, MenuBlock, RefChip,
-    StatRow, StatisticsDialog, keep_alive, spawn_launcher,
+    Context, DialogResult, DiffPane, FileListBridge, GraphPath, LogDialog, LogRow, MenuBlock,
+    RefChip, StatRow, StatisticsDialog, keep_alive, spawn_launcher,
 };
 
 /// Lane width: three quarters of the Classic row height, as upstream's `DrawGraph`.
@@ -403,6 +403,7 @@ enum LogMsg {
     Diff {
         index: usize,
         diff: FileDiff,
+        path: String,
         titles: (String, String),
         trace: Trace,
     },
@@ -583,13 +584,12 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
         },
     };
     req.trace.stage("diff computed");
+    let titles = crate::diffpane::side_labels(repo, &req.pair, &req.old_path, &req.path);
     LogMsg::Diff {
         index: req.index,
         diff,
-        titles: (
-            repo.side_title(&req.pair.base, &req.old_path),
-            repo.side_title(&req.pair.target, &req.path),
-        ),
+        path: req.path,
+        titles,
         trace: req.trace,
     }
 }
@@ -917,6 +917,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     // The diff column: selections and files load on a worker thread; only
     // the newest request's results are applied.
     let pane = DiffPaneModel::attach(&dlg);
+    crate::diffpane::setup_builtin(&dlg, &settings);
     // Set while Rust selects the shown file, so that doesn't start a load.
     let selecting = Rc::new(std::cell::Cell::new(false));
     let worker: Rc<LatestWorker<LogWork>> = {
@@ -1033,10 +1034,12 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     LogMsg::Diff {
                         index,
                         diff,
+                        path,
                         titles,
                         trace,
                     } => {
                         if files_menu.current_row() == Some(index) {
+                            pane.set_path(&path);
                             pane.set(Rc::new(diff), &titles.0, &titles.1);
                             trace.stage("model set");
                         }
@@ -1067,12 +1070,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             },
         ))
     };
-    {
+    let show_file: Rc<dyn Fn(Option<usize>)> = {
         let state = state.clone();
         let worker = worker.clone();
         let pane = pane.clone();
         let selecting = selecting.clone();
-        files_menu.set_on_current(move |current| {
+        let weak = dlg.as_weak();
+        Rc::new(move |current| {
             if selecting.get() {
                 return;
             }
@@ -1080,6 +1084,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 pane.clear();
                 return;
             };
+            let Some(d) = weak.upgrade() else { return };
             let st = state.borrow();
             let (Some(pair), Some(f)) = (st.pair.clone(), st.files.get(i)) else {
                 return;
@@ -1091,10 +1096,20 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 index: i,
                 old_path: f.old_path.clone().unwrap_or_else(|| f.path.clone()),
                 path: f.path.clone(),
-                opts: diff::DiffOptions::default(),
+                opts: crate::diffpane::pane_options(&d, diff::DiffOptions::default()),
                 trace,
             }));
-        });
+        })
+    };
+    {
+        let show_file = show_file.clone();
+        files_menu.set_on_current(move |current| show_file(current));
+    }
+    {
+        // The pane toolbar's whitespace/case choices: diff the file again.
+        let files_menu = files_menu.clone();
+        dlg.global::<DiffPane>()
+            .on_options_changed(move || show_file(files_menu.current_row()));
     }
     {
         let pane = pane.clone();
@@ -1319,7 +1334,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 contiguous: st.sel.is_contiguous(),
                 head: st.head.clone(),
                 keep_file,
-                opts: diff::DiffOptions::default(),
+                opts: crate::diffpane::pane_options(&d, diff::DiffOptions::default()),
                 trace,
             };
             drop(st);

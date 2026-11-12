@@ -783,6 +783,13 @@ fn diff_viewer() -> Vec<Opt> {
         "DiffViewer",
         "KoopaGitUDiff",
     ));
+    // KoopaGit: the font of the built-in diff (TortoiseGitMerge's own font
+    // settings; KoopaGit defaults, docs/divergences.md).
+    v.extend([
+        group("Font"),
+        text("Font:", r"TortoiseGitMerge\LogFontName", "Cascadia Code"),
+        number("Font size:", r"TortoiseGitMerge\LogFontSize", "13"),
+    ]);
     v
 }
 

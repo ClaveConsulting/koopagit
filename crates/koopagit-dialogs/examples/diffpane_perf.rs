@@ -7,7 +7,8 @@
 
 use std::time::{Duration, Instant};
 
-use koopagit_dialogs::{DiffPane, DiffRow, DiffViewer, TextSpan, ViewerStyle};
+use koopagit_core::settings::Settings;
+use koopagit_dialogs::{DiffPane, DiffRow, DiffViewer, TextSpan};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 const LINES: usize = 5_000;
@@ -39,8 +40,8 @@ fn spans(text: &str) -> ModelRc<TextSpan> {
 
 fn main() -> Result<(), slint::PlatformError> {
     let dlg = DiffViewer::new()?;
-    dlg.global::<ViewerStyle>()
-        .set_mono("DejaVu Sans Mono".into());
+    // The real look: the pane font of default settings (bundled Cascadia Code).
+    koopagit_dialogs::diffpane::apply_font(&dlg, &Settings::default());
     let rows: Vec<DiffRow> = (0..LINES)
         .map(|i| {
             let kind = match i % 40 {

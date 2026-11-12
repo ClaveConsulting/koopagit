@@ -91,7 +91,7 @@ fn log_selection_loads_in_the_background() {
             weak.upgrade().is_some_and(|d| {
                 let g = d.global::<DiffPane>();
                 file_paths(&d) == ["a.txt"]
-                    && g.get_right_title().starts_with("a.txt")
+                    && g.get_path_name() == "a.txt"
                     && g.get_rows().row_count() > 0
             })
         }

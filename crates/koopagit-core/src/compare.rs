@@ -154,18 +154,21 @@ impl Repo {
     /// The pane title of `path` at `side`: `path: <short id>` like the
     /// KoopaGitMerge titles, resolved in-process.
     pub fn side_title(&self, side: &Side, path: &str) -> String {
+        format!("{path}: {}", self.side_label(side))
+    }
+
+    /// The revision part of [`Repo::side_title`]: a short hash, "Working
+    /// Tree" or "(none)".
+    pub fn side_label(&self, side: &Side) -> String {
         match side {
-            Side::EmptyTree => format!("{path}: (none)"),
-            Side::WorkingTree => format!("{path}: Working Tree"),
-            Side::Commit(rev) => {
-                let short = self
-                    .gix()
-                    .rev_parse_single(rev.as_str())
-                    .ok()
-                    .and_then(|id| id.shorten().ok())
-                    .map_or_else(|| rev.clone(), |p| p.to_string());
-                format!("{path}: {short}")
-            }
+            Side::EmptyTree => "(none)".to_owned(),
+            Side::WorkingTree => "Working Tree".to_owned(),
+            Side::Commit(rev) => self
+                .gix()
+                .rev_parse_single(rev.as_str())
+                .ok()
+                .and_then(|id| id.shorten().ok())
+                .map_or_else(|| rev.clone(), |p| p.to_string()),
         }
     }
 

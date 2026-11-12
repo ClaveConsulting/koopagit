@@ -305,7 +305,7 @@ fn clicking_a_fold_bar_expands_it() {
 fn ruler_thumb_and_marks_share_whole_file_fractions() {
     use koopagit_core::diffload::{Content, file_diff};
     use koopagit_dialogs::diffpane::DiffPaneModel;
-    use koopagit_dialogs::{DiffPane, DiffViewer, ViewerStyle};
+    use koopagit_dialogs::{DiffPane, DiffViewer};
     use slint::Model;
     init();
     let dlg = DiffViewer::new().unwrap();
@@ -327,7 +327,7 @@ fn ruler_thumb_and_marks_share_whole_file_fractions() {
     let marks: Vec<_> = g.get_marks().iter().collect();
     assert_eq!(marks.len(), 2);
     // A list five rows tall.
-    let height = 5.0 * dlg.global::<ViewerStyle>().get_row_height();
+    let height = 5.0 * g.get_row_height();
     let thumb = || {
         let y = g.get_scroll_y();
         (g.invoke_thumb_start(y), g.invoke_thumb_end(y, height))
@@ -350,7 +350,35 @@ fn ruler_thumb_and_marks_share_whole_file_fractions() {
     assert!(t.1 - t.0 < 0.05, "the box covers only the rows in view");
 
     // A fold bar at the top spans the lines it hides.
-    g.set_scroll_y(-9.0 * dlg.global::<ViewerStyle>().get_row_height());
+    g.set_scroll_y(-9.0 * g.get_row_height());
     assert_eq!(g.invoke_thumb_start(g.get_scroll_y()), 9.0 / 200.0);
     assert_eq!(g.invoke_ruler_fraction(9, true), 187.0 / 200.0);
+}
+
+#[test]
+fn pane_toolbar_options_add_to_the_dialog_options() {
+    use koopagit_core::diff::{DiffOptions, Whitespace};
+    use koopagit_dialogs::diffpane::pane_options;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let g = dlg.global::<DiffPane>();
+    let base = DiffOptions {
+        ignore_eol: true,
+        ..DiffOptions::default()
+    };
+    assert_eq!(pane_options(&dlg, base), base);
+    g.set_whitespace(1);
+    g.set_ignore_case(true);
+    let o = pane_options(&dlg, base);
+    assert_eq!(
+        (o.whitespace, o.ignore_case, o.ignore_eol),
+        (Whitespace::IgnoreChanges, true, true)
+    );
+    // The dialog's stronger choice stays.
+    let all = DiffOptions {
+        whitespace: Whitespace::IgnoreAll,
+        ..base
+    };
+    assert_eq!(pane_options(&dlg, all).whitespace, Whitespace::IgnoreAll);
 }
