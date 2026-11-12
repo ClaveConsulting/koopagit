@@ -53,7 +53,8 @@ export component FileDiffDialog inherits KoopaWindow {
     title: root.dialog-title;
     preferred-width: 1240px;
     preferred-height: 800px;
-    min-width: 480px;
+    // Room for the file list and the diff column at their minimum widths.
+    min-width: 560px;
     min-height: 420px;
 
     forward-focus: list;
@@ -158,8 +159,14 @@ export component FileDiffDialog inherits KoopaWindow {
             // KoopaGit: the selected file's diff beside the list (docs/divergences.md).
             body := HorizontalLayout {
                 vertical-stretch: 1;
+                // The remembered width is preferred: a window too narrow for
+                // it narrows the list (down to the splitter's minimum), so the
+                // diff column and the splitter stay on screen.
                 VerticalLayout {
-                    width: root.list-width;
+                    min-width: 200px;
+                    preferred-width: max(200px, root.list-width);
+                    max-width: max(200px, root.list-width);
+                    horizontal-stretch: 0;
                     spacing: 4px;
                     Rectangle {
                         vertical-stretch: 3;
@@ -202,7 +209,10 @@ export component FileDiffDialog inherits KoopaWindow {
                     minimum: 200px;
                     maximum: body.width - 300px;
                 }
-                DiffPaneView { horizontal-stretch: 1; }
+                DiffPaneView {
+                    horizontal-stretch: 1;
+                    min-width: 300px;
+                }
             }
         }
       }

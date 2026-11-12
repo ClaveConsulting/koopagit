@@ -33,10 +33,13 @@ export component Splitter inherits Rectangle {
         mouse-cursor: root.vertical ? MouseCursor.row-resize : MouseCursor.col-resize;
         // The bar sits right after the first pane, so it moves with every
         // step: each move adds the pointer's offset from the press point.
+        // A remembered size beyond `maximum` (the pane was shown smaller)
+        // counts as `maximum`, so the drag starts where the bar is drawn.
         moved => {
             if (self.pressed) {
                 root.position = clamp(
-                    root.position + (root.vertical ? self.mouse-y - self.pressed-y : self.mouse-x - self.pressed-x),
+                    min(root.position, max(root.minimum, root.maximum))
+                        + (root.vertical ? self.mouse-y - self.pressed-y : self.mouse-x - self.pressed-x),
                     root.minimum,
                     max(root.minimum, root.maximum));
             }

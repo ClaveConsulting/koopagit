@@ -313,13 +313,21 @@ export component LogDialog inherits KoopaWindow {
             // file's diff is a column on the right (docs/divergences.md).
             band := HorizontalLayout {
                 vertical-stretch: 1;
+                // The remembered sizes are preferred sizes: a window too small
+                // for them shrinks the file list, then these panes (down to
+                // the splitters' minimums), so the diff column and every
+                // splitter stay on screen.
                 left := VerticalLayout {
-                    min-width: root.diff-visible ? root.left-width : 0px;
-                    max-width: root.diff-visible ? root.left-width : 100000px;
+                    min-width: root.diff-visible ? 320px : 0px;
+                    preferred-width: root.diff-visible ? max(320px, root.left-width) : 0px;
+                    max-width: root.diff-visible ? max(320px, root.left-width) : 100000px;
                     horizontal-stretch: root.diff-visible ? 0 : 1;
                     // Revision list
-                    Panel {
-                        height: root.list-height;
+                    list-panel := Panel {
+                        min-height: 80px;
+                        preferred-height: max(80px, root.list-height);
+                        max-height: max(80px, root.list-height);
+                        vertical-stretch: 0;
                         // The log list's own keys (CGitLogListBase); a row click focuses it.
                         log-list := FocusScope {
                             key-pressed(e) => {
@@ -455,11 +463,14 @@ export component LogDialog inherits KoopaWindow {
                         vertical: true;
                         position <=> root.list-height;
                         minimum: 80px;
-                        maximum: left.height - root.message-height - 90px;
+                        maximum: left.height - message-panel.height - 90px;
                     }
                     // Message pane: selectable text with Copy / Copy all / Edit Notes.
-                    Panel {
-                        height: root.message-height;
+                    message-panel := Panel {
+                        min-height: 40px;
+                        preferred-height: max(40px, root.message-height);
+                        max-height: max(40px, root.message-height);
+                        vertical-stretch: 0;
                         DynMenuArea {
                             blocks() => {
                                 return root.message-menu(msg-input.anchor-position-byte-offset != msg-input.cursor-position-byte-offset);
@@ -493,7 +504,7 @@ export component LogDialog inherits KoopaWindow {
                         vertical: true;
                         position <=> root.message-height;
                         minimum: 40px;
-                        maximum: left.height - root.list-height - 90px;
+                        maximum: left.height - list-panel.height - 90px;
                     }
                     if root.files-note != "": Text {
                         text: root.files-note;
@@ -502,6 +513,7 @@ export component LogDialog inherits KoopaWindow {
                     }
                     FileList {
                         vertical-stretch: 1;
+                        min-height: 80px;
                         rows: root.files;
                         current <=> root.files-current;
                         checkable: false;
@@ -515,7 +527,10 @@ export component LogDialog inherits KoopaWindow {
                     minimum: 320px;
                     maximum: band.width - 300px;
                 }
-                if root.diff-visible: DiffPaneView { horizontal-stretch: 1; }
+                if root.diff-visible: DiffPaneView {
+                    horizontal-stretch: 1;
+                    min-width: 300px;
+                }
             }
             if root.copy-text != "": HorizontalBox {
                 padding: 0;

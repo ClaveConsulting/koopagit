@@ -63,6 +63,85 @@ fn splitter_drags_and_clamps() {
     assert_eq!(host.get_moves(), 3);
 }
 
+/// Drags 40 px (up or left) from each of `starts` in turn until `moved`
+/// reports the drag took; the start that worked.
+fn find_splitter(
+    win: &slint::Window,
+    starts: impl IntoIterator<Item = (f32, f32)>,
+    vertical: bool,
+    moved: impl Fn() -> bool,
+) -> Option<(f32, f32)> {
+    starts.into_iter().find(|&(x, y)| {
+        let to = if vertical {
+            (x, y - 40.0)
+        } else {
+            (x - 40.0, y)
+        };
+        drag(win, (x, y), &[to]);
+        moved()
+    })
+}
+
+#[test]
+fn remembered_pane_sizes_too_big_for_the_window_stay_draggable() {
+    use koopagit_dialogs::{FileDiffDialog, LogDialog};
+    init();
+    let size = slint::LogicalSize::new(900.0, 700.0);
+    let new_log = || {
+        let d = LogDialog::new().unwrap();
+        d.set_left_width(1000.0);
+        d.set_list_height(900.0);
+        d.set_message_height(400.0);
+        d.show().unwrap();
+        d.window().set_size(size);
+        d
+    };
+    // The left column's divider is on screen, with the diff column right of
+    // it; dragging starts from where it is drawn.
+    let d = new_log();
+    let at = find_splitter(
+        d.window(),
+        (0..450).map(|i| (i as f32 * 2.0, 400.0)),
+        false,
+        || d.get_left_width() != 1000.0,
+    );
+    let (x, _) = at.expect("the Log's column divider is in the window");
+    assert!(x <= 900.0 - 300.0, "the diff column keeps 300 px: {x}");
+    assert!(d.get_left_width() <= x - 30.0);
+    // The list/message divider (first from the top) and the message/files
+    // divider (first from the bottom) too.
+    let d = new_log();
+    let at = find_splitter(
+        d.window(),
+        (0..350).map(|i| (100.0, i as f32 * 2.0)),
+        true,
+        || d.get_list_height() != 900.0,
+    );
+    assert!(at.is_some_and(|(_, y)| y < 700.0 - 100.0));
+    let d = new_log();
+    let at = find_splitter(
+        d.window(),
+        (0..350).map(|i| (100.0, 700.0 - i as f32 * 2.0)),
+        true,
+        || d.get_message_height() != 400.0,
+    );
+    assert!(at.is_some_and(|(_, y)| y < 700.0 - 80.0), "{at:?}");
+
+    // Compare Revisions: a remembered list wider than the window.
+    let c = FileDiffDialog::new().unwrap();
+    c.set_list_width(1100.0);
+    c.show().unwrap();
+    c.window().set_size(slint::LogicalSize::new(800.0, 600.0));
+    let at = find_splitter(
+        c.window(),
+        (0..400).map(|i| (i as f32 * 2.0, 450.0)),
+        false,
+        || c.get_list_width() != 1100.0,
+    );
+    let (x, _) = at.expect("Compare's divider is in the window");
+    assert!(x <= 800.0 - 300.0, "the diff column keeps 300 px: {x}");
+}
+
 fn two_block_diff() -> koopagit_core::diffload::FileDiff {
     use koopagit_core::diffload::{Content, file_diff};
     let old = Content::Text("line a\nline b\nline c\nline d\nline e\nline f\nline g\n".into());
