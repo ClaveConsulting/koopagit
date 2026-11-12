@@ -1352,8 +1352,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
 
     reload();
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::LOG)?;
 
     if !forced_whole {
         settings.set_bool(&whole_key, dlg.get_whole_project());

@@ -1631,8 +1631,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         });
     }
 
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::SETTINGS)?;
     Ok(0)
 }
 

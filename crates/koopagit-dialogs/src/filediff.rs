@@ -345,8 +345,7 @@ pub fn run(
         });
     }
 
-    crate::window::prepare(&dlg);
-    dlg.run()?;
+    crate::window::run(&dlg, crate::window::names::FILE_DIFF)?;
     Ok(0)
 }
 
