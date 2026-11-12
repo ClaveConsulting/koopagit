@@ -4,8 +4,8 @@
 pub use crate::compare::Content;
 use crate::compare::MAX_DIFF_LINES;
 use crate::diff::{
-    AlignedRow, DiffOptions, RowKind, align, diff_lines, difference_blocks, display_line,
-    split_lines,
+    AlignedRow, DiffOptions, RowKind, Segments, align, diff_lines, difference_blocks, display_line,
+    row_segments, split_lines,
 };
 
 pub const BINARY_TEXT: &str = "Binary files differ. Press Enter to open them in KoopaGitMerge.";
@@ -19,6 +19,9 @@ pub struct FileDiff {
     pub left: Vec<String>,
     pub right: Vec<String>,
     pub rows: Vec<AlignedRow>,
+    /// Changed character ranges per row (char indices into the display
+    /// lines); `Some` for `Changed` rows.
+    pub segments: Vec<Option<Segments>>,
     /// Start row of every block of differences.
     pub blocks: Vec<usize>,
     /// Shown instead of the rows when set.
@@ -57,10 +60,13 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
         ignore_eol: true,
         ..*opts
     };
-    let rows = align(&diff_lines(&a, &b, &opts));
+    let rows = align(&diff_lines(&a, &b, &opts), &a, &b);
+    let left: Vec<String> = a.iter().map(|l| display_line(l)).collect();
+    let right: Vec<String> = b.iter().map(|l| display_line(l)).collect();
     FileDiff {
-        left: a.iter().map(|l| display_line(l)).collect(),
-        right: b.iter().map(|l| display_line(l)).collect(),
+        segments: row_segments(&rows, &left, &right),
+        left,
+        right,
         blocks: difference_blocks(&rows),
         rows,
         placeholder: None,

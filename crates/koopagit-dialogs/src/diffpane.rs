@@ -8,7 +8,7 @@ use koopagit_core::diff::{self, RowKind};
 use koopagit_core::diffload::FileDiff;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::{DiffPane, DiffRow, TextSpan, ViewerStyle};
+use crate::{DiffPane, DiffRow, Seg, TextSpan, ViewerStyle};
 
 /// One side's spans: a single plain span for a line, none for padding.
 fn line_spans(lines: &[String], i: Option<usize>) -> ModelRc<TextSpan> {
@@ -28,9 +28,21 @@ fn line_spans(lines: &[String], i: Option<usize>) -> ModelRc<TextSpan> {
 /// The pane's rows for `diff`.
 pub fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
     let number = |i: Option<usize>| i.map(|i| (i + 1).to_string()).unwrap_or_default().into();
+    let segs = |v: Option<&Vec<std::ops::Range<usize>>>| {
+        let v: Vec<Seg> = v
+            .into_iter()
+            .flatten()
+            .map(|r| Seg {
+                col: r.start as i32,
+                len: (r.end - r.start) as i32,
+            })
+            .collect();
+        ModelRc::new(VecModel::from(v))
+    };
     diff.rows
         .iter()
-        .map(|r| DiffRow {
+        .enumerate()
+        .map(|(k, r)| DiffRow {
             lno: number(r.left),
             rno: number(r.right),
             kind: match r.kind {
@@ -41,8 +53,8 @@ pub fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
             },
             lspans: line_spans(&diff.left, r.left),
             rspans: line_spans(&diff.right, r.right),
-            lsegs: ModelRc::default(),
-            rsegs: ModelRc::default(),
+            lsegs: segs(diff.segments.get(k).and_then(|s| s.as_ref()).map(|s| &s.0)),
+            rsegs: segs(diff.segments.get(k).and_then(|s| s.as_ref()).map(|s| &s.1)),
             fold: 0,
         })
         .collect()

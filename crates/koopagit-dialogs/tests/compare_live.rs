@@ -71,7 +71,9 @@ fn compare_revisions_browses_diffs_in_place() {
     );
     assert_eq!(dlg.get_current_row(), 0);
     let g = dlg.global::<DiffPane>();
-    assert_eq!(side_text(&g.get_rows().row_data(0).unwrap().rspans), "a2");
+    // "a1" and "a2" are too dissimilar to pair, so row 0 is the removal and
+    // the addition follows it.
+    assert_eq!(side_text(&g.get_rows().row_data(1).unwrap().rspans), "a2");
 
     press(w, K::DownArrow);
     assert!(spin_until(shows("b.txt")), "second file's diff replaces it");
