@@ -322,3 +322,89 @@ fn viewer_style_takes_the_configured_font() {
         assert_eq!(g.get_font_size(), 13.0, "{bad}");
     }
 }
+
+fn two_block_diff() -> koopagit_core::diffload::FileDiff {
+    use koopagit_core::diffload::{Content, file_diff};
+    let old = Content::Text("line a\nline b\nline c\nline d\nline e\nline f\nline g\n".into());
+    let new = Content::Text("line a\nline B\nline c\nline d\nline e\nline F\nline g\n".into());
+    let d = file_diff(&old, &new, &Default::default());
+    assert_eq!(d.blocks.len(), 2);
+    d
+}
+
+/// KoopaGitMerge opens with the caret on the right side (upstream's
+/// LoadViews activates the right view); F7 and friends move it.
+#[test]
+fn merge_opens_with_the_caret_on_the_right_side() {
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let d = Rc::new(two_block_diff());
+    let blocks = d.blocks.clone();
+    pane.set(d, "left.txt", "right.txt");
+    {
+        let next = pane.clone();
+        dlg.on_next_difference(move || {
+            next.key_next_change();
+        });
+        let previous = pane.clone();
+        dlg.on_previous_difference(move || {
+            previous.key_previous_change();
+        });
+    }
+    let (closed, on_close) = counter();
+    dlg.on_close_viewer(on_close);
+    sized(dlg.window());
+    dlg.show().unwrap();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_focus_side(), 1);
+    press(w, K::DownArrow);
+    assert_eq!(
+        pane.caret(1).pos,
+        Pos {
+            row: blocks[0] + 1,
+            ch: 0
+        }
+    );
+    press(w, K::F7);
+    assert_eq!(g.get_current(), blocks[1] as i32);
+    assert_eq!(
+        pane.caret(1).pos,
+        Pos {
+            row: blocks[1],
+            ch: 0
+        }
+    );
+    alt(w, K::UpArrow);
+    assert_eq!(g.get_current(), blocks[0] as i32);
+    assert_eq!(
+        pane.caret(1).pos,
+        Pos {
+            row: blocks[0],
+            ch: 0
+        }
+    );
+    // The toolbar moves the view only.
+    g.invoke_next_change();
+    assert_eq!(
+        pane.caret(1).pos,
+        Pos {
+            row: blocks[0],
+            ch: 0
+        }
+    );
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0);
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 1);
+    ctrl(w, K::Tab);
+    assert_eq!(g.get_focus_side(), 0);
+    let current = g.get_current();
+    chord(w, [K::Control, K::Shift], K::DownArrow);
+    assert_eq!((g.get_current(), g.get_focus_side()), (current, 0));
+    press(w, K::Escape);
+    assert_eq!(closed.get(), 1);
+}
