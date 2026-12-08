@@ -1025,12 +1025,9 @@ impl DiffPaneModel {
             PaneKey::SelectAll => self.with_caret(side, diffcaret::select_all),
             PaneKey::Copy => self.copy(),
             PaneKey::Change(d) => {
-                if d < 0 {
-                    self.previous_change();
-                } else {
-                    self.next_change();
+                if self.change_from_caret(side, d) {
+                    self.followed.set(Some(side));
                 }
-                self.caret_to_current(side);
             }
             PaneKey::Enter => self.enter(side),
         }
@@ -1048,13 +1045,45 @@ impl DiffPaneModel {
         }
     }
 
-    /// Side `side`'s caret to column 0 of the current difference, in view.
-    fn caret_to_current(&self, side: usize) {
-        let Some(row) = self.current() else {
-            return;
+    /// The start of the change after (`dir > 0`) or before (`dir < 0`) side
+    /// `side`'s caret. Upstream's `CBaseView::SelectNextBlock` starts from
+    /// the caret's line and first skips the rest of the block the caret is
+    /// in. Next: the first change starting below the caret's row. Previous:
+    /// the last change starting above the change the caret is in, or above
+    /// the caret's row when it is on an unchanged row.
+    fn change_after_caret(&self, side: usize, dir: i32) -> Option<usize> {
+        let diff = self.diff.borrow();
+        let row = self.carets.borrow()[side].pos.row;
+        if dir > 0 {
+            return diff::next_block(&diff.blocks, Some(row));
+        }
+        let start = diff
+            .blocks
+            .iter()
+            .copied()
+            .rev()
+            .find(|&b| b <= row)
+            .filter(|&b| {
+                diff.rows
+                    .get(b..=row)
+                    .is_some_and(|rs| rs.iter().all(|r| r.kind != RowKind::Equal))
+            })
+            .unwrap_or(row);
+        diff::prev_block(&diff.blocks, Some(start))
+    }
+
+    /// Makes the change after or before side `side`'s caret (see
+    /// `change_after_caret`) the current one, the caret at its start with
+    /// nothing selected, in view. With no change in that direction nothing
+    /// moves; `false` then.
+    fn change_from_caret(&self, side: usize, dir: i32) -> bool {
+        let Some(row) = self.change_after_caret(side, dir) else {
+            return false;
         };
+        self.jump(row);
         self.carets.borrow_mut()[side] = Caret::at(Pos { row, ch: 0 });
         self.follow_caret(side);
+        true
     }
 
     /// Opens the fold bar under side `side`'s caret, the caret staying on
@@ -1142,27 +1171,32 @@ impl DiffPaneModel {
         self.with_caret(self.caret_side(), |v, c| diffcaret::selection_text(v, c))
     }
 
-    /// The next difference (F7 and friends); the focused side's caret
-    /// follows. `false` at the last one.
+    /// The next difference (F7 and friends). With a side focused, the
+    /// change after its caret, which moves there; otherwise the one after
+    /// the current difference. `false` when there is none.
     pub fn key_next_change(&self) -> bool {
-        let moved = self.next_change();
-        self.caret_follows_change();
-        moved
+        self.key_change(1)
     }
 
-    /// The previous difference; the focused side's caret follows. `false`
-    /// at the first one.
+    /// The previous difference: before the focused side's caret, else
+    /// before the current difference. `false` when there is none.
     pub fn key_previous_change(&self) -> bool {
-        let moved = self.previous_change();
-        self.caret_follows_change();
-        moved
+        self.key_change(-1)
     }
 
-    fn caret_follows_change(&self) {
-        if let Ok(side) = usize::try_from(self.window.focus_side()) {
-            self.caret_to_current(side.min(1));
-            self.sync_caret();
-        }
+    fn key_change(&self, dir: i32) -> bool {
+        let Ok(side) = usize::try_from(self.window.focus_side()) else {
+            return if dir > 0 {
+                self.next_change()
+            } else {
+                self.previous_change()
+            };
+        };
+        let side = side.min(1);
+        self.window.set_caret_side(side as i32);
+        let moved = self.change_from_caret(side, dir);
+        self.sync_caret();
+        moved
     }
 }
 
