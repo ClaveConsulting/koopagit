@@ -658,18 +658,27 @@ fn enter_opens_a_fold_bar_and_rediffs_keep_the_caret() {
     pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
     assert_eq!(pane.caret(0).pos, Pos { row: 10, ch: 0 });
 
-    // An empty pane takes no keys.
+    // An empty pane leaves the movement keys to the window (KoopaGitMerge
+    // scrolls with them) but takes Ctrl+C, Ctrl+A and Enter, doing nothing,
+    // so the Log's Ctrl+C does not copy commits from inside the pane.
     pane.clear();
     assert_eq!(g.get_caret_row(), -1);
     assert!(!key(&g, 0, K::DownArrow, false, false));
+    assert!(g.invoke_pane_key(0, "c".into(), false, true, false));
+    assert!(g.invoke_pane_key(0, "a".into(), false, true, false));
+    assert!(key(&g, 0, K::Return, false, false));
+    assert_eq!(pane.selection_text(), None);
 
-    // Nor does a placeholder.
+    // So does a placeholder.
     let binary = file_diff(&Content::Binary, &Content::Binary, &Default::default());
     assert!(binary.placeholder.is_some());
     pane.set(Rc::new(binary), "l", "r");
     assert_eq!(g.get_caret_row(), -1);
     assert!(!key(&g, 0, K::DownArrow, false, false));
-    assert!(!g.invoke_pane_key(0, "c".into(), false, true, false));
+    assert!(g.invoke_pane_key(0, "c".into(), false, true, false));
+    assert!(key(&g, 0, K::Insert, false, true));
+    assert!(g.invoke_pane_key(0, "a".into(), false, true, false));
+    assert_eq!(g.get_caret_row(), -1);
     assert_eq!(pane.selection_text(), None);
 }
 
@@ -1101,4 +1110,57 @@ fn compare_ctrl_end_in_a_side_reaches_the_bottom_at_any_height() {
     press(w, K::F6);
     assert_eq!(g.get_focus_side(), 0);
     ctrl_end_in_a_side_reaches_the_bottom(w, &g);
+}
+
+/// A placeholder or empty pane with a side focused: Ctrl+C / Ctrl+Insert
+/// stay in the pane (copy nothing) instead of copying the Log's commits, and
+/// Ctrl+A selects no files.
+#[test]
+fn log_placeholder_pane_keeps_copy_and_select_all() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, FileListBridge, LogDialog};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    init();
+    let dlg = LogDialog::new().unwrap();
+    dlg.set_files(file_rows(3));
+    let codes = Rc::new(RefCell::new(Vec::new()));
+    {
+        let codes = codes.clone();
+        dlg.global::<FileListBridge>().on_key(move |_, code, _| {
+            codes.borrow_mut().push(code);
+            if code == 1 { 1 } else { 0 }
+        });
+    }
+    let (copied, on_copy) = counter();
+    dlg.on_copy_selection(on_copy);
+    let pane = DiffPaneModel::attach(&dlg);
+    let binary = file_diff(&Content::Binary, &Content::Binary, &Default::default());
+    assert!(binary.placeholder.is_some());
+    pane.set(Rc::new(binary), "l", "r");
+    dlg.show().unwrap();
+    settle();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0);
+    ctrl(w, "c");
+    ctrl(w, K::Insert);
+    assert_eq!(copied.get(), 0, "no commits copied from a placeholder");
+    ctrl(w, "a");
+    assert!(
+        !codes.borrow().contains(&2),
+        "no select-all in the file list"
+    );
+    // After `clear`, reached by Tab from the left side.
+    pane.clear();
+    press(w, K::Tab);
+    assert_eq!(g.get_focus_side(), 1);
+    ctrl(w, "c");
+    ctrl(w, K::Insert);
+    assert_eq!(copied.get(), 0, "no commits copied from an empty pane");
+    ctrl(w, "a");
+    assert!(!codes.borrow().contains(&2));
+    assert_eq!(pane.selection_text(), None);
 }
