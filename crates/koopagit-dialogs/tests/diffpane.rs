@@ -759,8 +759,18 @@ fn refolds_tabs_and_crlf_keep_the_caret_right() {
     // Folding hides the caret's row: it is drawn on the bar.
     pane.set_whole_file(false);
     assert_eq!((g.get_caret_row(), g.get_caret_col()), (0, 0));
+    // The bar is highlighted instead of a text caret drawn on it.
+    assert!(g.get_caret_on_fold());
     assert!(key(&g, 0, K::DownArrow, false, false));
     assert_eq!(g.get_caret_row(), 1);
+    assert!(!g.get_caret_on_fold());
+
+    // Placing a side's caret makes it the drawn one.
+    assert_eq!(g.get_caret_side(), 0);
+    pane.set_caret_row(1, 10);
+    assert_eq!(g.get_caret_side(), 1);
+    assert_eq!(pane.caret(1).pos, Pos { row: 10, ch: 0 });
+    assert_eq!(g.get_caret_row(), 4);
 
     // A tab and æ: one step each, drawn at display columns; copy gives the
     // raw text without the \r.
@@ -779,4 +789,38 @@ fn refolds_tabs_and_crlf_keep_the_caret_right() {
     assert_eq!((g.get_sel_start_col(), g.get_sel_end_col()), (4, 6));
     key(&g, 1, K::Home, true, true);
     assert_eq!(pane.selection_text().as_deref(), Some("\tæy"));
+}
+
+#[test]
+fn a_recreated_pane_forgets_focus_and_takes_pending_requests() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, LogDialog};
+    use std::rc::Rc;
+    init();
+    // The Log creates its pane with `if root.diff-visible:`.
+    let dlg = LogDialog::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    pane.set(Rc::new(two_block_diff()), "l", "r");
+    dlg.show().unwrap();
+    settle();
+    let g = dlg.global::<DiffPane>();
+    g.set_focus_request(1);
+    settle();
+    assert_eq!((g.get_focus_side(), g.get_focus_request()), (1, -1));
+    // Hidden and shown again: no side has focus any more.
+    dlg.set_diff_visible(false);
+    settle();
+    dlg.set_diff_visible(true);
+    settle();
+    assert_eq!(g.get_focus_side(), -1);
+    // A request made while the pane is hidden is taken when it comes back.
+    dlg.set_diff_visible(false);
+    settle();
+    g.set_focus_request(0);
+    settle();
+    dlg.set_diff_visible(true);
+    settle();
+    assert_eq!((g.get_focus_side(), g.get_focus_request()), (0, -1));
+    press(dlg.window(), K::DownArrow);
+    assert_eq!(pane.caret(0).pos.row, two_block_diff().blocks[0] + 1);
 }

@@ -406,7 +406,7 @@ trait Access {
     fn focus_side(&self) -> i32;
     fn caret_side(&self) -> i32;
     fn set_caret_side(&self, side: i32);
-    fn set_drawn(&self, d: Drawn);
+    fn set_drawn(&self, d: Drawn, on_fold: bool);
     fn view_height(&self) -> f32;
     fn text_width(&self) -> f32;
     fn char_width(&self) -> f32;
@@ -518,8 +518,9 @@ where
     fn set_caret_side(&self, side: i32) {
         self.pane(|g| g.set_caret_side(side));
     }
-    fn set_drawn(&self, d: Drawn) {
+    fn set_drawn(&self, d: Drawn, on_fold: bool) {
         self.pane(|g| {
+            g.set_caret_on_fold(on_fold);
             g.set_caret_row(d.row);
             g.set_caret_col(d.col);
             g.set_sel_start_row(d.sel_start.0);
@@ -933,8 +934,13 @@ impl DiffPaneModel {
 
     /// Draws the caret and selection of `caret-side`.
     fn sync_caret(&self) {
-        let d = self.with_caret(self.caret_side(), |v, c| diffcaret::drawn(v, c));
-        self.window.set_drawn(d);
+        let (d, on_fold) = self.with_caret(self.caret_side(), |v, c| {
+            let d = diffcaret::drawn(v, c);
+            let i = usize::try_from(d.row).ok();
+            let on_fold = matches!(i.and_then(|i| v.view.get(i)), Some(ViewRow::Fold { .. }));
+            (d, on_fold)
+        });
+        self.window.set_drawn(d, on_fold);
     }
 
     /// Scrolls the list and the text so side `side`'s caret is in view.
@@ -1060,9 +1066,10 @@ impl DiffPaneModel {
     }
 
     /// Puts side `side`'s caret at column 0 of diff row `row`, nothing
-    /// selected, and scrolls it into view.
+    /// selected, and scrolls it into view; that side's caret is drawn.
     pub fn set_caret_row(&self, side: usize, row: usize) {
         let side = side.min(1);
+        self.window.set_caret_side(side as i32);
         let last = self.diff.borrow().rows.len().saturating_sub(1);
         self.carets.borrow_mut()[side] = Caret::at(Pos {
             row: row.min(last),
