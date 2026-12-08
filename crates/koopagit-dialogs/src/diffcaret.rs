@@ -128,7 +128,8 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
         }
     }
     let i = v.list_row(c.pos.row);
-    let ch = if v.line(i).is_some() { c.pos.ch } else { 0 };
+    // A stale position (after a reload, say) may lie beyond the line.
+    let ch = c.pos.ch.min(v.len_at(i));
     let last = v.view.len() - 1;
     let mut goal = None;
     let pos = match m {
@@ -226,7 +227,6 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
             let col = c
                 .goal
                 .unwrap_or_else(|| display_col(v.line(i).unwrap_or(""), ch));
-            goal = Some(col);
             let j = match m {
                 Move::Up => i.saturating_sub(1),
                 Move::Down => (i + 1).min(last),
@@ -234,6 +234,11 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
                 Move::PageDown(n) => (i + n).min(last),
                 _ => unreachable!(),
             };
+            if j == i {
+                // At the edge the caret stays exactly where it is.
+                return;
+            }
+            goal = Some(col);
             Pos {
                 row: v.diff_row(j),
                 ch: v.line(j).map_or(0, |l| char_at_col(l, col)),
@@ -895,6 +900,37 @@ mod tests {
                 want,
                 "col {col}"
             );
+        }
+    }
+
+    #[test]
+    fn stale_chars_are_clamped_and_edges_leave_the_caret_alone() {
+        let d = small();
+        let view = view_of(&d);
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        assert_eq!(go(&l, at(0, 99), Move::WordLeft), at(0, 14));
+        assert_eq!(go(&l, at(0, 99), Move::Left), at(0, 15));
+        assert_eq!(go(&l, at(0, 99), Move::WordRight), at(1, 0));
+        let r = SideView {
+            diff: &d,
+            view: &view,
+            side: 1,
+        };
+        for (from, m) in [(at(3, 1), Move::Down), (at(0, 1), Move::Up)] {
+            let mut c = Caret {
+                pos: from,
+                anchor: from,
+                goal: Some(4),
+            };
+            let before = c;
+            move_caret(&r, &mut c, m, false);
+            assert_eq!(c, before);
+            move_caret(&r, &mut c, m, true);
+            assert_eq!(c, before);
         }
     }
 }
