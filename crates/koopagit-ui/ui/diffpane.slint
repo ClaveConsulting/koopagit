@@ -169,6 +169,8 @@ export global DiffPane {
     in-out property <int> sel-start-col;
     in-out property <int> sel-end-row: -1;
     in-out property <int> sel-end-col;
+    // The caret is on a fold bar: the bar is highlighted, no caret drawn.
+    in-out property <bool> caret-on-fold;
     // The list's visible height and one side's text width; written by
     // DiffPaneView for paging and scrolling to the caret.
     in-out property <length> view-height;
@@ -291,7 +293,7 @@ component DiffSide inherits Rectangle {
             color: SyntaxColors.color(s.cls);
             overflow: clip;
         }
-        if DiffPane.focus-side == root.side && DiffPane.caret-row == root.index: Rectangle {
+        if DiffPane.focus-side == root.side && DiffPane.caret-row == root.index && !DiffPane.caret-on-fold: Rectangle {
             x: DiffPane.caret-col * DiffPane.char-width - DiffPane.h-offset;
             width: 2px;
             background: Theme.diff-fg;
@@ -317,6 +319,11 @@ export component DiffPaneView inherits Rectangle {
         DiffPane.char-width = self.measured;
         DiffPane.view-height = list.visible-height;
         DiffPane.text-width = self.text-width;
+        // A view created anew (the Log's `if diff-visible:`) has no focused
+        // side: Slint sends no focus-lost when the old one was destroyed.
+        DiffPane.focus-side = -1;
+        // A request written while there was no view.
+        root.take-focus-request();
     }
     changed measured => { DiffPane.char-width = self.measured; }
     // Line between the sides: hairline in the modern looks.
@@ -333,13 +340,14 @@ export component DiffPaneView inherits Rectangle {
     changed max-offset => { DiffPane.h-offset = min(DiffPane.h-offset, max-offset); }
     property <length> ruler-width: 14px;
     property <int> focus-request: DiffPane.focus-request;
-    changed focus-request => {
-        if (self.focus-request == 0) {
+    changed focus-request => { root.take-focus-request(); }
+    function take-focus-request() {
+        if (DiffPane.focus-request == 0) {
             left-keys.focus();
-        } else if (self.focus-request == 1) {
+        } else if (DiffPane.focus-request == 1) {
             right-keys.focus();
         }
-        if (self.focus-request != -1) {
+        if (DiffPane.focus-request != -1) {
             DiffPane.focus-request = -1;
         }
     }
