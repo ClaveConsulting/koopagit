@@ -558,6 +558,9 @@ pub struct DiffPaneModel {
     file: RefCell<Option<(RevPair, String)>>,
     /// Each side's caret and selection (0 left, 1 right).
     carets: RefCell<[Caret; 2]>,
+    /// The side whose caret the last key scrolled into view, until that
+    /// key is released (`key_released`).
+    followed: Cell<Option<usize>>,
     window: Box<dyn Access>,
 }
 
@@ -581,6 +584,7 @@ impl DiffPaneModel {
             whole_file: Cell::new(g.get_whole_file()),
             file: RefCell::default(),
             carets: RefCell::default(),
+            followed: Cell::default(),
             window: Box::new(Window(c.as_weak())),
         });
         let weak = Rc::downgrade(&pane);
@@ -619,6 +623,12 @@ impl DiffPaneModel {
             match (weak.upgrade(), usize::try_from(side)) {
                 (Some(p), Ok(side)) => p.pane_key(side, &key, shift, ctrl, alt),
                 _ => false,
+            }
+        });
+        let weak = Rc::downgrade(&pane);
+        g.on_key_released(move || {
+            if let Some(p) = weak.upgrade() {
+                p.key_released();
             }
         });
         let weak = Rc::downgrade(&pane);
@@ -992,6 +1002,7 @@ impl DiffPaneModel {
             return false;
         };
         self.window.set_caret_side(side as i32);
+        self.followed.set(None);
         match action {
             PaneKey::Move(m, extend) => {
                 self.with_caret(side, |v, c| diffcaret::move_caret(v, c, m, extend));
@@ -1001,6 +1012,7 @@ impl DiffPaneModel {
                     _ => {}
                 }
                 self.follow_caret(side);
+                self.followed.set(Some(side));
             }
             PaneKey::SelectAll => self.with_caret(side, diffcaret::select_all),
             PaneKey::Copy => self.copy(),
@@ -1016,6 +1028,16 @@ impl DiffPaneModel {
         }
         self.sync_caret();
         true
+    }
+
+    /// A key a side took was released. A long jump the list snapped to a row
+    /// boundary after the key was pressed (e.g. Ctrl+End) may have left the
+    /// caret's row partly out of view: scroll it in again. Keys that did not
+    /// scroll to the caret (Ctrl+A, Ctrl+C, …) leave the view alone.
+    pub fn key_released(&self) {
+        if let Some(side) = self.followed.take() {
+            self.follow_caret(side);
+        }
     }
 
     /// Side `side`'s caret to column 0 of the current difference, in view.

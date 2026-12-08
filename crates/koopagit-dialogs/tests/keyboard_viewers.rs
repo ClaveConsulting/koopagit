@@ -408,3 +408,43 @@ fn merge_opens_with_the_caret_on_the_right_side() {
     press(w, K::Escape);
     assert_eq!(closed.get(), 1);
 }
+
+/// Rolling keys in a focused side: End pressed, Down pressed and released,
+/// then End released. The side took End, but only remembers Down, so End's
+/// release reaches the window; it must not jump the view to the bottom.
+#[test]
+fn merge_end_released_after_another_key_in_a_side_keeps_the_view() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use slint::platform::WindowEvent;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let old: String = (0..500).map(|i| format!("line {i}\n")).collect();
+    let new = old.replace("line 3\n", "line 3x\n");
+    pane.set(
+        Rc::new(koopagit_core::diffload::file_diff(
+            &koopagit_core::diffload::Content::Text(old),
+            &koopagit_core::diffload::Content::Text(new),
+            &Default::default(),
+        )),
+        "l",
+        "r",
+    );
+    pane.set_whole_file(true);
+    sized(dlg.window());
+    dlg.show().unwrap();
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_focus_side(), 1);
+    let y = g.get_scroll_y();
+    w.dispatch_event(WindowEvent::KeyPressed {
+        text: K::End.into(),
+    });
+    press(w, K::DownArrow);
+    w.dispatch_event(WindowEvent::KeyReleased {
+        text: K::End.into(),
+    });
+    assert_eq!(g.get_caret_row(), 4);
+    assert_eq!(g.get_scroll_y(), y, "the view stays");
+}

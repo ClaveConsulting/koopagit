@@ -180,6 +180,10 @@ export global DiffPane {
     // A key in a side: side, key text, Shift, Ctrl (or ⌘), Alt. Returns
     // whether the pane took it.
     callback pane-key(int, string, bool, bool, bool) -> bool;
+    // A key a side took was released: scrolls the caret into view again if
+    // that key moved it. ListView snaps a long jump to a row boundary once
+    // laid out, which can leave the caret's row partly out of view.
+    callback key-released();
     // A side gained (`true`) or lost focus; `focus-side` and `caret-side`
     // are already updated.
     callback side-focus(int, bool);
@@ -406,6 +410,7 @@ export component DiffPaneView inherits Rectangle {
     function side-key-released(e: KeyEvent) -> EventResult {
         if (root.taken-key != "" && e.text == root.taken-key) {
             root.taken-key = "";
+            DiffPane.key-released();
             return EventResult.accept;
         }
         return EventResult.reject;

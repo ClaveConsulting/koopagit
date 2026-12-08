@@ -1031,3 +1031,74 @@ fn log_pane_keys_stay_in_the_pane_and_ctrl_d_returns_to_the_list() {
     press(w, K::Escape);
     assert_eq!(cancel.get(), 1);
 }
+
+/// 500 lines, line 3 changed.
+fn five_hundred_lines() -> koopagit_core::diffload::FileDiff {
+    use koopagit_core::diffload::{Content, file_diff};
+    let old: String = (0..500).map(|i| format!("line {i}\n")).collect();
+    let new = old.replace("line 3\n", "line 3x\n");
+    file_diff(
+        &Content::Text(old),
+        &Content::Text(new),
+        &Default::default(),
+    )
+}
+
+/// Ctrl+End in a focused side, pressed and released through the window at
+/// every height remainder: the caret's last row is fully in view and the
+/// list is at its exact bottom, not on the row boundary Slint's ListView
+/// snaps long jumps to.
+fn ctrl_end_in_a_side_reaches_the_bottom(w: &slint::Window, g: &koopagit_dialogs::DiffPane) {
+    for height in 700..718 {
+        w.set_size(slint::LogicalSize::new(1100.0, height as f32));
+        settle();
+        ctrl(w, K::Home);
+        ctrl(w, K::End);
+        assert_eq!(g.get_caret_row(), 499, "window height {height}");
+        let (rh, vh) = (g.get_row_height(), g.get_view_height());
+        let bottom = (vh - 500.0 * rh).min(0.0);
+        let y = g.get_scroll_y();
+        assert!(
+            (y - bottom).abs() < 0.01,
+            "window height {height}: scroll-y {y}, bottom {bottom}"
+        );
+        assert!(-y + vh >= 500.0 * rh - 0.01, "window height {height}");
+    }
+}
+
+#[test]
+fn merge_ctrl_end_in_a_side_reaches_the_bottom_at_any_height() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    pane.set(Rc::new(five_hundred_lines()), "l", "r");
+    pane.set_whole_file(true);
+    dlg.show().unwrap();
+    settle();
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_focus_side(), 1);
+    ctrl_end_in_a_side_reaches_the_bottom(dlg.window(), &g);
+}
+
+#[test]
+fn compare_ctrl_end_in_a_side_reaches_the_bottom_at_any_height() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, FileDiffDialog};
+    use std::rc::Rc;
+    init();
+    let dlg = FileDiffDialog::new().unwrap();
+    dlg.set_rows(file_rows(3));
+    let pane = DiffPaneModel::attach(&dlg);
+    pane.set(Rc::new(five_hundred_lines()), "l", "r");
+    pane.set_whole_file(true);
+    dlg.show().unwrap();
+    settle();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0);
+    ctrl_end_in_a_side_reaches_the_bottom(w, &g);
+}
