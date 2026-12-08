@@ -153,6 +153,35 @@ export global DiffPane {
     // whole file; a fold bar spans the lines it hides.
     pure callback ruler-fraction(int, bool) -> float;
 
+    // The side whose key scope has focus (0 left, 1 right), -1 for none.
+    // The scopes write it: a side gaining focus sets its number, a side
+    // losing it sets -1 only while it still holds its number.
+    in-out property <int> focus-side: -1;
+    // The side whose caret and selection are drawn (set on focus gain and
+    // from Rust).
+    in-out property <int> caret-side: 1;
+    // Where `caret-side`'s caret and selection are drawn: `rows` indices and
+    // display columns, the selection normalized (empty when start == end).
+    // `caret-row` is -1 when there are no rows.
+    in-out property <int> caret-row: -1;
+    in-out property <int> caret-col;
+    in-out property <int> sel-start-row: -1;
+    in-out property <int> sel-start-col;
+    in-out property <int> sel-end-row: -1;
+    in-out property <int> sel-end-col;
+    // The list's visible height and one side's text width; written by
+    // DiffPaneView for paging and scrolling to the caret.
+    in-out property <length> view-height;
+    in-out property <length> text-width;
+    // A host writes 0 or 1 to focus that side; DiffPaneView does and writes -1.
+    in-out property <int> focus-request: -1;
+    // A key in a side: side, key text, Shift, Ctrl (or ⌘), Alt. Returns
+    // whether the pane took it.
+    callback pane-key(int, string, bool, bool, bool) -> bool;
+    // A side gained (`true`) or lost focus; `focus-side` and `caret-side`
+    // are already updated.
+    callback side-focus(int, bool);
+
     // The ruler's viewport box for a list scrolled to `y` and `height` tall,
     // in the same whole-file fractions as the marks and clicks.
     public pure function thumb-start(y: length) -> float {
@@ -207,6 +236,11 @@ component DiffSide inherits Rectangle {
     in property <bool> pad;
     // The row's index, to keep the stripes continuous from row to row.
     in property <int> index;
+    // 0 left, 1 right: which caret and selection apply.
+    in property <int> side;
+    property <bool> selected: DiffPane.caret-side == root.side
+        && (DiffPane.sel-start-row != DiffPane.sel-end-row || DiffPane.sel-start-col != DiffPane.sel-end-col)
+        && DiffPane.sel-start-row <= root.index && root.index <= DiffPane.sel-end-row;
     horizontal-stretch: 1;
     preferred-width: 0px;
     min-width: 0px;
@@ -233,6 +267,17 @@ component DiffSide inherits Rectangle {
         x: DiffPane.text-x;
         width: max(0px, parent.width - DiffPane.text-x);
         clip: true;
+        // The selection, under the text: from its start column on its first
+        // row, to its end column on its last row.
+        if root.selected: Rectangle {
+            property <length> start: root.index == DiffPane.sel-start-row
+                ? DiffPane.sel-start-col * DiffPane.char-width - DiffPane.h-offset : 0px;
+            property <length> end: root.index == DiffPane.sel-end-row
+                ? DiffPane.sel-end-col * DiffPane.char-width - DiffPane.h-offset : parent.width;
+            x: self.start;
+            width: max(0px, self.end - self.start);
+            background: DiffPane.focus-side == root.side ? Theme.accent.with-alpha(0.3) : Theme.diff-fg.with-alpha(0.12);
+        }
         for g in root.segs: Rectangle {
             x: g.col * DiffPane.char-width - DiffPane.h-offset;
             width: g.len * DiffPane.char-width;
@@ -246,32 +291,129 @@ component DiffSide inherits Rectangle {
             color: SyntaxColors.color(s.cls);
             overflow: clip;
         }
+        if DiffPane.focus-side == root.side && DiffPane.caret-row == root.index: Rectangle {
+            x: DiffPane.caret-col * DiffPane.char-width - DiffPane.h-offset;
+            width: 2px;
+            background: Theme.diff-fg;
+        }
     }
 }
 
 export component DiffPaneView inherits Rectangle {
     out property <length> visible-height: list.visible-height;
     out property <length> content-height: list.content-height;
+    // Escape, or F6/Ctrl+Tab past the last side: the host moves focus out of
+    // the pane and returns `true`; unset, the key goes on to the window.
+    callback leave-pane() -> bool;
+    // Ctrl+Shift+Up/Down in a side: the previous (-1) or next (1) file.
+    callback step-file(int);
+    forward-focus: right-keys;
     background: Theme.diff-bg;
     // The pane font's character width, for placing spans by column.
     property <length> measured: measure.preferred-width / 10;
     property <bool> whole-file: DiffPane.whole-file;
     changed whole-file => { DiffPane.whole-file-changed(); }
-    init => { DiffPane.char-width = self.measured; }
+    init => {
+        DiffPane.char-width = self.measured;
+        DiffPane.view-height = list.visible-height;
+        DiffPane.text-width = self.text-width;
+    }
     changed measured => { DiffPane.char-width = self.measured; }
     // Line between the sides: hairline in the modern looks.
     property <length> sep-width: Theme.modern ? 1px : 2px;
     // Width of one side's text area (line-number gutter and separator
     // excluded; the list already leaves out the overview ruler).
     property <length> text-width: max(0px, (list.width - root.sep-width) / 2 - DiffPane.text-x);
-    property <length> content-width: DiffPane.max-cols * DiffPane.char-width;
+    changed text-width => { DiffPane.text-width = self.text-width; }
+    property <length> view-height: list.visible-height;
+    changed view-height => { DiffPane.view-height = self.view-height; }
+    // One char past the longest line, so the caret at its end can be shown.
+    property <length> content-width: (DiffPane.max-cols + 1) * DiffPane.char-width;
     property <length> max-offset: max(0px, content-width - text-width);
     changed max-offset => { DiffPane.h-offset = min(DiffPane.h-offset, max-offset); }
     property <length> ruler-width: 14px;
+    property <int> focus-request: DiffPane.focus-request;
+    changed focus-request => {
+        if (self.focus-request == 0) {
+            left-keys.focus();
+        } else if (self.focus-request == 1) {
+            right-keys.focus();
+        }
+        if (self.focus-request != -1) {
+            DiffPane.focus-request = -1;
+        }
+    }
     // Scrolls `rows[i]` to the middle of the list, within the scroll range.
     function show-row(i: int) {
         DiffPane.scroll-y = max(min(0px, list.visible-height - list.content-height),
             min(0px, list.visible-height / 2 - i * DiffPane.row-height));
+    }
+
+    property <length> side-width: max(0px, (list.width - root.sep-width) / 2);
+
+    // The text of the last key a side took, whose release the side takes
+    // too (the window acts on some releases, e.g. End).
+    property <string> taken-key;
+
+    // Keys in side `side`'s scope: leaving the pane, cycling the sides,
+    // stepping files, then the caret keys (Rust).
+    function side-key(side: int, e: KeyEvent) -> EventResult {
+        let r = root.side-key-action(side, e);
+        root.taken-key = r == EventResult.accept ? e.text : "";
+        return r;
+    }
+
+    function side-key-released(e: KeyEvent) -> EventResult {
+        if (root.taken-key != "" && e.text == root.taken-key) {
+            root.taken-key = "";
+            return EventResult.accept;
+        }
+        return EventResult.reject;
+    }
+
+    function side-key-action(side: int, e: KeyEvent) -> EventResult {
+        let ctrl = e.modifiers.control || e.modifiers.meta;
+        let shift = e.modifiers.shift;
+        let alt = e.modifiers.alt;
+        if (e.text == Key.Escape && !shift && !ctrl && !alt) {
+            return root.leave-pane() ? EventResult.accept : EventResult.reject;
+        }
+        let tab = e.text == Key.Tab || e.text == Key.Backtab;
+        let f6 = e.text == Key.F6 && !ctrl && !alt;
+        if ((f6 && !shift) || (ctrl && !shift && !alt && e.text == Key.Tab)) {
+            if (side == 0) {
+                right-keys.focus();
+            } else if (!root.leave-pane()) {
+                left-keys.focus();
+            }
+            return EventResult.accept;
+        }
+        if ((f6 && shift) || (ctrl && shift && !alt && tab)) {
+            if (side == 1) {
+                left-keys.focus();
+            } else if (!root.leave-pane()) {
+                right-keys.focus();
+            }
+            return EventResult.accept;
+        }
+        if (ctrl && shift && !alt && (e.text == Key.UpArrow || e.text == Key.DownArrow)) {
+            root.step-file(e.text == Key.UpArrow ? -1 : 1);
+            return EventResult.accept;
+        }
+        return DiffPane.pane-key(side, e.text, shift, ctrl, alt) ? EventResult.accept : EventResult.reject;
+    }
+
+    function side-gained(side: int) {
+        DiffPane.focus-side = side;
+        DiffPane.caret-side = side;
+        DiffPane.side-focus(side, true);
+    }
+
+    function side-lost(side: int) {
+        if (DiffPane.focus-side == side) {
+            DiffPane.focus-side = -1;
+        }
+        DiffPane.side-focus(side, false);
     }
 
     measure := PaneText { text: "0000000000"; width: 0px; height: 0px; visible: false; }
@@ -421,6 +563,14 @@ export component DiffPaneView inherits Rectangle {
                 Rectangle { width: root.ruler-width; }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.diff-sep; }
+            // Under the side that has the keys.
+            if DiffPane.focus-side >= 0: Rectangle {
+                x: DiffPane.focus-side == 0 ? 0px : root.side-width + root.sep-width;
+                y: parent.height - 2px;
+                width: root.side-width;
+                height: 2px;
+                background: Theme.accent;
+            }
         }
         TouchArea {
             vertical-stretch: 1;
@@ -440,6 +590,32 @@ export component DiffPaneView inherits Rectangle {
                 }
                 return reject;
             }
+            // The sides' keys. Before the list, so the rows stay on top for
+            // the mouse; a click on a side does not focus it by itself.
+            left-keys := FocusScope {
+                x: 0;
+                y: 0;
+                width: root.side-width;
+                height: 100%;
+                focus-on-click: false;
+                focus-on-tab-navigation: true;
+                key-pressed(e) => { return root.side-key(0, e); }
+                key-released(e) => { return root.side-key-released(e); }
+                focus-gained(reason) => { root.side-gained(0); }
+                focus-lost(reason) => { root.side-lost(0); }
+            }
+            right-keys := FocusScope {
+                x: root.side-width + root.sep-width;
+                y: 0;
+                width: root.side-width;
+                height: 100%;
+                focus-on-click: false;
+                focus-on-tab-navigation: true;
+                key-pressed(e) => { return root.side-key(1, e); }
+                key-released(e) => { return root.side-key-released(e); }
+                focus-gained(reason) => { root.side-gained(1); }
+                focus-lost(reason) => { root.side-lost(1); }
+            }
             list := ListView {
                 x: 0;
                 width: max(0px, parent.width - root.ruler-width);
@@ -455,6 +631,7 @@ export component DiffPaneView inherits Rectangle {
                             background: row.kind == 1 ? ViewerStyle.removed-bg : row.kind == 3 ? ViewerStyle.changed-left-bg : transparent;
                             pad: row.kind == 2;
                             index: i;
+                            side: 0;
                             lno: row.lno;
                             lno-color: row.kind == 0 ? Theme.diff-lno : Theme.diff-fg;
                             spans: row.lspans;
@@ -466,6 +643,7 @@ export component DiffPaneView inherits Rectangle {
                             background: row.kind == 2 ? ViewerStyle.added-bg : row.kind == 3 ? ViewerStyle.changed-right-bg : transparent;
                             pad: row.kind == 1;
                             index: i;
+                            side: 1;
                             lno: row.rno;
                             lno-color: row.kind == 0 ? Theme.diff-lno : Theme.diff-fg;
                             spans: row.rspans;
@@ -490,6 +668,11 @@ export component DiffPaneView inherits Rectangle {
                             color: Theme.diff-fold-fg;
                             vertical-alignment: center;
                             overflow: elide;
+                        }
+                        // The caret is on the bar (over its separator lines).
+                        if DiffPane.focus-side >= 0 && DiffPane.caret-row == i: Rectangle {
+                            border-width: 1px;
+                            border-color: Theme.focus-ring;
                         }
                         TouchArea {
                             mouse-cursor: pointer;

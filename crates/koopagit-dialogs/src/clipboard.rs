@@ -26,12 +26,15 @@ fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
 
 /// Puts `text` on the clipboard. Returns `false` if nothing worked.
 pub fn copy(text: &str) -> bool {
-    if arboard::Clipboard::new()
-        .and_then(|mut c| c.set_text(text.to_owned()))
-        .is_ok()
-    {
-        return true;
-    }
+    try_copy(text).is_ok()
+}
+
+/// Puts `text` on the clipboard; when every method fails, the error arboard
+/// gave.
+pub fn try_copy(text: &str) -> Result<(), String> {
+    let Err(error) = arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_owned())) else {
+        return Ok(());
+    };
     for (exe, args) in candidates() {
         let Ok(mut child) = Command::new(exe)
             .args(*args)
@@ -47,10 +50,10 @@ pub fn copy(text: &str) -> bool {
             .take()
             .is_some_and(|mut s| s.write_all(text.as_bytes()).is_ok());
         if wrote && child.wait().is_ok_and(|s| s.success()) {
-            return true;
+            return Ok(());
         }
     }
-    false
+    Err(error.to_string())
 }
 
 /// The clipboard's text, if any.
