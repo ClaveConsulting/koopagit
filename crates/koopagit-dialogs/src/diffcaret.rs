@@ -352,9 +352,19 @@ pub fn select_all(v: &SideView, c: &mut Caret) {
         row: v.diff_row(0),
         ch: 0,
     };
-    c.pos = Pos {
-        row: v.diff_row(last),
-        ch: v.len_at(last),
+    // A trailing fold hides lines the copy must include: end on its last row.
+    c.pos = match v.view[last] {
+        ViewRow::Fold { first, count } => {
+            let row = first + count - 1;
+            Pos {
+                row,
+                ch: row_line(v, row).map_or(0, |l| l.chars().count()),
+            }
+        }
+        ViewRow::Row(_) => Pos {
+            row: v.diff_row(last),
+            ch: v.len_at(last),
+        },
     };
     c.goal = None;
 }
@@ -438,6 +448,9 @@ pub const H_MARGIN_CHARS: f32 = 4.0;
 
 /// Rows moved by PgUp / PgDn: a page minus one row, at least one.
 pub fn page_rows(view_h: f32, row_h: f32) -> usize {
+    if row_h <= 0.0 {
+        return 1;
+    }
     ((view_h / row_h).floor() as usize).saturating_sub(1).max(1)
 }
 
@@ -932,5 +945,26 @@ mod tests {
             move_caret(&r, &mut c, m, true);
             assert_eq!(c, before);
         }
+    }
+
+    #[test]
+    fn select_all_reaches_past_a_trailing_fold() {
+        let d = folded();
+        let view = view_of(&d);
+        assert!(matches!(view.last(), Some(ViewRow::Fold { .. })));
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        let mut c = Caret::default();
+        select_all(&l, &mut c);
+        let all: Vec<String> = (0..41).map(|i| format!("line {i}")).collect();
+        assert_eq!(selection_text(&l, &c), Some(all.join("\n")));
+        assert_eq!(drawn(&l, &c).row, view.len() as i32 - 1);
+        let mut m = c;
+        move_caret(&l, &mut m, Move::Up, false);
+        assert_eq!(m.pos.row, 13);
+        assert_eq!(page_rows(100.0, 0.0), 1);
     }
 }
