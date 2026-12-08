@@ -85,6 +85,8 @@ export component DiffViewer inherits KoopaWindow {
     // Upstream's LoadViews activates the right view: the pane forwards to
     // its right side.
     forward-focus: pane;
+    // The window's own End/Ctrl+End scrolled the view and is not released yet.
+    property <bool> end-scrolled;
 
     // TortoiseGitMerge IDR_MAINFRAME accelerators that apply to a two-pane diff.
     // F8/Shift+F8 (conflicts) and the "use mine/theirs" keys only act on the
@@ -108,14 +110,19 @@ export component DiffViewer inherits KoopaWindow {
             if (ViewerKeys.chord(e) == "Shift+" + Key.F6 || ViewerKeys.chord(e) == "Ctrl+Shift+" + Key.Tab) { DiffPane.focus-request = 1; return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
                 DiffPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), DiffPane.scroll-y, pane.visible-height, pane.content-height, DiffPane.row-height);
+                root.end-scrolled = ViewerKeys.ends(ViewerKeys.chord(e));
                 return accept;
             }
             reject
         }
         // ListView snaps a long jump to a row boundary once laid out; on
-        // release it has, so jump again to land on the exact end.
+        // release it has, so jump again to land on the exact end. Only when
+        // this scope's own End scrolled: an End a pane side took moved its
+        // caret, and its release can still land here when another key was
+        // pressed before it (rolling keys; the side remembers only the last).
         key-released(e) => {
-            if (ViewerKeys.ends(ViewerKeys.chord(e))) {
+            if (root.end-scrolled && ViewerKeys.ends(ViewerKeys.chord(e))) {
+                root.end-scrolled = false;
                 DiffPane.scroll-y = ViewerKeys.scrolled(Key.End, DiffPane.scroll-y, pane.visible-height, pane.content-height, DiffPane.row-height);
             }
             reject
