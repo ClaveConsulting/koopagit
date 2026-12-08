@@ -7,6 +7,7 @@ pub use koopagit_ui::*;
 pub mod applypatch;
 pub mod clone;
 pub mod commit;
+pub mod diffcaret;
 pub mod diffcmd;
 pub mod diffpane;
 pub mod editor;
