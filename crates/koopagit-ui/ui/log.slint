@@ -7,7 +7,7 @@ import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys } from "keys.slint";
 import { Splitter } from "splitter.slint";
-import { DiffPaneView } from "diffpane.slint";
+import { DiffPane, DiffPaneView } from "diffpane.slint";
 
 export struct RefChip {
     name: string,
@@ -231,7 +231,19 @@ export component LogDialog inherits KoopaWindow {
         KeyBinding { keys: @keys(Control + Insert); activated => { root.copy-selection(); } }
         KeyBinding { keys: @keys(Control + V); activated => { root.paste-hash(); } }
         KeyBinding { keys: @keys(Shift + Insert); activated => { root.paste-hash(); } }
-        KeyBinding { keys: @keys(Control + D); activated => { root.diff-visible = !root.diff-visible; } }
+        KeyBinding {
+            keys: @keys(Control + D);
+            activated => {
+                // The focused pane side is destroyed with the column; move focus first.
+                if (root.diff-visible && DiffPane.focus-side >= 0) { files.focus(); }
+                root.diff-visible = !root.diff-visible;
+            }
+        }
+        // Into the diff pane: left side, or right with Shift.
+        KeyBinding { keys: @keys(F6); activated => { if (root.diff-visible) { DiffPane.focus-request = 0; } } }
+        KeyBinding { keys: @keys(Control + Tab); activated => { if (root.diff-visible) { DiffPane.focus-request = 0; } } }
+        KeyBinding { keys: @keys(Shift + F6); activated => { if (root.diff-visible) { DiffPane.focus-request = 1; } } }
+        KeyBinding { keys: @keys(Control + Shift + Tab); activated => { if (root.diff-visible) { DiffPane.focus-request = 1; } } }
         VerticalBox {
             HorizontalBox {
                 padding: 0;
@@ -511,7 +523,7 @@ export component LogDialog inherits KoopaWindow {
                         color: Theme.muted;
                         overflow: elide;
                     }
-                    FileList {
+                    files := FileList {
                         vertical-stretch: 1;
                         min-height: 80px;
                         rows: root.files;
@@ -530,6 +542,8 @@ export component LogDialog inherits KoopaWindow {
                 if root.diff-visible: DiffPaneView {
                     horizontal-stretch: 1;
                     min-width: 300px;
+                    leave-pane => { files.focus(); true }
+                    step-file(d) => { files.step(d); }
                 }
             }
             if root.copy-text != "": HorizontalBox {

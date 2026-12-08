@@ -182,6 +182,10 @@ export component FileList inherits Rectangle {
     callback context(int);
 
     forward-focus: keys;
+    // Previous (-1) or next file, as plain Up/Down do.
+    public function step(dir: int) {
+        root.current = FileListBridge.key(root.list-id, dir < 0 ? 0 : 1, false);
+    }
     border-width: 1px;
     border-color: Theme.border;
     border-radius: Theme.panel-radius;
@@ -204,6 +208,10 @@ export component FileList inherits Rectangle {
         keys := FocusScope {
             key-pressed(e) => {
                 if (e.modifiers.alt) { return reject; }
+                if ((e.modifiers.control || e.modifiers.meta) && e.modifiers.shift && (e.text == Key.UpArrow || e.text == Key.DownArrow)) {
+                    root.step(e.text == Key.UpArrow ? -1 : 1);
+                    return accept;
+                }
                 if ((e.modifiers.control || e.modifiers.meta) && (e.text == Key.UpArrow || e.text == Key.DownArrow)
                     && FileListBridge.change-step(root.list-id, e.text == Key.UpArrow ? -1 : 1)) {
                     return accept;
