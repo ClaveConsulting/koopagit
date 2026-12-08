@@ -824,3 +824,106 @@ fn a_recreated_pane_forgets_focus_and_takes_pending_requests() {
     press(dlg.window(), K::DownArrow);
     assert_eq!(pane.caret(0).pos.row, two_block_diff().blocks[0] + 1);
 }
+
+#[test]
+fn mouse_places_extends_and_selects_words() {
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    settle();
+    pane.set(Rc::new(two_block_diff()), "l", "r");
+    let g = dlg.global::<DiffPane>();
+    let w = dlg.window();
+    let at = |row, ch| Pos { row, ch };
+    let (tx, cw) = (g.get_text_x(), g.get_char_width());
+    let left = PointerEventButton::Left;
+    // The y of the first row probe whose click puts the caret on `row`.
+    let row_y = |row: i32| -> f32 {
+        (0..300)
+            .step_by(2)
+            .map(|y| y as f32)
+            .find(|&y| {
+                click(w, tx + 5.0, y, left);
+                g.get_caret_row() == row
+            })
+            .unwrap_or_else(|| panic!("no y reaches row {row}"))
+    };
+    let (y0, y1, y2, y3) = (row_y(0), row_y(1), row_y(2), row_y(3));
+    let x = |col: f32| tx + col * cw + 1.0;
+
+    // A click places the caret; real keys then move it.
+    click(w, x(2.0), y1, left);
+    assert_eq!(g.get_focus_side(), 0);
+    assert_eq!(pane.caret(0).pos, at(1, 2));
+    assert_eq!(pane.caret(0).selection(), None);
+    press(w, K::RightArrow);
+    assert_eq!(pane.caret(0).pos, at(1, 3));
+
+    // Shift+click extends from the anchor.
+    w.dispatch_event(WindowEvent::KeyPressed {
+        text: K::Shift.into(),
+    });
+    click(w, x(0.0), y3, left);
+    w.dispatch_event(WindowEvent::KeyReleased {
+        text: K::Shift.into(),
+    });
+    let c = pane.caret(0);
+    assert_eq!((c.anchor, c.pos), (at(1, 3), at(3, 0)));
+
+    // A double-click selects the word.
+    click(w, x(2.0), y1, left);
+    click(w, x(2.0), y1, left);
+    let c = pane.caret(0);
+    assert_eq!((c.anchor, c.pos), (at(1, 0), at(1, 4)));
+
+    // Dragging selects from the press to the pointer.
+    drag(w, (x(0.0), y0), &[(x(1.0), y1), (x(4.0), y2)]);
+    let c = pane.caret(0);
+    assert_eq!((c.anchor, c.pos), (at(0, 0), at(2, 4)));
+
+    // The right side takes focus and leaves the left caret alone.
+    let before = pane.caret(0);
+    let side = (g.get_text_x() + 500.0 + 5.0, y1);
+    click(w, side.0, side.1, left);
+    assert_eq!(g.get_focus_side(), 1);
+    assert_eq!(pane.caret(0), before);
+
+    // A right click moves no caret.
+    let before = (pane.caret(0), pane.caret(1));
+    click(w, x(1.0), y0, PointerEventButton::Right);
+    assert_eq!((pane.caret(0), pane.caret(1)), before);
+}
+
+#[test]
+fn mouse_click_on_a_fold_bar_opens_it_without_moving_focus() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use slint::Model;
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    settle();
+    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    let g = dlg.global::<DiffPane>();
+    let w = dlg.window();
+    // Probe down from the top until the fold bar (the first list row) opens.
+    g.set_scroll_y(0.0);
+    let x = g.get_text_x() + 5.0;
+    (0..300).step_by(2).any(|y| {
+        click(w, x, y as f32, PointerEventButton::Left);
+        g.get_rows().row_count() == 15
+    });
+    assert_eq!(g.get_rows().row_count(), 15, "the top fold opened");
+    assert_eq!(g.get_focus_side(), -1);
+}

@@ -627,6 +627,12 @@ impl DiffPaneModel {
                 p.side_focus(side, gained);
             }
         });
+        let weak = Rc::downgrade(&pane);
+        g.on_pointer(move |side, row, col, kind, shift| {
+            if let (Some(p), Ok(side)) = (weak.upgrade(), usize::try_from(side)) {
+                p.pointer(side, row, col, kind, shift);
+            }
+        });
         pane
     }
 
@@ -1053,6 +1059,28 @@ impl DiffPaneModel {
                 |_| {},
             );
         }
+    }
+
+    /// The mouse in side `side`'s text at list row `list_row` (may be out of
+    /// range) and display column `col`: `kind` 0 a press, 1 a drag, 2 a
+    /// double-click. A press with `shift`, and a drag, keep the anchor. The
+    /// view does not scroll.
+    pub fn pointer(&self, side: usize, list_row: i32, col: i32, kind: i32, shift: bool) {
+        if self.view.borrow().is_empty() || side > 1 {
+            return;
+        }
+        self.window.set_caret_side(side as i32);
+        self.with_caret(side, |v, c| {
+            let at = diffcaret::pos_at(v, list_row, col);
+            match kind {
+                2 => diffcaret::select_word(v, c, at),
+                1 => c.pos = at,
+                _ if shift => c.pos = at,
+                _ => *c = Caret::at(at),
+            }
+            c.goal = None;
+        });
+        self.sync_caret();
     }
 
     /// A side gained or lost focus: draw the caret side's caret.
