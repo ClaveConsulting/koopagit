@@ -82,7 +82,9 @@ export component DiffViewer inherits KoopaWindow {
     preferred-height: 780px;
     min-width: 600px;
     min-height: 300px;
-    forward-focus: keys;
+    // Upstream's LoadViews activates the right view: the pane forwards to
+    // its right side.
+    forward-focus: pane;
 
     // TortoiseGitMerge IDR_MAINFRAME accelerators that apply to a two-pane diff.
     // F8/Shift+F8 (conflicts) and the "use mine/theirs" keys only act on the
@@ -100,6 +102,10 @@ export component DiffViewer inherits KoopaWindow {
                 return accept;
             }
             if (ViewerKeys.chord(e) == Key.F12 || ViewerKeys.chord(e) == "Alt+" + Key.RightArrow) { root.use-left-block(); return accept; }
+            // Focus outside the pane: F6 / Ctrl+Tab enter it on the left,
+            // the Shift forms on the right.
+            if (ViewerKeys.chord(e) == Key.F6 || ViewerKeys.chord(e) == "Ctrl+" + Key.Tab) { DiffPane.focus-request = 0; return accept; }
+            if (ViewerKeys.chord(e) == "Shift+" + Key.F6 || ViewerKeys.chord(e) == "Ctrl+Shift+" + Key.Tab) { DiffPane.focus-request = 1; return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
                 DiffPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), DiffPane.scroll-y, pane.visible-height, pane.content-height, DiffPane.row-height);
                 return accept;

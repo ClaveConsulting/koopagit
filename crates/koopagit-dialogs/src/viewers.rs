@@ -462,13 +462,13 @@ pub fn run_diff(
     {
         let pane = pane.clone();
         dlg.on_next_difference(move || {
-            pane.next_change();
+            pane.key_next_change();
         });
     }
     {
         let pane = pane.clone();
         dlg.on_previous_difference(move || {
-            pane.previous_change();
+            pane.key_previous_change();
         });
     }
     // Initial position: the requested line, else the first difference.
@@ -482,6 +482,7 @@ pub fn run_diff(
     };
     if let Some(r) = start {
         pane.jump(r);
+        pane.set_caret_row(1, r);
     }
     crate::window::run(&dlg, crate::window::names::MERGE_DIFF)?;
     Ok(())
