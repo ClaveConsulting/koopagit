@@ -183,6 +183,9 @@ export global DiffPane {
     // A side gained (`true`) or lost focus; `focus-side` and `caret-side`
     // are already updated.
     callback side-focus(int, bool);
+    // The mouse in a side's text: side, list row (may be out of range),
+    // display column, kind (0 press, 1 drag, 2 double-click), Shift.
+    callback pointer(int, int, int, int, bool);
 
     // The ruler's viewport box for a list scrolled to `y` and `height` tall,
     // in the same whole-file fractions as the marks and clicks.
@@ -240,6 +243,13 @@ component DiffSide inherits Rectangle {
     in property <int> index;
     // 0 left, 1 right: which caret and selection apply.
     in property <int> side;
+    // A left press on the text area or padding, before `DiffPane.pointer`.
+    callback pressed();
+    // The left button went down here: moves and double-clicks belong to it.
+    property <bool> left-down;
+    pure function col-at(x: length) -> int {
+        return max(0, Math.round((x - DiffPane.text-x + DiffPane.h-offset) / DiffPane.char-width));
+    }
     property <bool> selected: DiffPane.caret-side == root.side
         && (DiffPane.sel-start-row != DiffPane.sel-end-row || DiffPane.sel-start-col != DiffPane.sel-end-col)
         && DiffPane.sel-start-row <= root.index && root.index <= DiffPane.sel-end-row;
@@ -247,6 +257,28 @@ component DiffSide inherits Rectangle {
     preferred-width: 0px;
     min-width: 0px;
     clip: true;
+    TouchArea {
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.left-down = true;
+                root.pressed();
+                DiffPane.pointer(root.side, root.index, root.col-at(self.mouse-x), 0, e.modifiers.shift);
+            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.left-down = false;
+            }
+        }
+        moved => {
+            if (root.left-down) {
+                DiffPane.pointer(root.side, root.index + Math.floor(self.mouse-y / DiffPane.row-height),
+                    root.col-at(self.mouse-x), 1, false);
+            }
+        }
+        double-clicked => {
+            if (root.left-down) {
+                DiffPane.pointer(root.side, root.index, root.col-at(self.mouse-x), 2, false);
+            }
+        }
+    }
     if root.pad: Image {
         // The tile is 10px; shifting each row by its offset in the list
         // lines the stripes up across rows.
@@ -640,6 +672,7 @@ export component DiffPaneView inherits Rectangle {
                             pad: row.kind == 2;
                             index: i;
                             side: 0;
+                            pressed => { left-keys.focus(); }
                             lno: row.lno;
                             lno-color: row.kind == 0 ? Theme.diff-lno : Theme.diff-fg;
                             spans: row.lspans;
@@ -652,6 +685,7 @@ export component DiffPaneView inherits Rectangle {
                             pad: row.kind == 1;
                             index: i;
                             side: 1;
+                            pressed => { right-keys.focus(); }
                             lno: row.rno;
                             lno-color: row.kind == 0 ? Theme.diff-lno : Theme.diff-fg;
                             spans: row.rspans;
