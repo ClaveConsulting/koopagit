@@ -285,6 +285,188 @@ pub fn drawn(v: &SideView, c: &Caret) -> Drawn {
     }
 }
 
+/// Raw line of diff row `row` on this side; `None` for padding or past the end.
+fn row_line<'a>(v: &SideView<'a>, row: usize) -> Option<&'a str> {
+    let r = v.diff.rows.get(row)?;
+    if v.side == 0 {
+        v.diff.raw_left.get(r.left?)
+    } else {
+        v.diff.raw_right.get(r.right?)
+    }
+    .map(String::as_str)
+}
+
+/// The caret at list row `i` (clamped) and display column `col` (clamped to
+/// the nearest char boundary).
+pub fn pos_at(v: &SideView, i: i32, col: i32) -> Pos {
+    if v.view.is_empty() {
+        return Pos::default();
+    }
+    let i = i.clamp(0, v.view.len() as i32 - 1) as usize;
+    Pos {
+        row: v.diff_row(i),
+        ch: v.line(i).map_or(0, |l| char_at_col(l, col.max(0) as usize)),
+    }
+}
+
+/// Selects the run of the class of the char at `at`, or of the char before it
+/// at the end of a line. On a padding row or empty line nothing is selected.
+pub fn select_word(v: &SideView, c: &mut Caret, at: Pos) {
+    let chars: Vec<char> = v.line(v.list_row(at.row)).unwrap_or("").chars().collect();
+    c.goal = None;
+    if chars.is_empty() {
+        *c = Caret::at(Pos { row: at.row, ch: 0 });
+        return;
+    }
+    let idx = at.ch.min(chars.len() - 1);
+    let k = class(chars[idx]);
+    let mut start = idx;
+    while start > 0 && class(chars[start - 1]) == k {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && class(chars[end]) == k {
+        end += 1;
+    }
+    c.anchor = Pos {
+        row: at.row,
+        ch: start,
+    };
+    c.pos = Pos {
+        row: at.row,
+        ch: end,
+    };
+}
+
+pub fn select_all(v: &SideView, c: &mut Caret) {
+    if v.view.is_empty() {
+        return;
+    }
+    let last = v.view.len() - 1;
+    c.anchor = Pos {
+        row: v.diff_row(0),
+        ch: 0,
+    };
+    c.pos = Pos {
+        row: v.diff_row(last),
+        ch: v.len_at(last),
+    };
+    c.goal = None;
+}
+
+/// Brings rows and chars back inside the (possibly new) diff.
+pub fn clamp(v: &SideView, c: &mut Caret) {
+    let Some(last) = v.diff.rows.len().checked_sub(1) else {
+        *c = Caret::default();
+        return;
+    };
+    let fix = |p: Pos| {
+        let row = p.row.min(last);
+        let len = row_line(v, row).map_or(0, |l| l.chars().count());
+        Pos {
+            row,
+            ch: p.ch.min(len),
+        }
+    };
+    c.pos = fix(c.pos);
+    c.anchor = fix(c.anchor);
+}
+
+/// (line index of this side, char) for a caret position. Padding stands for
+/// the start of the next real line, or the end of the file.
+fn side_pos(v: &SideView, p: Pos) -> (usize, usize) {
+    let rows = &v.diff.rows;
+    let line_of = |k: usize| {
+        if v.side == 0 {
+            rows[k].left
+        } else {
+            rows[k].right
+        }
+    };
+    if p.row < rows.len() {
+        if let Some(idx) = line_of(p.row) {
+            return (idx, p.ch);
+        }
+        if let Some(idx) = (p.row..rows.len()).find_map(line_of) {
+            return (idx, 0);
+        }
+    }
+    let lines = if v.side == 0 {
+        &v.diff.raw_left
+    } else {
+        &v.diff.raw_right
+    };
+    (lines.len(), 0)
+}
+
+/// The selected raw text of this side, lines joined with `\n`; `None` when empty.
+pub fn selection_text(v: &SideView, c: &Caret) -> Option<String> {
+    let (a, b) = c.selection()?;
+    let (la, ca) = side_pos(v, a);
+    let (lb, cb) = side_pos(v, b);
+    if (la, ca) == (lb, cb) {
+        return None;
+    }
+    let lines = if v.side == 0 {
+        &v.diff.raw_left
+    } else {
+        &v.diff.raw_right
+    };
+    let chars_of = |i: usize| lines.get(i).map_or("", String::as_str);
+    let from = |s: &str, n: usize| s.chars().skip(n).collect::<String>();
+    let upto = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    if la == lb {
+        return Some(from(&upto(chars_of(la), cb), ca));
+    }
+    let mut out = from(chars_of(la), ca);
+    for i in la + 1..lb {
+        out.push('\n');
+        out.push_str(chars_of(i));
+    }
+    out.push('\n');
+    out.push_str(&upto(chars_of(lb), cb));
+    Some(out)
+}
+
+/// Characters of margin kept between the caret and the viewport's side edges.
+pub const H_MARGIN_CHARS: f32 = 4.0;
+
+/// Rows moved by PgUp / PgDn: a page minus one row, at least one.
+pub fn page_rows(view_h: f32, row_h: f32) -> usize {
+    ((view_h / row_h).floor() as usize).saturating_sub(1).max(1)
+}
+
+/// New scroll-y (<= 0) with list row `i` fully inside the viewport, scrolling
+/// as little as possible.
+pub fn scroll_to_row(i: usize, row_h: f32, view_h: f32, rows: usize, y: f32) -> f32 {
+    let top = i as f32 * row_h;
+    let bottom = top + row_h;
+    let mut y = y;
+    if top < -y {
+        y = -top;
+    } else if bottom > -y + view_h {
+        y = view_h - bottom;
+    }
+    let min = -(rows as f32 * row_h - view_h).max(0.0);
+    y.clamp(min, 0.0)
+}
+
+/// New horizontal offset (>= 0, how far the content is scrolled left) keeping
+/// column `col` at least `H_MARGIN_CHARS` from the viewport edges. The content
+/// is `(max_cols + 1)` chars wide so the end of the longest line is reachable.
+pub fn h_offset_to_col(col: usize, char_w: f32, text_w: f32, max_cols: usize, offset: f32) -> f32 {
+    let x = col as f32 * char_w;
+    let margin = H_MARGIN_CHARS * char_w;
+    let mut off = offset;
+    if x - margin < off {
+        off = x - margin;
+    } else if x + margin > off + text_w {
+        off = x + margin - text_w;
+    }
+    let max = ((max_cols + 1) as f32 * char_w - text_w).max(0.0);
+    off.clamp(0.0, max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +733,168 @@ mod tests {
             side: 0,
         };
         assert_eq!(drawn(&empty, &Caret::default()).row, -1);
+    }
+
+    #[test]
+    fn copy_is_the_side_text_between_the_ends() {
+        let d = small();
+        let view = view_of(&d);
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        let r = SideView {
+            diff: &d,
+            view: &view,
+            side: 1,
+        };
+        let sel = |a: Pos, p: Pos| Caret {
+            pos: p,
+            anchor: a,
+            goal: None,
+        };
+        assert_eq!(
+            selection_text(&l, &sel(at(0, 2), at(2, 2))).as_deref(),
+            Some("foo_bar(x, y);\ngone\n\tz")
+        );
+        assert_eq!(
+            selection_text(&r, &sel(at(0, 2), at(3, 5))).as_deref(),
+            Some("foo_bar(x, y);\n\tz\nadded")
+        );
+        assert_eq!(
+            selection_text(&r, &sel(at(0, 16), at(1, 0))).as_deref(),
+            Some("\n")
+        );
+        assert_eq!(
+            selection_text(&l, &sel(at(2, 2), at(0, 2))),
+            selection_text(&l, &sel(at(0, 2), at(2, 2)))
+        );
+        assert_eq!(selection_text(&l, &Caret::at(at(1, 2))), None);
+        let fd = folded();
+        let fview = view_of(&fd);
+        let fl = SideView {
+            diff: &fd,
+            view: &fview,
+            side: 0,
+        };
+        let want: String = (5..16).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(selection_text(&fl, &sel(at(5, 0), at(16, 0))), Some(want));
+        let cd = file_diff(
+            &Content::Text("a\r\nb\r\n".into()),
+            &Content::Text("a\r\nb\r\n".into()),
+            &Default::default(),
+        );
+        let cview = view_of(&cd);
+        let cl = SideView {
+            diff: &cd,
+            view: &cview,
+            side: 0,
+        };
+        assert_eq!(
+            selection_text(&cl, &sel(at(0, 0), at(1, 1))).as_deref(),
+            Some("a\nb")
+        );
+    }
+
+    #[test]
+    fn select_all_and_words() {
+        let d = small();
+        let view = view_of(&d);
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        let r = SideView {
+            diff: &d,
+            view: &view,
+            side: 1,
+        };
+        let mut c = Caret::default();
+        select_all(&l, &mut c);
+        assert_eq!(
+            selection_text(&l, &c).as_deref(),
+            Some("  foo_bar(x, y);\ngone\n\tz\n")
+        );
+        select_all(&r, &mut c);
+        assert_eq!(
+            selection_text(&r, &c).as_deref(),
+            Some("  foo_bar(x, y);\n\tz\nadded")
+        );
+        for (click, a, p) in [(4, 2, 9), (12, 12, 13), (16, 14, 16)] {
+            select_word(&l, &mut c, at(0, click));
+            assert_eq!((c.anchor, c.pos), (at(0, a), at(0, p)), "click {click}");
+        }
+    }
+
+    #[test]
+    fn pointer_columns_land_on_char_boundaries() {
+        let d = small();
+        let view = view_of(&d);
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        let r = SideView {
+            diff: &d,
+            view: &view,
+            side: 1,
+        };
+        assert_eq!(pos_at(&l, 2, 3), at(2, 1));
+        assert_eq!(pos_at(&l, 2, 1), at(2, 0));
+        assert_eq!(pos_at(&l, 0, 999), at(0, 16));
+        assert_eq!(pos_at(&r, 1, 7), at(1, 0));
+        assert_eq!(pos_at(&r, 99, 0), at(3, 0));
+        assert_eq!(pos_at(&r, -5, 0), at(0, 0));
+    }
+
+    #[test]
+    fn clamp_after_a_shorter_diff() {
+        let d = file_diff(
+            &Content::Text("ab\n".into()),
+            &Content::Text("ab\n".into()),
+            &Default::default(),
+        );
+        let view = view_of(&d);
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        let mut c = Caret {
+            pos: at(3, 5),
+            anchor: at(2, 1),
+            goal: None,
+        };
+        clamp(&l, &mut c);
+        assert_eq!((c.pos, c.anchor), (at(0, 2), at(0, 1)));
+    }
+
+    #[test]
+    fn scroll_maths() {
+        assert_eq!(page_rows(100.0, 20.0), 4);
+        assert_eq!(page_rows(10.0, 20.0), 1);
+        for (i, y, want) in [
+            (2, 0.0, 0.0),
+            (7, 0.0, -60.0),
+            (3, -200.0, -60.0),
+            (49, 0.0, -900.0),
+        ] {
+            assert_eq!(scroll_to_row(i, 20.0, 100.0, 50, y), want, "row {i}");
+        }
+        for (col, off, want) in [
+            (5, 0.0, 0.0),
+            (30, 0.0, 140.0),
+            (2, 140.0, 0.0),
+            (100, 0.0, 810.0),
+        ] {
+            assert_eq!(
+                h_offset_to_col(col, 10.0, 200.0, 100, off),
+                want,
+                "col {col}"
+            );
+        }
     }
 }
