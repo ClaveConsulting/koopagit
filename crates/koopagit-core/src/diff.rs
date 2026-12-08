@@ -127,16 +127,18 @@ pub fn diff_lines(a: &[&str], b: &[&str], o: &DiffOptions) -> Vec<Edit> {
     edits
 }
 
+/// Width of a tab stop in the viewers' display columns.
+pub const TAB_WIDTH: usize = 4;
+
 /// A line as the viewers show it: no `\r`, tabs expanded to 4-column stops.
 pub fn display_line(line: &str) -> String {
-    const TAB: usize = 4;
     let mut out = String::with_capacity(line.len());
     let mut col = 0;
     for c in line.chars() {
         match c {
             '\r' => {}
             '\t' => {
-                let n = TAB - col % TAB;
+                let n = TAB_WIDTH - col % TAB_WIDTH;
                 out.extend(std::iter::repeat_n(' ', n));
                 col += n;
             }
@@ -147,6 +149,44 @@ pub fn display_line(line: &str) -> String {
         }
     }
     out
+}
+
+/// A line with every `\r` dropped and tabs kept: the text a copy yields.
+pub fn raw_line(line: &str) -> String {
+    line.chars().filter(|&c| c != '\r').collect()
+}
+
+/// The display column where char `ch` of `raw` starts. `ch` is clamped to the
+/// char count; the end gives the line's display width.
+pub fn display_col(raw: &str, ch: usize) -> usize {
+    raw.chars().take(ch).fold(0, |col, c| {
+        col + if c == '\t' {
+            TAB_WIDTH - col % TAB_WIDTH
+        } else {
+            1
+        }
+    })
+}
+
+/// The char boundary of `raw` whose display column is nearest to `col`; a tie
+/// goes to the earlier boundary. Past the end it gives the char count.
+pub fn char_at_col(raw: &str, col: usize) -> usize {
+    let mut at = 0;
+    let mut ch = 0;
+    for c in raw.chars() {
+        let next = at
+            + if c == '\t' {
+                TAB_WIDTH - at % TAB_WIDTH
+            } else {
+                1
+            };
+        if next > col {
+            return if col - at <= next - col { ch } else { ch + 1 };
+        }
+        at = next;
+        ch += 1;
+    }
+    ch
 }
 
 /// Minimum Dice similarity for two lines to be shown as one changed row.
@@ -483,6 +523,22 @@ pub fn unified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_columns_follow_tabs_and_chars() {
+        // '\t' cols 0..4, 'æ' 4, 'b' 5, '\t' 6..8, 'c' 8, end 9
+        let raw = "\tæb\tc";
+        assert_eq!(
+            (0..=6).map(|ch| display_col(raw, ch)).collect::<Vec<_>>(),
+            [0, 4, 5, 6, 8, 9, 9]
+        );
+        assert_eq!(char_at_col(raw, 0), 0);
+        assert_eq!(char_at_col(raw, 1), 0);
+        assert_eq!(char_at_col(raw, 3), 1);
+        assert_eq!(char_at_col(raw, 5), 2);
+        assert_eq!(char_at_col(raw, 50), 5);
+        assert_eq!(display_line(&raw_line("a\tb\r")), display_line("a\tb\r"));
+    }
 
     fn apply(a: &[&str], b: &[&str], edits: &[Edit]) -> Vec<String> {
         let mut out = Vec::new();
