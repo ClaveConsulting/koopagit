@@ -152,6 +152,8 @@ pub fn display_line(line: &str) -> String {
 }
 
 /// A line with every `\r` dropped and tabs kept: the text a copy yields.
+/// Every `\r` goes, a stray one in mid-line included, as `display_line`
+/// does not show any either: a copy matches what the pane displays.
 pub fn raw_line(line: &str) -> String {
     line.chars().filter(|&c| c != '\r').collect()
 }
@@ -538,6 +540,9 @@ mod tests {
         assert_eq!(char_at_col(raw, 5), 2);
         assert_eq!(char_at_col(raw, 50), 5);
         assert_eq!(display_line(&raw_line("a\tb\r")), display_line("a\tb\r"));
+        // A stray mid-line `\r` goes too, as the pane does not show it.
+        assert_eq!(raw_line("a\rb\r"), "ab");
+        assert_eq!(display_line("a\rb"), "ab");
     }
 
     fn apply(a: &[&str], b: &[&str], edits: &[Edit]) -> Vec<String> {
