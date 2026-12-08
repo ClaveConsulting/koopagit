@@ -993,14 +993,22 @@ impl DiffPaneModel {
     }
 
     /// A key pressed in side `side` (0 left, 1 right); whether the pane took it.
+    ///
+    /// An empty pane (placeholder, nothing shown) leaves the movement keys
+    /// to the window, which may scroll with them, but takes Copy, Select All
+    /// and Enter and does nothing: they must not reach a host's own keys
+    /// (the Log's Ctrl+C copies commits, its Ctrl+A selects files).
     pub fn pane_key(&self, side: usize, key: &str, shift: bool, ctrl: bool, alt: bool) -> bool {
-        if self.view.borrow().is_empty() || side > 1 {
+        if side > 1 {
             return false;
         }
         let page = diffcaret::page_rows(self.window.view_height(), self.window.row_height());
         let Some(action) = pane_key_action(key, shift, ctrl, alt, page) else {
             return false;
         };
+        if self.view.borrow().is_empty() {
+            return matches!(action, PaneKey::Copy | PaneKey::SelectAll | PaneKey::Enter);
+        }
         self.window.set_caret_side(side as i32);
         self.followed.set(None);
         match action {
