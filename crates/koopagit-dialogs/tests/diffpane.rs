@@ -500,3 +500,283 @@ fn pane_toolbar_options_add_to_the_dialog_options() {
     };
     assert_eq!(pane_options(&dlg, all).whitespace, Whitespace::IgnoreAll);
 }
+
+/// 200 lines; lines 5 and 190 changed; line 100 is 400 'x'.
+fn long_file() -> (String, koopagit_core::diffload::FileDiff) {
+    use koopagit_core::diffload::{Content, file_diff};
+    let old: String = (0..200)
+        .map(|i| match i {
+            100 => format!("{}\n", "x".repeat(400)),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    let new = old
+        .replace("line 5\n", "line 5x\n")
+        .replace("line 190\n", "line 190x\n");
+    let d = file_diff(
+        &Content::Text(old.clone()),
+        &Content::Text(new),
+        &Default::default(),
+    );
+    (old, d)
+}
+
+fn key(g: &koopagit_dialogs::DiffPane, side: i32, k: K, shift: bool, ctrl: bool) -> bool {
+    g.invoke_pane_key(side, k.into(), shift, ctrl, false)
+}
+
+/// Runs the change handlers, as the event loop would (the pane reports its
+/// list's size to `DiffPane` from them).
+fn settle() {
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::ZERO);
+}
+
+#[test]
+fn pane_keys_move_the_caret_and_the_view_follows() {
+    use koopagit_dialogs::diffcaret::{Pos, page_rows};
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    settle();
+    let (old, d) = long_file();
+    pane.set(Rc::new(d), "l", "r");
+    // Whole file: list row = diff row.
+    pane.set_whole_file(true);
+    let g = dlg.global::<DiffPane>();
+    let at = |row, ch| Pos { row, ch };
+    assert_eq!(pane.caret(0).pos, at(5, 0));
+    assert_eq!(pane.caret(1).pos, at(5, 0));
+    let caret = || (g.get_caret_row(), g.get_caret_col());
+    let (rh, vh, tw) = (g.get_row_height(), g.get_view_height(), g.get_text_width());
+    assert!(
+        vh > 10.0 * rh && tw > 100.0,
+        "the list's size is known: {vh} {tw}"
+    );
+
+    assert!(key(&g, 0, K::DownArrow, false, false));
+    assert_eq!(caret(), (6, 0));
+    assert_eq!(g.get_caret_side(), 0);
+    assert!(key(&g, 0, K::End, false, false));
+    assert_eq!(caret(), (6, 6));
+
+    // Ctrl+End / Ctrl+Home: the last and first rows, scrolled into view.
+    key(&g, 0, K::End, false, true);
+    assert_eq!(g.get_caret_row(), 199);
+    assert!(-g.get_scroll_y() + vh >= 200.0 * rh - 0.5);
+    key(&g, 0, K::Home, false, true);
+    assert_eq!(caret(), (0, 0));
+    assert_eq!(g.get_scroll_y(), 0.0);
+
+    // The long line: End scrolls sideways to the caret, Home back.
+    for _ in 0..100 {
+        key(&g, 0, K::DownArrow, false, false);
+    }
+    key(&g, 0, K::End, false, false);
+    assert_eq!(caret(), (100, 400));
+    let (h, cw) = (g.get_h_offset(), g.get_char_width());
+    assert!(h > 0.0);
+    assert!(400.0 * cw - h <= tw, "caret in view: {h} {cw} {tw}");
+    key(&g, 0, K::Home, false, false);
+    assert_eq!(caret(), (100, 0));
+    assert_eq!(g.get_h_offset(), 0.0);
+
+    key(&g, 0, K::PageDown, false, false);
+    let row = 100 + page_rows(vh, rh) as i32;
+    assert_eq!(g.get_caret_row(), row);
+
+    // Shift extends a selection.
+    key(&g, 0, K::UpArrow, true, false);
+    assert_eq!(g.get_sel_start_row(), g.get_caret_row());
+    assert_eq!(g.get_sel_end_row(), g.get_caret_row() + 1);
+
+    // Ctrl+Down in the pane: the next change, caret on it, no selection.
+    key(&g, 0, K::DownArrow, false, true);
+    assert_eq!(g.get_current(), 190);
+    assert_eq!(pane.caret(0).pos, at(190, 0));
+    assert_eq!(pane.caret(0).selection(), None);
+    assert_eq!(caret(), (190, 0));
+    // The toolbar moves the view only.
+    g.invoke_previous_change();
+    assert_eq!(g.get_current(), 5);
+    assert_eq!(pane.caret(0).pos.row, 190);
+    assert_eq!(g.get_caret_row(), 190);
+
+    // Ctrl+A selects the whole side; its text is the file's.
+    assert!(g.invoke_pane_key(0, "a".into(), false, true, false));
+    assert_eq!(pane.selection_text().as_deref(), old.strip_suffix('\n'));
+}
+
+#[test]
+fn enter_opens_a_fold_bar_and_rediffs_keep_the_caret() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use slint::Model;
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let g = dlg.global::<DiffPane>();
+    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    // Fold(0, 7), rows 7..=13, Fold(14, 27): the change is list row 4.
+    assert_eq!(g.get_caret_row(), 4);
+    for _ in 0..4 {
+        key(&g, 0, K::UpArrow, false, false);
+    }
+    assert_eq!(g.get_caret_row(), 0);
+    assert_eq!(pane.caret(0).pos, Pos { row: 0, ch: 0 });
+
+    // Enter on the fold bar opens it; the caret stays on its first row.
+    assert!(key(&g, 0, K::Return, false, false));
+    assert_eq!(g.get_rows().row_count(), 15);
+    assert_eq!(g.get_caret_row(), 0);
+    assert_eq!(g.get_rows().row_data(0).unwrap().lno.as_str(), "1");
+    // Enter elsewhere does nothing.
+    assert!(key(&g, 0, K::Return, false, false));
+    assert_eq!(g.get_rows().row_count(), 15);
+
+    // A shorter diff of the same file: the caret is clamped into it.
+    key(&g, 0, K::DownArrow, false, false);
+    key(&g, 0, K::DownArrow, false, false);
+    let short = file_diff(
+        &Content::Text("a\n".into()),
+        &Content::Text("a\n".into()),
+        &Default::default(),
+    );
+    pane.replace(Rc::new(short));
+    assert_eq!(pane.caret(0).pos.row, 0);
+    assert_eq!(g.get_caret_row(), 0);
+
+    // Another file starts at its first change.
+    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    assert_eq!(pane.caret(0).pos, Pos { row: 10, ch: 0 });
+
+    // An empty pane takes no keys.
+    pane.clear();
+    assert_eq!(g.get_caret_row(), -1);
+    assert!(!key(&g, 0, K::DownArrow, false, false));
+
+    // Nor does a placeholder.
+    let binary = file_diff(&Content::Binary, &Content::Binary, &Default::default());
+    assert!(binary.placeholder.is_some());
+    pane.set(Rc::new(binary), "l", "r");
+    assert_eq!(g.get_caret_row(), -1);
+    assert!(!key(&g, 0, K::DownArrow, false, false));
+    assert!(!g.invoke_pane_key(0, "c".into(), false, true, false));
+    assert_eq!(pane.selection_text(), None);
+}
+
+#[test]
+fn tab_reaches_both_sides_and_real_keys_follow_focus() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let d = Rc::new(two_block_diff());
+    let first = d.blocks[0] as i32;
+    pane.set(d, "l", "r");
+    dlg.show().unwrap();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    for _ in 0..6 {
+        if g.get_focus_side() == 0 {
+            break;
+        }
+        press(w, K::Tab);
+    }
+    assert_eq!(g.get_focus_side(), 0, "Tab reaches the left side");
+    assert_eq!(g.get_caret_side(), 0);
+    press(w, K::DownArrow);
+    assert_eq!(g.get_caret_row(), first + 1);
+    let left = pane.caret(0);
+
+    press(w, K::Tab);
+    assert_eq!(g.get_focus_side(), 1, "then the right side");
+    assert_eq!(g.get_caret_side(), 1);
+    assert_eq!(g.get_caret_row(), first, "the right caret is drawn");
+    assert_eq!(pane.caret(0), left);
+}
+
+#[test]
+fn keys_a_side_takes_are_not_seen_by_the_window() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let (next, on_next) = counter();
+    dlg.on_next_difference(on_next);
+    let (_, d) = long_file();
+    pane.set(Rc::new(d), "l", "r");
+    pane.set_whole_file(true);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    settle();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    while g.get_focus_side() != 1 {
+        press(w, K::Tab);
+    }
+    let y = g.get_scroll_y();
+    // End goes to the end of the caret's row; the window's End (released
+    // after the press) would scroll to the bottom.
+    press(w, K::End);
+    assert_eq!((g.get_caret_row(), g.get_caret_col()), (5, 7));
+    assert_eq!(g.get_scroll_y(), y);
+    // Keys the pane leaves alone still reach the window.
+    press(w, K::F7);
+    assert_eq!(next.get(), 1);
+}
+
+#[test]
+fn refolds_tabs_and_crlf_keep_the_caret_right() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let g = dlg.global::<DiffPane>();
+    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    pane.set_whole_file(true);
+    for _ in 0..8 {
+        key(&g, 0, K::UpArrow, false, false);
+    }
+    assert_eq!(pane.caret(0).pos, Pos { row: 2, ch: 0 });
+    // Folding hides the caret's row: it is drawn on the bar.
+    pane.set_whole_file(false);
+    assert_eq!((g.get_caret_row(), g.get_caret_col()), (0, 0));
+    assert!(key(&g, 0, K::DownArrow, false, false));
+    assert_eq!(g.get_caret_row(), 1);
+
+    // A tab and æ: one step each, drawn at display columns; copy gives the
+    // raw text without the \r.
+    let d = file_diff(
+        &Content::Text("\tæy\r\nold\r\n".into()),
+        &Content::Text("\tæy\r\nnew\r\n".into()),
+        &Default::default(),
+    );
+    pane.set(Rc::new(d), "l", "r");
+    key(&g, 1, K::UpArrow, false, false);
+    key(&g, 1, K::End, false, false);
+    assert_eq!(pane.caret(1).pos, Pos { row: 0, ch: 3 });
+    assert_eq!(g.get_caret_col(), 6);
+    key(&g, 1, K::LeftArrow, true, false);
+    key(&g, 1, K::LeftArrow, true, false);
+    assert_eq!((g.get_sel_start_col(), g.get_sel_end_col()), (4, 6));
+    key(&g, 1, K::Home, true, true);
+    assert_eq!(pane.selection_text().as_deref(), Some("\tæy"));
+}
