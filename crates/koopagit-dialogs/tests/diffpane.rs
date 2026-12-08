@@ -1164,3 +1164,89 @@ fn log_placeholder_pane_keeps_copy_and_select_all() {
     assert!(!codes.borrow().contains(&2));
     assert_eq!(pane.selection_text(), None);
 }
+
+/// 60 lines; blocks at rows 10, 20, 30, 40..=42 and 50 (whole file).
+fn five_blocks() -> koopagit_core::diffload::FileDiff {
+    use koopagit_core::diffload::{Content, file_diff};
+    let old: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let new: String = (0..60)
+        .map(|i| match i {
+            10 | 20 | 30 | 40 | 41 | 42 | 50 => format!("line {i}x\n"),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    let d = file_diff(
+        &Content::Text(old),
+        &Content::Text(new),
+        &Default::default(),
+    );
+    assert_eq!(d.blocks, [10, 20, 30, 40, 50]);
+    d
+}
+
+/// Ctrl+Down / Ctrl+Up in a side go to the change after / before the
+/// caret (upstream's SelectNextBlock starts from the caret's line), not
+/// after `current`; the toolbar keeps walking from `current`.
+#[test]
+fn ctrl_up_down_in_a_side_start_from_the_caret() {
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    use std::rc::Rc;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1000.0, 600.0));
+    settle();
+    pane.set(Rc::new(five_blocks()), "l", "r");
+    pane.set_whole_file(true);
+    let g = dlg.global::<DiffPane>();
+    let at = |row| Pos { row, ch: 0 };
+    assert_eq!((g.get_current(), pane.caret(0).pos), (10, at(10)));
+    // Past the changes at 10 and 20.
+    for _ in 0..15 {
+        key(&g, 0, K::DownArrow, false, false);
+    }
+    key(&g, 0, K::RightArrow, true, false);
+    assert_eq!(pane.caret(0).pos, Pos { row: 25, ch: 1 });
+    assert!(key(&g, 0, K::DownArrow, false, true));
+    assert_eq!((g.get_current(), pane.caret(0).pos), (30, at(30)));
+    assert_eq!(pane.caret(0).selection(), None);
+    // On an unchanged row: the change before it.
+    for _ in 0..5 {
+        key(&g, 0, K::DownArrow, false, false);
+    }
+    assert!(key(&g, 0, K::UpArrow, false, true));
+    assert_eq!((g.get_current(), pane.caret(0).pos), (30, at(30)));
+    // Inside a change: Ctrl+Down the next one, Ctrl+Up the one before the
+    // change the caret is in.
+    for _ in 0..11 {
+        key(&g, 0, K::DownArrow, false, false);
+    }
+    assert_eq!(pane.caret(0).pos.row, 41);
+    key(&g, 0, K::UpArrow, false, true);
+    assert_eq!((g.get_current(), pane.caret(0).pos), (30, at(30)));
+    for _ in 0..11 {
+        key(&g, 0, K::DownArrow, false, false);
+    }
+    key(&g, 0, K::DownArrow, false, true);
+    assert_eq!((g.get_current(), pane.caret(0).pos), (50, at(50)));
+    // No change after the caret: nothing moves.
+    for _ in 0..5 {
+        key(&g, 0, K::DownArrow, false, false);
+    }
+    assert!(key(&g, 0, K::DownArrow, false, true));
+    assert_eq!((g.get_current(), pane.caret(0).pos), (50, at(55)));
+    // The toolbar walks from `current` and leaves the caret.
+    g.invoke_previous_change();
+    assert_eq!((g.get_current(), pane.caret(0).pos), (40, at(55)));
+    // No change before the caret: nothing moves.
+    key(&g, 0, K::Home, false, true);
+    assert!(key(&g, 0, K::UpArrow, false, true));
+    assert_eq!((g.get_current(), pane.caret(0).pos), (40, at(0)));
+    // The other side's caret is its own.
+    key(&g, 1, K::DownArrow, false, true);
+    assert_eq!((g.get_current(), pane.caret(1).pos), (20, at(20)));
+}

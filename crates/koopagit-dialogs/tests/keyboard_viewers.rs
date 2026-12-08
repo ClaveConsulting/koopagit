@@ -448,3 +448,62 @@ fn merge_end_released_after_another_key_in_a_side_keeps_the_view() {
     assert_eq!(g.get_caret_row(), 4);
     assert_eq!(g.get_scroll_y(), y, "the view stays");
 }
+
+/// F7 / Shift+F7 / Alt+Down with a side focused go to the change after or
+/// before the caret, not after `current`.
+#[test]
+fn merge_difference_keys_start_from_the_caret() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    let pane = DiffPaneModel::attach(&dlg);
+    let old: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let new: String = (0..60)
+        .map(|i| match i {
+            10 | 20 | 30 | 40 | 50 => format!("line {i}x\n"),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    let d = file_diff(
+        &Content::Text(old),
+        &Content::Text(new),
+        &Default::default(),
+    );
+    assert_eq!(d.blocks, [10, 20, 30, 40, 50]);
+    pane.set(Rc::new(d), "l", "r");
+    pane.set_whole_file(true);
+    {
+        let next = pane.clone();
+        dlg.on_next_difference(move || {
+            next.key_next_change();
+        });
+        let previous = pane.clone();
+        dlg.on_previous_difference(move || {
+            previous.key_previous_change();
+        });
+    }
+    sized(dlg.window());
+    dlg.show().unwrap();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    assert_eq!(g.get_focus_side(), 1);
+    let at = |row| Pos { row, ch: 0 };
+    assert_eq!((g.get_current(), pane.caret(1).pos), (10, at(10)));
+    for _ in 0..15 {
+        press(w, K::DownArrow);
+    }
+    press(w, K::F7);
+    assert_eq!((g.get_current(), pane.caret(1).pos), (30, at(30)));
+    for _ in 0..15 {
+        press(w, K::DownArrow);
+    }
+    shift(w, K::F7);
+    assert_eq!((g.get_current(), pane.caret(1).pos), (40, at(40)));
+    for _ in 0..12 {
+        press(w, K::UpArrow);
+    }
+    alt(w, K::DownArrow);
+    assert_eq!((g.get_current(), pane.caret(1).pos), (30, at(30)));
+}
