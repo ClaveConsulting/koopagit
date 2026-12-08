@@ -9,7 +9,7 @@ use std::rc::Rc;
 use koopagit_core::Repo;
 use koopagit_core::compare::RevPair;
 use koopagit_core::diff::{self, RowKind};
-use koopagit_core::diffload::{FileDiff, ViewRow, fold, ruler_marks};
+use koopagit_core::diffload::{FileDiff, ViewRow, fold, locate, ruler_marks};
 use koopagit_core::highlight::{Span, highlight_until};
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -289,29 +289,6 @@ fn marks(diff: &FileDiff) -> Vec<RulerMark> {
             kind: kind_code(m.kind),
         })
         .collect()
-}
-
-/// Where diff row `row` is in `view`: `Ok` with its index, or `Err` with the
-/// index of the fold hiding it. `None` past the end.
-fn locate(view: &[ViewRow], row: usize) -> Option<Result<usize, usize>> {
-    let i = view
-        .binary_search_by(|v| match *v {
-            ViewRow::Row(k) => k.cmp(&row),
-            ViewRow::Fold { first, count } => {
-                if row < first {
-                    std::cmp::Ordering::Greater
-                } else if row >= first + count {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            }
-        })
-        .ok()?;
-    Some(match view[i] {
-        ViewRow::Row(_) => Ok(i),
-        ViewRow::Fold { .. } => Err(i),
-    })
 }
 
 /// The text one side of a row shows, spans placed at their columns.

@@ -147,6 +147,8 @@ pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff
     let dr: Vec<String> = right.iter().map(|l| display(l)).collect();
     FileDiff {
         segments: diff::row_segments(&rows, &dl, &dr),
+        raw_left: left.iter().map(|l| diff::raw_line(l)).collect(),
+        raw_right: right.iter().map(|l| diff::raw_line(l)).collect(),
         left: dl,
         right: dr,
         blocks: diff::difference_blocks(&rows),
@@ -1212,6 +1214,13 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_diff_keeps_raw_lines() {
+        let d = lines_diff(&["\tx\r"], &["\tx"], &Default::default());
+        assert_eq!(d.raw_left, ["\tx"]);
+        assert_eq!(d.raw_right, ["\tx"]);
+    }
 
     #[test]
     fn exit_question_choices() {

@@ -7,7 +7,7 @@ pub use crate::compare::Content;
 use crate::compare::MAX_DIFF_LINES;
 use crate::diff::{
     AlignedRow, DiffOptions, RowKind, Segments, align, diff_lines, difference_blocks, display_line,
-    row_segments, split_lines,
+    raw_line, row_segments, split_lines,
 };
 
 pub const BINARY_TEXT: &str = "Binary files differ. Press Enter to open them in KoopaGitMerge.";
@@ -20,6 +20,9 @@ pub struct FileDiff {
     /// Display lines (`display_line` applied).
     pub left: Vec<String>,
     pub right: Vec<String>,
+    /// `raw_line` per line (tabs kept, `\r` dropped); empty for placeholders.
+    pub raw_left: Vec<String>,
+    pub raw_right: Vec<String>,
     pub rows: Vec<AlignedRow>,
     /// Changed character ranges per row (char indices into the display
     /// lines); `Some` for `Changed` rows.
@@ -67,6 +70,8 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let right: Vec<String> = b.iter().map(|l| display_line(l)).collect();
     FileDiff {
         segments: row_segments(&rows, &left, &right),
+        raw_left: a.iter().map(|l| raw_line(l)).collect(),
+        raw_right: b.iter().map(|l| raw_line(l)).collect(),
         left,
         right,
         blocks: difference_blocks(&rows),
@@ -174,11 +179,51 @@ pub fn ruler_marks(rows: &[AlignedRow]) -> Vec<Mark> {
     out
 }
 
+/// Where diff row `row` is in `view`: `Ok` with its index, or `Err` with the
+/// index of the fold hiding it. `None` past the end.
+pub fn locate(view: &[ViewRow], row: usize) -> Option<Result<usize, usize>> {
+    let i = view
+        .binary_search_by(|v| match *v {
+            ViewRow::Row(k) => k.cmp(&row),
+            ViewRow::Fold { first, count } => {
+                if row < first {
+                    std::cmp::Ordering::Greater
+                } else if row >= first + count {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            }
+        })
+        .ok()?;
+    Some(match view[i] {
+        ViewRow::Row(_) => Ok(i),
+        ViewRow::Fold { .. } => Err(i),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diff::RowKind;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn raw_lines_keep_tabs_and_drop_cr() {
+        let d = file_diff(
+            &Content::Text("\ta\r\nb\n".into()),
+            &Content::Text("\ta\n".into()),
+            &DiffOptions::default(),
+        );
+        assert_eq!(d.raw_left, ["\ta", "b"]);
+        assert_eq!(d.raw_right, ["\ta"]);
+        assert_eq!(d.left, ["    a", "b"]);
+        assert!(
+            file_diff(&Content::Binary, &Content::Binary, &DiffOptions::default())
+                .raw_left
+                .is_empty()
+        );
+    }
 
     #[test]
     fn folds_long_unchanged_runs_with_context() {
