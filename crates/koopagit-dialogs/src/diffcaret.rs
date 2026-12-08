@@ -235,7 +235,11 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
                 _ => unreachable!(),
             };
             if j == i {
-                // At the edge the caret stays exactly where it is.
+                // At the edge the caret and its goal stay exactly where they
+                // are; a plain move still drops the selection.
+                if !extend {
+                    c.anchor = c.pos;
+                }
                 return;
             }
             goal = Some(col);
@@ -944,6 +948,45 @@ mod tests {
             assert_eq!(c, before);
             move_caret(&r, &mut c, m, true);
             assert_eq!(c, before);
+        }
+    }
+
+    #[test]
+    fn plain_moves_at_the_edges_drop_the_selection() {
+        let d = small();
+        let view = view_of(&d);
+        let r = SideView {
+            diff: &d,
+            view: &view,
+            side: 1,
+        };
+        for (from, anchor, m) in [
+            (at(3, 1), at(0, 2), Move::Down),
+            (at(3, 1), at(0, 2), Move::PageDown(5)),
+            (at(0, 1), at(3, 2), Move::Up),
+            (at(0, 1), at(3, 2), Move::PageUp(5)),
+        ] {
+            let selected = Caret {
+                pos: from,
+                anchor,
+                goal: Some(4),
+            };
+            // Shift keeps the selection where the caret cannot go further.
+            let mut c = selected;
+            move_caret(&r, &mut c, m, true);
+            assert_eq!(c, selected, "{m:?} extending");
+            // A plain move drops it; the caret and its goal stay.
+            let mut c = selected;
+            move_caret(&r, &mut c, m, false);
+            assert_eq!(
+                c,
+                Caret {
+                    pos: from,
+                    anchor: from,
+                    goal: Some(4)
+                },
+                "{m:?}"
+            );
         }
     }
 
