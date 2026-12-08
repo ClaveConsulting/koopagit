@@ -927,3 +927,107 @@ fn mouse_click_on_a_fold_bar_opens_it_without_moving_focus() {
     assert_eq!(g.get_rows().row_count(), 15, "the top fold opened");
     assert_eq!(g.get_focus_side(), -1);
 }
+
+#[test]
+fn compare_keys_move_between_list_and_pane_and_switch_files() {
+    use koopagit_dialogs::{DiffPane, FileDiffDialog, FileListBridge};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    init();
+    let dlg = FileDiffDialog::new().unwrap();
+    dlg.set_rows(file_rows(3));
+    let codes = Rc::new(RefCell::new(Vec::new()));
+    {
+        let codes = codes.clone();
+        dlg.global::<FileListBridge>().on_key(move |_, code, _| {
+            codes.borrow_mut().push(code);
+            if code == 1 { 1 } else { 0 }
+        });
+    }
+    let (closed, on_close) = counter();
+    dlg.on_close_dialog(on_close);
+    dlg.show().unwrap();
+    settle();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    chord(w, [K::Control, K::Shift], K::DownArrow);
+    assert_eq!(*codes.borrow(), [1]);
+    assert_eq!(dlg.get_current_row(), 1);
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0);
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 1);
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), -1);
+    press(w, K::DownArrow);
+    assert_eq!(*codes.borrow(), [1, 1]);
+    shift(w, K::F6);
+    assert_eq!(g.get_focus_side(), 1);
+    shift(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0);
+    shift(w, K::F6);
+    assert_eq!(g.get_focus_side(), -1);
+    ctrl(w, K::Tab);
+    assert_eq!(g.get_focus_side(), 0);
+    chord(w, [K::Control, K::Shift], K::DownArrow);
+    assert_eq!(*codes.borrow(), [1, 1, 1]);
+    assert_eq!(g.get_focus_side(), 0);
+    press(w, K::Escape);
+    assert_eq!(g.get_focus_side(), -1);
+    assert_eq!(closed.get(), 0);
+    press(w, K::Escape);
+    assert_eq!(closed.get(), 1);
+}
+
+#[test]
+fn log_pane_keys_stay_in_the_pane_and_ctrl_d_returns_to_the_list() {
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, FileListBridge, LogDialog};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    init();
+    let dlg = LogDialog::new().unwrap();
+    dlg.set_files(file_rows(3));
+    let codes = Rc::new(RefCell::new(Vec::new()));
+    {
+        let codes = codes.clone();
+        dlg.global::<FileListBridge>().on_key(move |_, code, _| {
+            codes.borrow_mut().push(code);
+            if code == 1 { 1 } else { 0 }
+        });
+    }
+    let (copied, on_copy) = counter();
+    let (cancel, on_cancel) = counter();
+    dlg.on_copy_selection(on_copy);
+    dlg.on_cancel(on_cancel);
+    let pane = DiffPaneModel::attach(&dlg);
+    pane.set(Rc::new(two_block_diff()), "l", "r");
+    dlg.show().unwrap();
+    settle();
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0);
+    ctrl(w, "c");
+    ctrl(w, K::Insert);
+    assert_eq!(copied.get(), 0);
+    ctrl(w, "a");
+    assert!(!codes.borrow().contains(&2));
+    chord(w, [K::Control, K::Shift], K::DownArrow);
+    assert!(codes.borrow().contains(&1));
+    assert_eq!(g.get_focus_side(), 0);
+    press(w, K::Escape);
+    assert_eq!(g.get_focus_side(), -1);
+    assert_eq!(cancel.get(), 0);
+    press(w, K::F6);
+    ctrl(w, "d");
+    assert!(!dlg.get_diff_visible());
+    let before = codes.borrow().iter().filter(|c| **c == 1).count();
+    press(w, K::DownArrow);
+    assert_eq!(
+        codes.borrow().iter().filter(|c| **c == 1).count(),
+        before + 1
+    );
+    press(w, K::Escape);
+    assert_eq!(cancel.get(), 1);
+}

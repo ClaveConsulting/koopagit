@@ -6,7 +6,7 @@ import { EditCombo, KeyMenu } from "remote_widgets.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
 import { Splitter } from "splitter.slint";
-import { DiffPaneView } from "diffpane.slint";
+import { DiffPane, DiffPaneView } from "diffpane.slint";
 
 export component FileDiffDialog inherits KoopaWindow {
     in property <string> dialog-title: "Changed Files - KoopaGit";
@@ -68,6 +68,17 @@ export component FileDiffDialog inherits KoopaWindow {
         key-pressed(e) => {
             if (e.text == Key.F5 && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) {
                 root.rev-entered();
+                return accept;
+            }
+            if (e.modifiers.alt) { return reject; }
+            if ((e.text == Key.F6 && !e.modifiers.shift && !e.modifiers.control && !e.modifiers.meta)
+                || (e.text == Key.Tab && (e.modifiers.control || e.modifiers.meta) && !e.modifiers.shift)) {
+                DiffPane.focus-request = 0;
+                return accept;
+            }
+            if ((e.text == Key.F6 && e.modifiers.shift && !e.modifiers.control && !e.modifiers.meta)
+                || ((e.text == Key.Tab || e.text == Key.Backtab) && (e.modifiers.control || e.modifiers.meta) && e.modifiers.shift)) {
+                DiffPane.focus-request = 1;
                 return accept;
             }
             reject
@@ -212,6 +223,8 @@ export component FileDiffDialog inherits KoopaWindow {
                 DiffPaneView {
                     horizontal-stretch: 1;
                     min-width: 300px;
+                    leave-pane => { list.focus(); true }
+                    step-file(d) => { list.step(d); }
                 }
             }
         }
