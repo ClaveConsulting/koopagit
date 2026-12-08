@@ -14,7 +14,7 @@ koopagit-ui.workspace = true
 # The winit accessor reads the monitors for window memory's on-screen check.
 slint = { version = "1.18", features = ["unstable-winit-030"] }
 arboard = { version = "3.6", default-features = false }
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 trash = "5.2"
 
 # Not used directly: caps the zbus Slint uses. Slint 1.18.1 treats a missing D-Bus
@@ -22,7 +22,7 @@ trash = "5.2"
 # 5.19's new `Error::Connection` makes every launch print "Error watching for xdg
 # desktop settings: Failed to connect to address ...". Drop once Slint matches it.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = ">=5, <5.19", default-features = false }
+zbus = { version = ">=5, <6.4", default-features = false }
 
 [dev-dependencies]
 i-slint-backend-testing = "1.18"
