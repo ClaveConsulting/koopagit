@@ -243,13 +243,15 @@ fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
     if ids.is_empty() {
         return out;
     }
-    let mut cmd = Git::new(workdir).command([
+    let Ok(mut cmd) = Git::new(workdir).command([
         "log",
         "--no-walk=unsorted",
         "--stdin",
         "--name-only",
         "--format=%x1e%H%x1f%N%x1d",
-    ]);
+    ]) else {
+        return out;
+    };
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let Ok(mut child) = cmd.spawn() else {
         return out;

@@ -383,10 +383,15 @@ fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &R
             .unwrap()
             .push_line(&job.git.command_line(args));
         let started = std::time::Instant::now();
+        let cmd = match job.git.command(args) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                output.lock().unwrap().push_line(&format!("error: {e}"));
+                return false;
+            }
+        };
         let out = output.clone();
-        let code = match runner.run(job.git.command(args), move |text| {
-            out.lock().unwrap().push_str(text)
-        }) {
+        let code = match runner.run(cmd, move |text| out.lock().unwrap().push_str(text)) {
             RunResult::Exited(code) => code,
             RunResult::NotStarted => return false,
             RunResult::SpawnFailed(e) => {

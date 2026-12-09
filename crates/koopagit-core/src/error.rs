@@ -25,6 +25,10 @@ pub enum Error {
         dest: PathBuf,
         stderr: String,
     },
+    #[error(
+        "KoopaGit cannot pass '{arg}' to git, because the file name is not valid UTF-8 (shown here with \u{FFFD}). Use git on the command line for this file."
+    )]
+    UnrepresentablePath { arg: String },
 }
 
 impl Error {

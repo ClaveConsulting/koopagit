@@ -134,7 +134,7 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
     let output = ctx
         .repo
         .git()
-        .command(["show", &format!("{rev}:{rel}")])
+        .command(["show", &format!("{rev}:{rel}")])?
         .output()?;
     if !output.status.success() {
         msgbox::error("KoopaGit", &String::from_utf8_lossy(&output.stderr));

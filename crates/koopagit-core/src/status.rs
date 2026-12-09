@@ -391,4 +391,53 @@ mod tests {
         assert_eq!(repo.path_status(p("a.txt")).unwrap(), WcStatus::Modified);
         assert_eq!(repo.path_status(dir.path()).unwrap(), WcStatus::Modified);
     }
+
+    /// Creates `name` (raw bytes) in `dir`, or returns `None` when the file
+    /// system refuses a name that is not UTF-8 (macOS APFS: `EILSEQ`).
+    #[cfg(unix)]
+    pub(crate) fn create_non_utf8(
+        dir: &std::path::Path,
+        name: &[u8],
+    ) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = dir.join(std::ffi::OsStr::from_bytes(name));
+        match std::fs::write(&path, "one\n") {
+            Ok(()) => Some(path),
+            Err(e) => {
+                eprintln!("skipped: this file system refuses a non-UTF-8 name ({e})");
+                None
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lossy_path_never_reaches_git() {
+        let (dir, repo) = fixture();
+        let Some(file) = create_non_utf8(dir.path(), b"caf\xe9.txt") else {
+            return;
+        };
+        let git = repo.git();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "cafe"]).unwrap();
+        std::fs::write(&file, "two\n").unwrap();
+        let entries = repo.status(StatusOptions::default(), &[]).unwrap();
+        let lossy = find(&entries, "caf\u{FFFD}.txt");
+        assert_eq!(lossy.wc_status(), WcStatus::Modified);
+        let err = git.run(["add", "--", &lossy.path]).unwrap_err();
+        assert!(
+            matches!(&err, Error::UnrepresentablePath { arg } if arg == "caf\u{FFFD}.txt"),
+            "{err}"
+        );
+        assert!(err.to_string().starts_with(
+            "KoopaGit cannot pass 'caf\u{FFFD}.txt' to git, because the file name is not valid UTF-8"
+        ));
+        let porcelain = git.run(["status", "--porcelain", "-z"]).unwrap();
+        assert_eq!(porcelain, " M caf\u{FFFD}.txt\0");
+        // The exact bytes still pass.
+        git.run([std::ffi::OsStr::new("add"), file.as_os_str()])
+            .unwrap();
+        let porcelain = git.run(["status", "--porcelain", "-z"]).unwrap();
+        assert_eq!(porcelain, "M  caf\u{FFFD}.txt\0");
+    }
 }

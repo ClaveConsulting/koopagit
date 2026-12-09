@@ -750,7 +750,7 @@ impl Repo {
             let file = std::fs::File::create(&tmp)?;
             let out = self
                 .git()
-                .command(["show", "--end-of-options", spec.as_str()])
+                .command(["show", "--end-of-options", spec.as_str()])?
                 .stdout(file)
                 .stderr(std::process::Stdio::piped())
                 .output()?;

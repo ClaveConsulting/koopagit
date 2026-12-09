@@ -18,6 +18,9 @@ unchanged, or fail with a clear message.
 - The shell's `invoke`, the menu JSON escapes and the pathfile writer must change with
   `Invocation::to_args` to compile, so they moved from Task 4 into Task 1. Task 4 keeps the
   status output, the scripts and the helper's integration test.
+- Part 2 step 2 refuses "any argument that contains U+FFFD". An argument that is not valid
+  UTF-8 holds a real name's exact bytes, not a lossy one, so the check looks only at arguments
+  that are valid UTF-8. Raw names from `Invocation` still reach git unchanged.
 - `Invocation` keeps the path list in its own field on every platform. On Windows the list holds
   at most one `*`-joined entry, so Windows behaviour is unchanged.
 

@@ -110,10 +110,10 @@ pub fn save_blob(git: &Git, rev: &str, path: &str, dest: &Path) -> Result<()> {
     let mut tmp = dest.as_os_str().to_owned();
     tmp.push(".koopagit-tmp");
     let tmp = PathBuf::from(tmp);
-    let file = std::fs::File::create(&tmp)?;
     let spec = format!("{rev}:{path}");
-    let res = git
-        .command(["show", "--end-of-options", &spec])
+    let mut cmd = git.command(["show", "--end-of-options", &spec])?;
+    let file = std::fs::File::create(&tmp)?;
+    let res = cmd
         .stdout(file)
         .stderr(std::process::Stdio::piped())
         .output();
