@@ -91,6 +91,8 @@ pub struct Sequencer {
     onto_id: String,
     next: usize,
     owed: Option<Owed>,
+    /// The current stop is a [`Stop::Failed`] (the step may have applied nothing).
+    failed: bool,
     /// Old commit id -> replayed commit id (for preserve merges).
     rewritten: HashMap<String, String>,
     /// Whether any commit has been made since the start (squash needs one).
@@ -188,6 +190,7 @@ impl Sequencer {
             onto_id,
             next: 0,
             owed: None,
+            failed: false,
             rewritten: HashMap::new(),
             committed: false,
             log,
@@ -222,6 +225,14 @@ impl Sequencer {
                 output: format!("Resolve the conflicts first:\n{unmerged}"),
             }));
         }
+        if self.failed && nothing_applied(repo)? {
+            // TortoiseGit's Retry: apply the same step again.
+            self.owed = None;
+            self.failed = false;
+            return self.run(repo);
+        }
+        self.failed = false;
+        // The merge state stays, so a re-created merge keeps both parents.
         quit_cherry_pick(repo);
         let index = self.next;
         self.settle(repo, index, owed, message)?;
@@ -232,9 +243,11 @@ impl Sequencer {
     pub fn skip_current(&mut self, repo: &Repo) -> Result<Progress> {
         if self.owed.is_some() {
             quit_cherry_pick(repo);
+            clear_merge_state(repo);
             repo.git().run(["reset", "--hard"])?;
             self.log.push(s("git reset --hard"));
             self.owed = None;
+            self.failed = false;
             self.mark_done(self.next);
         }
         self.run(repo)
@@ -256,7 +269,10 @@ impl Sequencer {
     pub fn abort(&mut self, repo: &Repo) -> Result<()> {
         let git = repo.git();
         quit_cherry_pick(repo);
+        clear_merge_state(repo);
         git.run(["reset", "--hard"])?;
+        self.owed = None;
+        self.failed = false;
         match (&self.plan.branch, &self.orig_branch_tip) {
             (Some(b), Some(tip)) => {
                 git.run(["checkout", "-f", "-B", b, tip, "--"])?;
@@ -349,12 +365,14 @@ impl Sequencer {
         let picked_and_committed = !(no_commit || recreated_merge);
         if !out.success() {
             self.owed = Some(owed);
+            self.failed = false;
             let conflicts = !repo
                 .git()
                 .run(["diff", "--name-only", "--diff-filter=U"])?
                 .trim()
                 .is_empty();
             let output = format!("{}{}", out.stdout, out.stderr);
+            self.failed = !conflicts;
             return Ok(Some(if conflicts {
                 Stop::Conflict { index, output }
             } else {
@@ -431,6 +449,7 @@ impl Sequencer {
             });
         }
         self.owed = None;
+        self.failed = false;
         self.record(repo, index)
     }
 
@@ -448,15 +467,32 @@ fn marker(repo: &Repo) -> PathBuf {
     repo.git_dir().join(ACTIVE_MARKER)
 }
 
+/// Ends a cherry-pick in progress, keeping the working tree and the index.
 fn quit_cherry_pick(repo: &Repo) {
     if repo.git_dir().join("CHERRY_PICK_HEAD").exists() {
         let _ = repo.git().output(["cherry-pick", "--quit"]);
     }
-    if repo.git_dir().join("MERGE_HEAD").exists() {
-        let _ = std::fs::remove_file(repo.git_dir().join("MERGE_HEAD"));
-        let _ = std::fs::remove_file(repo.git_dir().join("MERGE_MSG"));
-        let _ = std::fs::remove_file(repo.git_dir().join("MERGE_MODE"));
+}
+
+/// Forgets a merge in progress (skip and abort). Continue keeps it, so the
+/// commit that follows has both parents.
+fn clear_merge_state(repo: &Repo) {
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] {
+        let _ = std::fs::remove_file(repo.git_dir().join(name));
     }
+}
+
+/// Whether a failed step left nothing behind: git is not in the middle of a
+/// pick or merge and the index equals `HEAD`.
+fn nothing_applied(repo: &Repo) -> Result<bool> {
+    let dir = repo.git_dir();
+    if dir.join("CHERRY_PICK_HEAD").exists() || dir.join("MERGE_HEAD").exists() {
+        return Ok(false);
+    }
+    Ok(repo
+        .git()
+        .output(["diff", "--cached", "--quiet", "HEAD", "--"])?
+        .success())
 }
 
 /// Full message of a commit.
@@ -633,6 +669,100 @@ mod tests {
         assert_eq!(repo.rev_parse("topic").unwrap(), tip);
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
         assert!(!is_active(&repo));
+    }
+
+    /// Starts a plain rebase of `topic` onto `main` and stops at t2, whose
+    /// pick fails because an untracked `t2.txt` is in the way.
+    fn stop_at_untracked_file() -> (tempfile::TempDir, Repo, Sequencer) {
+        let (dir, repo) = setup();
+        use RebaseAction::*;
+        let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
+        std::fs::write(dir.path().join("t2.txt"), "local\n").unwrap();
+        match seq.run(&repo).unwrap() {
+            Progress::Stopped(Stop::Failed { index: 1, .. }) => {}
+            other => panic!("{other:?}"),
+        }
+        (dir, repo, seq)
+    }
+
+    #[test]
+    fn continue_after_failed_pick_reapplies_it() {
+        let (dir, repo, mut seq) = stop_at_untracked_file();
+        std::fs::remove_file(dir.path().join("t2.txt")).unwrap();
+        assert_eq!(seq.continue_with(&repo, None).unwrap(), Progress::Finished);
+        seq.finish(&repo).unwrap();
+        assert_eq!(subjects(&repo, "main..topic"), ["t1", "t2", "t3"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t2.txt")).unwrap(),
+            "2\n"
+        );
+        let stat = repo
+            .git()
+            .run(["show", "--stat", "--format=", "topic~1"])
+            .unwrap();
+        assert!(stat.contains("t2.txt"), "{stat}");
+    }
+
+    #[test]
+    fn failed_pick_fails_again_until_fixed() {
+        let (dir, repo, mut seq) = stop_at_untracked_file();
+        let head = repo.rev_parse("HEAD").unwrap();
+        assert!(matches!(
+            seq.continue_with(&repo, None).unwrap(),
+            Progress::Stopped(Stop::Failed { index: 1, .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t2.txt")).unwrap(),
+            "local\n"
+        );
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), head);
+        assert_eq!(subjects(&repo, "main..HEAD"), ["t1"]);
+    }
+
+    #[test]
+    fn continue_after_conflicted_merge_keeps_both_parents() {
+        let (dir, repo) = setup();
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side", "topic~1"]).unwrap();
+        std::fs::write(dir.path().join("m.txt"), "side\n").unwrap();
+        git.run(["add", "m.txt"]).unwrap();
+        git.run(["commit", "-qm", "side m"]).unwrap();
+        git.run(["checkout", "-q", "topic"]).unwrap();
+        std::fs::write(dir.path().join("m.txt"), "topic\n").unwrap();
+        git.run(["add", "m.txt"]).unwrap();
+        git.run(["commit", "-qm", "topic m"]).unwrap();
+        // Merging conflicts; the resolution is part of the merge commit.
+        assert!(!git.output(["merge", "--no-ff", "side"]).unwrap().success());
+        std::fs::write(dir.path().join("m.txt"), "merged\n").unwrap();
+        git.run(["add", "m.txt"]).unwrap();
+        git.run(["commit", "-qm", "merge side"]).unwrap();
+
+        let steps = rebase_steps(&repo, "main", "topic", true).unwrap();
+        let mut seq = Sequencer::start(
+            &repo,
+            Plan {
+                branch: Some("topic".into()),
+                onto: "main".into(),
+                steps,
+                preserve_merges: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            seq.run(&repo).unwrap(),
+            Progress::Stopped(Stop::Conflict { .. })
+        ));
+        std::fs::write(dir.path().join("m.txt"), "merged\n").unwrap();
+        git.run(["add", "m.txt"]).unwrap();
+        assert_eq!(seq.continue_with(&repo, None).unwrap(), Progress::Finished);
+        seq.finish(&repo).unwrap();
+        let parents = git.run(["log", "-1", "--format=%P", "topic"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("m.txt")).unwrap(),
+            "merged\n"
+        );
     }
 
     #[test]
