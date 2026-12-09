@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use koopagit_core::Repo;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
+use koopagit_core::subdiff;
 use koopagit_core::tools::{self, Tool};
 
 use crate::viewers::{self, ConflictArgs};
@@ -217,6 +218,32 @@ pub(crate) fn is_zero_rev(r: &str) -> bool {
     !r.is_empty() && r.bytes().all(|b| b == b'0')
 }
 
+/// Where `/command:diff` without `/path2` sends its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRoute {
+    /// A folder: Check for modifications (spec-dialogs §2.3).
+    RepoStatus,
+    /// The Submodule Diff window.
+    Submodule,
+    /// A file diff.
+    File,
+}
+
+/// `DiffCommand`: a folder opens Check for modifications unless `/submodule`
+/// is given; `/submodule`, or a path that is a gitlink (`gitlink` asks, and
+/// only when needed), opens the Submodule Diff window.
+pub fn diff_route(is_dir: bool, submodule: bool, gitlink: impl FnOnce() -> bool) -> DiffRoute {
+    if submodule {
+        DiffRoute::Submodule
+    } else if is_dir {
+        DiffRoute::RepoStatus
+    } else if gitlink() {
+        DiffRoute::Submodule
+    } else {
+        DiffRoute::File
+    }
+}
+
 /// `/command:diff`. `ctx` is `None` outside a repository (two plain files).
 pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     let alternative = inv.has("alternative");
@@ -282,12 +309,26 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         msgbox::error("KoopaGit", "No working directory found.");
         return Ok(1);
     };
-    if koopagit_core::repo::is_tree_dir(&path) && !inv.has("submodule") {
+    let repo = &ctx.repo;
+    let route = diff_route(
+        koopagit_core::repo::is_tree_dir(&path),
+        inv.has("submodule"),
+        || {
+            repo.relative_path(&path).is_ok_and(|rel| {
+                subdiff::is_gitlink(repo, &rel, None)
+                    || start.is_some_and(|s| subdiff::is_gitlink(repo, &rel, Some(s)))
+            })
+        },
+    );
+    if route == DiffRoute::RepoStatus {
         spawn_launcher(&Invocation::new("repostatus").with_paths([path]));
         return Ok(0);
     }
-    let repo = &ctx.repo;
     let rel = repo.relative_path(&path)?;
+    // A unified diff of a submodule stays text (its "Subproject commit" lines).
+    if route == DiffRoute::Submodule && !unified {
+        return crate::subdiff::run(ctx, &rel, start, end);
+    }
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s, e], Some(&rel))?;
@@ -671,6 +712,19 @@ mod tests {
                 gone.display()
             )
         );
+    }
+
+    #[test]
+    fn folders_and_submodules_route_as_upstream() {
+        let never = || panic!("no gitlink lookup needed");
+        // A folder without /submodule: Check for modifications.
+        assert_eq!(diff_route(true, false, never), DiffRoute::RepoStatus);
+        // /submodule: the Submodule Diff window, folder or not.
+        assert_eq!(diff_route(true, true, never), DiffRoute::Submodule);
+        assert_eq!(diff_route(false, true, never), DiffRoute::Submodule);
+        // A gitlink path without /submodule (a deleted submodule).
+        assert_eq!(diff_route(false, false, || true), DiffRoute::Submodule);
+        assert_eq!(diff_route(false, false, || false), DiffRoute::File);
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub mod selection;
 pub mod settings;
 pub mod snapshot;
 pub mod subadd;
+pub mod subdiff;
 pub mod sync;
 pub mod trashcan;
 pub mod viewers;

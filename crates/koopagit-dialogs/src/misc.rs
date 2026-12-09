@@ -35,10 +35,25 @@ fn pathspec(ctx: &Context) -> koopagit_core::Result<Vec<String>> {
     })
 }
 
+/// `git submodule update --init --recursive`, limited to `/selectedpath`
+/// (a submodule path relative to the superproject) when it is given, else to
+/// the selection's `pathspec`.
+fn subupdate_command(selected: Option<&str>, pathspec: Vec<String>) -> Vec<String> {
+    let mut cmd = vec![s("submodule"), s("update"), s("--init"), s("--recursive")];
+    match selected.filter(|p| !p.is_empty()) {
+        Some(p) => cmd.extend([s("--"), p.to_owned()]),
+        None => cmd.extend(pathspec),
+    }
+    cmd
+}
+
 /// `/command:subupdate` (Submodule Update): `git submodule update --init --recursive`.
 pub fn subupdate(ctx: &mut Context) -> DialogResult<i32> {
-    let mut cmd = vec![s("submodule"), s("update"), s("--init"), s("--recursive")];
-    cmd.extend(pathspec(ctx)?);
+    let selected = ctx.invocation.get("selectedpath").map(str::to_owned);
+    let cmd = match selected {
+        Some(p) if !p.is_empty() => subupdate_command(Some(&p), vec![]),
+        _ => subupdate_command(None, pathspec(ctx)?),
+    };
     run_job(ctx, "Submodule Update", vec![cmd], vec![])
 }
 
@@ -158,4 +173,24 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
 pub fn help() -> DialogResult<i32> {
     crate::help::open("");
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submodule_update_honours_selectedpath() {
+        let base = ["submodule", "update", "--init", "--recursive"];
+        assert_eq!(subupdate_command(None, vec![]), base);
+        assert_eq!(
+            subupdate_command(None, vec![s("--"), s("a"), s("b")]),
+            [&base[..], &["--", "a", "b"]].concat()
+        );
+        assert_eq!(
+            subupdate_command(Some("lib/sub"), vec![s("--"), s("a")]),
+            [&base[..], &["--", "lib/sub"]].concat()
+        );
+        assert_eq!(subupdate_command(Some(""), vec![]), base);
+    }
 }

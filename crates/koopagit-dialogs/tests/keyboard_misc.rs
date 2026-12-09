@@ -711,3 +711,35 @@ fn settings_ctrl_tab_works_from_an_edit() {
     press(dlg.window(), K::Return);
     assert_eq!(ok.get(), 1);
 }
+
+// ---------------------------------------------------------------- Submodule Diff
+
+/// CSubmoduleDiffDlg: no OK button, so Enter does nothing; Escape closes, F5
+/// re-reads the commits, and Shift held is reported to "Show diff".
+#[test]
+fn submodule_diff_escape_f5_and_shift() {
+    init();
+    let dlg = SubmoduleDiffDialog::new().unwrap();
+    let (close, on_close) = counter();
+    let (refresh, on_refresh) = counter();
+    dlg.on_close_dialog(on_close);
+    dlg.on_refresh(on_refresh);
+    dlg.show().unwrap();
+
+    press(dlg.window(), K::Return);
+    assert_eq!(close.get(), 0);
+    press(dlg.window(), K::F5);
+    assert_eq!(refresh.get(), 1);
+    dlg.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: K::Shift.into(),
+        });
+    assert!(dlg.get_shift_held());
+    dlg.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased {
+            text: K::Shift.into(),
+        });
+    assert!(!dlg.get_shift_held());
+    press(dlg.window(), K::Escape);
+    assert_eq!(close.get(), 1);
+}

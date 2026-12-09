@@ -178,6 +178,25 @@ fn checked_out(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
+/// Whether a `git ls-files -s -z` or `git ls-tree -z` listing holds `rel`
+/// as a gitlink (mode `160000`).
+pub fn gitlink_in(listing: &str, rel: &str) -> bool {
+    listing.split('\0').any(|rec| {
+        rec.split_once('\t')
+            .is_some_and(|(meta, path)| path == rel && meta.starts_with("160000 "))
+    })
+}
+
+/// Whether `rel` is a submodule (a gitlink) in the index, or at `rev` when given.
+pub fn is_gitlink(repo: &Repo, rel: &str, rev: Option<&str>) -> bool {
+    let git = repo.git();
+    let listing = match rev {
+        Some(rev) => git.run(["ls-tree", "-z", "--end-of-options", rev, "--", rel]),
+        None => git.run(["ls-files", "-s", "-z", "--", rel]),
+    };
+    listing.is_ok_and(|l| gitlink_in(&l, rel))
+}
+
 /// Reads the two commits of submodule `rel` and classifies the change.
 ///
 /// - `start` and `end`: `git diff-tree` between the two revisions;
@@ -543,5 +562,31 @@ mod tests {
         let d = submodule_diff(&cloned, "sub", Some("HEAD~1"), Some("HEAD")).unwrap();
         assert_eq!(d.change, ChangeType::Unknown);
         assert!(!d.from.ok && !d.to.ok);
+    }
+
+    #[test]
+    fn gitlinks_in_the_index_and_in_a_revision() {
+        let (_root, repo, _, _) = fixture();
+        assert!(is_gitlink(&repo, "sub", None));
+        assert!(is_gitlink(&repo, "sub", Some("HEAD~1")));
+        assert!(!is_gitlink(&repo, "sub", Some("HEAD~2")));
+        assert!(!is_gitlink(&repo, "a.txt", None));
+        assert!(!is_gitlink(&repo, "a.txt", Some("HEAD")));
+        assert!(!is_gitlink(&repo, "missing", None));
+        // A deleted submodule is still a gitlink in HEAD.
+        git(repo.workdir(), &["rm", "-q", "-f", "sub"]);
+        assert!(!is_gitlink(&repo, "sub", None));
+        assert!(is_gitlink(&repo, "sub", Some("HEAD")));
+    }
+
+    #[test]
+    fn parses_gitlink_records() {
+        let rec = format!("160000 commit {A}\tsub\0100644 blob {B}\ta.txt\0");
+        assert!(gitlink_in(&rec, "sub"));
+        assert!(!gitlink_in(&rec, "a.txt"));
+        assert!(!gitlink_in(&rec, "su"));
+        let staged = format!("160000 {A} 0\tsub\0");
+        assert!(gitlink_in(&staged, "sub"));
+        assert!(!gitlink_in("", "sub"));
     }
 }
