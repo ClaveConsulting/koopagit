@@ -9,7 +9,7 @@ use std::sync::Arc;
 use koopagit_core::Repo;
 use koopagit_core::blame::{Blame, BlameOptions};
 use koopagit_core::compare::BINARY_HEAD_BYTES;
-use koopagit_core::conflict::{self, Choice, ConflictFile, Segment};
+use koopagit_core::conflict::{self, Choice, Conflict, ConflictFile, Segment};
 use koopagit_core::diff::{self, DiffOptions, Whitespace};
 use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
@@ -877,44 +877,96 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
                 header: SharedString::new(),
             })),
             Segment::Conflict(c) => {
-                let choice = choices.get(k).copied().unwrap_or_default();
-                let state = match choice {
-                    Choice::Unresolved => "unresolved",
-                    Choice::Mine => "using 'mine'",
-                    Choice::Theirs => "using 'theirs'",
-                    Choice::MineThenTheirs => "using 'mine' before 'theirs'",
-                    Choice::TheirsThenMine => "using 'theirs' before 'mine'",
-                };
-                rows.push(ConflictRow {
-                    ltext: SharedString::new(),
-                    rtext: SharedString::new(),
-                    kind: 2,
-                    block: k as i32,
-                    resolved: choice != Choice::Unresolved,
-                    header: format!(
-                        "Conflict {} ({state}) - theirs: {} / mine: {}",
-                        k + 1,
-                        c.theirs_label,
-                        c.ours_label
-                    )
-                    .into(),
-                });
-                for i in 0..c.ours.len().max(c.theirs.len()) {
-                    let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
-                    rows.push(ConflictRow {
-                        ltext: t(&c.theirs).into(),
-                        rtext: t(&c.ours).into(),
-                        kind: 1,
-                        block: k as i32,
-                        resolved: choice != Choice::Unresolved,
-                        header: SharedString::new(),
-                    });
-                }
+                rows.extend(block_rows(
+                    k,
+                    c,
+                    choices.get(k).copied().unwrap_or_default(),
+                ));
                 k += 1;
             }
         }
     }
     rows
+}
+
+/// Block `k`'s rows: its header, then as many rows as its longer side.
+fn block_rows(k: usize, c: &Conflict, choice: Choice) -> Vec<ConflictRow> {
+    let state = match choice {
+        Choice::Unresolved => "unresolved",
+        Choice::Mine => "using 'mine'",
+        Choice::Theirs => "using 'theirs'",
+        Choice::MineThenTheirs => "using 'mine' before 'theirs'",
+        Choice::TheirsThenMine => "using 'theirs' before 'mine'",
+    };
+    let resolved = choice != Choice::Unresolved;
+    let mut rows = vec![ConflictRow {
+        ltext: SharedString::new(),
+        rtext: SharedString::new(),
+        kind: 2,
+        block: k as i32,
+        resolved,
+        header: format!(
+            "Conflict {} ({state}) - theirs: {} / mine: {}",
+            k + 1,
+            c.theirs_label,
+            c.ours_label
+        )
+        .into(),
+    }];
+    for i in 0..c.ours.len().max(c.theirs.len()) {
+        let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
+        rows.push(ConflictRow {
+            ltext: t(&c.theirs).into(),
+            rtext: t(&c.ours).into(),
+            kind: 1,
+            block: k as i32,
+            resolved,
+            header: SharedString::new(),
+        });
+    }
+    rows
+}
+
+/// Each block's header row in [`conflict_rows`]. The rows do not depend on
+/// the choices, so this holds for the file's whole session.
+pub fn conflict_header_rows(segments: &[Segment]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut row = 0;
+    for s in segments {
+        match s {
+            Segment::Common(lines) => row += lines.len(),
+            Segment::Conflict(c) => {
+                out.push(row);
+                row += 1 + c.ours.len().max(c.theirs.len());
+            }
+        }
+    }
+    out
+}
+
+/// Replaces only block `block`'s rows in `model`, for its choice in `choices`.
+fn set_block_rows(
+    model: &VecModel<ConflictRow>,
+    segments: &[Segment],
+    headers: &[usize],
+    choices: &[Choice],
+    block: usize,
+) {
+    use slint::Model;
+    let conflict = segments
+        .iter()
+        .filter_map(|s| match s {
+            Segment::Conflict(c) => Some(c),
+            Segment::Common(_) => None,
+        })
+        .nth(block);
+    let (Some(c), Some(&start)) = (conflict, headers.get(block)) else {
+        return;
+    };
+    let choice = choices.get(block).copied().unwrap_or_default();
+    for (i, row) in block_rows(block, c, choice).into_iter().enumerate() {
+        model.set_row_data(start + i, row);
+    }
 }
 
 /// Merged preview: resolved blocks rendered, unresolved ones kept with
@@ -1023,18 +1075,22 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     dlg.set_merged_title(args.merged_title.clone().into());
     dlg.set_read_only(read_only);
     let choices = Rc::new(RefCell::new(vec![Choice::Unresolved; count]));
-    let model = Rc::new(VecModel::<ConflictRow>::default());
+    let model = Rc::new(VecModel::from(conflict_rows(
+        &file.segments,
+        &choices.borrow(),
+    )));
     dlg.set_rows(ModelRc::from(model.clone()));
+    let headers = Rc::new(conflict_header_rows(&file.segments));
 
+    // The merged preview and the status line, after the choices changed (the
+    // caller updates the rows).
     let refresh = {
         let weak = dlg.as_weak();
         let file = file.clone();
         let choices = choices.clone();
-        let model = model.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
             let ch = choices.borrow();
-            model.set_vec(conflict_rows(&file.segments, &ch));
             d.set_merged_text(merged_preview(&file, &ch).into());
             let open = ch.iter().filter(|c| **c == Choice::Unresolved).count();
             d.set_status_text(conflict_status(count, open, &file).into());
@@ -1047,13 +1103,8 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     refresh();
 
     let header_row = {
-        let file = file.clone();
-        let choices = choices.clone();
-        move |block: usize| {
-            conflict_rows(&file.segments, &choices.borrow())
-                .iter()
-                .position(|r| r.kind == 2 && r.block == block as i32)
-        }
+        let headers = headers.clone();
+        move |block: usize| headers.get(block).copied()
     };
     let go = {
         let weak = dlg.as_weak();
@@ -1094,6 +1145,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         let choices = choices.clone();
         let refresh = refresh.clone();
         let go = go.clone();
+        let (file, model, headers) = (file.clone(), model.clone(), headers.clone());
         dlg.on_choose(move |block, which| {
             let Ok(b) = usize::try_from(block) else {
                 return;
@@ -1109,6 +1161,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
                     _ => Choice::Unresolved,
                 };
             }
+            set_block_rows(&model, &file.segments, &headers, &choices.borrow(), b);
             refresh();
             // Move on to the next unresolved block.
             let next = choices
@@ -1152,6 +1205,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     {
         let weak = dlg.as_weak();
         let file = file.clone();
+        let (choices, model, refresh) = (choices.clone(), model.clone(), refresh.clone());
         dlg.on_pane_menu_action(move |row, pane, id| {
             let Some(d) = weak.upgrade() else { return };
             let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
@@ -1168,15 +1222,17 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
                 ViewAction::UseMyBlock => choose(1),
                 ViewAction::UseMineBeforeTheirs => choose(3),
                 ViewAction::UseTheirsBeforeMine => choose(4),
+                // Every block at once, then one refresh; there is no
+                // unresolved block left to move to.
                 ViewAction::UseTheirFile | ViewAction::UseMyFile => {
                     let which = if action == ViewAction::UseTheirFile {
-                        2
+                        Choice::Theirs
                     } else {
-                        1
+                        Choice::Mine
                     };
-                    for b in 0..count {
-                        d.invoke_choose(b as i32, which);
-                    }
+                    choices.borrow_mut().fill(which);
+                    model.set_vec(conflict_rows(&file.segments, &choices.borrow()));
+                    refresh();
                 }
                 ViewAction::Copy => {
                     let conflict = file
@@ -1850,6 +1906,38 @@ mod tests {
         assert_eq!(
             merged_preview(&f, &[Choice::Unresolved]),
             "a\r\n<<<<<<< x\r\nm\r\n=======\r\nt\r\n>>>>>>> y\r\n"
+        );
+    }
+
+    #[test]
+    fn conflict_blocks_update_in_place() {
+        use slint::Model;
+        let f = conflict::parse(
+            b"a\n<<<<<<< HEAD\nm\n=======\nt1\nt2\nt3\n>>>>>>> b\nc\nd\n<<<<<<< HEAD\nm1\nm2\n=======\n>>>>>>> b\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\nz\n",
+        );
+        let unresolved = vec![Choice::Unresolved; 3];
+        let rows = conflict_rows(&f.segments, &unresolved);
+        let headers = conflict_header_rows(&f.segments);
+        let kind2: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].kind == 2).collect();
+        assert_eq!(headers, kind2);
+        assert_eq!(headers, [1, 7, 10]);
+        // Choosing the blocks one by one, each replacing only its rows, gives
+        // the rows of choosing them all at once.
+        let all = [Choice::Theirs, Choice::Mine, Choice::MineThenTheirs];
+        let model = VecModel::from(rows);
+        let mut choices = unresolved.clone();
+        for (b, c) in all.iter().enumerate() {
+            choices[b] = *c;
+            set_block_rows(&model, &f.segments, &headers, &choices, b);
+        }
+        assert_eq!(
+            model.iter().collect::<Vec<_>>(),
+            conflict_rows(&f.segments, &all)
+        );
+        assert_eq!(merged_preview(&f, &choices), merged_preview(&f, &all));
+        assert_eq!(
+            merged_preview(&f, &all),
+            "a\nt1\nt2\nt3\nc\nd\nm1\nm2\nx\ny\nz\n"
         );
     }
 
