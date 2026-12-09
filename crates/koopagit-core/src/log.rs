@@ -541,7 +541,7 @@ fn run_cancellable(
     use std::process::Stdio;
 
     let mut child = git
-        .command(args)
+        .command(args)?
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -744,6 +744,7 @@ mod walk_tests {
                     "--quiet".to_owned(),
                     format!("--export-marks={}", marks_file.display()),
                 ])
+                .unwrap()
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
