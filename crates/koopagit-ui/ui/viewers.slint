@@ -172,6 +172,9 @@ export component ConflictViewer inherits KoopaWindow {
     in property <bool> can-save;
     // Some conflict has a choice that is not saved yet.
     in property <bool> modified;
+    // The file cannot be written back (its encoding); Ctrl+S still calls
+    // save() so the window can say why.
+    in property <bool> read-only;
     in-out property <int> current-block: -1;
     in-out property <length> scroll-y;
     in property <string> notice-text;
@@ -208,7 +211,7 @@ export component ConflictViewer inherits KoopaWindow {
                 return accept;
             }
             if (ViewerKeys.chord(e) == "Ctrl+s") {
-                if (root.can-save) { root.save(); }
+                if (root.can-save || root.read-only) { root.save(); }
                 return accept;
             }
             // ID_EDIT_USETHEIRBLOCK, ID_EDIT_USEMYBLOCK, ID_EDIT_USETHEIRTHENMYBLOCK,
