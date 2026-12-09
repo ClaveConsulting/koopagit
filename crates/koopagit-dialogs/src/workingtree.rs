@@ -7,7 +7,7 @@ use std::rc::Rc;
 use koopagit_core::Repo;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::workdir_key;
-use koopagit_core::status::{Action, StatusOptions};
+use koopagit_core::status::StatusOptions;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::filelist::{self, Item};
@@ -16,20 +16,6 @@ use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
 use crate::worker::{Emit, LatestWorker};
 use crate::{Context, DialogResult, FileListBridge, WorkingTreeDialog, spawn_launcher};
-
-/// Summary line like the dialog's info labels.
-fn summary(items: &[Item]) -> String {
-    let count = |f: &dyn Fn(Action) -> bool| items.iter().filter(|i| f(i.entry.action())).count();
-    format!(
-        "{} modified, {} added, {} deleted, {} conflicted, {} non-versioned, {} ignored",
-        count(&|a| matches!(a, Action::Modified | Action::Renamed)),
-        count(&|a| matches!(a, Action::Added | Action::Copied)),
-        count(&|a| matches!(a, Action::Deleted | Action::Missing)),
-        count(&|a| a == Action::Unmerged),
-        count(&|a| a == Action::Unversioned),
-        count(&|a| a == Action::Ignored),
-    )
-}
 
 /// One status load, read from the dialog when it is made.
 #[derive(Debug, Clone)]
@@ -43,6 +29,9 @@ struct WorkingTreeRequest {
     time_size: bool,
     /// LFS Lock Owner is shown.
     lfs: bool,
+    /// "Show ignore local changes flagged files": the assume-valid and
+    /// skip-worktree index entries are listed too.
+    show_local_changes_ignored: bool,
 }
 
 /// What a load gives back to the UI thread.
@@ -66,7 +55,7 @@ fn load(repo: &Repo, req: &WorkingTreeRequest) -> (Vec<Item>, HashMap<String, (u
         )
         .unwrap_or_default();
     let f = &req.filters;
-    let list: Vec<Item> = entries
+    let mut list: Vec<Item> = entries
         .into_iter()
         .filter(|e| {
             f.is_empty()
@@ -81,6 +70,22 @@ fn load(repo: &Repo, req: &WorkingTreeRequest) -> (Vec<Item>, HashMap<String, (u
             entry,
         })
         .collect();
+    if req.show_local_changes_ignored {
+        // `FillBasedOnIndexFlags`: flagged files after the status rows; a
+        // file that already has a status keeps that row.
+        let listed: std::collections::HashSet<String> =
+            list.iter().map(|i| i.entry.path.clone()).collect();
+        for entry in repo.index_flagged(f).unwrap_or_default() {
+            if !listed.contains(&entry.path) {
+                list.push(Item {
+                    meta: Default::default(),
+                    checked: false,
+                    is_dir: false,
+                    entry,
+                });
+            }
+        }
+    }
     // No HEAD yet (or any git failure) leaves the line-count columns empty.
     (list, repo.numstat("HEAD").unwrap_or_default())
 }
@@ -215,7 +220,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                     }
                     None => (Vec::new(), HashMap::new(), None),
                 };
-                let summary = summary(&items);
+                let summary = filelist::statistics_line(&items, &numstat);
                 emit.send(Loaded {
                     items,
                     numstat,
@@ -254,6 +259,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 },
                 time_size: list_menu.wants_time_size(),
                 lfs: list_menu.wants_lfs(),
+                show_local_changes_ignored: d.get_show_local_changes_ignored(),
             });
         })
     };
@@ -337,6 +343,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koopagit_core::status::Action;
 
     #[test]
     fn load_filters_and_keeps_staged() {
@@ -356,6 +363,7 @@ mod tests {
             filters: vec!["sub".into()],
             time_size: false,
             lfs: false,
+            show_local_changes_ignored: false,
         };
         let paths = |items: &[Item]| {
             items
@@ -373,5 +381,75 @@ mod tests {
             },
         );
         assert_eq!(paths(&items), ["sub/in.txt"]);
+    }
+
+    #[test]
+    fn load_lists_flagged_files_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        git.run(["config", "user.name", "t"]).unwrap();
+        git.run(["config", "user.email", "t@t"]).unwrap();
+        for f in ["assumed.txt", "skipped.txt", "staged.txt", "other.txt"] {
+            std::fs::write(dir.path().join(f), "x").unwrap();
+        }
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-q", "-m", "c"]).unwrap();
+        // A staged change that is also flagged keeps its status row.
+        std::fs::write(dir.path().join("staged.txt"), "y").unwrap();
+        git.run(["add", "--", "staged.txt"]).unwrap();
+        git.run([
+            "update-index",
+            "--assume-unchanged",
+            "assumed.txt",
+            "staged.txt",
+        ])
+        .unwrap();
+        git.run(["update-index", "--skip-worktree", "skipped.txt"])
+            .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = WorkingTreeRequest {
+            show_unversioned: true,
+            show_ignored: false,
+            show_staged: false,
+            filters: vec![],
+            time_size: false,
+            lfs: false,
+            show_local_changes_ignored: true,
+        };
+        let rows = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| (i.entry.path.clone(), i.entry.action()))
+                .collect::<Vec<_>>()
+        };
+        let (items, _) = load(&repo, &req);
+        assert_eq!(
+            rows(&items),
+            [
+                ("staged.txt".to_owned(), Action::Modified),
+                ("assumed.txt".to_owned(), Action::AssumeValid),
+                ("skipped.txt".to_owned(), Action::SkipWorktree),
+            ]
+        );
+        let (items, _) = load(
+            &repo,
+            &WorkingTreeRequest {
+                show_local_changes_ignored: false,
+                ..req.clone()
+            },
+        );
+        assert_eq!(rows(&items), [("staged.txt".to_owned(), Action::Modified)]);
+        let (items, _) = load(
+            &repo,
+            &WorkingTreeRequest {
+                filters: vec!["skipped.txt".into()],
+                ..req
+            },
+        );
+        assert_eq!(
+            rows(&items),
+            [("skipped.txt".to_owned(), Action::SkipWorktree)]
+        );
     }
 }

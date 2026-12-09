@@ -339,6 +339,8 @@ export component WorkingTreeDialog inherits KoopaWindow {
     in-out property <[FileRow]> rows;
     in-out property <bool> show-unversioned: true;
     in-out property <bool> show-ignored;
+    // "Show ignore local changes flagged files": not saved.
+    in-out property <bool> show-local-changes-ignored;
     in-out property <bool> show-staged: true;
     in-out property <bool> whole-project;
     in property <bool> filters-enabled: true;
@@ -447,6 +449,13 @@ export component WorkingTreeDialog inherits KoopaWindow {
                         text: "Show unversioned files";
                         enabled: root.filters-enabled;
                         checked <=> root.show-unversioned;
+                        toggled => {
+                            root.refresh();
+                        }
+                    }
+                    CheckBox {
+                        text: "Show ignore local changes flagged files";
+                        checked <=> root.show-local-changes-ignored;
                         toggled => {
                             root.refresh();
                         }
