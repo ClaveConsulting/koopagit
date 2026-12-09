@@ -79,6 +79,70 @@ pub fn start_diff(
     }
 }
 
+/// The four files of a merge view.
+pub struct MergeFiles<'a> {
+    pub base: &'a Path,
+    pub theirs: &'a Path,
+    pub mine: &'a Path,
+    pub merged: &'a Path,
+}
+
+/// The pane names of a merge view.
+pub struct MergeNames<'a> {
+    pub base: &'a str,
+    pub theirs: &'a str,
+    pub mine: &'a str,
+    pub merged: &'a str,
+}
+
+/// `StartExtMerge`: the configured merge tool, or KoopaGitMerge with
+/// `/base /theirs /mine /merged`, the names and the given `switches`
+/// (e.g. `saverequired`). `wtroot` fills an external tool's `%wtroot`.
+pub fn start_merge(
+    settings: &Settings,
+    files: MergeFiles<'_>,
+    names: MergeNames<'_>,
+    alternative: bool,
+    switches: &[&str],
+    wtroot: &Path,
+) {
+    match tools::pick_merge_tool(settings, files.merged, alternative) {
+        Tool::Internal => {
+            let mut args = vec![
+                sibling_exe("koopagit-merge").to_string_lossy().into_owned(),
+                format!("/base:{}", files.base.display()),
+                format!("/theirs:{}", files.theirs.display()),
+                format!("/mine:{}", files.mine.display()),
+                format!("/merged:{}", files.merged.display()),
+                format!("/basename:{}", names.base),
+                format!("/theirsname:{}", names.theirs),
+                format!("/minename:{}", names.mine),
+                format!("/mergedname:{}", names.merged),
+            ];
+            args.extend(switches.iter().map(|s| format!("/{s}")));
+            spawn(&args);
+        }
+        Tool::External(cmd) => {
+            let s = |p: &Path| p.to_string_lossy().into_owned();
+            spawn(&tools::expand_command(
+                &cmd,
+                &[
+                    ("base", &s(files.base)),
+                    ("theirs", &s(files.theirs)),
+                    ("mine", &s(files.mine)),
+                    ("merged", &s(files.merged)),
+                    ("bname", names.base),
+                    ("tname", names.theirs),
+                    ("yname", names.mine),
+                    ("mname", names.merged),
+                    ("wtroot", &s(wtroot)),
+                ],
+                &["base", "theirs", "mine", "merged"],
+            ));
+        }
+    }
+}
+
 /// `<path>: <shorthash>` title of a revision.
 pub(crate) fn rev_title(repo: &Repo, rel: &str, rev: &str) -> String {
     format!(
@@ -377,41 +441,25 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     }
     let (base, mine, theirs) = repo.extract_stages(&rel)?;
-    let (bname, yname, tname) = ("Base", "Mine", "Theirs");
     let mname = format!("Merged: {rel}");
-    match tools::pick_merge_tool(&ctx.settings, &path, inv.has("alternative")) {
-        Tool::Internal => spawn(&[
-            sibling_exe("koopagit-merge").to_string_lossy().into_owned(),
-            format!("/base:{}", base.display()),
-            format!("/theirs:{}", theirs.display()),
-            format!("/mine:{}", mine.display()),
-            format!("/merged:{}", path.display()),
-            format!("/basename:{bname}"),
-            format!("/theirsname:{tname}"),
-            format!("/minename:{yname}"),
-            format!("/mergedname:{mname}"),
-            "/saverequired".to_owned(),
-            "/deletebasetheirsmineonclose".to_owned(),
-        ]),
-        Tool::External(cmd) => {
-            let s = |p: &Path| p.to_string_lossy().into_owned();
-            spawn(&tools::expand_command(
-                &cmd,
-                &[
-                    ("base", &s(&base)),
-                    ("theirs", &s(&theirs)),
-                    ("mine", &s(&mine)),
-                    ("merged", &s(&path)),
-                    ("bname", bname),
-                    ("tname", tname),
-                    ("yname", yname),
-                    ("mname", &mname),
-                    ("wtroot", &s(repo.workdir())),
-                ],
-                &["base", "theirs", "mine", "merged"],
-            ));
-        }
-    }
+    start_merge(
+        &ctx.settings,
+        MergeFiles {
+            base: &base,
+            theirs: &theirs,
+            mine: &mine,
+            merged: &path,
+        },
+        MergeNames {
+            base: "Base",
+            theirs: "Theirs",
+            mine: "Mine",
+            merged: &mname,
+        },
+        inv.has("alternative"),
+        &["saverequired", "deletebasetheirsmineonclose"],
+        repo.workdir(),
+    );
     Ok(0)
 }
 
