@@ -387,7 +387,7 @@ mod tests {
         let sub = root.join("sub");
 
         // The submodule root as the item, its superproject as the background.
-        let sel = analyse(&[sub.clone()], Some(&root), false);
+        let sel = analyse(std::slice::from_ref(&sub), Some(&root), false);
         assert!(sel.is_submodule);
         for f in [SUBMODULE, WCROOT, SUBMODULECONTAINER, INGIT] {
             assert_ne!(sel.flags & f, 0, "flag {f:#x} missing in {:#x}", sel.flags);
