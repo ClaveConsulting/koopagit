@@ -373,6 +373,8 @@ mod tests {
         std::fs::write(inner_root.join("i.txt"), "i").unwrap();
         git.run(["add", "."]).unwrap();
         git.run(["commit", "-qm", "i"]).unwrap();
+        // The URL uses the plain temp path: on Windows `canonicalize` gives a
+        // `\\?\C:\...` path, which git reads as a host name and cannot clone.
         Git::new(&root)
             .run([
                 "-c",
@@ -380,7 +382,7 @@ mod tests {
                 "submodule",
                 "add",
                 "-q",
-                &inner_root.to_string_lossy(),
+                &inner.path().to_string_lossy(),
                 "sub",
             ])
             .unwrap();
