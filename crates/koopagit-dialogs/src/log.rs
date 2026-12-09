@@ -476,6 +476,10 @@ fn filter_work(cache: &mut Option<ExtraCache>, req: FilterWork, emit: &Emit<Filt
     }
 }
 
+/// Installs a filter result: load number, visible entries, whether a filter
+/// text is set, and the invalid regular expression's message.
+type Install = dyn Fn(u64, Vec<usize>, bool, Option<String>);
+
 /// A loaded history waiting for its filter result.
 struct PendingLoad {
     load: u64,
@@ -1570,7 +1574,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     // becomes the current one first; a result for any other load is
     // dropped. `filtering`: a filter text is set (no graph is drawn);
     // `error`: the invalid regular expression's message.
-    let install: Rc<dyn Fn(u64, Vec<usize>, bool, Option<String>)> = {
+    let install: Rc<Install> = {
         let state = state.clone();
         let rows_model = rows_model.clone();
         let weak = dlg.as_weak();
