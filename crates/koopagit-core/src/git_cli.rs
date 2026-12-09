@@ -144,6 +144,9 @@ impl Git {
             .env("GIT_EDITOR", "true")
             .env("GIT_PAGER", "cat")
             .env("LC_ALL", "C")
+            // KoopaGit's dialogs stay open for a long time. Git's opportunistic index refresh
+            // (a lock it takes only to be helpful) must not collide with the user's own commands.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .args(args);
         cmd
@@ -626,6 +629,16 @@ mod tests {
         assert_eq!(git.run(["config", "e.f"]).unwrap().trim(), "3");
         assert!(!git.output(["config", "g.h"]).unwrap().success());
         git.run_all(Vec::<Vec<String>>::new()).unwrap();
+    }
+
+    #[test]
+    fn commands_do_not_take_optional_locks() {
+        let cmd = Git::new(".").command(["status"]);
+        let lock = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_OPTIONAL_LOCKS")
+            .and_then(|(_, v)| v);
+        assert_eq!(lock, Some(std::ffi::OsStr::new("0")));
     }
 
     #[test]

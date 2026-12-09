@@ -204,7 +204,11 @@ impl Repo {
         }
         if is_working_tree(&base) || is_working_tree(rev2) {
             // Refresh stat info so unchanged files don't show up (RefreshGitIndex).
-            let _ = self.git().output(["update-index", "-q", "--refresh"]);
+            // `--unmerged` keeps a conflicted index from failing the refresh. Any other
+            // failure (such as another process holding `index.lock`) is returned: the list
+            // may show files as changed that are not.
+            self.git()
+                .run(["update-index", "-q", "--unmerged", "--refresh"])?;
         }
         let out = self.git().run(commit_diff_args(&base, rev2, o))?;
         let mut files = parse_raw_numstat(&out);
@@ -938,6 +942,42 @@ mod tests {
         assert_eq!(subject, "rename");
         assert!(!short.is_empty());
         assert!(repo.resolve_commit("nope").is_none());
+    }
+
+    #[test]
+    fn changed_files_reports_a_failed_index_refresh() {
+        let (dir, repo) = fixture();
+        let o = DiffOptions::default();
+        std::fs::write(dir.path().join(".git/index.lock"), "").unwrap();
+        assert!(repo.changed_files("HEAD", "", &o, false).is_err());
+    }
+
+    #[test]
+    fn changed_files_survives_a_merge_conflict() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "side\n").unwrap();
+        git.run(["commit", "-qam", "side"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "main\n").unwrap();
+        git.run(["commit", "-qam", "main"]).unwrap();
+        assert!(git.run(["merge", "side"]).is_err(), "expected a conflict");
+        let files = repo
+            .changed_files("HEAD", "", &DiffOptions::default(), false)
+            .unwrap();
+        assert!(files.iter().any(|f| f.path == "a.txt"), "{files:?}");
+    }
+
+    #[test]
+    fn a_revision_that_looks_like_an_option_is_not_one() {
+        let (dir, repo) = fixture();
+        let out = dir.path().join("x");
+        let rev = format!("--output={}", out.display());
+        assert!(repo.rev_summary(&rev).is_none());
+        assert!(repo.resolve_commit(&rev).is_none());
+        assert!(repo.tree_id(&rev).is_err());
+        assert!(!out.exists(), "git read the revision as --output");
     }
 
     #[test]
