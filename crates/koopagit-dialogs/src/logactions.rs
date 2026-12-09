@@ -713,16 +713,15 @@ pub fn show_combined_diff(workdir: &Path, id: &str, k: u32) {
 /// Shows a patch in the unified-diff viewer (`koopagit-merge /diff:<file>`),
 /// in its own process so the calling dialog keeps running.
 fn show_patch_text(id: &str, text: &str) {
-    let dir = std::env::temp_dir().join("koopagit");
-    let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join(format!(
-        "{}-{}.diff",
-        &id[..id.len().min(8)],
-        std::process::id()
-    ));
-    if std::fs::write(&file, text).is_err() {
+    use std::io::Write;
+    let Ok((file, mut f)) = koopagit_core::tempfiles::new_file(&id[..id.len().min(8)], ".diff")
+    else {
+        return;
+    };
+    if f.write_all(text.as_bytes()).is_err() {
         return;
     }
+    drop(f);
     let exe = crate::diffcmd::sibling_exe("koopagit-merge");
     if let Err(e) = std::process::Command::new(exe)
         .arg(format!("/diff:{}", file.to_string_lossy()))

@@ -158,17 +158,28 @@ pub fn spawn_launcher(invocation: &Invocation) {
 }
 
 /// Writes `text` to a temporary UTF-8 file (`SaveCommitUnicodeFile`) and returns its path.
+/// The file is unique in this process's temp session.
 pub fn temp_message_file(text: &str) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("koopagit");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("msg-{}-{}.txt", std::process::id(), format::now()));
-    std::fs::write(&path, text)?;
+    use std::io::Write;
+    let (path, mut file) = koopagit_core::tempfiles::new_file("msg", ".txt")?;
+    file.write_all(text.as_bytes())?;
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_files_go_to_the_session() {
+        let a = temp_message_file("one").unwrap();
+        let b = temp_message_file("two").unwrap();
+        assert_ne!(a, b);
+        let session = koopagit_core::tempfiles::session_dir().unwrap();
+        assert_eq!(a.parent(), Some(session.as_path()));
+        assert_eq!(a.extension().unwrap(), "txt");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "two");
+    }
 
     #[test]
     fn titles_and_common_dir() {

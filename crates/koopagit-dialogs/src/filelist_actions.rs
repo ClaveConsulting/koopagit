@@ -907,9 +907,7 @@ impl FileListMenu {
                 });
             }
             A::CreateRestore => {
-                let dir = std::env::temp_dir()
-                    .join("koopagit")
-                    .join(format!("restore-{}", std::process::id()));
+                let dir = koopagit_core::tempfiles::session_dir()?.join("restore");
                 for (rel, full) in rels.iter().zip(&fulls) {
                     if !full.is_file() {
                         continue;
