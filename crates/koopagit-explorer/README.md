@@ -16,6 +16,7 @@ into Explorer yet.
 koopagit_explorer.dll
 koopagit-proc.exe        launched for every menu action
 koopagit-merge.exe       "Review/apply single patch" (when available)
+koopagit-askpass.exe     credential prompt git and ssh run (next to koopagit-proc.exe)
 icons\<Name>Icon.ico     Conflict, Modified, Deleted, ReadOnly, Locked, Added, Normal, Ignored, Unversioned
 ```
 
