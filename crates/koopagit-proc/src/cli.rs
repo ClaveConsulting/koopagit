@@ -279,7 +279,8 @@ const ALTERNATIVE: Opt = switch(
 );
 const DROPTARGET: Opt = value("droptarget", "drop-target", "DIR", "Destination folder").required();
 
-/// The implemented TortoiseGitProc commands, alphabetically.
+/// The implemented TortoiseGitProc commands, alphabetically, and `update`, which only this
+/// syntax has.
 const SPECS: &[Spec] = &[
     spec("about", "Show the About dialog", None, &[]),
     spec(
@@ -854,6 +855,12 @@ const SPECS: &[Spec] = &[
             value("rev", "rev", "REV", "Branch or commit to tag"),
         ],
     ),
+    spec(
+        "update",
+        "Update KoopaGit to the latest version of its source",
+        None,
+        &[],
+    ),
     spec("updatecheck", "Check for updates", None, &[]),
     spec("worktreelist", "Open the Worktree List dialog", REPO, &[]),
 ];
@@ -971,10 +978,22 @@ mod tests {
     }
 
     #[test]
+    fn update_takes_no_arguments() {
+        let inv = parse(["update"]).unwrap();
+        assert_eq!(inv, Invocation::new("update"));
+        assert_eq!(
+            parse(["update", "x"]).unwrap_err().kind(),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
     fn table_matches_the_launcher() {
         command().debug_assert();
         assert!(SPECS.windows(2).all(|w| w[0].name < w[1].name));
-        for spec in SPECS {
+        // `update` is the CLI's own: `/command:update` stays unknown and opens About.
+        assert!(!crate::COMMANDS.iter().any(|(n, _)| *n == "update"));
+        for spec in SPECS.iter().filter(|s| s.name != "update") {
             assert!(
                 crate::COMMANDS.iter().any(|(n, _)| *n == spec.name),
                 "{} is not a launcher command",

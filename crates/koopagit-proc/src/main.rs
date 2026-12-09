@@ -3,6 +3,7 @@
 //! Also accepts `koopagit <command> [options] [path...]` (see [`cli`]).
 
 mod cli;
+mod update;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -95,24 +96,34 @@ const COMMANDS: &[(&str, Needs)] = &[
 ];
 
 fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Help, version and usage errors go to the terminal, not a message box.
+    let parsed =
+        (!cli::is_upstream_syntax(&args)).then(|| cli::parse(&args).unwrap_or_else(|e| e.exit()));
+    // `koopagit update` runs in the terminal and opens no window. It is not a
+    // TortoiseGitProc command, so `/command:update` still opens About.
+    if parsed
+        .as_ref()
+        .is_some_and(|i| i.command == update::COMMAND)
+    {
+        apply_git_exe_path(&Settings::load_default());
+        return update::run();
+    }
     koopagit_dialogs::platform::init();
     // `DeleteOldTempFiles`, in the background so the command never waits for it.
     std::thread::spawn(|| {
         let root = koopagit_core::tools::temp_dir();
         let _ = koopagit_core::tempfiles::purge(&root, std::time::SystemTime::now());
     });
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let invocation = if cli::is_upstream_syntax(&args) {
-        match Invocation::parse(args) {
+    let invocation = match parsed {
+        Some(i) => i,
+        None => match Invocation::parse(args) {
             Ok(i) => i,
             Err(e) => {
                 msgbox::error("KoopaGit", &e.to_string());
                 return ExitCode::FAILURE;
             }
-        }
-    } else {
-        // Help, version and usage errors go to the terminal, not a message box.
-        cli::parse(&args).unwrap_or_else(|e| e.exit())
+        },
     };
     // Unknown commands fall back to About, like TortoiseGitProc.
     let (name, needs) = COMMANDS
@@ -155,13 +166,7 @@ fn main() -> ExitCode {
     };
 
     let settings = Settings::load_default();
-    if let Some(git) = Some(settings.string(koopagit_core::settings::keys::GIT_EXE_PATH, ""))
-        .filter(|g| !g.is_empty())
-    {
-        let exe = PathBuf::from(&git).join(if cfg!(windows) { "git.exe" } else { "git" });
-        // SAFETY: single-threaded at this point; no other thread reads the environment.
-        unsafe { std::env::set_var(koopagit_core::git_cli::GIT_EXE_ENV, exe) };
-    }
+    apply_git_exe_path(&settings);
     // Git and ssh ask for credentials through koopagit-askpass (TortoiseGit's
     // SshAskPass.exe next to TortoiseGitProc.exe). Child launchers inherit it.
     if let Some(helper) = askpass_to_set(
@@ -311,6 +316,17 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
             );
             Ok(1)
         }
+    }
+}
+
+/// Points `KOOPAGIT_GIT` at the `GitExePath` setting's git, when it is set.
+fn apply_git_exe_path(settings: &Settings) {
+    if let Some(git) = Some(settings.string(koopagit_core::settings::keys::GIT_EXE_PATH, ""))
+        .filter(|g| !g.is_empty())
+    {
+        let exe = PathBuf::from(&git).join(if cfg!(windows) { "git.exe" } else { "git" });
+        // SAFETY: no other thread reads the environment at this point.
+        unsafe { std::env::set_var(koopagit_core::git_cli::GIT_EXE_ENV, exe) };
     }
 }
 
