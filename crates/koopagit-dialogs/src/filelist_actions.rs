@@ -33,6 +33,19 @@ use crate::progress::{PostAction, ProgressJob};
 use crate::selection::{Mods, Selection};
 use crate::{FileListBridge, FileRow, MenuBlock, keep_alive, msgbox, spawn_launcher};
 
+/// Whether opening `count` diff viewers needs a question first
+/// (`CheckMultipleDiffs`: more than `max(3, NumDiffWarning)`).
+pub fn exceeds_diff_limit(count: usize, setting: u32) -> bool {
+    count > setting.max(3) as usize
+}
+
+/// `IDS_STATUSLIST_WARN_MAXDIFF`.
+pub fn max_diff_text(count: usize) -> String {
+    format!(
+        "You have selected {count} items to show the diff for.\nFor every of these items a new instance of the diff viewer will be started.\nDo you really want to show the diff for so many items at once?"
+    )
+}
+
 /// Copies a "Restore after commit" backup back over `dest`, touches it so the
 /// change is noticed (`CopyFile` + `CPathUtils::Touch`) and removes the backup.
 pub fn restore_backup(backup: &Path, dest: &Path) -> std::io::Result<()> {
@@ -380,10 +393,23 @@ impl FileListMenu {
             return false;
         };
         let rows = self.selection.borrow().to_vec();
-        for row in rows {
-            f(row);
-        }
+        self.check_multiple_diffs(rows.len(), move |_| {
+            for row in rows {
+                f(row);
+            }
+        });
         true
+    }
+
+    /// `CGitStatusListCtrl::CheckMultipleDiffs`: runs `then` at once for a few
+    /// diffs, and asks first when `count` exceeds `max(3, NumDiffWarning)`.
+    pub fn check_multiple_diffs(&self, count: usize, then: impl FnOnce(&FileListMenu) + 'static) {
+        let setting = Settings::load_default().dword("NumDiffWarning", 10);
+        if exceeds_diff_limit(count, setting) {
+            self.confirm(&max_diff_text(count), then);
+        } else {
+            then(self);
+        }
     }
 
     /// Space: flips the current row's check mark and gives every selected row
@@ -753,17 +779,20 @@ impl FileListMenu {
             }
             A::Commit => spawn_launcher(&Invocation::new("commit").with_paths(fulls)),
             A::Compare => {
-                for full in &fulls {
-                    let inv = Invocation::new("diff").with_paths([full.clone()]);
-                    let inv = match &env.current_version {
-                        None if env.amend => inv.with("startrev", "HEAD~1"),
-                        None => inv,
-                        Some(cv) => inv
-                            .with("startrev", format!("{cv}~1"))
-                            .with("endrev", cv.clone()),
-                    };
-                    spawn_launcher(&inv);
-                }
+                let fulls = fulls.clone();
+                self.check_multiple_diffs(fulls.len(), move |_| {
+                    for full in &fulls {
+                        let inv = Invocation::new("diff").with_paths([full.clone()]);
+                        let inv = match &env.current_version {
+                            None if env.amend => inv.with("startrev", "HEAD~1"),
+                            None => inv,
+                            Some(cv) => inv
+                                .with("startrev", format!("{cv}~1"))
+                                .with("endrev", cv.clone()),
+                        };
+                        spawn_launcher(&inv);
+                    }
+                });
             }
             A::GnuDiff1 => {
                 for full in &fulls {
@@ -787,27 +816,40 @@ impl FileListMenu {
                     } else {
                         cv.clone()
                     };
-                    for full in &fulls {
-                        spawn_launcher(
-                            &Invocation::new("diff")
-                                .with_paths([full.clone()])
-                                .with("startrev", rev.clone()),
-                        );
-                    }
+                    let fulls = fulls.clone();
+                    self.check_multiple_diffs(fulls.len(), move |_| {
+                        for full in &fulls {
+                            spawn_launcher(
+                                &Invocation::new("diff")
+                                    .with_paths([full.clone()])
+                                    .with("startrev", rev.clone()),
+                            );
+                        }
+                    });
                 }
             }
             A::CompareTwoRevisions | A::GnuDiff2Revisions => {
-                if let Some((r1, r2)) = &env.revisions {
-                    for full in &fulls {
-                        let mut inv = Invocation::new("diff").with_paths([full.clone()]);
-                        inv = if action == A::GnuDiff2Revisions {
-                            inv.with("startrev", r2.clone())
-                                .with("endrev", r1.clone())
-                                .with_switch("unified")
-                        } else {
-                            inv.with("startrev", r1.clone()).with("endrev", r2.clone())
-                        };
-                        spawn_launcher(&inv);
+                if let Some((r1, r2)) = env.revisions.clone() {
+                    let count = fulls.len();
+                    let fulls = fulls.clone();
+                    let launch = move |_: &FileListMenu| {
+                        for full in &fulls {
+                            let mut inv = Invocation::new("diff").with_paths([full.clone()]);
+                            inv = if action == A::GnuDiff2Revisions {
+                                inv.with("startrev", r2.clone())
+                                    .with("endrev", r1.clone())
+                                    .with_switch("unified")
+                            } else {
+                                inv.with("startrev", r1.clone()).with("endrev", r2.clone())
+                            };
+                            spawn_launcher(&inv);
+                        }
+                    };
+                    // The unified diff opens no viewer per file and never asks.
+                    if action == A::GnuDiff2Revisions {
+                        launch(self);
+                    } else {
+                        self.check_multiple_diffs(count, launch);
                     }
                 }
             }
@@ -1642,6 +1684,19 @@ mod tests {
         assert_eq!(got, expect);
         assert_eq!(calls.borrow().len(), 1);
         assert_eq!(calls.borrow()[0], (selected, expect[current]));
+    }
+
+    #[test]
+    fn diff_limit_follows_num_diff_warning() {
+        assert!(!exceeds_diff_limit(10, 10));
+        assert!(exceeds_diff_limit(11, 10));
+        assert!(!exceeds_diff_limit(3, 1));
+        assert!(exceeds_diff_limit(4, 1));
+        assert!(!exceeds_diff_limit(1, 0));
+        assert_eq!(
+            max_diff_text(11),
+            "You have selected 11 items to show the diff for.\nFor every of these items a new instance of the diff viewer will be started.\nDo you really want to show the diff for so many items at once?"
+        );
     }
 
     #[test]
