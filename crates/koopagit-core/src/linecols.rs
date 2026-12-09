@@ -34,9 +34,9 @@ impl LineCols {
     pub fn new(line: &str) -> Self {
         let mut marks = Vec::with_capacity(line.len() / CHECKPOINT + 1);
         let mut col = 0;
-        let mut len = 0;
+        let mut len = 0usize;
         for (b, c) in line.char_indices() {
-            if len % CHECKPOINT == 0 {
+            if len.is_multiple_of(CHECKPOINT) {
                 marks.push((b, col));
             }
             col = advance(col, c);
