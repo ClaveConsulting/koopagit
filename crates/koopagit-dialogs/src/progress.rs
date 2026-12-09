@@ -1,15 +1,17 @@
 //! `CProgressDlg`: run git commands, stream output, offer post-command buttons.
 
-use std::io::Read;
-use std::process::{Child, Stdio};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::output::{OutputBuffer, output_limit, spawn_reader};
+use crate::gitrun::{RunResult, Runner};
+use crate::output::{OutputBuffer, output_limit};
 use crate::{ProgressDialog, spawn_launcher};
 
 /// When a post-command button is offered.
@@ -107,18 +109,78 @@ pub struct ProgressJob {
     pub close_on_end: CloseOnEnd,
 }
 
-struct Shared {
-    out: OutputBuffer,
-    child: Option<Child>,
-    aborted: bool,
+/// A job whose window is set up and whose thread runs.
+struct Started {
+    dlg: ProgressDialog,
+    success: Arc<Mutex<bool>>,
+    runner: Runner,
+    thread: JoinHandle<()>,
 }
 
-/// Shows the progress dialog and runs the job. Returns whether every command succeeded.
+/// Shows the progress dialog and runs the job. Returns whether every command
+/// succeeded, and never before git has exited and been reaped.
 pub fn run(job: ProgressJob) -> Result<bool, slint::PlatformError> {
-    let (dlg, success) = start_inner(job, None)?;
-    crate::window::run(&dlg, crate::window::names::PROGRESS)?;
+    let Started {
+        dlg,
+        success,
+        runner,
+        thread,
+    } = start_inner(job, None)?;
+    let shown = crate::window::run(&dlg, crate::window::names::PROGRESS);
+    // The event loop can end for reasons outside this dialog.
+    if !thread.is_finished() {
+        runner.abort();
+    }
+    let _ = thread.join();
+    shown?;
     let ok = *success.lock().unwrap();
     Ok(ok)
+}
+
+/// The question `CProgressDlg::OnCancel` and `CSyncDlg::OnCancel` ask before
+/// stopping git when `ConfirmKillProcess` is on. `proceed` runs on "Yes", or
+/// at once when the setting is off. `asking` is set while the question is open.
+pub(crate) fn confirm_abort(asking: Rc<Cell<bool>>, proceed: impl FnOnce() + 'static) {
+    if !Settings::load_default().bool("ConfirmKillProcess", false) {
+        proceed();
+        return;
+    }
+    asking.set(true);
+    crate::msgbox::ask_async(
+        "KoopaGit",
+        "The process is still running.\nAre you sure to abort?",
+        &["Yes", "No"],
+        move |answer| {
+            asking.set(false);
+            if answer == Some(0) {
+                proceed();
+            }
+        },
+    );
+}
+
+/// Abort, Escape while running and the title-bar close while running
+/// (`CProgressDlg::OnCancel`): stop git; the window closes once it is reaped.
+fn request_abort(weak: &slint::Weak<ProgressDialog>, runner: &Runner, asking: &Rc<Cell<bool>>) {
+    let Some(d) = weak.upgrade() else { return };
+    if !d.get_running() {
+        let _ = d.hide();
+        return;
+    }
+    if d.get_aborting() || asking.get() {
+        return;
+    }
+    let (weak, runner) = (weak.clone(), runner.clone());
+    confirm_abort(asking.clone(), move || {
+        let Some(d) = weak.upgrade() else { return };
+        if d.get_running() {
+            d.set_aborting(true);
+            runner.abort();
+        } else {
+            // Git finished while the question was open (`m_bDone`).
+            let _ = d.hide();
+        }
+    });
 }
 
 type DoneCallbacks = std::collections::HashMap<u64, Box<dyn FnOnce(bool)>>;
@@ -139,25 +201,24 @@ pub fn start(
     job: ProgressJob,
     on_done: impl FnOnce(bool) + 'static,
 ) -> Result<ProgressDialog, slint::PlatformError> {
-    let (dlg, _) = start_inner(job, Some(Box::new(on_done)))?;
-    crate::window::show(&dlg, crate::window::names::PROGRESS)?;
-    Ok(dlg)
+    let started = start_inner(job, Some(Box::new(on_done)))?;
+    crate::window::show(&started.dlg, crate::window::names::PROGRESS)?;
+    Ok(started.dlg)
 }
 
 fn start_inner(
     job: ProgressJob,
     on_done: Option<Box<dyn FnOnce(bool)>>,
-) -> Result<(ProgressDialog, Arc<Mutex<bool>>), slint::PlatformError> {
+) -> Result<Started, slint::PlatformError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dlg = ProgressDialog::new()?;
     crate::window::apply_theme(&dlg);
     dlg.set_dialog_title(job.title.clone().into());
-    let shared = Arc::new(Mutex::new(Shared {
-        out: OutputBuffer::new(output_limit(&Settings::load_default())),
-        child: None,
-        aborted: false,
-    }));
+    let output = Arc::new(Mutex::new(OutputBuffer::new(output_limit(
+        &Settings::load_default(),
+    ))));
+    let runner = Runner::new();
     let success = Arc::new(Mutex::new(false));
     if let Some(cb) = on_done {
         ON_DONE.with(|m| m.borrow_mut().insert(id, cb));
@@ -166,10 +227,10 @@ fn start_inner(
     // Readers only change the buffer; the window shows it at most every 100 ms.
     {
         let weak = dlg.as_weak();
-        let shared = shared.clone();
+        let output = output.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, REFRESH, move || {
-            let text = shared.lock().unwrap().out.take_changed();
+            let text = output.lock().unwrap().take_changed();
             if let (Some(text), Some(d)) = (text, weak.upgrade()) {
                 d.set_output(text.into());
             }
@@ -177,15 +238,21 @@ fn start_inner(
         TIMERS.with(|m| m.borrow_mut().insert(id, timer));
     }
 
+    let asking = Rc::new(Cell::new(false));
     {
-        let shared = shared.clone();
-        dlg.on_abort(move || {
-            let mut s = shared.lock().unwrap();
-            s.aborted = true;
-            if let Some(c) = s.child.as_mut() {
-                let _ = c.kill();
-            }
-        });
+        let (weak, runner, asking) = (dlg.as_weak(), runner.clone(), asking.clone());
+        dlg.on_abort(move || request_abort(&weak, &runner, &asking));
+    }
+    {
+        let (weak, runner) = (dlg.as_weak(), runner.clone());
+        dlg.window()
+            .on_close_requested(move || match weak.upgrade() {
+                Some(d) if d.get_running() => {
+                    request_abort(&weak, &runner, &asking);
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+                _ => slint::CloseRequestResponse::HideWindow,
+            });
     }
     {
         let weak = dlg.as_weak();
@@ -198,13 +265,15 @@ fn start_inner(
 
     let weak = dlg.as_weak();
     let post_git = job.git.clone();
-    let thread_shared = shared.clone();
+    let thread_output = output.clone();
     let thread_success = success.clone();
-    std::thread::spawn(move || {
-        let ok = run_commands(&job, &thread_shared);
+    let thread_runner = runner.clone();
+    let thread = std::thread::spawn(move || {
+        let ok = run_commands(&job, &thread_output, &thread_runner);
+        let aborted = thread_runner.is_aborted();
+        let ok = ok && !aborted;
         *thread_success.lock().unwrap() = ok;
-        let aborted = thread_shared.lock().unwrap().aborted;
-        let text = thread_shared.lock().unwrap().out.text();
+        let text = thread_output.lock().unwrap().text();
         let actions: Vec<PostAction> = job
             .post_actions
             .iter()
@@ -228,19 +297,15 @@ fn start_inner(
             if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {
                 cb(ok);
             }
-            d.set_output(text.into());
             d.set_running(false);
+            if aborted {
+                // Upstream's Abort closes the dialog once git is stopped.
+                let _ = d.hide();
+                return;
+            }
+            d.set_output(text.into());
             d.set_failed(!ok);
-            d.set_status_text(
-                if aborted {
-                    "Aborted"
-                } else if ok {
-                    "Success"
-                } else {
-                    "Failed"
-                }
-                .into(),
-            );
+            d.set_status_text(if ok { "Success" } else { "Failed" }.into());
             let (labels, keys): (Vec<SharedString>, Vec<SharedString>) = actions
                 .iter()
                 .map(|a| {
@@ -285,58 +350,38 @@ fn start_inner(
         });
     });
 
-    Ok((dlg, success))
+    Ok(Started {
+        dlg,
+        success,
+        runner,
+        thread,
+    })
 }
 
-fn run_commands(job: &ProgressJob, shared: &Arc<Mutex<Shared>>) -> bool {
+fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &Runner) -> bool {
     for args in &job.commands {
-        if shared.lock().unwrap().aborted {
+        if runner.is_aborted() {
             return false;
         }
-        shared
+        output
             .lock()
             .unwrap()
-            .out
             .push_line(&job.git.command_line(args));
         let started = std::time::Instant::now();
-        let mut cmd = job.git.command(args);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                shared.lock().unwrap().out.push_line(&format!("error: {e}"));
+        let out = output.clone();
+        let code = match runner.run(job.git.command(args), move |text| {
+            out.lock().unwrap().push_str(text)
+        }) {
+            RunResult::Exited(code) => code,
+            RunResult::NotStarted => return false,
+            RunResult::SpawnFailed(e) => {
+                output.lock().unwrap().push_line(&format!("error: {e}"));
                 return false;
             }
         };
-        let readers: Vec<_> = [
-            child
-                .stdout
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
-            child
-                .stderr
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|r| {
-            let shared = shared.clone();
-            spawn_reader(r, move |text| shared.lock().unwrap().out.push_str(text))
-        })
-        .collect();
-        shared.lock().unwrap().child = Some(child);
-        for r in readers {
-            let _ = r.join();
-        }
-        let status = shared.lock().unwrap().child.take().map(|mut c| c.wait());
-        let code = match status {
-            Some(Ok(s)) => s.code(),
-            _ => None,
-        };
         let ok = code == Some(0);
         // "Show git.exe execution timings and timestamp" (ShowGitexeTimings, default on).
-        shared.lock().unwrap().out.push_line(&format!(
+        output.lock().unwrap().push_line(&format!(
             "{} ({} ms @ {})",
             if ok {
                 "Success".to_owned()
