@@ -6,6 +6,9 @@ import { Theme } from "theme.slint";
 export component KoopaWindow inherits Window {
     icon: @image-url("images/koopagit.png");
     background: Theme.window-bg;
+    // Upstream help topic (`HIDD_<dialog>`) that F1 and the Help button open;
+    // each dialog sets its own. Empty: no help (message boxes, viewers).
+    in-out property <string> help-topic;
     // Light and Dark force the widgets' colour scheme; Classic keeps the system's.
     property <int> theme-style: Theme.style;
     changed theme-style => {
