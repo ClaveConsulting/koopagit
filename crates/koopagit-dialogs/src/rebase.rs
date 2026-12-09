@@ -25,6 +25,7 @@ use crate::menus::ActionId;
 use crate::menus::rebase::{self as menu, RebaseMenuAction as M, RebaseMenuInput, cycle_action};
 use crate::refs::{check_user_data, string_model};
 use crate::rowsel::ListSel;
+use crate::worker::{Emit, LatestWorker};
 use crate::{Context, DialogResult, RebaseDialog, RebaseRow, spawn_launcher};
 
 const ADD_CHERRY_PICKED_FROM: &str = r"TortoiseProc\CherrypickAddCherryPickedFrom";
@@ -140,6 +141,68 @@ fn condition(repo: &Repo, branch: &str, upstream: &str, force: bool) -> Conditio
         return Condition::FastForward;
     }
     Condition::Normal
+}
+
+/// What the commit list and its condition depend on (not the Onto text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListKey {
+    branch: String,
+    upstream: String,
+    preserve_merges: bool,
+    force: bool,
+}
+
+/// The commit list computed for a [`ListKey`].
+#[derive(Debug, Clone)]
+struct Listed {
+    key: ListKey,
+    /// Display order: newest first.
+    steps: Vec<Step>,
+    condition: Condition,
+}
+
+/// Computes the list for `key` (`git log` and two ancestor checks).
+fn list_for(repo: Option<&Repo>, key: ListKey) -> Listed {
+    let Some(repo) = repo else {
+        return Listed {
+            key,
+            steps: Vec::new(),
+            condition: Condition::Normal,
+        };
+    };
+    let mut steps = engine::rebase_steps(repo, &key.upstream, &key.branch, key.preserve_merges)
+        .unwrap_or_default();
+    steps.reverse();
+    let condition = condition(repo, &key.branch, &key.upstream, key.force);
+    Listed {
+        key,
+        steps,
+        condition,
+    }
+}
+
+/// The status line and whether Start is enabled, from the last list and the Onto field.
+fn choose_status(listed: &Listed, onto: bool) -> (String, bool) {
+    let ListKey {
+        branch, upstream, ..
+    } = &listed.key;
+    let n = listed.steps.len();
+    match listed.condition {
+        Condition::FastForward if !onto => (
+            format!("Fast-forward: \"{branch}\" will be moved to \"{upstream}\"."),
+            true,
+        ),
+        Condition::UpToDate if !onto => ("Current branch is up to date.".to_owned(), false),
+        _ => (
+            format!("{n} commit(s) will be rebased onto \"{upstream}\"."),
+            n > 0,
+        ),
+    }
+}
+
+/// `listed` when it belongs to `now`; `None` for a list computed for an older choice.
+fn current_list(now: &ListKey, listed: Listed) -> Option<Listed> {
+    (listed.key == *now).then_some(listed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,8 +597,12 @@ struct State {
     cherry_pick: bool,
     branches: Vec<String>,
     upstreams: Vec<String>,
-    /// Display order: newest first.
+    /// Display order: newest first. In rebase mode, the steps of `listed`
+    /// with the user's actions and order.
     steps: Vec<Step>,
+    /// The last commit list that matched the controls (rebase mode); `None`
+    /// while a newer one is loading.
+    listed: Option<Listed>,
     seq: Option<Sequencer>,
     stage: Stage,
     stashed: Stashed,
@@ -632,6 +699,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         branches,
         upstreams,
         steps: initial_steps,
+        listed: None,
         seq: None,
         stage: Stage::Choose,
         stashed: Stashed::No,
@@ -651,11 +719,32 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         sel: sel.clone(),
         model: model.clone(),
         weak: dlg.as_weak(),
+        list_worker: std::cell::OnceCell::new(),
     });
+    if !cherry_pick {
+        let weak_ui = Rc::downgrade(&ui);
+        let workdir = repo.workdir().to_owned();
+        let worker = LatestWorker::spawn(
+            move || Repo::discover(&workdir).ok(),
+            |repo: &mut Option<Repo>, key: ListKey, emit: &Emit<Listed>| {
+                emit.send(list_for(repo.as_ref(), key));
+            },
+            move |listed: Listed| {
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.apply_list(listed);
+                }
+            },
+        );
+        let _ = ui.list_worker.set(worker);
+    }
     ui.refresh_list();
     {
         let ui = ui.clone();
         dlg.on_refs_changed(move || ui.refresh_list());
+    }
+    {
+        let ui = ui.clone();
+        dlg.on_onto_changed(move || ui.onto_changed());
     }
     {
         let ui = ui.clone();
@@ -755,15 +844,13 @@ struct Ui {
     sel: Rc<ListSel>,
     model: Rc<VecModel<RebaseRow>>,
     weak: slint::Weak<RebaseDialog>,
+    /// Computes the commit list (rebase mode).
+    list_worker: std::cell::OnceCell<LatestWorker<ListKey>>,
 }
 
 impl Ui {
     fn dlg(&self) -> Option<RebaseDialog> {
         self.weak.upgrade()
-    }
-
-    fn repo(&self) -> Option<Repo> {
-        Repo::discover(&self.state.borrow().workdir).ok()
     }
 
     fn launch(&self, command: &str) -> Invocation {
@@ -813,13 +900,25 @@ impl Ui {
         self.sel.cache.invalidate();
     }
 
-    /// Recomputes the commit list for the chosen branch/upstream (rebase mode).
+    /// The list key the controls show now (rebase mode).
+    fn list_key(&self) -> Option<ListKey> {
+        let d = self.dlg()?;
+        let (branch, upstream) = self.selection()?;
+        Some(ListKey {
+            branch,
+            upstream,
+            preserve_merges: d.get_preserve_merges(),
+            force: d.get_force(),
+        })
+    }
+
+    /// Asks the worker for the commit list of the chosen branch/upstream
+    /// (rebase mode). Until it arrives, Start is disabled.
     fn refresh_list(&self) {
         let Some(d) = self.dlg() else { return };
         if self.state.borrow().stage != Stage::Choose {
             return;
         }
-        let Some(repo) = self.repo() else { return };
         if self.state.borrow().cherry_pick {
             let n = self.state.borrow().steps.len();
             d.set_status_text(format!("{n} commit(s) will be cherry-picked.").into());
@@ -827,39 +926,59 @@ impl Ui {
             self.paint();
             return;
         }
-        let Some((branch, upstream)) = self.selection() else {
+        self.state.borrow_mut().listed = None;
+        d.set_continue_enabled(false);
+        let Some(key) = self.list_key() else {
+            if let Some(w) = self.list_worker.get() {
+                w.cancel();
+            }
             self.state.borrow_mut().steps.clear();
             self.paint();
             d.set_status_text("Select a branch and an upstream.".into());
-            d.set_continue_enabled(false);
             return;
         };
-        let mut steps = engine::rebase_steps(&repo, &upstream, &branch, d.get_preserve_merges())
-            .unwrap_or_default();
-        steps.reverse();
-        let n = steps.len();
-        self.state.borrow_mut().steps = steps;
+        d.set_status_text("Loading the commit list...".into());
+        if let Some(w) = self.list_worker.get() {
+            w.submit(key);
+        }
+    }
+
+    /// A commit list from the worker: shown only when it belongs to the
+    /// choice the controls show now.
+    fn apply_list(&self, listed: Listed) {
+        if self.state.borrow().stage != Stage::Choose {
+            return;
+        }
+        let Some(now) = self.list_key() else { return };
+        let Some(listed) = current_list(&now, listed) else {
+            return;
+        };
+        let n = listed.steps.len();
+        {
+            let mut st = self.state.borrow_mut();
+            st.steps = listed.steps.clone();
+            st.listed = Some(listed);
+        }
         self.sel.reset(n, false);
         self.paint();
-        let onto = d.get_onto_enabled() && !d.get_onto_text().trim().is_empty();
-        match condition(&repo, &branch, &upstream, d.get_force()) {
-            Condition::FastForward if !onto => {
-                d.set_status_text(
-                    format!("Fast-forward: \"{branch}\" will be moved to \"{upstream}\".").into(),
-                );
-                d.set_continue_enabled(true);
-            }
-            Condition::UpToDate if !onto => {
-                d.set_status_text("Current branch is up to date.".into());
-                d.set_continue_enabled(false);
-            }
-            _ => {
-                d.set_status_text(
-                    format!("{n} commit(s) will be rebased onto \"{upstream}\".").into(),
-                );
-                d.set_continue_enabled(n > 0);
-            }
+        self.onto_changed();
+    }
+
+    /// The Onto check box or text changed: only the status line follows.
+    fn onto_changed(&self) {
+        let Some(d) = self.dlg() else { return };
+        let st = self.state.borrow();
+        if st.stage != Stage::Choose || st.cherry_pick {
+            return;
         }
+        let Some(listed) = st.listed.as_ref() else {
+            return;
+        };
+        let onto = d.get_onto_enabled() && !d.get_onto_text().trim().is_empty();
+        let (text, enabled) = choose_status(listed, onto);
+        drop(st);
+        d.set_status_text(text.into());
+        d.set_continue_enabled(enabled);
     }
 
     fn save_options(&self) {
@@ -1093,9 +1212,12 @@ impl Ui {
         let refs = if cherry_pick {
             None
         } else {
-            match self.selection() {
-                Some(refs) => Some(refs),
-                None => return,
+            // The list shown must be the one for the controls' choice.
+            let now = self.list_key();
+            let st = self.state.borrow();
+            match (st.listed.as_ref(), now) {
+                (Some(l), Some(now)) if l.key == now => Some((now.branch, now.upstream)),
+                _ => return,
             }
         };
         let onto_text = d.get_onto_text().trim().to_owned();
@@ -1906,6 +2028,60 @@ mod tests {
         assert_eq!(repo.rev_parse("HEAD").unwrap(), tip);
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
         assert!(!engine::is_active(&repo));
+    }
+
+    fn list_key(upstream: &str) -> ListKey {
+        ListKey {
+            branch: "topic".into(),
+            upstream: upstream.into(),
+            preserve_merges: false,
+            force: false,
+        }
+    }
+
+    fn listed(key: ListKey, n: usize, condition: Condition) -> Listed {
+        Listed {
+            key,
+            steps: (0..n).map(|i| step(&format!("c{i}"), 1)).collect(),
+            condition,
+        }
+    }
+
+    #[test]
+    fn stale_list_is_not_applied() {
+        let now = list_key("main");
+        assert!(current_list(&now, listed(list_key("old"), 2, Condition::Normal)).is_none());
+        let mut other = list_key("main");
+        other.force = true;
+        assert!(current_list(&now, listed(other, 2, Condition::Normal)).is_none());
+        assert!(current_list(&now, listed(list_key("main"), 2, Condition::Normal)).is_some());
+    }
+
+    #[test]
+    fn onto_text_changes_only_the_status() {
+        let ff = listed(list_key("main"), 2, Condition::FastForward);
+        assert_eq!(
+            choose_status(&ff, false),
+            (
+                "Fast-forward: \"topic\" will be moved to \"main\".".to_owned(),
+                true
+            )
+        );
+        assert_eq!(
+            choose_status(&ff, true),
+            (
+                "2 commit(s) will be rebased onto \"main\".".to_owned(),
+                true
+            )
+        );
+        let empty = listed(list_key("main"), 0, Condition::FastForward);
+        assert!(choose_status(&empty, false).1);
+        assert!(!choose_status(&empty, true).1);
+        let up_to_date = listed(list_key("main"), 0, Condition::UpToDate);
+        assert_eq!(
+            choose_status(&up_to_date, false),
+            ("Current branch is up to date.".to_owned(), false)
+        );
     }
 
     #[test]
