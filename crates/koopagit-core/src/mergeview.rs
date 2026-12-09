@@ -13,6 +13,41 @@ use std::collections::BTreeSet;
 use crate::diff::{self, DiffOptions, Edit};
 use crate::textfile::{Eol, Line, SaveError, TextFile};
 
+/// Files over this size (20 MB) load only after the user confirms.
+pub const LARGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Files of this size (2 GiB) or more are refused, as in TortoiseGitMerge.
+pub const MAX_FILE_BYTES: u64 = i32::MAX as u64;
+
+/// What KoopaGitMerge does with a file, decided before it is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCheck {
+    Text,
+    /// Not a text file: it is not loaded.
+    Binary,
+    /// Over [`LARGE_FILE_BYTES`]: loaded only after the user confirms.
+    Large,
+    /// [`MAX_FILE_BYTES`] or more: refused.
+    TooBig,
+}
+
+/// Classifies a file of `len` bytes whose first bytes (up to 8000) are
+/// `head`. A file that starts with a UTF-16 or UTF-32 byte order mark is not
+/// binary, though it holds NUL bytes.
+pub fn check_file(len: u64, head: &[u8]) -> FileCheck {
+    let unicode = [&b"\xFF\xFE"[..], b"\xFE\xFF", b"\x00\x00\xFE\xFF"]
+        .iter()
+        .any(|bom| head.starts_with(bom));
+    if len >= MAX_FILE_BYTES {
+        FileCheck::TooBig
+    } else if !unicode && crate::compare::is_binary(head) {
+        FileCheck::Binary
+    } else if len > LARGE_FILE_BYTES {
+        FileCheck::Large
+    } else {
+        FileCheck::Text
+    }
+}
+
 /// A block of differences: `left[l..l+ll]` versus `right[r..r+rl]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hunk {
@@ -454,5 +489,48 @@ mod tests {
                 encoding: Encoding::Windows1252
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod file_check_tests {
+    use super::*;
+
+    #[test]
+    fn binary_files_are_found_from_their_head() {
+        let mut head = vec![b'a'; 8000];
+        head[0] = 0;
+        assert_eq!(check_file(8000, &head), FileCheck::Binary);
+        head[0] = b'a';
+        head[7999] = 0;
+        assert_eq!(check_file(8000, &head), FileCheck::Binary);
+        // A NUL only at byte 8000 or later is not in the head.
+        head[7999] = b'a';
+        assert_eq!(check_file(9000, &head), FileCheck::Text);
+        assert_eq!(check_file(0, b""), FileCheck::Text);
+    }
+
+    #[test]
+    fn unicode_files_with_a_byte_order_mark_are_text() {
+        let utf16le = b"\xFF\xFEa\x00\n\x00";
+        let utf16be = b"\xFE\xFF\x00a\x00\n";
+        let utf32le = b"\xFF\xFE\x00\x00a\x00\x00\x00";
+        let utf32be = b"\x00\x00\xFE\xFF\x00\x00\x00a";
+        for head in [&utf16le[..], utf16be, utf32le, utf32be] {
+            assert_eq!(check_file(head.len() as u64, head), FileCheck::Text);
+        }
+    }
+
+    #[test]
+    fn large_and_too_big_files_are_found_from_their_size() {
+        assert_eq!(check_file(LARGE_FILE_BYTES, b"a"), FileCheck::Text);
+        assert_eq!(check_file(LARGE_FILE_BYTES + 1, b"a"), FileCheck::Large);
+        assert_eq!(check_file(MAX_FILE_BYTES - 1, b"a"), FileCheck::Large);
+        assert_eq!(check_file(MAX_FILE_BYTES, b"a"), FileCheck::TooBig);
+        assert_eq!(check_file(MAX_FILE_BYTES, b"a\0"), FileCheck::TooBig);
+        // A binary file is binary whatever its size below the limit.
+        assert_eq!(check_file(LARGE_FILE_BYTES + 1, b"\0"), FileCheck::Binary);
+        assert_eq!(MAX_FILE_BYTES, 2_147_483_647);
+        assert_eq!(LARGE_FILE_BYTES, 20_971_520);
     }
 }
