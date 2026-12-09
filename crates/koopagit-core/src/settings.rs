@@ -94,6 +94,13 @@ impl Settings {
     /// into the file as it is on disk now, atomically. Keys other processes
     /// changed meanwhile are kept, and this copy then sees them too.
     pub fn save(&mut self) -> Result<()> {
+        self.save_where(|_| true)
+    }
+
+    /// Like [`Settings::save`], but writes only the changed or removed keys
+    /// for which `pick` is true. The other changes stay in this copy, still
+    /// unsaved (the Saved Data page's "Clear" writes only what it cleared).
+    pub fn save_where(&mut self, pick: impl Fn(&str) -> bool) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -104,14 +111,24 @@ impl Settings {
         // file only after this one replaced it.
         let _lock = lock(path)?;
         let mut merged = read_values(path)?;
+        let mut unsaved_set = Vec::new();
+        let mut unsaved_removed = Vec::new();
         for (k, v) in &self.values {
             if self.baseline.get(k) != Some(v) {
-                merged.insert(k.clone(), v.clone());
+                if pick(k) {
+                    merged.insert(k.clone(), v.clone());
+                } else {
+                    unsaved_set.push((k.clone(), v.clone()));
+                }
             }
         }
         for k in self.baseline.keys() {
             if !self.values.contains_key(k) {
-                merged.remove(k);
+                if pick(k) {
+                    merged.remove(k);
+                } else {
+                    unsaved_removed.push(k.clone());
+                }
             }
         }
         let mut out = format!("{HEADER}\n");
@@ -142,6 +159,10 @@ impl Settings {
         }
         self.baseline = merged.clone();
         self.values = merged;
+        self.values.extend(unsaved_set);
+        for k in unsaved_removed {
+            self.values.remove(&k);
+        }
         Ok(())
     }
 
@@ -545,6 +566,33 @@ mod tests {
         for t in 0..8 {
             assert_eq!(s.get(&format!("Thread{t}")), Some("19"), "Thread{t}");
         }
+    }
+
+    #[test]
+    fn save_where_writes_only_picked_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let mut s = Settings::load(&path).unwrap();
+        s.set("Old", 1);
+        s.save().unwrap();
+        s.set("A", 1);
+        s.set("B", 2);
+        s.remove("Old");
+        s.save_where(|k| k == "A").unwrap();
+        let file = Settings::load(&path).unwrap();
+        assert_eq!(file.get("A"), Some("1"));
+        assert_eq!(file.get("B"), None);
+        assert_eq!(file.get("Old"), Some("1"));
+        assert_eq!(
+            (s.get("A"), s.get("B"), s.get("Old")),
+            (Some("1"), Some("2"), None)
+        );
+        s.save().unwrap();
+        let file = Settings::load(&path).unwrap();
+        assert_eq!(
+            (file.get("A"), file.get("B"), file.get("Old")),
+            (Some("1"), Some("2"), None)
+        );
     }
 
     #[test]

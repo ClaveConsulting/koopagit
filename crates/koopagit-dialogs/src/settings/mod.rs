@@ -391,12 +391,19 @@ impl State {
         }
     }
 
-    fn clear(&mut self, t: ClearTarget) {
-        match t {
+    /// Saved Data "Clear": removes the keys and writes only those, like
+    /// upstream clears at once. Other edits of the session stay unsaved.
+    fn clear(&mut self, t: ClearTarget) -> Result<(), String> {
+        let pick: Box<dyn Fn(&str) -> bool> = match t {
             ClearTarget::UrlHistory => {
                 for k in pages::URL_HISTORY_KEYS {
                     self.settings.remove_prefix(k);
                 }
+                Box::new(|k: &str| {
+                    pages::URL_HISTORY_KEYS
+                        .iter()
+                        .any(|p| k.starts_with(&format!("{p}\\")))
+                })
             }
             ClearTarget::LogMessages => {
                 let keys: Vec<String> = self
@@ -408,20 +415,25 @@ impl State {
                 for k in keys {
                     self.settings.remove(&k);
                 }
+                Box::new(|k: &str| k.starts_with(r"History\commit"))
             }
-            ClearTarget::DialogSizes => self.settings.remove_prefix(r"TortoiseProc\ResizableState"),
+            ClearTarget::DialogSizes => {
+                self.settings.remove_prefix(r"TortoiseProc\ResizableState");
+                Box::new(|k: &str| k.starts_with(r"TortoiseProc\ResizableState\"))
+            }
             ClearTarget::StoredDecisions => {
                 for k in pages::STORED_DECISIONS {
                     self.settings.remove(k);
                 }
+                Box::new(|k: &str| pages::STORED_DECISIONS.contains(&k))
             }
             ClearTarget::TempFiles => {
                 tempfiles::clear(&tools::temp_dir());
+                return Ok(());
             }
-            ClearTarget::LogCache | ClearTarget::Authentication => {}
-        }
-        // Saved Data clears immediately, like upstream.
-        let _ = self.settings.save();
+            ClearTarget::LogCache | ClearTarget::Authentication => return Ok(()),
+        };
+        self.settings.save_where(pick).map_err(|e| e.to_string())
     }
 
     /// The rows of the current page.
@@ -1566,10 +1578,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
             let kind = st.page().options.get(i as usize).map(|o| o.kind.clone());
             match kind {
                 Some(Kind::Button(a)) => st.button(a),
-                Some(Kind::Clear(t)) => {
-                    st.clear(t);
-                    Ok(())
-                }
+                Some(Kind::Clear(t)) => st.clear(t),
                 _ => Ok(()),
             }
         },
@@ -1983,10 +1992,29 @@ mod tests {
         assert_eq!(st.clear_count(ClearTarget::UrlHistory), 1);
         assert_eq!(st.clear_count(ClearTarget::LogMessages), 1);
         assert_eq!(st.clear_count(ClearTarget::StoredDecisions), 1);
-        st.clear(ClearTarget::UrlHistory);
-        st.clear(ClearTarget::StoredDecisions);
+        st.clear(ClearTarget::UrlHistory).unwrap();
+        st.clear(ClearTarget::StoredDecisions).unwrap();
         assert_eq!(st.clear_count(ClearTarget::UrlHistory), 0);
         assert_eq!(st.clear_count(ClearTarget::StoredDecisions), 0);
         assert_eq!(st.clear_count(ClearTarget::LogMessages), 1);
+    }
+
+    #[test]
+    fn clear_does_not_save_other_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        let mut st = state(&dir, false);
+        st.settings.push_history(r"History\PushURLS", "url", "a", 5);
+        st.settings.save().unwrap();
+        goto(&mut st, "dialog2");
+        let i = row_index(&st, "Disable sounds");
+        st.edit_checked(i, true);
+        st.clear(ClearTarget::UrlHistory).unwrap();
+        let file = Settings::load(&path).unwrap();
+        assert!(file.history(r"History\PushURLS", "url").is_empty());
+        assert_eq!(file.get("NoSounds"), None);
+        assert!(st.dirty());
+        st.apply().unwrap();
+        assert!(Settings::load(&path).unwrap().bool("NoSounds", false));
     }
 }
