@@ -15,6 +15,12 @@ reads back every key and value it writes, without losing keys to a concurrent sa
 - The settings tests move between pages with a `goto` helper that sets `current` directly. With
   pages filled on first show, `goto` calls the new page-show method, as the page tree's
   `page-selected` handler does.
+- Settings: loading the remote list (`reload_remotes`) also reads the Local level again. The
+  spec's list of cache drops does not name this. The list comes from a fresh `git remote`, so
+  the remote's keys must be fresh too, or a remote added outside the dialog shows empty fields.
+  It costs at most one read when the Remote page is first shown.
+- Settings save: on a file system without file locks (`ErrorKind::Unsupported`), `save` writes
+  without the lock, as before this change, rather than failing.
 
 ## Global constraints
 

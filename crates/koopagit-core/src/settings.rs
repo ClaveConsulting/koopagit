@@ -264,8 +264,9 @@ const LOCK_RETRY: Duration = Duration::from_millis(20);
 
 /// An exclusive lock on `<settings file name>.lock` next to the file. The
 /// lock file is never deleted; the OS releases the lock when the returned
-/// file is dropped or the process ends.
-fn lock(path: &Path) -> Result<std::fs::File> {
+/// file is dropped or the process ends. `None` where the file system has
+/// no locks.
+fn lock(path: &Path) -> Result<Option<std::fs::File>> {
     let lock_path = path.with_file_name(format!(
         "{}.lock",
         path.file_name().unwrap_or_default().to_string_lossy()
@@ -278,11 +279,16 @@ fn lock(path: &Path) -> Result<std::fs::File> {
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_TIMEOUT => {
                 std::thread::sleep(LOCK_RETRY);
             }
             Err(TryLockError::WouldBlock) => return Err(Error::SettingsLocked(path.to_owned())),
+            // A file system without file locks (some network mounts):
+            // save as before, without the lock.
+            Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(None);
+            }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
     }

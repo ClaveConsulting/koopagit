@@ -292,8 +292,12 @@ impl State {
                 g.save_to = scope;
             }
         }
-        // A click reads the level again, so edits made in an editor show up.
+        // A click reads the level again, so edits made in an editor show up;
+        // Effective on a page that honors `.tgitconfig` reads it again too.
         self.config.remove(&scope);
+        if scope == ConfigScope::Effective && self.git.get(&page).is_some_and(|g| g.honor_project) {
+            self.config.remove(&ConfigScope::Project);
+        }
         self.load_git(page);
     }
 
@@ -1927,6 +1931,34 @@ mod tests {
         assert_eq!(st.remote.list, ["origin"]);
         st.select_remote(Some(0));
         assert_eq!(st.remote.url, "/srv/x");
+    }
+
+    #[test]
+    fn effective_click_reads_the_project_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        let page = st
+            .pages
+            .iter()
+            .position(|p| p.config_source == Some(true))
+            .unwrap();
+        st.show_page(page);
+        let key = st.pages[page]
+            .options
+            .iter()
+            .find_map(|o| match o.store {
+                Store::Git(k) => Some(k),
+                _ => None,
+            })
+            .unwrap();
+        st.set_scope(page, ConfigScope::Effective);
+        assert!(st.config.contains_key(&ConfigScope::Project));
+        st.cfg.set(ConfigScope::Project, key, "7").unwrap();
+        st.set_scope(page, ConfigScope::Effective);
+        assert_eq!(
+            st.git[&page].values.get(key).cloned().flatten().as_deref(),
+            Some("7")
+        );
     }
 
     #[test]
