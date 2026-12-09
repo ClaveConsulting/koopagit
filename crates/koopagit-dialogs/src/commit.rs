@@ -114,8 +114,6 @@ struct State {
     /// The submodule the open dirty-submodule question is about.
     asked_submodule: String,
     decision: Option<Decision>,
-    /// The messages to remember if the dialog closes through Cancel.
-    cancel_messages: Vec<String>,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -595,7 +593,6 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         ignored_submodules: Vec::new(),
         asked_submodule: String::new(),
         decision: None,
-        cancel_messages: Vec::new(),
     }));
 
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -1071,10 +1068,20 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     carry.backups = list_menu.take_backups();
     let mut settings = ctx.settings.clone();
     if decision.is_none() {
-        // Closed through Cancel: keep the messages the user typed.
+        // Closed through Cancel: keep the messages the user typed, as they
+        // were when the dialog closed (the restore question leaves the editor
+        // usable).
         let max = settings.dword(keys::MAX_HISTORY_ITEMS, 25) as usize;
         let key = format!(r"History\commit{}", workdir_key(repo.workdir()));
-        for m in &state.borrow().cancel_messages {
+        let st = state.borrow();
+        let messages = cancel_history(
+            dlg.get_message().as_str(),
+            &st.template,
+            dlg.get_amend(),
+            &st.head_message,
+            &st.no_amend_message,
+        );
+        for m in &messages {
             settings.push_history(&key, "logmsgs", m, max);
         }
     }
@@ -1150,16 +1157,6 @@ fn notice(
 /// marked "Restore after commit" (Restore / Keep / Cancel), then the dialog
 /// closes.
 fn close_cancelled(d: &CommitDialog, state: &Rc<RefCell<State>>, list_menu: &FileListMenu) {
-    {
-        let mut st = state.borrow_mut();
-        st.cancel_messages = cancel_history(
-            d.get_message().as_str(),
-            &st.template,
-            d.get_amend(),
-            &st.head_message,
-            &st.no_amend_message,
-        );
-    }
     if list_menu.backups().is_empty() {
         let _ = d.hide();
         return;
