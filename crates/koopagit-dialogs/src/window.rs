@@ -306,7 +306,20 @@ where
         })
     });
     let id = window_id(window);
-    MEMORY.with(|m| m.borrow_mut().retain(|e| e.id != id));
+    // A released window's address can be reused by this one before the old entry's timer has
+    // saved it (a hidden window kept by `keep_alive` is freed some time after it hides), so
+    // save the old entry first when its window is gone.
+    let stale: Vec<Rc<Memory>> = MEMORY.with(|m| {
+        let mut m = m.borrow_mut();
+        let (stale, keep) = m.drain(..).partition(|e| e.id == id);
+        *m = keep;
+        stale
+    });
+    for old in stale {
+        if (old.read)().is_none() {
+            old.save();
+        }
+    }
     let mem = Rc::new(Memory {
         id,
         name,
