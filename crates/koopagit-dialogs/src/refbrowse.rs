@@ -3,7 +3,7 @@
 //! under the selected node, with the upstream tree and list menus.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -67,13 +67,24 @@ pub fn tree_nodes(refs: &[String]) -> Vec<TreeNode> {
             4
         }
     };
-    let mut list: Vec<String> = folders.into_iter().collect();
-    list.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
-    list.iter()
+    // Every folder that holds another folder, built once.
+    let parents: HashSet<&str> = folders
+        .iter()
+        .filter_map(|p| p.rsplit_once('/').map(|(parent, _)| parent))
+        .collect();
+    let mut list: Vec<&String> = folders.iter().collect();
+    // By path components, so `feature/sub` stays under `feature` even when a
+    // sibling such as `feature-x` sorts between them as a plain string.
+    list.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.split('/').cmp(b.split('/')))
+    });
+    list.into_iter()
         .map(|p| TreeNode {
             label: p.rsplit('/').next().unwrap_or(p).to_owned(),
             depth: p.matches('/').count(),
-            has_children: list.iter().any(|q| q.starts_with(&format!("{p}/"))),
+            has_children: parents.contains(p.as_str()),
             path: p.clone(),
         })
         .collect()
@@ -1180,6 +1191,63 @@ mod tests {
                 "refs/tags"
             ]
         );
+    }
+
+    #[test]
+    fn tree_nodes_with_nested_folders() {
+        let refs: Vec<String> = [
+            "refs/heads/feature/sub/a",
+            "refs/heads/feature-x/b",
+            "refs/heads/main",
+            "refs/remotes/origin/team/x",
+            "refs/tags/v1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let nodes = tree_nodes(&refs);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|n| (n.path.as_str(), n.depth, n.has_children))
+                .collect::<Vec<_>>(),
+            [
+                ("refs", 0, true),
+                ("refs/heads", 1, true),
+                ("refs/heads/feature", 2, true),
+                ("refs/heads/feature/sub", 3, false),
+                ("refs/heads/feature-x", 2, false),
+                ("refs/remotes", 1, true),
+                ("refs/remotes/origin", 2, true),
+                ("refs/remotes/origin/team", 3, false),
+                ("refs/tags", 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_nodes_scale_and_keep_parents_first() {
+        let mut refs = Vec::new();
+        for i in 0..20_000 {
+            refs.push(match i % 4 {
+                0 => format!("refs/heads/team{}/user{}/b{i}", i % 37, i % 11),
+                1 => format!("refs/heads/team{}-x/b{i}", i % 13),
+                2 => format!("refs/remotes/origin/r{}/b{i}", i % 50),
+                _ => format!("refs/tags/v{}.{}/t{i}", i % 7, i % 3),
+            });
+        }
+        let nodes = tree_nodes(&refs);
+        let paths: BTreeSet<&str> = nodes.iter().map(|n| n.path.as_str()).collect();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for n in &nodes {
+            let prefix = format!("{}/", n.path);
+            let expected = paths.iter().any(|p| p.starts_with(&prefix));
+            assert_eq!(n.has_children, expected, "{}", n.path);
+            if let Some((parent, _)) = n.path.rsplit_once('/') {
+                assert!(seen.contains(parent), "{} before its parent", n.path);
+            }
+            seen.insert(&n.path);
+        }
     }
 
     #[test]
