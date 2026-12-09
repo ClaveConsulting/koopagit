@@ -19,6 +19,10 @@
 - The Step 2 refusal text reads "Run <src>/install.sh (Windows: install.ps1)". The build prints the
   one installer path for the platform it runs on: `<src>/install.sh`, or `<src>\install.ps1` on
   Windows.
+- Step 5 finds the macOS command folder by a `koopagit` file "whose text contains the running
+  binary's path". A plain substring test lets a `/Users/u/Applications/KoopaGit.app/...` wrapper
+  match `/Applications/KoopaGit.app/...`, which the spec's Tests section forbids. The build
+  matches the path only as a whole word, between quotes, spaces or line ends.
 - `koopagit-proc` has no dev-dependencies today. It gets `tempfile` (already a workspace
   dependency) as a dev-dependency for the git-state test. No new crate enters the lock file.
 
