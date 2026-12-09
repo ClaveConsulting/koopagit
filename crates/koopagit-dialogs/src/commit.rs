@@ -54,6 +54,12 @@ struct Carry {
     backups: HashMap<String, PathBuf>,
 }
 
+/// `IDS_COMMITDLG_SUBMODULEDIRTY`; `%s` is the submodule's path.
+const SUBMODULE_DIRTY_TEXT: &str = "The submodule \"%s\" is dirty.\nMerely committing the superproject cannot track or save such changes to the submodule.\nDo you want to commit the submodule now, or ignore its changes?";
+
+/// `IDS_CONFLICT_HINT_IN_COMMIT_MESSAGE`.
+const CONFLICT_HINT_TEXT: &str = "It looks as if there is a conflict hint (a line like \"# Conflicts:\") in your commit message.\nGit adds this hint for command-line users; it is not needed in the message.\nDo you want to ignore this warning and keep the lines, or abort and edit the message?\nThe lines can be removed automatically with the setting \"Strip lines starting with \"#\" in commit messages\".";
+
 /// `IDS_PROC_COMMIT_RESTOREFILES`.
 const RESTORE_TEXT: &str = "You marked some files as \"Restore after commit\".\nDo you want to restore them now? You might lose all changes to this file after marking it.";
 
@@ -64,6 +70,16 @@ enum Pending {
     Conflicts,
     SignOff,
     Template,
+    /// A tag of the same name as the new branch (`IDS_B_SAMETAGNAMEEXISTS`).
+    SameTag,
+    /// `IDS_COMMITDLG_NOISSUEWARNING`.
+    NoIssue,
+    /// `IDS_CONFLICT_HINT_IN_COMMIT_MESSAGE`.
+    ConflictHint,
+    /// `IDS_COMMITDLG_SUBMODULEDIRTY`; the path is `State::asked_submodule`.
+    Submodule,
+    /// `IDS_PROC_COMMIT_DETACHEDWARNING`.
+    Detached,
     Cancel,
     /// The cancel-time "Restore after commit" question.
     Restore,
@@ -78,6 +94,10 @@ struct State {
     pending: Pending,
     /// Validation steps already confirmed by the user for this OK click.
     confirmed: Vec<Pending>,
+    /// Dirty submodules the user chose to ignore for this OK click.
+    ignored_submodules: Vec<String>,
+    /// The submodule the open dirty-submodule question is about.
+    asked_submodule: String,
     decision: Option<Decision>,
 }
 
@@ -155,21 +175,42 @@ fn restore_after_commit(workdir: &Path, backups: &mut HashMap<String, PathBuf>, 
     backups.clear();
 }
 
-/// `CheckUserData`: user.name and user.email must be set.
+/// `CheckUserData`: the author and committer name and email must be set.
+/// Yes opens Settings at the Git config page and checks again when it closes.
 fn check_user_data(ctx: &Context) -> bool {
-    let (name, email) = ctx.repo.user_identity();
-    if !name.is_empty() && !email.is_empty() {
-        return true;
+    while ctx.repo.missing_identity() {
+        if msgbox::ask(
+            "KoopaGit",
+            "User name and email must be set before commit.\nDo you want to set these now?",
+            &["Yes", "No"],
+        ) != Some(0)
+        {
+            return false;
+        }
+        let _ = crate::settings::run(
+            Some(&ctx.repo),
+            ctx.settings.clone(),
+            &ctx.launch("settings").with("page", "gitconfig"),
+        );
     }
-    if msgbox::ask(
-        "KoopaGit",
-        "User name and email must be set before commit.\nDo you want to set these now?",
-        &["Yes", "No"],
-    ) == Some(0)
-    {
-        spawn_launcher(&ctx.launch("settings").with("page", "gitconfig"));
+    true
+}
+
+/// The comment character git uses in commit messages: the first character of
+/// `core.commentchar`, `#` when it is unset, empty or `auto`.
+fn comment_char(value: &str) -> char {
+    let v = value.trim();
+    if v == "auto" {
+        '#'
+    } else {
+        v.chars().next().unwrap_or('#')
     }
-    false
+}
+
+/// Whether the conflict-hint question can apply: not when commented lines are
+/// stripped, nor when `core.cleanup` keeps `#` lines in the message.
+fn checks_conflict_hint(strip_comments: bool, cleanup: &str) -> bool {
+    !strip_comments && !matches!(cleanup.trim(), "verbatim" | "whitespace" | "scissors")
 }
 
 /// Commit & Push: push directly when an upstream is configured and not amending,
@@ -388,7 +429,10 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     crate::window::apply_theme(&dlg);
     let repo = &ctx.repo;
     let forced_whole = whole_project_forced(ctx);
-    let whole = forced_whole || ctx.settings.bool(&whole_project_key(ctx), false);
+    // `/wholeproject` starts with the box checked; the box stays usable.
+    let whole = forced_whole
+        || ctx.invocation.has("wholeproject")
+        || ctx.settings.bool(&whole_project_key(ctx), false);
     let show_unversioned = ctx.settings.bool("AddBeforeCommit", true);
     let has_head = repo.head_id()?.is_some();
     let merge_active = repo.merge_active();
@@ -432,6 +476,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         template,
         pending: Pending::None,
         confirmed: Vec::new(),
+        ignored_submodules: Vec::new(),
+        asked_submodule: String::new(),
         decision: None,
     }));
 
@@ -779,6 +825,12 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
             .is_ok_and(|v| v.trim() == "true"),
         strip_comments: ctx.settings.bool(keys::STRIP_COMMENTED_LINES, false),
         merge_active,
+        detached: has_head && repo.current_branch()?.is_none(),
+        comment_char: comment_char(&git_config(repo, "core.commentchar")),
+        checks_conflict_hint: checks_conflict_hint(
+            ctx.settings.bool(keys::STRIP_COMMENTED_LINES, false),
+            &git_config(repo, "core.cleanup"),
+        ),
         is_git_svn: repo.common_dir().join("svn").exists(),
         bugtraq: repo.bugtraq(),
     };
@@ -795,7 +847,11 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let ci = commit_ctx.clone();
         dlg.on_commit(move || {
             if let Some(d) = weak.upgrade() {
-                state.borrow_mut().confirmed.clear();
+                {
+                    let mut st = state.borrow_mut();
+                    st.confirmed.clear();
+                    st.ignored_submodules.clear();
+                }
                 try_commit(&d, &state, &ci);
             }
         });
@@ -818,7 +874,13 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 (Pending::Restore, 1) => {
                     let _ = d.hide();
                 }
-                (Pending::Conflicts, 1) | (Pending::Template, 0) | (Pending::SignOff, 1) => {
+                (Pending::Conflicts, 1)
+                | (Pending::Template, 0)
+                | (Pending::SignOff, 1)
+                | (Pending::SameTag, 0)
+                | (Pending::NoIssue, 0)
+                | (Pending::ConflictHint, 0)
+                | (Pending::Detached, 1) => {
                     state.borrow_mut().confirmed.push(pending);
                     try_commit(&d, &state, &ci);
                 }
@@ -828,6 +890,26 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     );
                     state.borrow_mut().confirmed.push(pending);
                     try_commit(&d, &state, &ci);
+                }
+                (Pending::ConflictHint, 1) => d.invoke_message_focus(),
+                (Pending::Submodule, 0) => {
+                    // A separate Commit dialog for the submodule; this commit waits.
+                    let path = state.borrow().asked_submodule.clone();
+                    spawn_launcher(
+                        &koopagit_core::launcher::Invocation::new("commit")
+                            .with_paths([ci.workdir.join(path)]),
+                    );
+                }
+                (Pending::Submodule, 1) => {
+                    let mut st = state.borrow_mut();
+                    let path = st.asked_submodule.clone();
+                    st.ignored_submodules.push(path);
+                    drop(st);
+                    try_commit(&d, &state, &ci);
+                }
+                (Pending::Detached, 0) => {
+                    d.set_new_branch(true);
+                    d.invoke_options_changed();
                 }
                 (Pending::Conflicts, 0) => {
                     let first = state
@@ -878,8 +960,20 @@ struct CommitInputs {
     warn_no_signoff: bool,
     strip_comments: bool,
     merge_active: bool,
+    /// HEAD has a commit but is on no branch.
+    detached: bool,
+    comment_char: char,
+    /// The conflict-hint question applies to this repository's settings.
+    checks_conflict_hint: bool,
     is_git_svn: bool,
     bugtraq: koopagit_core::bugtraq::BugTraq,
+}
+
+fn git_config(repo: &Repo, key: &str) -> String {
+    repo.git()
+        .run(["config", "--get", key])
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn notice(
@@ -981,6 +1075,34 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             );
             return;
         }
+        if !confirmed.contains(&Pending::SameTag)
+            && git
+                .output(["show-ref", "--verify", "--quiet", &format!("refs/tags/{b}")])
+                .is_ok_and(|o| o.success())
+        {
+            notice(
+                d,
+                state,
+                Pending::SameTag,
+                "A tag with the same name as your entered branch name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it.",
+                &["Continue", "Abort"],
+                false,
+            );
+            return;
+        }
+    }
+    // Bug-ID field (`bugtraq.message`).
+    let bug_id = d.get_bug_id().to_string();
+    if !ci.bugtraq.valid_id(&bug_id) {
+        notice(
+            d,
+            state,
+            Pending::None,
+            "Only numbers (optionally separated by commas)\nare allowed!",
+            &[],
+            true,
+        );
+        return;
     }
     let mut message = d.get_message().to_string();
     if ci.strip_comments {
@@ -994,6 +1116,20 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             "You must enter a log message for the commit",
             &[],
             true,
+        );
+        return;
+    }
+    if ci.bugtraq.warn_if_no_issue
+        && !confirmed.contains(&Pending::NoIssue)
+        && !ci.bugtraq.has_issue(&bug_id, &message)
+    {
+        notice(
+            d,
+            state,
+            Pending::NoIssue,
+            "You haven't entered an issue number!\nAre you sure you want to commit without an issue number?",
+            &["Yes", "No"],
+            false,
         );
         return;
     }
@@ -1026,6 +1162,20 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
         );
         return;
     }
+    if ci.checks_conflict_hint
+        && !confirmed.contains(&Pending::ConflictHint)
+        && commit::has_conflict_hints(&message, ci.comment_char)
+    {
+        notice(
+            d,
+            state,
+            Pending::ConflictHint,
+            CONFLICT_HINT_TEXT,
+            &["Ignore", "Abort"],
+            false,
+        );
+        return;
+    }
 
     let amend = d.get_amend();
     let rows: Vec<CommitRow> = items
@@ -1040,19 +1190,47 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
         notice(d, state, Pending::None, "Nothing to commit", &[], true);
         return;
     }
-    // Bug-ID field (`bugtraq.message`) and the pre-commit hook script.
-    let bug_id = d.get_bug_id().to_string();
-    if !ci.bugtraq.valid_id(&bug_id) {
+    if !message_only {
+        let ignored = state.borrow().ignored_submodules.clone();
+        let repo = Repo::discover(&ci.workdir).ok();
+        let dirty = rows.iter().filter(|r| r.checked && r.is_dir).find(|r| {
+            !ignored.contains(&r.entry.path)
+                && repo.as_ref().is_some_and(|repo| {
+                    repo.submodule_dirty(&r.entry.path, r.entry.action() == Action::Unversioned)
+                })
+        });
+        if let Some(row) = dirty {
+            state.borrow_mut().asked_submodule = row.entry.path.clone();
+            notice(
+                d,
+                state,
+                Pending::Submodule,
+                &SUBMODULE_DIRTY_TEXT.replace("%s", &row.entry.path),
+                &["Commit", "Ignore", "Cancel"],
+                false,
+            );
+            return;
+        }
+    }
+    if d.get_set_date()
+        && !(amend && d.get_date_reset())
+        && !commit::valid_author_date(d.get_date_text().as_str())
+    {
+        notice(d, state, Pending::None, "Invalid time", &[], true);
+        return;
+    }
+    if ci.detached && !d.get_new_branch() && !confirmed.contains(&Pending::Detached) {
         notice(
             d,
             state,
-            Pending::None,
-            "Only numbers (optionally separated by commas)\nare allowed!",
-            &[],
-            true,
+            Pending::Detached,
+            "Current HEAD is detached, you are working on (no branch).\nDo you want to create a branch now?",
+            &["Yes", "No", "Cancel"],
+            false,
         );
         return;
     }
+    // The pre-commit hook runs last, so that no answer above runs it twice.
     let mut message = ci.bugtraq.apply(&message, &bug_id);
     let checked: Vec<String> = rows
         .iter()
@@ -1245,6 +1423,20 @@ mod tests {
         keep_checks(&mut fresh, &now);
         let flags: Vec<bool> = fresh.iter().map(|i| i.checked).collect();
         assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn comment_char_and_conflict_hint_gate() {
+        assert_eq!(comment_char(""), '#');
+        assert_eq!(comment_char("auto"), '#');
+        assert_eq!(comment_char(";"), ';');
+        assert_eq!(comment_char("; x"), ';');
+        assert!(checks_conflict_hint(false, ""));
+        assert!(checks_conflict_hint(false, "strip"));
+        assert!(!checks_conflict_hint(true, ""));
+        for c in ["verbatim", "whitespace", "scissors"] {
+            assert!(!checks_conflict_hint(false, c), "{c}");
+        }
     }
 
     #[test]

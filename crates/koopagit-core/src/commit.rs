@@ -305,8 +305,13 @@ impl Repo {
     /// failure counts as not dirty.
     pub fn submodule_dirty(&self, path: &str, unversioned: bool) -> bool {
         if unversioned {
-            let sub = crate::git_cli::Git::new(self.workdir().join(path));
-            return sub
+            // A plain directory has no `.git`; `git status` there would report
+            // the superproject instead.
+            let dir = self.workdir().join(path);
+            if !dir.join(".git").exists() {
+                return false;
+            }
+            return crate::git_cli::Git::new(dir)
                 .run(["status", "--porcelain"])
                 .is_ok_and(|out| !out.trim().is_empty());
         }
@@ -728,5 +733,8 @@ mod tests {
         // Not a submodule, or not there: not dirty.
         assert!(!repo.submodule_dirty("missing", true));
         assert!(!repo.submodule_dirty("a.txt", false));
+        std::fs::create_dir(dir.path().join("plain")).unwrap();
+        std::fs::write(dir.path().join("plain").join("x.txt"), "x").unwrap();
+        assert!(!repo.submodule_dirty("plain", true));
     }
 }
