@@ -270,8 +270,7 @@ fn start_inner(
     let thread_runner = runner.clone();
     let thread = std::thread::spawn(move || {
         let ok = run_commands(&job, &thread_output, &thread_runner);
-        let aborted = thread_runner.is_aborted();
-        let ok = ok && !aborted;
+        let ok = ok && !thread_runner.is_aborted();
         *thread_success.lock().unwrap() = ok;
         let text = thread_output.lock().unwrap().text();
         let actions: Vec<PostAction> = job
@@ -292,6 +291,13 @@ fn start_inner(
                 CloseOnEnd::IfNoErrors => true,
             };
         let _ = weak.upgrade_in_event_loop(move |d| {
+            // Read again here: an abort requested after git exited, but before
+            // this end is shown, runs on this thread too and must not be lost.
+            let aborted = thread_runner.is_aborted();
+            let ok = ok && !aborted;
+            if aborted {
+                *thread_success.lock().unwrap() = false;
+            }
             // Dropping the timer stops it; the full text below is the last state.
             TIMERS.with(|m| m.borrow_mut().remove(&id));
             if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {

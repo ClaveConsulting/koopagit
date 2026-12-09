@@ -851,9 +851,11 @@ impl Controller {
                     break;
                 }
             }
-            let aborted = thread_runner.is_aborted();
             let text = output.lock().unwrap().text();
             let _ = weak.upgrade_in_event_loop(move |d| {
+                // Read here, on the thread that requests aborts, so an abort
+                // requested after git exited still drops the follow-up.
+                let aborted = thread_runner.is_aborted();
                 d.set_output(text.into());
                 d.set_running(false);
                 let parked = ON_DONE.with(|slot| slot.borrow_mut().take());
