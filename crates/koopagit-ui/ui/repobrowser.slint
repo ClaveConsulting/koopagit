@@ -5,7 +5,7 @@ import { EditCombo } from "remote_widgets.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 import { HeaderText, ListHeader, RowBackground } from "common.slint";
 
@@ -69,7 +69,9 @@ export component RepoBrowserDialog inherits KoopaWindow {
     min-height: 360px;
 
     forward-focus: keys;
+    help-topic: "HIDD_REPOSITORY_BROWSER";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         KeyBinding { keys: @keys(F5); activated => { root.refresh(); } }
@@ -214,6 +216,7 @@ export component RepoBrowserDialog inherits KoopaWindow {
                 Text { text: root.info; color: Theme.faint; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

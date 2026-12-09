@@ -3,7 +3,7 @@ import { Button, CheckBox, LineEdit, TextEdit, GroupBox, VerticalBox, Horizontal
 import { FileList, FileRow, LinkLabel } from "common.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
-import { DialogKeys, KeyboardPrefs } from "keys.slint";
+import { DialogKeys, KeyboardPrefs, HelpButton } from "keys.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
 
@@ -70,7 +70,9 @@ export component CommitDialog inherits KoopaWindow {
     min-height: 460px;
     forward-focus: msg;
 
+    help-topic: "HIDD_COMMITDLG";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok-enabled: root.ok-enabled;
         ok => { root.commit(); }
         cancel => { root.cancel(); }
@@ -278,6 +280,7 @@ export component CommitDialog inherits KoopaWindow {
                         clicked => { action-menu.show(); }
                     }
                     Button { text: "Cancel"; clicked => { root.cancel(); } }
+                    HelpButton { topic: root.help-topic; }
                 }
             }
         }

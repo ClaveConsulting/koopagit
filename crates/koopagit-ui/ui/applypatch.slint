@@ -3,7 +3,7 @@ import { Button, CheckBox, ListView, TabWidget, TextEdit, VerticalBox, Horizonta
 import { NoticeBar } from "msgbox.slint";
 import { Colors } from "common.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 import { RowBackground } from "common.slint";
 
@@ -63,7 +63,9 @@ export component ApplyPatchDialog inherits KoopaWindow {
     }
 
     forward-focus: keys;
+    help-topic: "HIDD_APPLY_PATCH_LIST";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok-enabled: root.apply-enabled;
         cancel-enabled: root.cancel-enabled;
         ok => { root.apply(); }
@@ -212,6 +214,7 @@ export component ApplyPatchDialog inherits KoopaWindow {
                     enabled: root.cancel-enabled;
                     clicked => { root.cancel(); }
                 }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

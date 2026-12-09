@@ -2,7 +2,7 @@
 import { Button, CheckBox, ComboBox, GroupBox, LineEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
 import { EditCombo, TriCheck } from "remote_widgets.slint";
 import { NoticeBar } from "msgbox.slint";
-import { DialogKeys, SpaceActivate } from "keys.slint";
+import { DialogKeys, SpaceActivate, HelpButton } from "keys.slint";
 import { Radio } from "choose.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
@@ -51,7 +51,9 @@ export component PullFetchDialog inherits KoopaWindow {
     min-width: 460px;
     forward-focus: keys;
 
+    help-topic: "HIDD_PULLFETCH";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_PULLFETCH captions (AutoLoad Putty Key is not implemented).
@@ -214,6 +216,7 @@ export component PullFetchDialog inherits KoopaWindow {
                 alignment: end;
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

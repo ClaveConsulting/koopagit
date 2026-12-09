@@ -5,7 +5,7 @@ import { FileList, FileRow, LinkLabel } from "common.slint";
 import { Radio } from "choose.slint";
 import { NoticeBar } from "msgbox.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 
 // IDD_ADD / IDD_REVERT / IDD_RESOLVE.
@@ -32,7 +32,9 @@ export component FileListDialog inherits KoopaWindow {
     min-width: 420px;
     min-height: 280px;
     forward-focus: list;
+    help-topic: "HIDD_ADD";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // "Select/deselect &all"; Add's "Include &ignored files".
@@ -128,6 +130,7 @@ export component FileListDialog inherits KoopaWindow {
                             root.cancel();
                         }
                     }
+                    HelpButton { topic: root.help-topic; }
                 }
             }
         }
@@ -148,7 +151,9 @@ export component CleanDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 460px;
     forward-focus: keys;
+    help-topic: "HIDD_CLEAN";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         access-key(k) => {
@@ -229,6 +234,7 @@ export component CleanDialog inherits KoopaWindow {
                         root.cancel();
                     }
                 }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
@@ -244,7 +250,9 @@ export component IgnoreDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 440px;
     forward-focus: keys;
+    help-topic: "HIDD_IGNORE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         VerticalBox {
@@ -311,6 +319,7 @@ export component IgnoreDialog inherits KoopaWindow {
                         root.cancel();
                     }
                 }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
@@ -542,7 +551,9 @@ export component CreateRepoDialog inherits KoopaWindow {
     max-width: 640px;
     min-height: 190px;
     forward-focus: keys;
+    help-topic: "HIDD_CREATEREPO";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         VerticalBox {
@@ -580,6 +591,7 @@ export component CreateRepoDialog inherits KoopaWindow {
                         root.cancel();
                     }
                 }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

@@ -4,7 +4,7 @@ import { ChooseVersion, Radio } from "choose.slint";
 import { EditCombo } from "remote_widgets.slint";
 import { NoticeBar } from "msgbox.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 
 export component ExportDialog inherits KoopaWindow {
     in property <string> dialog-title: "Export - KoopaGit";
@@ -32,7 +32,9 @@ export component ExportDialog inherits KoopaWindow {
 
     // The zip file edit is the first tab stop.
     forward-focus: file-edit;
+    help-topic: "HIDD_EXPORT";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok-enabled: root.file != "";
         ok => { root.ok(); }
         cancel => { root.cancel(); }
@@ -92,6 +94,7 @@ export component ExportDialog inherits KoopaWindow {
                 alignment: end;
                 Button { text: "OK"; primary: true; enabled: root.file != ""; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
@@ -130,7 +133,9 @@ export component FormatPatchDialog inherits KoopaWindow {
 
     // IDD_FORMAT_PATCH has no access keys.
     forward-focus: keys;
+    help-topic: "HIDD_FORMAT_PATCH";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok-enabled: root.ok-enabled;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
@@ -184,6 +189,7 @@ export component FormatPatchDialog inherits KoopaWindow {
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "OK"; primary: true; enabled: root.ok-enabled; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

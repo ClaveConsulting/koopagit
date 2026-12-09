@@ -4,7 +4,7 @@ import { Button, CheckBox, LineEdit, TextEdit, GroupBox, VerticalBox, Horizontal
 import { ChooseVersion, Radio } from "choose.slint";
 import { NoticeBar } from "msgbox.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys, SpaceActivate } from "keys.slint";
+import { DialogKeys, SpaceActivate, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 
 // Tri-state checkbox: 0 unchecked, 1 checked, 2 indeterminate.
@@ -60,6 +60,7 @@ export component TriCheck inherits Rectangle {
 }
 
 component OkCancel inherits HorizontalBox {
+    in property <string> help-topic;
     in property <bool> ok-enabled: true;
     in property <string> ok-text: "OK";
     callback ok();
@@ -80,6 +81,7 @@ component OkCancel inherits HorizontalBox {
             root.cancel();
         }
     }
+    HelpButton { topic: root.help-topic; }
 }
 
 export component SwitchDialog inherits KoopaWindow {
@@ -111,7 +113,9 @@ export component SwitchDialog inherits KoopaWindow {
         }
     }
     forward-focus: keys;
+    help-topic: "HIDD_GITSWITCH";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_GITSWITCH: &Branch/&Tag/&Commit, Create &New Branch, Overwrite working
@@ -192,6 +196,7 @@ export component SwitchDialog inherits KoopaWindow {
                 error: true;
             }
             OkCancel {
+                help-topic: root.help-topic;
                 ok => {
                     root.ok();
                 }
@@ -233,7 +238,9 @@ export component BranchTagDialog inherits KoopaWindow {
     preferred-height: 560px;
     // The name edit is the first tab stop.
     forward-focus: name-edit;
+    help-topic: "HIDD_NEW_BRANCH_TAG";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_NEW_BRANCH_TAG: &Name (group box), &HEAD/&Branch/&Tag/&Commit, Trac&k,
@@ -334,6 +341,7 @@ export component BranchTagDialog inherits KoopaWindow {
                 error: true;
             }
             OkCancel {
+                help-topic: root.help-topic;
                 ok => {
                     root.ok();
                 }
@@ -376,7 +384,9 @@ export component MergeDialog inherits KoopaWindow {
         }
     }
     forward-focus: keys;
+    help-topic: "HIDD_MERGE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_MERGE: &Branch/&Tag/&Commit, &Squash, No &Fast Forward, Fast Forward O&nly,
@@ -507,6 +517,7 @@ export component MergeDialog inherits KoopaWindow {
                 error: true;
             }
             OkCancel {
+                help-topic: root.help-topic;
                 ok => {
                     root.ok();
                 }
@@ -530,7 +541,9 @@ export component AbortMergeDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 480px;
     forward-focus: keys;
+    help-topic: "HIDD_MERGEABORT";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_MERGEABORT: M&erge, &Mixed, &Hard, Show modified files in &working tree.
@@ -582,6 +595,7 @@ export component AbortMergeDialog inherits KoopaWindow {
                     }
                 }
                 OkCancel {
+                    help-topic: root.help-topic;
                     ok => {
                         root.ok();
                     }
@@ -608,7 +622,9 @@ export component StashDialog inherits KoopaWindow {
     min-width: 440px;
     // The message edit is the first tab stop.
     forward-focus: message-edit;
+    help-topic: "HIDD_STASH";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_STASH: Stash &Message (group box), include &untracked, --&all.
@@ -654,6 +670,7 @@ export component StashDialog inherits KoopaWindow {
                 }
             }
             OkCancel {
+                help-topic: root.help-topic;
                 ok => {
                     root.ok();
                 }

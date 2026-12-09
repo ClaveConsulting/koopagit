@@ -5,7 +5,7 @@ import { Theme } from "theme.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Splitter } from "splitter.slint";
 import { DiffPane, DiffPaneView } from "diffpane.slint";
 
@@ -185,7 +185,9 @@ export component LogDialog inherits KoopaWindow {
         return Palette.color-scheme == ColorScheme.dark ? root.lane-colors-dark[i] : root.lane-colors[i];
     }
 
+    help-topic: "HIDD_LOGMESSAGE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         // Enter does not close the Log: OnOK only acts when the OK button has focus.
         ok-enabled: false;
         // ID_EXITCLEARFILTER: Escape clears an active filter first, then closes.
@@ -594,6 +596,7 @@ export component LogDialog inherits KoopaWindow {
                 Button { text: "View"; clicked => { view-popup.show(); } }
                 Button { text: "Diff"; checkable: true; checked <=> root.diff-visible; }
                 Button { text: "OK"; primary: Theme.modern; clicked => { root.ok(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

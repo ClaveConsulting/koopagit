@@ -4,7 +4,7 @@ import { Button, CheckBox, LineEdit, GroupBox, VerticalBox, HorizontalBox } from
 import { EditCombo } from "remote_widgets.slint";
 import { NoticeBar } from "msgbox.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 
 export component SubmoduleAddDialog inherits KoopaWindow {
     in property <string> dialog-title: "Submodule Add - KoopaGit";
@@ -28,7 +28,9 @@ export component SubmoduleAddDialog inherits KoopaWindow {
     min-width: 440px;
 
     forward-focus: keys;
+    help-topic: "HIDD_SUBMODULE_ADD";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_SUBMODULE_ADD: &Force. "Load Putty &Key" has no KoopaGit counterpart.
@@ -76,6 +78,7 @@ export component SubmoduleAddDialog inherits KoopaWindow {
                 alignment: end;
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
@@ -103,7 +106,9 @@ export component RequestPullDialog inherits KoopaWindow {
     // IDD_REQUESTPULL's "&Start" and "Repository &URL" labels would focus the
     // EditCombos, which cannot take focus from outside (no forward-focus).
     forward-focus: keys;
+    help-topic: "HIDD_REQUESTPULL";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { if (!root.busy) { root.ok(); } }
         cancel => { root.cancel(); }
         VerticalBox {
@@ -133,6 +138,7 @@ export component RequestPullDialog inherits KoopaWindow {
                 alignment: end;
                 Button { text: "OK"; primary: true; enabled: !root.busy; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

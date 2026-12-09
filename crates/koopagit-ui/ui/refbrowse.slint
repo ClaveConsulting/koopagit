@@ -5,7 +5,7 @@ import { Colors } from "common.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 import { ListCombo } from "remote_widgets.slint";
 import { HeaderText, ListHeader, RowBackground } from "common.slint";
@@ -104,7 +104,9 @@ export component RefLogDialog inherits KoopaWindow {
     min-height: 320px;
     forward-focus: keys;
 
+    help-topic: "HIDD_REFLOG";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.ok(); }
         // IDD_REFLOG captions "&Ref:" and "&Clear stash" ("&Search..." has no KoopaGit twin).
@@ -202,6 +204,7 @@ export component RefLogDialog inherits KoopaWindow {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
@@ -246,7 +249,9 @@ export component BrowseRefsDialog inherits KoopaWindow {
     min-height: 320px;
     forward-focus: keys;
 
+    help-topic: "HIDD_BROWSE_REFS";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         // Escape cancels an open prompt, then clears the focused filter, then closes.
         cancel => {
@@ -413,6 +418,7 @@ export component BrowseRefsDialog inherits KoopaWindow {
                 Button { text: "Current Branch"; clicked => { root.current-branch(); } }
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

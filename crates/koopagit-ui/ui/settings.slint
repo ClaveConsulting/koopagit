@@ -2,7 +2,7 @@
 import { Button, CheckBox, LineEdit, TextEdit, ComboBox, ListView, ScrollView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { NoticeBar } from "msgbox.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys, SpaceActivate } from "keys.slint";
+import { DialogKeys, SpaceActivate, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 
 // kind: 0 group, 1 note, 2 check, 3 tri-state, 4 text, 5 multiline, 6 number,
@@ -202,7 +202,9 @@ export component SettingsDialog inherits KoopaWindow {
 
     // The page tree has the focus initially.
     forward-focus: tree-keys;
+    help-topic: "HIDD_SETTINGSMAIN";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // Property sheet "&Apply" (system caption, inferred). The Context Menu page's
@@ -543,6 +545,7 @@ export component SettingsDialog inherits KoopaWindow {
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
                 Button { text: "Apply"; enabled: root.apply-enabled; clicked => { root.apply(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
