@@ -3,12 +3,12 @@
 //! under the selected node, with the upstream tree and list menus.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::git_cli::{Git, chunk_args};
+use koopagit_core::git_cli::{Git, GitOutput, chunk_args};
 use koopagit_core::history::{RefInfo, RefType};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -67,13 +67,24 @@ pub fn tree_nodes(refs: &[String]) -> Vec<TreeNode> {
             4
         }
     };
-    let mut list: Vec<String> = folders.into_iter().collect();
-    list.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
-    list.iter()
+    // Every folder that holds another folder, built once.
+    let parents: HashSet<&str> = folders
+        .iter()
+        .filter_map(|p| p.rsplit_once('/').map(|(parent, _)| parent))
+        .collect();
+    let mut list: Vec<&String> = folders.iter().collect();
+    // By path components, so `feature/sub` stays under `feature` even when a
+    // sibling such as `feature-x` sorts between them as a plain string.
+    list.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.split('/').cmp(b.split('/')))
+    });
+    list.into_iter()
         .map(|p| TreeNode {
             label: p.rsplit('/').next().unwrap_or(p).to_owned(),
             depth: p.matches('/').count(),
-            has_children: list.iter().any(|q| q.starts_with(&format!("{p}/"))),
+            has_children: parents.contains(p.as_str()),
             path: p.clone(),
         })
         .collect()
@@ -961,6 +972,19 @@ pub fn parse_remote_tags(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// The status text and tag names for an `ls-remote --tags` result:
+/// `<n> tag(s)`, or git's error text and no tags.
+fn remote_tags_result(out: &Result<GitOutput, String>) -> (String, Vec<String>) {
+    match out {
+        Ok(o) if o.success() => {
+            let tags = parse_remote_tags(&o.stdout);
+            (format!("{} tag(s)", tags.len()), tags)
+        }
+        Ok(o) => (o.stderr.trim().to_owned(), Vec::new()),
+        Err(e) => (e.clone(), Vec::new()),
+    }
+}
+
 /// `CDeleteRemoteTagDlg`: lists the remote's tags; OK pushes their deletion.
 fn delete_remote_tags(workdir: PathBuf, remote: &str) {
     let Ok(dlg) = DeleteRemoteTagDialog::new() else {
@@ -971,32 +995,44 @@ fn delete_remote_tags(workdir: PathBuf, remote: &str) {
     dlg.set_remote(remote.into());
     let model = Rc::new(VecModel::<RefCheckRow>::default());
     dlg.set_tags(ModelRc::from(model.clone()));
-    // Lists the remote's tags; F5 runs it again.
-    let load = {
+    // Lists the remote's tags on a worker thread; F5 lists them again, and
+    // a newer request makes an older answer stale.
+    let worker = {
         let weak = dlg.as_weak();
         let model = model.clone();
         let git = Git::new(&workdir);
         let remote = remote.to_owned();
+        Rc::new(crate::worker::LatestWorker::spawn(
+            move || (git, remote),
+            |(git, remote): &mut (Git, String), (), emit| {
+                let out = git
+                    .output(["ls-remote", "--tags", "--", remote.as_str()])
+                    .map_err(|e| e.to_string());
+                emit.send(out);
+            },
+            move |out: Result<GitOutput, String>| {
+                let Some(d) = weak.upgrade() else { return };
+                let (status, tags) = remote_tags_result(&out);
+                d.set_status_text(status.into());
+                model.set_vec(
+                    tags.iter()
+                        .map(|t| RefCheckRow {
+                            text: t.as_str().into(),
+                            checked: false,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            },
+        ))
+    };
+    let load = {
+        let weak = dlg.as_weak();
+        let model = model.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
-            let out = git.output(["ls-remote", "--tags", "--", remote.as_str()]);
-            let tags = match &out {
-                Ok(o) if o.success() => parse_remote_tags(&o.stdout),
-                _ => Vec::new(),
-            };
-            d.set_status_text(match &out {
-                Ok(o) if !o.success() => o.stderr.trim().into(),
-                Err(e) => e.to_string().into(),
-                _ => format!("{} tag(s)", tags.len()).into(),
-            });
-            model.set_vec(
-                tags.iter()
-                    .map(|t| RefCheckRow {
-                        text: t.as_str().into(),
-                        checked: false,
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            model.set_vec(Vec::new());
+            d.set_status_text("Loading...".into());
+            worker.submit(());
         }
     };
     load();
@@ -1179,6 +1215,87 @@ mod tests {
                 "refs/remotes",
                 "refs/tags"
             ]
+        );
+    }
+
+    #[test]
+    fn tree_nodes_with_nested_folders() {
+        let refs: Vec<String> = [
+            "refs/heads/feature/sub/a",
+            "refs/heads/feature-x/b",
+            "refs/heads/main",
+            "refs/remotes/origin/team/x",
+            "refs/tags/v1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let nodes = tree_nodes(&refs);
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|n| (n.path.as_str(), n.depth, n.has_children))
+                .collect::<Vec<_>>(),
+            [
+                ("refs", 0, true),
+                ("refs/heads", 1, true),
+                ("refs/heads/feature", 2, true),
+                ("refs/heads/feature/sub", 3, false),
+                ("refs/heads/feature-x", 2, false),
+                ("refs/remotes", 1, true),
+                ("refs/remotes/origin", 2, true),
+                ("refs/remotes/origin/team", 3, false),
+                ("refs/tags", 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_nodes_scale_and_keep_parents_first() {
+        let mut refs = Vec::new();
+        for i in 0..20_000 {
+            refs.push(match i % 4 {
+                0 => format!("refs/heads/team{}/user{}/b{i}", i % 37, i % 11),
+                1 => format!("refs/heads/team{}-x/b{i}", i % 13),
+                2 => format!("refs/remotes/origin/r{}/b{i}", i % 50),
+                _ => format!("refs/tags/v{}.{}/t{i}", i % 7, i % 3),
+            });
+        }
+        let nodes = tree_nodes(&refs);
+        let paths: BTreeSet<&str> = nodes.iter().map(|n| n.path.as_str()).collect();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for n in &nodes {
+            let prefix = format!("{}/", n.path);
+            let expected = paths.iter().any(|p| p.starts_with(&prefix));
+            assert_eq!(n.has_children, expected, "{}", n.path);
+            if let Some((parent, _)) = n.path.rsplit_once('/') {
+                assert!(seen.contains(parent), "{} before its parent", n.path);
+            }
+            seen.insert(&n.path);
+        }
+    }
+
+    #[test]
+    fn remote_tags_status_text() {
+        use koopagit_core::git_cli::GitOutput;
+        let out = |code, stdout: &str, stderr: &str| {
+            Ok(GitOutput {
+                code: Some(code),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        };
+        assert_eq!(
+            remote_tags_result(&out(0, "a\trefs/tags/v1\nb\trefs/tags/v1^{}\n", "")),
+            ("1 tag(s)".to_owned(), vec!["v1".to_owned()])
+        );
+        assert_eq!(
+            remote_tags_result(&out(128, "", "fatal: no remote\n")),
+            ("fatal: no remote".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            remote_tags_result(&Err("failed to run git".into())),
+            ("failed to run git".to_owned(), Vec::new())
         );
     }
 

@@ -1,12 +1,13 @@
 // CRefLogDlg (IDD_REFLOG, caption "RefLog"), CBrowseRefsDlg ("Browse References")
 // and CDeleteRemoteTagDlg ("Delete remote tags").
-import { Button, CheckBox, ComboBox, LineEdit, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
 import { Colors } from "common.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys } from "keys.slint";
 import { Theme } from "theme.slint";
+import { ListCombo } from "remote_widgets.slint";
 import { HeaderText, ListHeader, RowBackground } from "common.slint";
 
 export struct ReflogRow {
@@ -122,7 +123,7 @@ export component RefLogDialog inherits KoopaWindow {
             HorizontalBox {
                 padding: 0;
                 Text { text: "Ref:"; vertical-alignment: center; }
-                ref-combo := ComboBox {
+                ref-combo := ListCombo {
                     model: root.refs;
                     current-index <=> root.ref-index;
                     selected => { root.ref-changed(); }

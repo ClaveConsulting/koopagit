@@ -1,7 +1,7 @@
 // Widgets used by the remote dialogs: an editable combo box (CHistoryCombo),
-// a tri-state check box (BS_AUTO3STATE) and the drop-down of a menu button
-// (CMenuButton).
-import { LineEdit, Button, Palette } from "std-widgets.slint";
+// a pick-only drop-down list (CBS_DROPDOWNLIST), a tri-state check box
+// (BS_AUTO3STATE) and the drop-down of a menu button (CMenuButton).
+import { LineEdit, Button, ListView, Palette } from "std-widgets.slint";
 import { SpaceActivate } from "keys.slint";
 import { Theme } from "theme.slint";
 
@@ -74,11 +74,23 @@ export component EditCombo inherits FocusScope {
         x: 0;
         y: edit.height;
         width: edit.width;
+        height: Math.min(root.items.length, 12) * 22px + 4px;
+        // Like ComboBox: a click inside, e.g. on the scroll bar, keeps it open.
+        close-policy: close-on-click-outside;
         forward-focus: popup-keys;
         popup-keys := FocusScope {
+            // Scrolls the list so row `i` is visible.
+            function reveal(i: int) {
+                if (i < 0) { return; }
+                if (i * 22px < -list.content-y) {
+                    list.content-y = -i * 22px;
+                } else if ((i + 1) * 22px > -list.content-y + list.visible-height) {
+                    list.content-y = -((i + 1) * 22px - list.visible-height);
+                }
+            }
             key-pressed(e) => {
-                if (e.text == Key.UpArrow) { root.highlight = Math.max(root.highlight - 1, 0); return accept; }
-                if (e.text == Key.DownArrow) { root.highlight = Math.min(root.highlight + 1, root.items.length - 1); return accept; }
+                if (e.text == Key.UpArrow) { root.highlight = Math.max(root.highlight - 1, 0); self.reveal(root.highlight); return accept; }
+                if (e.text == Key.DownArrow) { root.highlight = Math.min(root.highlight + 1, root.items.length - 1); self.reveal(root.highlight); return accept; }
                 if (e.text == Key.Return) {
                     root.pick(root.highlight);
                     popup.close();
@@ -92,11 +104,21 @@ export component EditCombo inherits FocusScope {
                 border-width: 1px;
                 border-color: Theme.border-strong;
                 border-radius: Theme.modern ? 8px : 0px;
-                VerticalLayout {
-                    padding: 2px;
+                // A ListView builds only the rows on screen.
+                list := ListView {
+                    x: 2px;
+                    y: 2px;
+                    width: parent.width - 4px;
+                    height: parent.height - 4px;
+                    init => { popup-keys.reveal(root.highlight); }
                     for item[i] in root.items: Rectangle {
                         height: 22px;
-                        ta := TouchArea { clicked => { root.pick(i); } }
+                        ta := TouchArea {
+                            clicked => {
+                                root.pick(i);
+                                popup.close();
+                            }
+                        }
                         background: ta.has-hover || i == root.highlight ? Palette.selection-background : transparent;
                         Text {
                             x: 6px;
@@ -104,6 +126,146 @@ export component EditCombo inherits FocusScope {
                             height: parent.height;
                             vertical-alignment: center;
                             color: ta.has-hover || i == root.highlight ? Palette.selection-foreground : Palette.foreground;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A pick-only drop-down list (CBS_DROPDOWNLIST) with the properties, keys and
+// mouse actions of Slint's ComboBox. Its popup is a ListView, so a list of
+// thousands of items only builds the rows on screen. Closed: Up/Down move the
+// selection, Return or a click opens the popup, the wheel moves the selection
+// while it has the focus. Open: Up/Down move the selection, a click picks an
+// item and closes, Return or Escape closes.
+export component ListCombo inherits FocusScope {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    out property <string> current-value: root.model[root.current-index];
+    callback selected(string);
+    property <int> rows: Math.min(root.model.length, 12);
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    min-height: 28px;
+    min-width: 80px;
+
+    function pick(i: int) {
+        if (i < 0 || i >= root.model.length) { return; }
+        root.current-index = i;
+        root.selected(root.model[i]);
+    }
+    // Moves the selection by `delta`, firing `selected` only on a change.
+    function step(delta: int) {
+        if (root.model.length == 0) { return; }
+        let i = Math.max(0, Math.min(root.current-index + delta, root.model.length - 1));
+        if (i != root.current-index) { root.pick(i); }
+    }
+    function open() {
+        if (root.model.length == 0) { return; }
+        popup.show();
+    }
+
+    key-pressed(e) => {
+        if (e.modifiers.control || e.modifiers.meta || e.modifiers.alt) { return reject; }
+        if (e.text == Key.UpArrow) { root.step(-1); return accept; }
+        if (e.text == Key.DownArrow) { root.step(1); return accept; }
+        if (e.text == Key.Return) { root.open(); return accept; }
+        reject
+    }
+
+    HorizontalLayout {
+        spacing: 2px;
+        Rectangle {
+            horizontal-stretch: 1;
+            border-width: 1px;
+            border-radius: Theme.modern ? 4px : 0px;
+            border-color: root.has-focus ? Palette.accent-background : Theme.border-strong;
+            background: Palette.control-background;
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                height: parent.height;
+                text: root.current-value;
+                vertical-alignment: center;
+                overflow: elide;
+                color: root.enabled ? Palette.control-foreground : Theme.disabled;
+            }
+        }
+        Button {
+            text: "▾";
+            width: 28px;
+            enabled: root.enabled && root.model.length > 0;
+            clicked => {
+                root.focus();
+                root.open();
+            }
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.focus();
+            root.open();
+        }
+        scroll-event(e) => {
+            if (!root.has-focus) { return reject; }
+            if (e.delta-y > 0) { root.step(-1); return accept; }
+            if (e.delta-y < 0) { root.step(1); return accept; }
+            reject
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height;
+        width: root.width;
+        height: root.rows * 22px + 4px;
+        // Like ComboBox: a click inside, e.g. on the scroll bar, keeps it open.
+        close-policy: close-on-click-outside;
+        forward-focus: popup-keys;
+        popup-keys := FocusScope {
+            // Scrolls the list so row `i` is visible.
+            function reveal(i: int) {
+                if (i < 0) { return; }
+                if (i * 22px < -list.content-y) {
+                    list.content-y = -i * 22px;
+                } else if ((i + 1) * 22px > -list.content-y + list.visible-height) {
+                    list.content-y = -((i + 1) * 22px - list.visible-height);
+                }
+            }
+            key-pressed(e) => {
+                if (e.text == Key.UpArrow) { root.step(-1); self.reveal(root.current-index); return accept; }
+                if (e.text == Key.DownArrow) { root.step(1); self.reveal(root.current-index); return accept; }
+                if (e.text == Key.Return || e.text == Key.Escape) { popup.close(); return accept; }
+                reject
+            }
+            Rectangle {
+                background: Theme.popup-bg;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                border-radius: Theme.modern ? 8px : 0px;
+                list := ListView {
+                    x: 2px;
+                    y: 2px;
+                    width: parent.width - 4px;
+                    height: parent.height - 4px;
+                    init => { popup-keys.reveal(root.current-index); }
+                    for item[i] in root.model: Rectangle {
+                        height: 22px;
+                        ta := TouchArea {
+                            clicked => {
+                                root.pick(i);
+                                popup.close();
+                            }
+                        }
+                        background: ta.has-hover || i == root.current-index ? Palette.selection-background : transparent;
+                        Text {
+                            x: 6px;
+                            text: item;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            color: ta.has-hover || i == root.current-index ? Palette.selection-foreground : Palette.foreground;
                         }
                     }
                 }

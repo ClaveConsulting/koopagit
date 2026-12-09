@@ -2,7 +2,7 @@
 //! "Stash List" opens it with `/ref:refs/stash`.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
@@ -356,7 +356,9 @@ impl Actions {
             first_short: short(first),
             last_short: short(last),
             parent_labels: match (rows.len(), first) {
-                (1, Some(e)) => parent_labels(&self.workdir, &e.id),
+                (1, Some(e)) => Repo::discover(&self.workdir)
+                    .map(|repo| parent_labels(&repo, &e.id))
+                    .unwrap_or_default(),
                 _ => Vec::new(),
             },
         })
@@ -650,14 +652,15 @@ impl Actions {
                 self.git_job("Delete", cmds, Vec::new());
             }
             Pending::Revert { ids, parent } => {
-                let git = Git::new(&self.workdir);
+                // Parents are read in-process; an error counts as "not a merge".
+                let repo = Repo::discover(&self.workdir).ok();
                 let cmds = ids
                     .iter()
                     .map(|id| {
-                        let merge = git
-                            .run(["rev-list", "--parents", "-n", "1", id])
-                            .map(|o| o.split_whitespace().count() > 2)
-                            .unwrap_or(false);
+                        let merge = repo
+                            .as_ref()
+                            .and_then(|r| r.parent_summaries(id).ok())
+                            .is_some_and(|p| p.len() > 1);
                         let mut c = vec!["revert".into(), "--no-edit".into(), "--no-commit".into()];
                         if merge {
                             c.extend(["-m".into(), parent.max(1).to_string()]);
@@ -680,21 +683,12 @@ fn parent_rev(id: &str, k: u32) -> String {
 
 /// `Parent %d: "<subject>" (<hash>)` labels of `id`'s parents, for the
 /// merge submenus (LLB:1706).
-fn parent_labels(workdir: &Path, id: &str) -> Vec<String> {
-    let git = Git::new(workdir);
-    let parents: Vec<String> = git
-        .run(["rev-list", "--parents", "-n", "1", id])
-        .map(|o| o.split_whitespace().skip(1).map(str::to_owned).collect())
-        .unwrap_or_default();
-    parents
+fn parent_labels(repo: &Repo, id: &str) -> Vec<String> {
+    repo.parent_summaries(id)
+        .unwrap_or_default()
         .iter()
         .enumerate()
-        .map(|(k, p)| {
-            let subject = git
-                .run(["show", "-s", "--format=%s", p])
-                .unwrap_or_default();
-            parent_label(k + 1, subject.trim(), p)
-        })
+        .map(|(k, (p, subject))| parent_label(k + 1, subject, p))
         .collect()
 }
 
@@ -720,7 +714,8 @@ mod tests {
             git.run(args.iter().copied()).unwrap();
         }
         let head = git.run(["rev-parse", "HEAD"]).unwrap();
-        let labels = parent_labels(dir.path(), head.trim());
+        let repo = Repo::discover(dir.path()).unwrap();
+        let labels = parent_labels(&repo, head.trim());
         assert_eq!(labels.len(), 2);
         assert!(
             labels[0].starts_with("Parent 1: \"main work\""),
@@ -730,7 +725,7 @@ mod tests {
             labels[1].starts_with("Parent 2: \"side work\""),
             "{labels:?}"
         );
-        assert_eq!(parent_labels(dir.path(), "HEAD~1").len(), 1);
+        assert_eq!(parent_labels(&repo, "HEAD~1").len(), 1);
         assert_eq!(parent_rev("abc", 0), "abc^1");
         assert_eq!(parent_rev("abc", 2), "abc^2");
     }

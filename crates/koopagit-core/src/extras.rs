@@ -3,9 +3,10 @@
 //! the Repository Browser (see `docs/spec/spec-dialogs-2.md`).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::status::Action;
-use crate::{Repo, Result};
+use crate::{Error, Repo, Result};
 
 fn s(v: &str) -> String {
     v.to_owned()
@@ -226,6 +227,31 @@ impl Repo {
             p.next().unwrap_or_default().to_owned(),
             p.next().and_then(|t| t.parse().ok()).unwrap_or(0),
         ))
+    }
+
+    /// Each parent of commit `rev`, in parent order: its full id and its
+    /// subject line. Read in-process, for the RefLog's merge menus and Revert.
+    pub fn parent_summaries(&self, rev: &str) -> Result<Vec<(String, String)>> {
+        let commit = self
+            .gix()
+            .rev_parse_single(rev)
+            .map_err(Error::gix)?
+            .object()
+            .map_err(Error::gix)?
+            .peel_to_commit()
+            .map_err(Error::gix)?;
+        commit
+            .parent_ids()
+            .map(|id| {
+                let parent = id
+                    .object()
+                    .map_err(Error::gix)?
+                    .try_into_commit()
+                    .map_err(Error::gix)?;
+                let subject = parent.message().map_err(Error::gix)?.summary().to_string();
+                Ok((id.to_string(), subject))
+            })
+            .collect()
     }
 
     /// Resolves `rev` to a commit id, or `None` if it isn't a valid revision.
@@ -595,66 +621,141 @@ pub struct TreeEntry {
     pub size: Option<u64>,
     pub executable: bool,
     pub symlink: bool,
-}
-
-/// Parses `git ls-tree -r -t -l -z` output.
-pub fn parse_ls_tree(out: &str) -> Vec<TreeEntry> {
-    out.split('\0')
-        .filter(|r| !r.is_empty())
-        .filter_map(|rec| {
-            let (meta, path) = rec.split_once('\t')?;
-            let mut f = meta.split_whitespace();
-            let mode = f.next()?;
-            let kind = match f.next()? {
-                "tree" => EntryKind::Folder,
-                "commit" => EntryKind::Submodule,
-                _ => EntryKind::File,
-            };
-            let oid = f.next()?.to_owned();
-            let size = f.next().and_then(|v| v.parse().ok());
-            Some(TreeEntry {
-                name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-                path: path.to_owned(),
-                kind,
-                oid,
-                size,
-                executable: mode == "100755",
-                symlink: mode == "120000",
-            })
-        })
-        .collect()
+    /// A folder whose own tree holds at least one folder.
+    pub has_subfolders: bool,
 }
 
 impl Repo {
-    /// The whole tree of `rev` (all levels), for the Repository Browser.
-    pub fn tree_entries(&self, rev: &str) -> Result<Vec<TreeEntry>> {
-        Ok(parse_ls_tree(&self.git().run([
-            "ls-tree",
-            "-r",
-            "-t",
-            "-l",
-            "-z",
-            "--full-tree",
-            rev,
-        ])?))
+    /// The root tree id of `rev`, for the Repository Browser.
+    pub fn tree_id(&self, rev: &str) -> Result<String> {
+        let tree = self
+            .gix()
+            .rev_parse_single(rev)
+            .map_err(Error::gix)?
+            .object()
+            .map_err(Error::gix)?
+            .peel_to_tree()
+            .map_err(Error::gix)?;
+        Ok(tree.id.to_string())
+    }
+
+    /// The direct children of `dir` (`""` is the root) in the tree `tree`,
+    /// folders first, then by lowercase name, like the browser's default sort.
+    pub fn tree_level(&self, tree: &str, dir: &str) -> Result<Vec<TreeEntry>> {
+        let repo = self.gix();
+        let id = gix::ObjectId::from_hex(tree.as_bytes()).map_err(Error::gix)?;
+        let mut level = repo.find_tree(id).map_err(Error::gix)?;
+        if !dir.is_empty() {
+            let entry = level
+                .lookup_entry(dir.split('/'))
+                .map_err(Error::gix)?
+                .filter(|e| e.mode().is_tree())
+                .ok_or_else(|| Error::Gix(format!("'{dir}' is not a folder in tree {tree}")))?;
+            level = repo.find_tree(entry.object_id()).map_err(Error::gix)?;
+        }
+        let decoded = level.decode().map_err(Error::gix)?;
+        let mut entries = Vec::with_capacity(decoded.entries.len());
+        for e in &decoded.entries {
+            let name = e.filename.to_string();
+            let kind = if e.mode.is_tree() {
+                EntryKind::Folder
+            } else if e.mode.is_commit() {
+                EntryKind::Submodule
+            } else {
+                EntryKind::File
+            };
+            let (size, has_subfolders) = match kind {
+                EntryKind::File => (
+                    Some(repo.find_header(e.oid).map_err(Error::gix)?.size()),
+                    false,
+                ),
+                EntryKind::Folder => {
+                    let sub = repo.find_tree(e.oid).map_err(Error::gix)?;
+                    let sub = sub.decode().map_err(Error::gix)?;
+                    (None, sub.entries.iter().any(|c| c.mode.is_tree()))
+                }
+                EntryKind::Submodule => (None, false),
+            };
+            entries.push(TreeEntry {
+                path: if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                },
+                name,
+                kind,
+                oid: e.oid.to_string(),
+                size,
+                executable: e.mode.is_executable(),
+                symlink: e.mode.is_link(),
+                has_subfolders,
+            });
+        }
+        entries.sort_by_cached_key(|e| (e.kind != EntryKind::Folder, e.name.to_lowercase()));
+        Ok(entries)
     }
 }
 
-/// Children of `dir` (`""` = root), folders first then by name, like the
-/// browser's default sort.
-pub fn children<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<&'a TreeEntry> {
-    let mut v: Vec<&TreeEntry> = entries
-        .iter()
-        .filter(|e| match e.path.rsplit_once('/') {
-            Some((parent, _)) => parent == dir,
-            None => dir.is_empty(),
-        })
-        .collect();
-    v.sort_by(|a, b| {
-        (a.kind != EntryKind::Folder, a.name.to_lowercase())
-            .cmp(&(b.kind != EntryKind::Folder, b.name.to_lowercase()))
-    });
-    v
+/// "Revert to this revision" for many items in one call: the paths go to
+/// standard input ([`revert_input`]), so no command line grows with them.
+pub fn revert_args(rev: &str) -> Vec<String> {
+    [
+        "checkout",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+        "--end-of-options",
+        rev,
+        "--",
+    ]
+    .map(s)
+    .to_vec()
+}
+
+/// The standard input for [`revert_args`]: each path ended by a NUL byte.
+pub fn revert_input<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
+    }
+    input
+}
+
+impl Repo {
+    /// Writes `path` at `rev` to `dest` (`git show <rev>:<path>`), streaming
+    /// git's output into a temporary file beside `dest` that replaces it only
+    /// when git succeeds. On failure `dest` is untouched and the temporary
+    /// file is removed; a failed `git show` is [`Error::GitFailed`].
+    pub fn save_blob(&self, rev: &str, path: &str, dest: &Path) -> Result<()> {
+        let name = dest
+            .file_name()
+            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        let tmp = dest.with_file_name(format!(".{name}.koopagit-{}.tmp", std::process::id()));
+        let spec = format!("{rev}:{path}");
+        let run = || -> Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let out = self
+                .git()
+                .command(["show", spec.as_str()])
+                .stdout(file)
+                .stderr(std::process::Stdio::piped())
+                .output()?;
+            if !out.status.success() {
+                return Err(Error::GitFailed {
+                    args: format!("show {spec}"),
+                    code: out.status.code(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
+            std::fs::rename(&tmp, dest)?;
+            Ok(())
+        };
+        let res = run();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
 }
 
 /// `StrFormatByteSize64`-like size text (`12 bytes`, `1.5 KB`, ...).
@@ -830,21 +931,163 @@ mod tests {
     }
 
     #[test]
-    fn tree_listing() {
+    fn tree_levels() {
         let (dir, repo) = fixture();
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
-        repo.git().run(["add", "."]).unwrap();
-        repo.git().run(["commit", "-qm", "src"]).unwrap();
-        let entries = repo.tree_entries("HEAD").unwrap();
-        let root: Vec<&str> = children(&entries, "")
+        let root = dir.path();
+        for (path, text) in [
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/lib/x.rs", "x\n"),
+            ("src/lib/deep/y.rs", "y\n"),
+            ("Zeta/z.txt", "zz\n"),
+            ("run.sh", "#!/bin/sh\n"),
+            ("B.txt", "b\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let git = repo.git();
+        git.run(["add", "."]).unwrap();
+        git.run(["update-index", "--chmod=+x", "run.sh"]).unwrap();
+        let head = git.run(["rev-parse", "HEAD"]).unwrap();
+        git.run([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},vendor", head.trim()),
+        ])
+        .unwrap();
+        git.run(["commit", "-qm", "tree"]).unwrap();
+
+        let tree = repo.tree_id("HEAD").unwrap();
+        assert_eq!(tree, git.run(["rev-parse", "HEAD^{tree}"]).unwrap().trim());
+        let top = repo.tree_level(&tree, "").unwrap();
+        let view: Vec<_> = top
             .iter()
-            .map(|e| e.name.as_str())
+            .map(|e| {
+                (
+                    e.path.as_str(),
+                    e.name.as_str(),
+                    e.kind,
+                    e.size,
+                    e.has_subfolders,
+                    e.executable,
+                )
+            })
             .collect();
-        assert_eq!(root, ["src", "a.txt"]);
-        let src = children(&entries, "src");
-        assert_eq!(src[0].path, "src/main.rs");
-        assert_eq!(src[0].size, Some(13));
+        assert_eq!(
+            view,
+            [
+                ("src", "src", EntryKind::Folder, None, true, false),
+                ("Zeta", "Zeta", EntryKind::Folder, None, false, false),
+                ("a.txt", "a.txt", EntryKind::File, Some(2), false, false),
+                ("B.txt", "B.txt", EntryKind::File, Some(2), false, false),
+                ("run.sh", "run.sh", EntryKind::File, Some(10), false, true),
+                ("vendor", "vendor", EntryKind::Submodule, None, false, false),
+            ]
+        );
+        assert_eq!(top[5].oid, head.trim());
+        assert!(top.iter().all(|e| !e.symlink));
+
+        let src = repo.tree_level(&tree, "src").unwrap();
+        let names: Vec<(&str, bool, Option<u64>)> = src
+            .iter()
+            .map(|e| (e.path.as_str(), e.has_subfolders, e.size))
+            .collect();
+        assert_eq!(
+            names,
+            [("src/lib", true, None), ("src/main.rs", false, Some(13))]
+        );
+        let lib = repo.tree_level(&tree, "src/lib").unwrap();
+        let names: Vec<(&str, bool)> = lib
+            .iter()
+            .map(|e| (e.path.as_str(), e.has_subfolders))
+            .collect();
+        assert_eq!(names, [("src/lib/deep", false), ("src/lib/x.rs", false)]);
+
+        assert!(repo.tree_level(&tree, "nope").is_err());
+        assert!(repo.tree_level(&tree, "a.txt").is_err());
+        assert!(repo.tree_id("no-such-rev").is_err());
+    }
+
+    #[test]
+    fn save_blob_replaces_only_on_success() {
+        let (dir, repo) = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("saved.txt");
+        repo.save_blob("HEAD", "a.txt", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "a\n");
+
+        std::fs::write(&dest, "keep me").unwrap();
+        let err = repo.save_blob("HEAD", "missing.txt", &dest).unwrap_err();
+        assert!(matches!(err, crate::Error::GitFailed { ref stderr, .. } if !stderr.is_empty()));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep me");
+        let names: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["saved.txt"]);
+        drop(dir);
+    }
+
+    #[test]
+    fn revert_many_paths_in_one_call() {
+        let (dir, repo) = fixture();
+        let root = dir.path();
+        for f in ["b.txt", "c d.txt"] {
+            std::fs::write(root.join(f), "orig\n").unwrap();
+        }
+        let git = repo.git();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "three"]).unwrap();
+        for f in ["a.txt", "b.txt", "c d.txt"] {
+            std::fs::write(root.join(f), "changed\n").unwrap();
+        }
+        let out = git
+            .output_with_input(revert_args("HEAD"), &revert_input(["a.txt", "c d.txt"]))
+            .unwrap();
+        assert!(out.success(), "{}", out.stderr);
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+        assert_eq!(read("a.txt"), "a\n");
+        assert_eq!(read("c d.txt"), "orig\n");
+        assert_eq!(read("b.txt"), "changed\n");
+
+        // A path missing from the revision fails before any file is written.
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let out = git
+            .output_with_input(revert_args("HEAD"), &revert_input(["a.txt", "nope.txt"]))
+            .unwrap();
+        assert!(!out.success());
+        assert_eq!(read("a.txt"), "changed\n");
+    }
+
+    #[test]
+    fn parent_summaries_in_order() {
+        let (_dir, repo) = fixture();
+        let git = repo.git();
+        for args in [
+            &["checkout", "-q", "-b", "side"][..],
+            &["commit", "-q", "--allow-empty", "-m", "side work\n\nbody"],
+            &["checkout", "-q", "main"],
+            &["commit", "-q", "--allow-empty", "-m", "main work"],
+            &["merge", "-q", "--no-ff", "-m", "merge", "side"],
+        ] {
+            git.run(args.iter().copied()).unwrap();
+        }
+        let id = |r: &str| git.run(["rev-parse", r]).unwrap().trim().to_owned();
+        assert_eq!(
+            repo.parent_summaries("HEAD").unwrap(),
+            [
+                (id("HEAD^1"), "main work".to_owned()),
+                (id("HEAD^2"), "side work".to_owned())
+            ]
+        );
+        assert_eq!(
+            repo.parent_summaries("HEAD^1").unwrap(),
+            [(id("HEAD~2"), "initial".to_owned())]
+        );
+        assert!(repo.parent_summaries("HEAD~2").unwrap().is_empty());
+        assert!(repo.parent_summaries("no-such-rev").is_err());
     }
 
     #[test]

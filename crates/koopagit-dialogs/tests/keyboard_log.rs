@@ -220,6 +220,44 @@ fn reflog_keys() {
 }
 
 #[test]
+fn reflog_ref_box_with_many_refs() {
+    init();
+    let dlg = RefLogDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let refs: Vec<slint::SharedString> = (0..10_000)
+        .map(|i| format!("refs/heads/b{i}").into())
+        .collect();
+    dlg.set_refs(ModelRc::new(VecModel::from(refs)));
+    dlg.set_ref_index(0);
+    let (ok, on_ok) = counter();
+    let (changed, on_changed) = counter();
+    let (steps, on_step) = recorder();
+    dlg.on_ok(on_ok);
+    dlg.on_ref_changed(on_changed);
+    dlg.on_key_step(move |d, e| on_step((d, e)));
+    dlg.show().unwrap();
+    let w = dlg.window();
+    alt(w, "r");
+    // With the popup closed, Down moves the selection.
+    press(w, K::DownArrow);
+    assert_eq!((dlg.get_ref_index(), changed.get()), (1, 1));
+    // Return opens the popup; Down then Return picks the next item.
+    press(w, K::Return);
+    press(w, K::DownArrow);
+    press(w, K::Return);
+    assert_eq!((dlg.get_ref_index(), changed.get()), (2, 2));
+    // Escape closes an open popup and leaves the dialog open.
+    press(w, K::Return);
+    press(w, K::Escape);
+    assert_eq!(ok.get(), 0);
+    press(w, K::UpArrow);
+    assert_eq!((dlg.get_ref_index(), changed.get()), (1, 3));
+    assert!(steps.borrow().is_empty(), "{:?}", steps.borrow());
+    press(w, K::Escape);
+    assert_eq!(ok.get(), 1);
+}
+
+#[test]
 fn browse_refs_keys() {
     init();
     let dlg = BrowseRefsDialog::new().unwrap();
