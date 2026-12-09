@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::output::{OutputBuffer, spawn_reader};
+use crate::output::{OutputBuffer, output_limit, spawn_reader};
 use crate::{ProgressDialog, spawn_launcher};
 
 /// When a post-command button is offered.
@@ -124,7 +125,13 @@ type DoneCallbacks = std::collections::HashMap<u64, Box<dyn FnOnce(bool)>>;
 
 thread_local! {
     static ON_DONE: std::cell::RefCell<DoneCallbacks> = std::cell::RefCell::new(DoneCallbacks::new());
+    /// The 100 ms output refresh timer of each running window, by window id.
+    static TIMERS: std::cell::RefCell<std::collections::HashMap<u64, slint::Timer>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
+
+/// How often a window shows new output.
+const REFRESH: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Shows the progress dialog without blocking, for use from inside another
 /// dialog's event loop. `on_done` runs on the UI thread when the job has finished.
@@ -132,27 +139,43 @@ pub fn start(
     job: ProgressJob,
     on_done: impl FnOnce(bool) + 'static,
 ) -> Result<ProgressDialog, slint::PlatformError> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ON_DONE.with(|m| m.borrow_mut().insert(id, Box::new(on_done)));
-    let (dlg, _) = start_inner(job, Some(id))?;
+    let (dlg, _) = start_inner(job, Some(Box::new(on_done)))?;
     crate::window::show(&dlg, crate::window::names::PROGRESS)?;
     Ok(dlg)
 }
 
 fn start_inner(
     job: ProgressJob,
-    done_id: Option<u64>,
+    on_done: Option<Box<dyn FnOnce(bool)>>,
 ) -> Result<(ProgressDialog, Arc<Mutex<bool>>), slint::PlatformError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dlg = ProgressDialog::new()?;
     crate::window::apply_theme(&dlg);
     dlg.set_dialog_title(job.title.clone().into());
     let shared = Arc::new(Mutex::new(Shared {
-        out: OutputBuffer::default(),
+        out: OutputBuffer::new(output_limit(&Settings::load_default())),
         child: None,
         aborted: false,
     }));
     let success = Arc::new(Mutex::new(false));
+    if let Some(cb) = on_done {
+        ON_DONE.with(|m| m.borrow_mut().insert(id, cb));
+    }
+
+    // Readers only change the buffer; the window shows it at most every 100 ms.
+    {
+        let weak = dlg.as_weak();
+        let shared = shared.clone();
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, REFRESH, move || {
+            let text = shared.lock().unwrap().out.take_changed();
+            if let (Some(text), Some(d)) = (text, weak.upgrade()) {
+                d.set_output(text.into());
+            }
+        });
+        TIMERS.with(|m| m.borrow_mut().insert(id, timer));
+    }
 
     {
         let shared = shared.clone();
@@ -178,10 +201,10 @@ fn start_inner(
     let thread_shared = shared.clone();
     let thread_success = success.clone();
     std::thread::spawn(move || {
-        let ok = run_commands(&job, &thread_shared, &weak);
+        let ok = run_commands(&job, &thread_shared);
         *thread_success.lock().unwrap() = ok;
         let aborted = thread_shared.lock().unwrap().aborted;
-        let output = thread_shared.lock().unwrap().out.text();
+        let text = thread_shared.lock().unwrap().out.text();
         let actions: Vec<PostAction> = job
             .post_actions
             .iter()
@@ -189,7 +212,7 @@ fn start_inner(
                 When::Always => true,
                 When::Success => ok,
                 When::Failure => !ok,
-                When::FailureWith(needle) => !ok && output.contains(needle),
+                When::FailureWith(needle) => !ok && text.contains(needle),
             })
             .cloned()
             .collect();
@@ -199,9 +222,10 @@ fn start_inner(
                 CloseOnEnd::IfNoOptions => actions.is_empty(),
                 CloseOnEnd::IfNoErrors => true,
             };
-        let text = thread_shared.lock().unwrap().out.text();
         let _ = weak.upgrade_in_event_loop(move |d| {
-            if let Some(cb) = done_id.and_then(|id| ON_DONE.with(|m| m.borrow_mut().remove(&id))) {
+            // Dropping the timer stops it; the full text below is the last state.
+            TIMERS.with(|m| m.borrow_mut().remove(&id));
+            if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {
                 cb(ok);
             }
             d.set_output(text.into());
@@ -255,20 +279,16 @@ fn start_inner(
                 let _ = d.hide();
             }
         });
+        // The closure above does not run when the window is already gone; the timer must still stop.
+        let _ = slint::invoke_from_event_loop(move || {
+            TIMERS.with(|m| m.borrow_mut().remove(&id));
+        });
     });
 
     Ok((dlg, success))
 }
 
-fn run_commands(
-    job: &ProgressJob,
-    shared: &Arc<Mutex<Shared>>,
-    weak: &slint::Weak<ProgressDialog>,
-) -> bool {
-    let refresh = |shared: &Arc<Mutex<Shared>>| {
-        let text = shared.lock().unwrap().out.text();
-        let _ = weak.upgrade_in_event_loop(move |d| d.set_output(text.into()));
-    };
+fn run_commands(job: &ProgressJob, shared: &Arc<Mutex<Shared>>) -> bool {
     for args in &job.commands {
         if shared.lock().unwrap().aborted {
             return false;
@@ -278,7 +298,6 @@ fn run_commands(
             .unwrap()
             .out
             .push_line(&job.git.command_line(args));
-        refresh(shared);
         let started = std::time::Instant::now();
         let mut cmd = job.git.command(args);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -286,7 +305,6 @@ fn run_commands(
             Ok(c) => c,
             Err(e) => {
                 shared.lock().unwrap().out.push_line(&format!("error: {e}"));
-                refresh(shared);
                 return false;
             }
         };
@@ -331,7 +349,6 @@ fn run_commands(
             started.elapsed().as_millis(),
             crate::format::now_hms(),
         ));
-        refresh(shared);
         if !ok {
             return false;
         }
