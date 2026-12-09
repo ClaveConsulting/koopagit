@@ -294,6 +294,22 @@ fn unquote(v: &[u8]) -> &[u8] {
         .unwrap_or(v)
 }
 
+/// Writes a pathfile `decode_pathfile` reads: UTF-8 lines on Windows, each
+/// path's raw bytes followed by a NUL byte on Linux and macOS.
+pub fn encode_pathfile(paths: &[PathBuf]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for p in paths {
+        if cfg!(windows) {
+            bytes.extend(p.to_string_lossy().as_bytes());
+            bytes.push(b'\n');
+        } else {
+            bytes.extend(p.as_os_str().as_encoded_bytes());
+            bytes.push(0);
+        }
+    }
+    bytes
+}
+
 /// Reads a pathfile by its first bytes: `FF FE` is TortoiseGit's UTF-16LE
 /// lines; otherwise a NUL byte means NUL-terminated raw paths (written on
 /// Linux and macOS, where a name may hold a newline or trailing spaces);
@@ -340,6 +356,16 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_pathfiles_decode_to_the_same_paths() {
+        let paths = [
+            PathBuf::from("/r/with space.patch"),
+            PathBuf::from("/r/Grüße 日本.patch"),
+            PathBuf::from("/r/plain"),
+        ];
+        assert_eq!(decode_pathfile(&encode_pathfile(&paths)), paths);
+    }
 
     #[cfg(windows)]
     #[test]

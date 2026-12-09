@@ -6,6 +6,8 @@
 pub enum Store {
     /// Display only.
     None,
+    /// Display only: the git identity mails are sent from (Email page "From").
+    Sender,
     /// TortoiseGit registry value (KoopaGit settings file): key and default.
     /// Booleans are `0`/`1`; combos without explicit values store the index.
     Reg(&'static str, &'static str),
@@ -1037,6 +1039,9 @@ fn email() -> Vec<Opt> {
         ),
         text("SMTP Server:", r"TortoiseProc\SendMail\Address", ""),
         number("Port:", r"TortoiseProc\SendMail\Port", "25"),
+        // Upstream's edit box is disabled and bound to nothing; this one shows
+        // the identity `git send-email` sends from.
+        Opt::new("From", Kind::Text, Store::Sender),
         combo_index(
             "Encryption",
             r"TortoiseProc\SendMail\Encryption",
@@ -1048,8 +1053,10 @@ fn email() -> Vec<Opt> {
             r"TortoiseProc\SendMail\AuthenticationRequired",
             false,
         ),
+        group("Credentials"),
+        text("Login:", r"TortoiseProc\SendMail\Login", ""),
         note(
-            "Credentials: git send-email asks for the password, or uses sendemail.smtpUser and sendemail.smtpPass from the git config.",
+            "The password is asked when a mail is sent. KoopaGit does not store it; a git credential helper may.",
         ),
     ]
 }
@@ -1234,6 +1241,32 @@ pub fn block_trust_value(block: bool, trust: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_page_follows_idd_settingsmtp() {
+        let opts = email();
+        let labels: Vec<&str> = opts.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels[..8],
+            [
+                "Delivery:",
+                "SMTP Server:",
+                "Port:",
+                "From",
+                "Encryption",
+                "SMTP Server requires authentication",
+                "Credentials",
+                "Login:",
+            ]
+        );
+        assert_eq!(opts[3].store, Store::Sender);
+        assert_eq!(opts[6].kind, Kind::Group);
+        assert_eq!(
+            opts[7].store,
+            Store::Reg(r"TortoiseProc\SendMail\Login", "")
+        );
+        assert!(!labels.iter().any(|l| l.contains("sendemail.smtpPass")));
+    }
 
     #[test]
     fn tree_order_and_conditions() {

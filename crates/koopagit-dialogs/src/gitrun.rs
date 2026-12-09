@@ -89,7 +89,19 @@ impl Runner {
 
     /// Runs `cmd` to the end on the calling thread, streaming its stdout and
     /// stderr into `push`. Returns only after git has exited and been reaped.
-    pub fn run(&self, mut cmd: Command, push: impl Fn(&str) + Send + Sync + 'static) -> RunResult {
+    pub fn run(&self, cmd: Command, push: impl Fn(&str) + Send + Sync + 'static) -> RunResult {
+        let push = Arc::new(push);
+        let err = push.clone();
+        self.run_split(cmd, move |t| push(t), move |t| err(t))
+    }
+
+    /// [`Runner::run`] with stdout and stderr streamed into separate callbacks.
+    pub fn run_split(
+        &self,
+        mut cmd: Command,
+        on_stdout: impl Fn(&str) + Send + 'static,
+        on_stderr: impl Fn(&str) + Send + 'static,
+    ) -> RunResult {
         // Spawning under the lock: an abort either comes first (nothing
         // starts) or finds the tree stored (and signals it).
         let mut child = {
@@ -106,23 +118,18 @@ impl Runner {
                 Err(e) => return RunResult::SpawnFailed(e),
             }
         };
-        let push = Arc::new(push);
         let readers: Vec<_> = [
             child
                 .stdout
                 .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+                .map(|s| spawn_reader(Box::new(s) as Box<dyn Read + Send>, on_stdout)),
             child
                 .stderr
                 .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+                .map(|s| spawn_reader(Box::new(s) as Box<dyn Read + Send>, on_stderr)),
         ]
         .into_iter()
         .flatten()
-        .map(|r| {
-            let push = push.clone();
-            spawn_reader(r, move |text| push(text))
-        })
         .collect();
         // A pipe ends only when every process holding it has exited.
         for r in readers {
@@ -296,6 +303,24 @@ mod tests {
         let text = out.lock().unwrap().clone();
         assert!(text.contains("out\n") && text.contains("err\n"), "{text:?}");
         assert!(!runner.is_aborted());
+    }
+
+    #[test]
+    fn run_split_keeps_stdout_and_stderr_apart() {
+        let runner = Runner::new();
+        let (out, err) = (
+            Arc::new(Mutex::new(String::new())),
+            Arc::new(Mutex::new(String::new())),
+        );
+        let (o, e) = (out.clone(), err.clone());
+        let res = runner.run_split(
+            sh("echo out; echo err >&2; exit 2"),
+            move |t| o.lock().unwrap().push_str(t),
+            move |t| e.lock().unwrap().push_str(t),
+        );
+        assert!(matches!(res, RunResult::Exited(Some(2))), "{res:?}");
+        assert_eq!(*out.lock().unwrap(), "out\n");
+        assert_eq!(*err.lock().unwrap(), "err\n");
     }
 
     #[test]

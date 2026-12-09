@@ -90,6 +90,9 @@ export component RequestPullDialog inherits KoopaWindow {
     in-out property <string> end-rev;
     in-out property <bool> send-mail;
     in property <string> notice-text;
+    in property <bool> notice-error: true;
+    // `git request-pull` runs: everything but Cancel is disabled.
+    in property <bool> busy;
     callback ok();
     callback cancel();
 
@@ -101,33 +104,34 @@ export component RequestPullDialog inherits KoopaWindow {
     // EditCombos, which cannot take focus from outside (no forward-focus).
     forward-focus: keys;
     keys := DialogKeys {
-        ok => { root.ok(); }
+        ok => { if (!root.busy) { root.ok(); } }
         cancel => { root.cancel(); }
         VerticalBox {
             HorizontalLayout {
                 spacing: 6px;
                 Text { text: "Start"; vertical-alignment: center; width: 110px; }
-                EditCombo { text <=> root.start; items: root.start-items; accepted => { root.ok(); } }
+                EditCombo { text <=> root.start; items: root.start-items; enabled: !root.busy; accepted => { root.ok(); } }
             }
             HorizontalLayout {
                 spacing: 6px;
                 Text { text: "Repository URL"; vertical-alignment: center; width: 110px; }
-                EditCombo { text <=> root.url; items: root.url-history; accepted => { root.ok(); } }
+                EditCombo { text <=> root.url; items: root.url-history; enabled: !root.busy; accepted => { root.ok(); } }
             }
             HorizontalLayout {
                 spacing: 6px;
                 Text { text: "End"; vertical-alignment: center; width: 110px; }
                 LineEdit {
                     text <=> root.end-rev;
+                    enabled: !root.busy;
                     accepted => { root.ok(); }
                 }
             }
-            CheckBox { text: "Send Mail after create"; checked <=> root.send-mail; }
-            NoticeBar { text: root.notice-text; error: true; }
+            CheckBox { text: "Send Mail after create"; checked <=> root.send-mail; enabled: !root.busy; }
+            NoticeBar { text: root.notice-text; error: root.notice-error; }
             HorizontalBox {
                 padding: 0;
                 alignment: end;
-                Button { text: "OK"; primary: true; clicked => { root.ok(); } }
+                Button { text: "OK"; primary: true; enabled: !root.busy; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
             }
         }

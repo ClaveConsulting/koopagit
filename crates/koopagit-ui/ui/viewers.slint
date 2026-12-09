@@ -323,7 +323,7 @@ export component ConflictViewer inherits KoopaWindow {
 
 export struct UDiffLine {
     text: string,
-    // 0 context, 1 added, 2 removed, 3 hunk header, 4 file header
+    // 0 default, 1 added, 2 removed, 3 position, 4 header, 5 command, 6 comment
     kind: int,
 }
 
@@ -366,13 +366,13 @@ export component UDiffViewer inherits KoopaWindow {
                 list := ListView {
                 for line in root.lines: Rectangle {
                     height: ViewerStyle.row-height;
-                    background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : transparent;
+                    background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : line.kind == 5 ? Theme.diff-header : transparent;
                     MonoText {
                         x: 6px;
                         width: parent.width - 12px;
                         text: line.text;
-                        font-weight: line.kind == 4 ? 700 : 400;
-                        color: line.kind == 3 ? Theme.diff-hunk-fg : Palette.foreground;
+                        font-weight: line.kind == 4 || line.kind == 5 ? 700 : 400;
+                        color: line.kind == 3 ? Theme.diff-hunk-fg : line.kind == 6 ? Theme.diff-comment-fg : Palette.foreground;
                     }
                 }
             }

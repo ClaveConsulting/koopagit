@@ -157,16 +157,24 @@ struct Started {
     success: Arc<Mutex<bool>>,
     runner: Runner,
     thread: JoinHandle<()>,
+    output: Arc<Mutex<OutputBuffer>>,
 }
 
 /// Shows the progress dialog and runs the job. Returns whether every command
 /// succeeded, and never before git has exited and been reaped.
 pub fn run(job: ProgressJob) -> Result<bool, slint::PlatformError> {
+    Ok(run_with_output(job)?.0)
+}
+
+/// [`run`], also returning the output window's text after git has exited
+/// (`CProgressDlg::m_LogText`).
+pub fn run_with_output(job: ProgressJob) -> Result<(bool, String), slint::PlatformError> {
     let Started {
         dlg,
         success,
         runner,
         thread,
+        output,
     } = start_inner(job, None)?;
     let shown = crate::window::run(&dlg, crate::window::names::PROGRESS);
     // The event loop can end for reasons outside this dialog.
@@ -176,7 +184,8 @@ pub fn run(job: ProgressJob) -> Result<bool, slint::PlatformError> {
     let _ = thread.join();
     shown?;
     let ok = *success.lock().unwrap();
-    Ok(ok)
+    let text = output.lock().unwrap().text();
+    Ok((ok, text))
 }
 
 /// The question `CProgressDlg::OnCancel` and `CSyncDlg::OnCancel` ask before
@@ -413,6 +422,7 @@ fn start_inner(
         success,
         runner,
         thread,
+        output,
     })
 }
 

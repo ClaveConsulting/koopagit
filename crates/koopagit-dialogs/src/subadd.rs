@@ -4,15 +4,17 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use koopagit_core::extras;
-use koopagit_core::launcher::Invocation;
+use koopagit_core::misccmds::MailKind;
 use koopagit_core::settings::keys;
 use slint::ComponentHandle;
 
+use crate::gitrun::{RunResult, Runner};
 use crate::progress::ProgressJob;
 use crate::remote_util::{clone_url_from_clipboard, merged, strings, wd_key};
-use crate::{Context, DialogResult, RequestPullDialog, SubmoduleAddDialog, msgbox, spawn_launcher};
+use crate::{Context, DialogResult, RequestPullDialog, SubmoduleAddDialog, msgbox};
 
 /// The OK button's decision, read after the dialog closed.
 type Decision<T> = Rc<RefCell<Option<T>>>;
@@ -207,34 +209,119 @@ pub fn request_pull(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_send_mail(ctx.settings.bool(SEND_MAIL_KEY, false));
 
     let decided: Decision<(String, String, String)> = Rc::default();
+    // Git's result, set on the worker thread: (exit code, stdout, stderr).
+    type Finished = Option<(Option<i32>, String, String)>;
+    let finished: Arc<Mutex<Finished>> = Arc::default();
+    let runner = Runner::new();
+    let worker: Rc<RefCell<Option<std::thread::JoinHandle<()>>>> = Rc::default();
     {
         let weak = dlg.as_weak();
         let decided = decided.clone();
+        let (finished, runner, worker) = (finished.clone(), runner.clone(), worker.clone());
+        let git = repo.git();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
+            if d.get_busy() {
+                return;
+            }
             let end = d.get_end_rev().trim().to_owned();
             if end.is_empty() {
                 d.set_notice_text("Branch/Tag name must not be empty or is invalid.".into());
                 return;
             }
-            *decided.borrow_mut() = Some((
+            let (start, url) = (
                 d.get_start().trim().to_owned(),
                 d.get_url().trim().to_owned(),
-                end,
-            ));
-            let _ = d.hide();
+            );
+            let cmd = match git.command(extras::request_pull_args(&start, &url, &end)) {
+                Ok(cmd) => cmd,
+                Err(e) => {
+                    d.set_notice_text(e.to_string().into());
+                    return;
+                }
+            };
+            *decided.borrow_mut() = Some((start, url, end));
+            // The dialog stays open while git runs (upstream's wait window).
+            d.set_busy(true);
+            d.set_notice_error(false);
+            d.set_notice_text("Creating pull-request... Please wait...".into());
+            let (finished, runner, weak) = (finished.clone(), runner.clone(), weak.clone());
+            *worker.borrow_mut() = Some(std::thread::spawn(move || {
+                let (out, err) = (
+                    Arc::new(Mutex::new(String::new())),
+                    Arc::new(Mutex::new(String::new())),
+                );
+                let (o, e) = (out.clone(), err.clone());
+                let code = match runner.run_split(
+                    cmd,
+                    move |t| o.lock().unwrap().push_str(t),
+                    move |t| e.lock().unwrap().push_str(t),
+                ) {
+                    RunResult::Exited(code) => code,
+                    RunResult::NotStarted => None,
+                    RunResult::SpawnFailed(x) => {
+                        err.lock().unwrap().push_str(&x.to_string());
+                        None
+                    }
+                };
+                let out = std::mem::take(&mut *out.lock().unwrap());
+                let err = std::mem::take(&mut *err.lock().unwrap());
+                *finished.lock().unwrap() = Some((code, out, err));
+                let _ = weak.upgrade_in_event_loop(|d| {
+                    let _ = d.hide();
+                });
+            }));
         });
+    }
+    // Cancel, Escape and the title-bar close: before git runs they close the
+    // dialog; while it runs they stop git as the progress window's Abort does.
+    let asking = Rc::new(std::cell::Cell::new(false));
+    let cancelled = Rc::new(std::cell::Cell::new(false));
+    let cancel: Rc<dyn Fn()> = {
+        let weak = dlg.as_weak();
+        let (runner, asking, cancelled) = (runner.clone(), asking.clone(), cancelled.clone());
+        Rc::new(move || {
+            let Some(d) = weak.upgrade() else { return };
+            if !d.get_busy() {
+                let _ = d.hide();
+                return;
+            }
+            if cancelled.get() || asking.get() {
+                return;
+            }
+            let (runner, cancelled) = (runner.clone(), cancelled.clone());
+            crate::progress::confirm_abort(asking.clone(), move || {
+                cancelled.set(true);
+                runner.abort();
+            });
+        })
+    };
+    {
+        let cancel = cancel.clone();
+        dlg.on_cancel(move || cancel());
     }
     {
         let weak = dlg.as_weak();
-        dlg.on_cancel(move || {
-            if let Some(d) = weak.upgrade() {
-                let _ = d.hide();
-            }
-        });
+        dlg.window()
+            .on_close_requested(move || match weak.upgrade() {
+                Some(d) if d.get_busy() => {
+                    cancel();
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+                _ => slint::CloseRequestResponse::HideWindow,
+            });
     }
     crate::window::prepare(&dlg);
-    dlg.run()?;
+    let shown = dlg.run();
+    // The event loop can end for reasons outside this dialog.
+    let handle = worker.borrow_mut().take();
+    if let Some(handle) = handle {
+        if !handle.is_finished() && finished.lock().unwrap().is_none() {
+            runner.abort();
+        }
+        let _ = handle.join();
+    }
+    shown?;
 
     let Some((start, url, end)) = decided.borrow_mut().take() else {
         return Ok(1);
@@ -248,24 +335,29 @@ pub fn request_pull(ctx: &mut Context) -> DialogResult<i32> {
     ctx.settings.set_bool(SEND_MAIL_KEY, dlg.get_send_mail());
     let _ = ctx.settings.save();
 
-    let out = ctx
-        .repo
-        .git()
-        .output(extras::request_pull_args(&start, &url, &end))?;
-    if !out.success() {
+    let dir = std::env::temp_dir().join(format!("koopagit-pr-{}", std::process::id()));
+    let file = dir.join("pullrequest.txt");
+    let result = finished.lock().unwrap().take();
+    if cancelled.get() || runner.is_aborted() {
+        let _ = std::fs::remove_file(&file);
+        msgbox::info("KoopaGit", "User cancelled");
+        return Ok(1);
+    }
+    let Some((code, stdout, stderr)) = result else {
+        return Ok(1);
+    };
+    if code != Some(0) {
         msgbox::error(
             "KoopaGit",
-            &format!("Failed to create pull-request.\n{}", out.stderr),
+            &format!("Failed to create pull-request.\n{stderr}"),
         );
         return Ok(1);
     }
-    let dir = std::env::temp_dir().join(format!("koopagit-pr-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
-    let file = dir.join("pullrequest.txt");
-    std::fs::write(&file, &out.stdout)?;
+    std::fs::write(&file, stdout)?;
     if dlg.get_send_mail() {
-        spawn_launcher(&Invocation::new("sendmail").with_paths([file]));
-        return Ok(0);
+        // Upstream opens Send Patch in the same process (`CAppUtils::RequestPull`).
+        return crate::sendmail::send(ctx, vec![file], MailKind::Text);
     }
     // AppUtils.cpp:3011.
     crate::editor::launch(&file)?;

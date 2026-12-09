@@ -3530,6 +3530,7 @@ dependencies = [
 name = "koopagit-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "encoding_rs",
  "gix",
  "regex",
