@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use koopagit_core::Repo;
@@ -25,9 +25,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::filelist::{self, Item};
-use crate::filelist_actions::{
-    FileListEnv, FileListHandler, FileListHost, FileListMenu, LateRefresh,
-};
+use crate::filelist_actions::{FileListEnv, FileListHandler, FileListHost, FileListMenu};
 use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
@@ -1043,6 +1041,9 @@ struct Setup {
     file_log: Option<PathBuf>,
 }
 
+/// A refresh bound after the closures that call it, held weakly.
+type WeakRefresh = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
+
 /// Saves the Log's settings once its window has closed.
 type Finish = Box<dyn FnOnce(&LogDialog)>;
 
@@ -1255,7 +1256,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     // Changed-files pane: file-list context menu with the LogDlg mask. Its
     // refresh re-reads the files of the selected commit (bound below, once
     // `show_selection` exists).
-    let files_refresh: LateRefresh = Rc::default();
+    // Holds `show_selection` weakly: it holds the file list, which holds
+    // this, so a strong reference would keep the Log alive forever.
+    let files_refresh: WeakRefresh = Rc::default();
     let files_menu = {
         let state = state.clone();
         let files_refresh = files_refresh.clone();
@@ -1283,7 +1286,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 }),
                 model: files_model.clone(),
                 refresh: Box::new(move || {
-                    let f = files_refresh.borrow().clone();
+                    let f = files_refresh.borrow().as_ref().and_then(Weak::upgrade);
                     if let Some(f) = f {
                         f();
                     }
@@ -1309,7 +1312,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     {
         let files_refresh = files_refresh.clone();
         changes_menu.set_reload(Rc::new(move || {
-            let f = files_refresh.borrow().clone();
+            let f = files_refresh.borrow().as_ref().and_then(Weak::upgrade);
             if let Some(f) = f {
                 f();
             }
@@ -1505,7 +1508,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 // the new selection again, keeping the picked file (by path)
                 // and the current options. A file request built from the old
                 // pair would supersede it and leave the old files showing.
-                let reload = files_refresh.borrow().clone();
+                let reload = files_refresh.borrow().as_ref().and_then(Weak::upgrade);
                 if let Some(reload) = reload {
                     reload();
                 }
@@ -1533,8 +1536,14 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         })
     };
     {
-        let show_file = show_file.clone();
-        files_menu.set_on_current(move |current| show_file(current));
+        // Weak: `show_file` holds the selection worker, whose results hold
+        // the file list. The diff pane's options callback keeps it alive.
+        let show_file = Rc::downgrade(&show_file);
+        files_menu.set_on_current(move |current| {
+            if let Some(show_file) = show_file.upgrade() {
+                show_file(current);
+            }
+        });
     }
     {
         // The pane toolbar's whitespace/case choices: diff the file again.
@@ -1637,7 +1646,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             worker.submit(LogWork::Selection(req));
         })
     };
-    *files_refresh.borrow_mut() = Some(show_selection.clone());
+    {
+        let refresh: Rc<dyn Fn()> = show_selection.clone();
+        *files_refresh.borrow_mut() = Some(Rc::downgrade(&refresh));
+    }
 
     // Installs the visible entries of history load `load`: a pending load
     // becomes the current one first; a result for any other load is
