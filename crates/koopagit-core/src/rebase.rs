@@ -69,6 +69,9 @@ pub enum Progress {
     /// Every step was replayed; call [`Sequencer::finish`].
     Finished,
     Stopped(Stop),
+    /// `between` asked to stop. The sequencer sits between two steps: nothing is owed,
+    /// `current()` is `None`, and `run` would go on with the next step.
+    Interrupted,
 }
 
 /// The commit still owed for the step the sequencer stopped at.
@@ -202,9 +205,22 @@ impl Sequencer {
         self.owed.map(|_| self.next)
     }
 
-    /// Replays steps until all are done or one stops.
-    pub fn run(&mut self, repo: &Repo) -> Result<Progress> {
+    /// Index of the next step to apply (equals the stop's index while stopped).
+    pub fn next_index(&self) -> usize {
+        self.next
+    }
+
+    /// Replays steps until all are done or one stops. `between` is called
+    /// before each step; when it returns `false` the run stops there.
+    pub fn run(
+        &mut self,
+        repo: &Repo,
+        between: &mut dyn FnMut(&Sequencer) -> bool,
+    ) -> Result<Progress> {
         while self.next < self.plan.steps.len() {
+            if !between(self) {
+                return Ok(Progress::Interrupted);
+            }
             if let Some(stop) = self.apply(repo, self.next)? {
                 return Ok(Progress::Stopped(stop));
             }
@@ -214,9 +230,14 @@ impl Sequencer {
 
     /// Finishes the stopped step (after an Edit or resolved conflicts), then
     /// continues. `message` replaces the commit message for Edit steps.
-    pub fn continue_with(&mut self, repo: &Repo, message: Option<&str>) -> Result<Progress> {
+    pub fn continue_with(
+        &mut self,
+        repo: &Repo,
+        message: Option<&str>,
+        between: &mut dyn FnMut(&Sequencer) -> bool,
+    ) -> Result<Progress> {
         let Some(owed) = self.owed else {
-            return self.run(repo);
+            return self.run(repo, between);
         };
         let unmerged = repo.git().run(["diff", "--name-only", "--diff-filter=U"])?;
         if !unmerged.trim().is_empty() {
@@ -229,18 +250,22 @@ impl Sequencer {
             // TortoiseGit's Retry: apply the same step again.
             self.owed = None;
             self.failed = false;
-            return self.run(repo);
+            return self.run(repo, between);
         }
         self.failed = false;
         // The merge state stays, so a re-created merge keeps both parents.
         quit_cherry_pick(repo);
         let index = self.next;
         self.settle(repo, index, owed, message)?;
-        self.run(repo)
+        self.run(repo, between)
     }
 
     /// Skips the stopped step, discarding its changes (`git reset --hard`).
-    pub fn skip_current(&mut self, repo: &Repo) -> Result<Progress> {
+    pub fn skip_current(
+        &mut self,
+        repo: &Repo,
+        between: &mut dyn FnMut(&Sequencer) -> bool,
+    ) -> Result<Progress> {
         if self.owed.is_some() {
             quit_cherry_pick(repo);
             clear_merge_state(repo);
@@ -250,7 +275,7 @@ impl Sequencer {
             self.failed = false;
             self.mark_done(self.next);
         }
-        self.run(repo)
+        self.run(repo, between)
     }
 
     /// Moves the branch to the result (rebase mode) and removes the marker.
@@ -587,7 +612,7 @@ mod tests {
         let (_d, repo) = setup();
         use RebaseAction::*;
         let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Squash, Skip])).unwrap();
-        assert_eq!(seq.run(&repo).unwrap(), Progress::Finished);
+        assert_eq!(seq.run(&repo, &mut |_| true).unwrap(), Progress::Finished);
         seq.finish(&repo).unwrap();
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
         assert_eq!(subjects(&repo, "main..topic"), ["t1"]);
@@ -604,7 +629,7 @@ mod tests {
         use RebaseAction::*;
         let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Edit, Pick])).unwrap();
         assert!(is_active(&repo));
-        match seq.run(&repo).unwrap() {
+        match seq.run(&repo, &mut |_| true).unwrap() {
             Progress::Stopped(Stop::Edit { index, message }) => {
                 assert_eq!(index, 1);
                 assert_eq!(message.trim(), "t2");
@@ -615,7 +640,8 @@ mod tests {
         std::fs::write(repo.workdir().join("t2.txt"), "edited\n").unwrap();
         repo.git().run(["add", "t2.txt"]).unwrap();
         assert_eq!(
-            seq.continue_with(&repo, Some("t2 edited\n")).unwrap(),
+            seq.continue_with(&repo, Some("t2 edited\n"), &mut |_| true)
+                .unwrap(),
             Progress::Finished
         );
         seq.finish(&repo).unwrap();
@@ -647,24 +673,30 @@ mod tests {
 
         let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
         assert!(matches!(
-            seq.run(&repo).unwrap(),
+            seq.run(&repo, &mut |_| true).unwrap(),
             Progress::Stopped(Stop::Conflict { index: 1, .. })
         ));
         // Continue without resolving is refused.
         assert!(matches!(
-            seq.continue_with(&repo, None).unwrap(),
+            seq.continue_with(&repo, None, &mut |_| true).unwrap(),
             Progress::Stopped(Stop::Conflict { .. })
         ));
         std::fs::write(dir.path().join("t2.txt"), "resolved\n").unwrap();
         git.run(["add", "t2.txt"]).unwrap();
-        assert_eq!(seq.continue_with(&repo, None).unwrap(), Progress::Finished);
+        assert_eq!(
+            seq.continue_with(&repo, None, &mut |_| true).unwrap(),
+            Progress::Finished
+        );
         seq.finish(&repo).unwrap();
         assert_eq!(subjects(&repo, "main..topic"), ["t1", "t2", "t3"]);
 
         // Abort restores the branch tip.
         git.run(["reset", "-q", "--hard", &tip]).unwrap();
         let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
-        assert!(matches!(seq.run(&repo).unwrap(), Progress::Stopped(_)));
+        assert!(matches!(
+            seq.run(&repo, &mut |_| true).unwrap(),
+            Progress::Stopped(_)
+        ));
         seq.abort(&repo).unwrap();
         assert_eq!(repo.rev_parse("topic").unwrap(), tip);
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
@@ -678,7 +710,7 @@ mod tests {
         use RebaseAction::*;
         let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
         std::fs::write(dir.path().join("t2.txt"), "local\n").unwrap();
-        match seq.run(&repo).unwrap() {
+        match seq.run(&repo, &mut |_| true).unwrap() {
             Progress::Stopped(Stop::Failed { index: 1, .. }) => {}
             other => panic!("{other:?}"),
         }
@@ -689,7 +721,10 @@ mod tests {
     fn continue_after_failed_pick_reapplies_it() {
         let (dir, repo, mut seq) = stop_at_untracked_file();
         std::fs::remove_file(dir.path().join("t2.txt")).unwrap();
-        assert_eq!(seq.continue_with(&repo, None).unwrap(), Progress::Finished);
+        assert_eq!(
+            seq.continue_with(&repo, None, &mut |_| true).unwrap(),
+            Progress::Finished
+        );
         seq.finish(&repo).unwrap();
         assert_eq!(subjects(&repo, "main..topic"), ["t1", "t2", "t3"]);
         assert_eq!(
@@ -708,7 +743,7 @@ mod tests {
         let (dir, repo, mut seq) = stop_at_untracked_file();
         let head = repo.rev_parse("HEAD").unwrap();
         assert!(matches!(
-            seq.continue_with(&repo, None).unwrap(),
+            seq.continue_with(&repo, None, &mut |_| true).unwrap(),
             Progress::Stopped(Stop::Failed { index: 1, .. })
         ));
         assert_eq!(
@@ -750,12 +785,15 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            seq.run(&repo).unwrap(),
+            seq.run(&repo, &mut |_| true).unwrap(),
             Progress::Stopped(Stop::Conflict { .. })
         ));
         std::fs::write(dir.path().join("m.txt"), "merged\n").unwrap();
         git.run(["add", "m.txt"]).unwrap();
-        assert_eq!(seq.continue_with(&repo, None).unwrap(), Progress::Finished);
+        assert_eq!(
+            seq.continue_with(&repo, None, &mut |_| true).unwrap(),
+            Progress::Finished
+        );
         seq.finish(&repo).unwrap();
         let parents = git.run(["log", "-1", "--format=%P", "topic"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
@@ -763,6 +801,73 @@ mod tests {
             std::fs::read_to_string(dir.path().join("m.txt")).unwrap(),
             "merged\n"
         );
+    }
+
+    /// A `between` that returns `false` on its `stop_at`th call (1-based).
+    fn stop_on_call(stop_at: usize) -> impl FnMut(&Sequencer) -> bool {
+        let mut calls = 0;
+        move |_| {
+            calls += 1;
+            calls != stop_at
+        }
+    }
+
+    #[test]
+    fn run_stops_between_steps_when_asked() {
+        let (_d, repo) = setup();
+        use RebaseAction::*;
+        let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
+        assert_eq!(
+            seq.run(&repo, &mut stop_on_call(2)).unwrap(),
+            Progress::Interrupted
+        );
+        let states: Vec<StepState> = seq.plan.steps.iter().map(|s| s.state).collect();
+        assert_eq!(
+            states,
+            [StepState::Done, StepState::Pending, StepState::Pending]
+        );
+        assert_eq!(seq.current(), None);
+        let head = repo
+            .git()
+            .run(["log", "-1", "--format=%s", "HEAD"])
+            .unwrap();
+        assert_eq!(head.trim(), "t1");
+        assert!(!repo.git_dir().join("CHERRY_PICK_HEAD").exists());
+        assert_eq!(seq.run(&repo, &mut |_| true).unwrap(), Progress::Finished);
+        seq.finish(&repo).unwrap();
+        assert_eq!(subjects(&repo, "main..topic"), ["t1", "t2", "t3"]);
+    }
+
+    #[test]
+    fn abort_after_interrupt_restores_the_branch() {
+        let (_d, repo) = setup();
+        let tip = repo.rev_parse("topic").unwrap();
+        use RebaseAction::*;
+        let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
+        assert_eq!(
+            seq.run(&repo, &mut stop_on_call(2)).unwrap(),
+            Progress::Interrupted
+        );
+        seq.abort(&repo).unwrap();
+        assert_eq!(repo.rev_parse("topic").unwrap(), tip);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
+        assert!(!is_active(&repo));
+    }
+
+    #[test]
+    fn between_is_called_before_every_step() {
+        let (_d, repo) = setup();
+        use RebaseAction::*;
+        let mut seq = Sequencer::start(&repo, plan(&repo, &[Pick, Pick, Pick])).unwrap();
+        let mut seen = Vec::new();
+        let progress = seq
+            .run(&repo, &mut |s| {
+                seen.push(s.next_index());
+                true
+            })
+            .unwrap();
+        assert_eq!(progress, Progress::Finished);
+        assert_eq!(seen, [0, 1, 2]);
     }
 
     #[test]
@@ -784,7 +889,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(seq.run(&repo).unwrap(), Progress::Finished);
+        assert_eq!(seq.run(&repo, &mut |_| true).unwrap(), Progress::Finished);
         seq.finish(&repo).unwrap();
         assert_eq!(repo.current_branch().unwrap().as_deref(), Some("main"));
         assert_eq!(subjects(&repo, "main~2..main"), ["t1", "t3"]);
@@ -819,7 +924,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(seq.run(&repo).unwrap(), Progress::Finished);
+        assert_eq!(seq.run(&repo, &mut |_| true).unwrap(), Progress::Finished);
         seq.finish(&repo).unwrap();
         let parents = git.run(["log", "-1", "--format=%P", "topic"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 2);

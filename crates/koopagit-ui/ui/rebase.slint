@@ -46,6 +46,8 @@ export component RebaseDialog inherits KoopaWindow {
     in property <bool> continue-enabled: true;
     in property <bool> skip-visible;
     in property <string> abort-text: "Abort";
+    // False while an abort is under way.
+    in property <bool> abort-enabled: true;
     in-out property <string> message-text;
     in property <bool> message-editable;
     in property <string> output-text;
@@ -54,6 +56,8 @@ export component RebaseDialog inherits KoopaWindow {
     in property <[string]> notice-buttons;
     in property <bool> notice-error;
     callback refs-changed();
+    // The Onto check box or text changed: only the status line follows.
+    callback onto-changed();
     callback swap();
     callback options-changed();
     // 0 pick, 1 squash, 2 edit, 3 skip on the selected rows; 4 cycle (Space)
@@ -110,7 +114,7 @@ export component RebaseDialog inherits KoopaWindow {
                 if (root.editable && !root.cherry-pick) {
                     root.onto-enabled = !root.onto-enabled;
                     onto-check.focus();
-                    root.refs-changed();
+                    root.onto-changed();
                 }
                 return true;
             }
@@ -190,13 +194,13 @@ export component RebaseDialog inherits KoopaWindow {
                             text: "Onto";
                             enabled: root.editable && !root.cherry-pick;
                             checked <=> root.onto-enabled;
-                            toggled => { root.refs-changed(); }
+                            toggled => { root.onto-changed(); }
                         }
                         LineEdit {
                             enabled: root.editable && root.onto-enabled && !root.cherry-pick;
                             text <=> root.onto-text;
                             placeholder-text: "commit or ref";
-                            edited => { root.refs-changed(); }
+                            edited => { root.onto-changed(); }
                             accepted => { if (root.continue-enabled) { root.go(); } }
                         }
                     }
@@ -391,7 +395,7 @@ export component RebaseDialog inherits KoopaWindow {
                         enabled: root.continue-enabled;
                         clicked => { root.go(); }
                     }
-                    abort-button := Button { text: root.abort-text; clicked => { root.abort(); } }
+                    abort-button := Button { text: root.abort-text; enabled: root.abort-enabled; clicked => { root.abort(); } }
                 }
             }
         }
