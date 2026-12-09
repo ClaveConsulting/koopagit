@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::git_cli::unquote_path;
 use crate::{Repo, Result};
 
 /// Commit metadata shared by blamed lines.
@@ -86,7 +87,7 @@ pub fn parse_porcelain(out: &str) -> Blame {
             "author-time" => c.author_time = value.parse().unwrap_or(0),
             "author-tz" => c.author_offset = parse_tz(value),
             "summary" => c.summary = value.to_owned(),
-            "filename" => c.filename = value.to_owned(),
+            "filename" => c.filename = unquote_path(value),
             "boundary" => c.boundary = true,
             _ => {}
         }
@@ -110,7 +111,14 @@ pub struct BlameOptions {
 impl Repo {
     /// Runs `git blame --porcelain` on a repository-relative path.
     pub fn blame(&self, rel_path: &str, o: &BlameOptions) -> Result<Blame> {
-        let mut args = vec!["blame".to_owned(), "--porcelain".to_owned()];
+        // `core.quotepath=false` keeps non-ASCII names readable; names with `"` or `\` are
+        // still quoted and `parse_porcelain` unquotes them.
+        let mut args = vec![
+            "-c".to_owned(),
+            "core.quotepath=false".to_owned(),
+            "blame".to_owned(),
+            "--porcelain".to_owned(),
+        ];
         if o.ignore_whitespace {
             args.push("-w".to_owned());
         }
@@ -155,6 +163,24 @@ mod tests {
         assert_eq!(c.author_offset, -5400);
         assert!(c.boundary);
         assert_eq!(c.summary, "first");
+    }
+
+    #[test]
+    fn unquotes_the_filename() {
+        let sha = "a".repeat(40);
+        let out = format!("{sha} 1 1 1\nauthor Ann\nfilename \"a\\\"b.txt\"\n\tx\n");
+        let b = parse_porcelain(&out);
+        assert_eq!(b.commits[&sha].filename, "a\"b.txt");
+    }
+
+    #[test]
+    fn blames_a_non_ascii_file_name() {
+        let (dir, repo) = fixture();
+        std::fs::write(dir.path().join("ü.txt"), "x\n").unwrap();
+        repo.git().run(["add", "ü.txt"]).unwrap();
+        repo.git().run(["commit", "-qm", "umlaut"]).unwrap();
+        let b = repo.blame("ü.txt", &BlameOptions::default()).unwrap();
+        assert_eq!(b.commits[&b.lines[0].commit].filename, "ü.txt");
     }
 
     #[test]
