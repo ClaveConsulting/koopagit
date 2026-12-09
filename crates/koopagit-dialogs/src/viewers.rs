@@ -449,7 +449,7 @@ pub fn run_diff(
                     emit.send(h);
                 }
             },
-            move |h: Highlight| pane.set_highlight(&h),
+            move |h: Highlight| pane.set_highlight(h),
         )
     };
     let highlight_path = right.to_string_lossy().into_owned();

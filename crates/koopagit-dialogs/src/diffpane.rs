@@ -3,6 +3,7 @@
 //! current difference and navigation, and each side's caret, selection and
 //! copy.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -15,7 +16,7 @@ use koopagit_core::diffload::{FileDiff, ViewRow, fold, locate, ruler_marks};
 use koopagit_core::highlight::{Span, highlight_until};
 use koopagit_core::settings::Settings;
 use slint::platform::Key;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 
 use crate::diffcaret::{self, Caret, Drawn, Move, Pos, SideView};
 use crate::{DiffPane, DiffRow, RulerMark, Seg, TextSpan};
@@ -282,6 +283,178 @@ fn view_row(diff: &FileDiff, hl: &Highlight, v: ViewRow) -> DiffRow {
     }
 }
 
+/// What the list's rows are built from.
+#[derive(Default)]
+struct RowsState {
+    diff: Arc<FileDiff>,
+    /// The colouring of `diff`.
+    hl: Highlight,
+    /// The diff's rows with long unchanged runs folded into bars.
+    view: Vec<ViewRow>,
+}
+
+/// A notification `DiffRows` sent (kept for the tests).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    Reset,
+    Changed(usize),
+    Added(usize, usize),
+}
+
+/// The pane's list: builds each `DiffRow` when the list asks for it, from
+/// the diff, the view and the colouring. Nothing is cached, and no borrow is
+/// held across a notification, so the list may ask for rows from inside one.
+#[derive(Default)]
+pub struct DiffRows {
+    state: RefCell<RowsState>,
+    notify: ModelNotify,
+    #[cfg(test)]
+    notes: RefCell<Vec<Note>>,
+    #[cfg(test)]
+    built: Cell<usize>,
+}
+
+impl Model for DiffRows {
+    type Data = DiffRow;
+
+    fn row_count(&self) -> usize {
+        self.state.borrow().view.len()
+    }
+
+    fn row_data(&self, i: usize) -> Option<DiffRow> {
+        let s = self.state.borrow();
+        let v = *s.view.get(i)?;
+        #[cfg(test)]
+        self.built.set(self.built.get() + 1);
+        Some(view_row(&s.diff, &s.hl, v))
+    }
+
+    /// The view never writes the pane's rows.
+    fn set_row_data(&self, _row: usize, _data: DiffRow) {}
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl DiffRows {
+    fn reset(&self) {
+        #[cfg(test)]
+        self.notes.borrow_mut().push(Note::Reset);
+        self.notify.reset();
+    }
+
+    fn changed(&self, i: usize) {
+        #[cfg(test)]
+        self.notes.borrow_mut().push(Note::Changed(i));
+        self.notify.row_changed(i);
+    }
+
+    fn added(&self, i: usize, count: usize) {
+        #[cfg(test)]
+        self.notes.borrow_mut().push(Note::Added(i, count));
+        self.notify.row_added(i, count);
+    }
+
+    /// Shows `diff` as `view`, without colouring.
+    pub fn set_diff(&self, diff: Arc<FileDiff>, view: Vec<ViewRow>) {
+        {
+            let mut s = self.state.borrow_mut();
+            s.diff = diff;
+            s.hl = Highlight::default();
+            s.view = view;
+        }
+        self.reset();
+    }
+
+    /// Shows the current diff as `view` (the whole-file toggle).
+    pub fn set_view(&self, view: Vec<ViewRow>) {
+        self.state.borrow_mut().view = view;
+        self.reset();
+    }
+
+    /// Opens the fold bar at list row `i` in place: the bar becomes its
+    /// first row and the others are added below it. This is the view `fold`
+    /// builds with the bar's `first` expanded. Returns that `first`; `None`
+    /// when row `i` is no fold bar.
+    pub fn open_fold(&self, i: usize) -> Option<usize> {
+        let (first, count) = {
+            let mut s = self.state.borrow_mut();
+            let Some(&ViewRow::Fold { first, count }) = s.view.get(i) else {
+                return None;
+            };
+            s.view
+                .splice(i..=i, (first..first + count).map(ViewRow::Row));
+            (first, count)
+        };
+        self.changed(i);
+        if count > 1 {
+            self.added(i + 1, count - 1);
+        }
+        Some(first)
+    }
+
+    /// Colours the current diff with `hl`; `false`, and nothing changes,
+    /// when `hl` was computed for another diff.
+    pub fn set_highlight(&self, hl: Highlight) -> bool {
+        let text_rows: Vec<usize> = {
+            let mut s = self.state.borrow_mut();
+            let fits = |h: &Option<Vec<Vec<Span>>>, lines: &[String]| {
+                h.as_ref().is_none_or(|h| h.len() == lines.len())
+            };
+            if !fits(&hl.left, &s.diff.left) || !fits(&hl.right, &s.diff.right) {
+                return false;
+            }
+            s.hl = hl;
+            s.view
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| matches!(v, ViewRow::Row(_)))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        for i in text_rows {
+            self.changed(i);
+        }
+        true
+    }
+
+    /// The diff shown.
+    pub fn diff(&self) -> Arc<FileDiff> {
+        self.state.borrow().diff.clone()
+    }
+
+    /// Runs `f` on the diff and the view.
+    pub fn with<R>(&self, f: impl FnOnce(&FileDiff, &[ViewRow]) -> R) -> R {
+        let s = self.state.borrow();
+        f(&s.diff, &s.view)
+    }
+
+    /// List row `i` of the view.
+    pub fn get(&self, i: usize) -> Option<ViewRow> {
+        self.state.borrow().view.get(i).copied()
+    }
+
+    /// Where diff row `row` is in the view (see `diffload::locate`).
+    pub fn locate(&self, row: usize) -> Option<Result<usize, usize>> {
+        locate(&self.state.borrow().view, row)
+    }
+
+    /// Rows in the view.
+    pub fn len(&self) -> usize {
+        self.state.borrow().view.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// The ruler's marks for `diff`.
 fn marks(diff: &FileDiff) -> Vec<RulerMark> {
     ruler_marks(&diff.rows)
@@ -544,11 +717,8 @@ where
 /// unchanged runs folded into bars. Callers speak in diff rows (`FileDiff::rows`
 /// indices: `jump`, `DiffPane.current`); the model maps them to list rows.
 pub struct DiffPaneModel {
-    model: Rc<VecModel<DiffRow>>,
-    diff: RefCell<Arc<FileDiff>>,
-    /// The colouring of `diff`, kept to colour rows a fold bar reveals.
-    hl: RefCell<Highlight>,
-    view: RefCell<Vec<ViewRow>>,
+    /// The list's rows: the diff, its colouring and the view.
+    rows: Rc<DiffRows>,
     /// `Fold::first` of the folds the user opened in this diff.
     expanded: RefCell<BTreeSet<usize>>,
     /// The `whole-file` setting `view` was built with.
@@ -572,14 +742,11 @@ impl DiffPaneModel {
         C: ComponentHandle + 'static,
         for<'a> DiffPane<'a>: slint::Global<'a, C>,
     {
-        let model = Rc::new(VecModel::<DiffRow>::default());
+        let rows = Rc::new(DiffRows::default());
         let g = c.global::<DiffPane>();
-        g.set_rows(ModelRc::from(model.clone()));
+        g.set_rows(ModelRc::from(rows.clone()));
         let pane = Rc::new(DiffPaneModel {
-            model,
-            diff: RefCell::default(),
-            hl: RefCell::default(),
-            view: RefCell::default(),
+            rows,
             expanded: RefCell::default(),
             whole_file: Cell::new(g.get_whole_file()),
             file: RefCell::default(),
@@ -740,28 +907,26 @@ impl DiffPaneModel {
             .set_infos(&lines(diff.left.len()), &lines(diff.right.len()));
         self.window.set_max_cols(max_cols(&diff));
         self.window.set_marks(marks(&diff));
-        *self.diff.borrow_mut() = diff;
-        *self.hl.borrow_mut() = Highlight::default();
-        self.rebuild();
-    }
-
-    /// Recomputes the view and the list from the diff, folds and colouring.
-    fn rebuild(&self) {
-        let diff = self.diff.borrow().clone();
         self.whole_file.set(self.window.whole_file());
         let view = fold(&diff.rows, self.whole_file.get(), &self.expanded.borrow());
-        let hl = self.hl.borrow();
-        let rows: Vec<DiffRow> = view.iter().map(|&v| view_row(&diff, &hl, v)).collect();
-        drop(hl);
-        *self.view.borrow_mut() = view;
-        self.model.set_vec(rows);
+        self.rows.set_diff(diff, view);
+        self.update_current_range();
+        self.sync_caret();
+    }
+
+    /// Folds the view again after the whole-file setting changed.
+    fn rebuild(&self) {
+        let diff = self.rows.diff();
+        self.whole_file.set(self.window.whole_file());
+        let view = fold(&diff.rows, self.whole_file.get(), &self.expanded.borrow());
+        self.rows.set_view(view);
         self.update_current_range();
         self.sync_caret();
     }
 
     /// Highlights the list rows of the current block.
     fn update_current_range(&self) {
-        let diff = self.diff.borrow();
+        let diff = self.rows.diff();
         let range = usize::try_from(self.window.current())
             .ok()
             .filter(|&c| c < diff.rows.len())
@@ -786,25 +951,26 @@ impl DiffPaneModel {
 
     /// The list row showing diff row `row`; `None` while it is folded away.
     pub fn view_row_of(&self, row: usize) -> Option<usize> {
-        locate(&self.view.borrow(), row)?.ok()
+        self.rows.locate(row)?.ok()
     }
 
     /// The diff row list row `i` shows; `None` for a fold bar.
     pub fn file_row(&self, i: usize) -> Option<usize> {
-        match self.view.borrow().get(i)? {
-            ViewRow::Row(k) => Some(*k),
+        match self.rows.get(i)? {
+            ViewRow::Row(k) => Some(k),
             ViewRow::Fold { .. } => None,
         }
     }
 
     /// Opens the fold bar at list row `i`, leaving the rows above in place.
     pub fn expand_fold(&self, i: usize) {
-        let Some(&ViewRow::Fold { first, .. }) = self.view.borrow().get(i) else {
+        let y = self.window.scroll_y();
+        let Some(first) = self.rows.open_fold(i) else {
             return;
         };
         self.expanded.borrow_mut().insert(first);
-        let y = self.window.scroll_y();
-        self.rebuild();
+        self.update_current_range();
+        self.sync_caret();
         self.window.set_scroll_y(y);
     }
 
@@ -821,14 +987,14 @@ impl DiffPaneModel {
         }
         let h = self.window.row_height().max(1.0);
         let top = (-self.window.scroll_y() / h).max(0.0) as usize;
-        let anchor = match self.view.borrow().get(top) {
-            Some(&ViewRow::Row(k)) => Some(k),
-            Some(&ViewRow::Fold { first, .. }) => Some(first),
+        let anchor = match self.rows.get(top) {
+            Some(ViewRow::Row(k)) => Some(k),
+            Some(ViewRow::Fold { first, .. }) => Some(first),
             None => None,
         };
         self.rebuild();
         if let Some(k) = anchor {
-            let i = locate(&self.view.borrow(), k).map_or(0, |r| r.unwrap_or_else(|f| f));
+            let i = self.rows.locate(k).map_or(0, |r| r.unwrap_or_else(|f| f));
             self.window.set_scroll_y(-(i as f32) * h);
         }
     }
@@ -836,53 +1002,40 @@ impl DiffPaneModel {
     /// The list row nearest to `fraction` of the whole diff (a fold bar when
     /// that part is folded).
     fn ruler_row(&self, fraction: f32) -> i32 {
-        let n = self.diff.borrow().rows.len();
-        if n == 0 {
-            return 0;
-        }
-        let row = ((fraction.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
-        locate(&self.view.borrow(), row).map_or(0, |r| r.unwrap_or_else(|f| f) as i32)
+        self.rows.with(|diff, view| {
+            let n = diff.rows.len();
+            if n == 0 {
+                return 0;
+            }
+            let row = ((fraction.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+            locate(view, row).map_or(0, |r| r.unwrap_or_else(|f| f) as i32)
+        })
     }
 
     /// Where list row `i` (clamped to the list) starts, or ends with `end`,
     /// as a fraction of the whole diff; a fold bar spans the rows it hides.
     fn ruler_fraction(&self, i: i32, end: bool) -> f32 {
-        let n = self.diff.borrow().rows.len();
-        let view = self.view.borrow();
-        if n == 0 || view.is_empty() {
-            return f32::from(u8::from(end));
-        }
-        let i = usize::try_from(i).unwrap_or(0).min(view.len() - 1);
-        let (first, count) = match view[i] {
-            ViewRow::Row(k) => (k, 1),
-            ViewRow::Fold { first, count } => (first, count),
-        };
-        let row = if end { first + count } else { first };
-        row as f32 / n as f32
+        self.rows.with(|diff, view| {
+            let n = diff.rows.len();
+            if n == 0 || view.is_empty() {
+                return f32::from(u8::from(end));
+            }
+            let i = usize::try_from(i).unwrap_or(0).min(view.len() - 1);
+            let (first, count) = match view[i] {
+                ViewRow::Row(k) => (k, 1),
+                ViewRow::Fold { first, count } => (first, count),
+            };
+            let row = if end { first + count } else { first };
+            row as f32 / n as f32
+        })
     }
 
-    /// Colours the rows of the current diff in place (only the spans change,
-    /// so scroll position and selection stay); folded rows get it when shown.
-    /// Ignored when `hl` was computed for a different diff.
-    pub fn set_highlight(&self, hl: &Highlight) {
-        let diff = self.diff.borrow().clone();
-        let fits = |h: &Option<Vec<Vec<Span>>>, lines: &[String]| {
-            h.as_ref().is_none_or(|h| h.len() == lines.len())
-        };
-        if !fits(&hl.left, &diff.left) || !fits(&hl.right, &diff.right) {
-            return;
-        }
-        *self.hl.borrow_mut() = hl.clone();
-        for (i, v) in self.view.borrow().iter().enumerate() {
-            let ViewRow::Row(k) = *v else { continue };
-            let Some(mut row) = self.model.row_data(i) else {
-                break;
-            };
-            let r = &diff.rows[k];
-            row.lspans = line_spans(&diff.left, r.left, hl.left.as_ref());
-            row.rspans = line_spans(&diff.right, r.right, hl.right.as_ref());
-            self.model.set_row_data(i, row);
-        }
+    /// Colours the rows of the current diff (only the spans change, so
+    /// scroll position and selection stay); folded rows get it when shown.
+    /// Ignored when `hl` was computed for a different diff. Taken by value:
+    /// the pane keeps it without a copy.
+    pub fn set_highlight(&self, hl: Highlight) {
+        self.rows.set_highlight(hl);
     }
 
     /// An empty pane.
@@ -900,7 +1053,7 @@ impl DiffPaneModel {
     /// Makes diff row `row` the current difference and scrolls it into view
     /// with a little context above, opening the fold that hides it.
     pub fn jump(&self, row: usize) {
-        let hidden = locate(&self.view.borrow(), row).and_then(Result::err);
+        let hidden = self.rows.locate(row).and_then(Result::err);
         if let Some(i) = hidden {
             self.expand_fold(i);
         }
@@ -917,30 +1070,26 @@ impl DiffPaneModel {
 
     /// Moves to the next difference; `false` at the last one.
     pub fn next_change(&self) -> bool {
-        let next = diff::next_block(&self.diff.borrow().blocks, self.current());
+        let next = diff::next_block(&self.rows.diff().blocks, self.current());
         next.map(|row| self.jump(row)).is_some()
     }
 
     /// Moves to the previous difference; `false` at the first one.
     pub fn previous_change(&self) -> bool {
-        let prev = diff::prev_block(&self.diff.borrow().blocks, self.current());
+        let prev = diff::prev_block(&self.rows.diff().blocks, self.current());
         prev.map(|row| self.jump(row)).is_some()
     }
 
     pub fn current_diff(&self) -> Arc<FileDiff> {
-        self.diff.borrow().clone()
+        self.rows.diff()
     }
 
     /// Runs `f` on side `side`'s view and caret.
     fn with_caret<R>(&self, side: usize, f: impl FnOnce(&SideView, &mut Caret) -> R) -> R {
-        let diff = self.diff.borrow();
-        let view = self.view.borrow();
-        let v = SideView {
-            diff: &diff,
-            view: &view,
-            side,
-        };
-        f(&v, &mut self.carets.borrow_mut()[side])
+        self.rows.with(|diff, view| {
+            let v = SideView { diff, view, side };
+            f(&v, &mut self.carets.borrow_mut()[side])
+        })
     }
 
     /// The side whose caret is drawn.
@@ -967,7 +1116,7 @@ impl DiffPaneModel {
         };
         let view_h = self.window.view_height();
         if view_h > 0.0 {
-            let rows = self.view.borrow().len();
+            let rows = self.rows.len();
             let y = self.window.scroll_y();
             let h = self.window.row_height();
             self.window
@@ -986,7 +1135,7 @@ impl DiffPaneModel {
     /// Scrolls the list by `rows` rows (negative: up), within its range.
     fn scroll_rows(&self, rows: f32) {
         let h = self.window.row_height();
-        let content = self.view.borrow().len() as f32 * h;
+        let content = self.rows.len() as f32 * h;
         let min = -(content - self.window.view_height()).max(0.0);
         let y = (self.window.scroll_y() - rows * h).clamp(min, 0.0);
         self.window.set_scroll_y(y);
@@ -1006,7 +1155,7 @@ impl DiffPaneModel {
         let Some(action) = pane_key_action(key, shift, ctrl, alt, page) else {
             return false;
         };
-        if self.view.borrow().is_empty() {
+        if self.rows.is_empty() {
             return matches!(action, PaneKey::Copy | PaneKey::SelectAll | PaneKey::Enter);
         }
         self.window.set_caret_side(side as i32);
@@ -1052,7 +1201,7 @@ impl DiffPaneModel {
     /// the last change starting above the change the caret is in, or above
     /// the caret's row when it is on an unchanged row.
     fn change_after_caret(&self, side: usize, dir: i32) -> Option<usize> {
-        let diff = self.diff.borrow();
+        let diff = self.rows.diff();
         let row = self.carets.borrow()[side].pos.row;
         if dir > 0 {
             return diff::next_block(&diff.blocks, Some(row));
@@ -1125,7 +1274,7 @@ impl DiffPaneModel {
     /// double-click. A press with `shift`, and a drag, keep the anchor. The
     /// view does not scroll.
     pub fn pointer(&self, side: usize, list_row: i32, col: i32, kind: i32, shift: bool) {
-        if self.view.borrow().is_empty() || side > 1 {
+        if self.rows.is_empty() || side > 1 {
             return;
         }
         self.window.set_caret_side(side as i32);
@@ -1157,7 +1306,7 @@ impl DiffPaneModel {
     pub fn set_caret_row(&self, side: usize, row: usize) {
         let side = side.min(1);
         self.window.set_caret_side(side as i32);
-        let last = self.diff.borrow().rows.len().saturating_sub(1);
+        let last = self.rows.diff().rows.len().saturating_sub(1);
         self.carets.borrow_mut()[side] = Caret::at(Pos {
             row: row.min(last),
             ch: 0,
@@ -1309,6 +1458,162 @@ mod tests {
         );
         assert_eq!(act("x", false, false, false), None);
         assert_eq!(act(&k(Key::Tab), false, false, false), None);
+    }
+
+    /// 41 lines "line {i}", line 10 changed to "line ten" on the right.
+    /// Folded: Fold(0, 7), rows 7..=13, Fold(14, 27).
+    fn one_change() -> Arc<FileDiff> {
+        use koopagit_core::diffload::{Content, file_diff};
+        let old: String = (0..41).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 10\n", "line ten\n");
+        Arc::new(file_diff(
+            &Content::Text(old),
+            &Content::Text(new),
+            &Default::default(),
+        ))
+    }
+
+    /// Left: "line" a keyword; right: the char after "line " a number.
+    fn colouring(n: usize) -> Highlight {
+        let span = |col, len, class| vec![Span { col, len, class }];
+        Highlight {
+            left: Some(vec![span(0, 4, TokenClass::Keyword); n]),
+            right: Some(vec![span(5, 1, TokenClass::Number); n]),
+        }
+    }
+
+    type RowFields = (
+        String,
+        String,
+        i32,
+        i32,
+        Vec<(String, i32, i32)>,
+        Vec<(String, i32, i32)>,
+        Vec<(i32, i32)>,
+        Vec<(i32, i32)>,
+    );
+
+    fn fields(r: &DiffRow) -> RowFields {
+        let segs = |v: &ModelRc<Seg>| v.iter().map(|s| (s.col, s.len)).collect();
+        (
+            r.lno.to_string(),
+            r.rno.to_string(),
+            r.kind,
+            r.fold,
+            spans(&r.lspans),
+            spans(&r.rspans),
+            segs(&r.lsegs),
+            segs(&r.rsegs),
+        )
+    }
+
+    fn texts(v: &[(&str, i32, i32)]) -> Vec<(String, i32, i32)> {
+        v.iter().map(|&(t, c, k)| (t.to_owned(), c, k)).collect()
+    }
+
+    fn folded_rows() -> DiffRows {
+        let d = one_change();
+        let rows = DiffRows::default();
+        let view = fold(&d.rows, false, &BTreeSet::new());
+        rows.set_diff(d, view);
+        rows
+    }
+
+    #[test]
+    fn rows_are_built_on_demand_from_the_diff_view_and_colouring() {
+        let rows = folded_rows();
+        assert!(rows.set_highlight(colouring(41)));
+        assert_eq!(rows.row_count(), 9);
+        let bar = |n| {
+            (
+                String::new(),
+                String::new(),
+                4,
+                n,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            )
+        };
+        assert_eq!(fields(&rows.row_data(0).unwrap()), bar(7));
+        assert_eq!(fields(&rows.row_data(8).unwrap()), bar(27));
+        for (i, k) in (1..8).zip(7..14) {
+            let got = fields(&rows.row_data(i).unwrap());
+            let no = format!("{}", k + 1);
+            let want: RowFields = if k == 10 {
+                (
+                    no.clone(),
+                    no,
+                    3,
+                    0,
+                    texts(&[("line", 0, 1), (" 10", 4, 0)]),
+                    texts(&[("line ", 0, 0), ("t", 5, 4), ("en", 6, 0)]),
+                    vec![(5, 2)],
+                    vec![(5, 3)],
+                )
+            } else {
+                let rest = format!(" {k}");
+                let digits = k.to_string();
+                let mut right = vec![("line ".to_owned(), 0, 0), (digits[..1].to_owned(), 5, 4)];
+                if k >= 10 {
+                    right.push((digits[1..].to_owned(), 6, 0));
+                }
+                (
+                    no.clone(),
+                    no,
+                    0,
+                    0,
+                    vec![("line".to_owned(), 0, 1), (rest, 4, 0)],
+                    right,
+                    vec![],
+                    vec![],
+                )
+            };
+            assert_eq!(got, want, "list row {i}");
+        }
+        assert!(rows.row_data(9).is_none());
+        // Without colouring each side is one plain span.
+        let plain = folded_rows();
+        assert_eq!(
+            spans(&plain.row_data(4).unwrap().rspans),
+            texts(&[("line ten", 0, 0)])
+        );
+        // The test helper builds the same rows, nothing folded.
+        let all = diff_rows(&one_change());
+        assert_eq!(all.len(), 41);
+        assert_eq!(fields(&all[10]), fields(&plain.row_data(4).unwrap()));
+    }
+
+    #[test]
+    fn notifications_cover_only_the_changed_rows() {
+        let rows = DiffRows::default();
+        let d = one_change();
+        rows.set_diff(d.clone(), fold(&d.rows, false, &BTreeSet::new()));
+        assert_eq!(rows.notes.take(), [Note::Reset]);
+        // Opening the bar of 27 rows at list row 8.
+        assert_eq!(rows.open_fold(8), Some(14));
+        assert_eq!(rows.notes.take(), [Note::Changed(8), Note::Added(9, 26)]);
+        assert_eq!(rows.row_count(), 35);
+        rows.with(|_, view| {
+            assert_eq!(view, fold(&d.rows, false, &BTreeSet::from([14])));
+        });
+        // A text row is no bar: nothing happens.
+        assert_eq!(rows.open_fold(3), None);
+        assert!(rows.notes.take().is_empty());
+        // Colouring: one change per text row, and no row built.
+        rows.built.set(0);
+        assert!(rows.set_highlight(colouring(41)));
+        let want: Vec<Note> = (1..35).map(Note::Changed).collect();
+        assert_eq!(rows.notes.take(), want);
+        assert_eq!(rows.built.get(), 0);
+        // Colouring of another diff is dropped.
+        assert!(!rows.set_highlight(colouring(40)));
+        assert!(rows.notes.take().is_empty());
+        // The whole-file toggle resets.
+        rows.set_view(fold(&d.rows, true, &BTreeSet::new()));
+        assert_eq!(rows.notes.take(), [Note::Reset]);
+        assert_eq!(rows.row_count(), 41);
     }
 
     #[test]

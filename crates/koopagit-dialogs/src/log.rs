@@ -1396,7 +1396,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         trace,
                     } => {
                         if files_menu.current_row() == Some(index) {
-                            pane.set_highlight(&highlight);
+                            pane.set_highlight(highlight);
                             trace.stage("highlighted");
                         }
                     }

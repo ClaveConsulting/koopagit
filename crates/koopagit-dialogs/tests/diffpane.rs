@@ -363,7 +363,7 @@ fn clicking_a_fold_bar_expands_it() {
         }];
         41
     ]);
-    pane.set_highlight(&Highlight {
+    pane.set_highlight(Highlight {
         left: keyword.clone(),
         right: keyword,
     });
