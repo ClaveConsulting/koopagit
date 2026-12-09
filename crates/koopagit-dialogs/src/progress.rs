@@ -290,19 +290,28 @@ fn start_inner(
                 CloseOnEnd::IfNoOptions => actions.is_empty(),
                 CloseOnEnd::IfNoErrors => true,
             };
+        // The callback is queued apart from the window update, so it runs even when the
+        // progress window was closed and dropped before the job ended. When the event loop
+        // has already ended, the process is ending and the map goes with it.
+        {
+            let (runner, success) = (thread_runner.clone(), thread_success.clone());
+            let _ = slint::invoke_from_event_loop(move || {
+                // Read again here: an abort requested after git exited, but before
+                // this end is shown, runs on this thread too and must not be lost.
+                let ok = ok && !runner.is_aborted();
+                if !ok {
+                    *success.lock().unwrap() = false;
+                }
+                if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {
+                    cb(ok);
+                }
+            });
+        }
         let _ = weak.upgrade_in_event_loop(move |d| {
-            // Read again here: an abort requested after git exited, but before
-            // this end is shown, runs on this thread too and must not be lost.
             let aborted = thread_runner.is_aborted();
             let ok = ok && !aborted;
-            if aborted {
-                *thread_success.lock().unwrap() = false;
-            }
             // Dropping the timer stops it; the full text below is the last state.
             TIMERS.with(|m| m.borrow_mut().remove(&id));
-            if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {
-                cb(ok);
-            }
             d.set_running(false);
             if aborted {
                 // Upstream's Abort closes the dialog once git is stopped.

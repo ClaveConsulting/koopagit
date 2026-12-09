@@ -3,9 +3,13 @@
 
 mod common;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
 use common::{settle_for, spin_until};
+use koopagit_core::launcher::CloseOnEnd;
+use koopagit_dialogs::progress::ProgressJob;
 use koopagit_dialogs::*;
 use slint::ComponentHandle;
 
@@ -49,16 +53,33 @@ fn window_shown_again_before_the_sweep_stays() {
     assert!(spin_until(move || w.upgrade().is_none()));
 }
 
+fn on_done_runs_after_the_progress_window_closed_early(dir: &std::path::Path) {
+    let done = Rc::new(Cell::new(false));
+    let flag = done.clone();
+    let job = ProgressJob {
+        title: "Test".to_owned(),
+        git: koopagit_core::git_cli::Git::new(dir),
+        commands: vec![vec!["--version".to_owned()]],
+        post_actions: Vec::new(),
+        close_on_end: CloseOnEnd::Manual,
+    };
+    let dlg = progress::start(job, move |_| flag.set(true)).unwrap();
+    dlg.hide().unwrap();
+    drop(dlg);
+    assert!(spin_until(move || done.get()));
+}
+
 /// The Slint platform can be set once per process and windows belong to the thread that made
 /// them, so the scenarios run one after another in a single test.
 #[test]
 fn long_lived_windows() {
-    let (_g, _dir) = guard();
+    let (_g, dir) = guard();
     i_slint_backend_testing::init_integration_test_with_system_time();
     // Slint ends the event loop when the last window hides, so one window stays shown.
     let anchor = MessageBox::new().unwrap();
     anchor.show().unwrap();
     hidden_kept_window_is_released();
     window_shown_again_before_the_sweep_stays();
+    on_done_runs_after_the_progress_window_closed_early(dir.path());
     anchor.hide().unwrap();
 }
