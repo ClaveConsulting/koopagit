@@ -1399,26 +1399,24 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
 // ---------------------------------------------------------------------------
 // Unified diff
 
-/// Line classification for the unified-diff viewer.
+/// Line classes of the unified-diff viewer, as the diff lexer TortoiseGitUDiff
+/// uses: 0 default, 1 added, 2 removed, 3 position, 4 header, 5 command,
+/// 6 comment. The first rule that matches wins.
 pub fn udiff_kind(line: &str) -> i32 {
-    if line.starts_with("diff --git")
-        || line.starts_with("index ")
-        || line.starts_with("--- ")
-        || line.starts_with("+++ ")
-        || line.starts_with("new file mode")
-        || line.starts_with("deleted file mode")
-        || line.starts_with("similarity index")
-        || line.starts_with("rename ")
-    {
+    if line.starts_with("diff ") || line.starts_with("Index: ") {
+        5
+    } else if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("====") {
         4
-    } else if line.starts_with("@@") {
+    } else if line == "---" || line.starts_with("@@") {
         3
-    } else if line.starts_with('+') {
-        1
     } else if line.starts_with('-') {
         2
-    } else {
+    } else if line.starts_with('+') {
+        1
+    } else if line.is_empty() || line.starts_with(' ') {
         0
+    } else {
+        6
     }
 }
 
@@ -1959,8 +1957,27 @@ mod tests {
     #[test]
     fn udiff_classes_and_blame_groups() {
         assert_eq!(
-            ["diff --git a b", "@@ -1 +1 @@", "+x", "-y", " z"].map(udiff_kind),
-            [4, 3, 1, 2, 0]
+            [
+                "diff --git a b",
+                "Index: x",
+                "--- a/x",
+                "+++ b/x",
+                "=====",
+                "---",
+                "@@ -1 +1 @@",
+                "-y",
+                "+x",
+                " z",
+                "",
+                "index abc..def 100644",
+                "new file mode 100644",
+                "rename from a",
+                "\\ No newline at end of file",
+                "Subject: [PATCH] x",
+                "commit message",
+            ]
+            .map(udiff_kind),
+            [5, 5, 4, 4, 4, 3, 3, 2, 1, 0, 0, 6, 6, 6, 6, 6, 6]
         );
         let sha = |c: char| c.to_string().repeat(40);
         let out = format!(

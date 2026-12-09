@@ -71,6 +71,8 @@ export global Theme {
     out property <color> diff-conflict: !modern ? #d73a4950 : dark ? #ff7b8f40 : #c4314b33;
     out property <color> diff-resolved: !modern ? #28a74520 : dark ? #5cc77a1f : #2b93481a;
     out property <color> diff-header: !modern ? #0366d630 : dark ? #7b93f529 : #3a5ccc1c;
+    // KoopaGitUDiff "Diff comment" lines (`index ...`, mail headers, messages).
+    out property <color> diff-comment-fg: modern && dark ? #6a9955 : #008000;
     out property <color> diff-hunk-fg: !modern ? #6f42c1 : dark ? #b693ff : #7a49d6;
     out property <color> gutter: !modern ? #8888 : disabled;
     // The diff pane (diffpane.slint): VS Code Dark Modern / Light Modern in
