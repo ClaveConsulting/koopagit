@@ -710,3 +710,28 @@ fn settings_page_topics_match_the_spec() {
         ]
     );
 }
+
+/// The left edge of the only element labelled `label`.
+fn x_of<C: ComponentHandle + 'static>(c: &C, label: &str) -> f32 {
+    let found: Vec<ElementHandle> = ElementHandle::find_by_accessible_label(c, label).collect();
+    assert_eq!(found.len(), 1, "one {label:?}");
+    found[0].absolute_position().x
+}
+
+#[test]
+fn help_is_the_last_button_of_its_row() {
+    init();
+    let dlg = RebaseDialog::new().unwrap();
+    dlg.show().unwrap();
+    let help = x_of(&dlg, "Help");
+    for other in ["Start Rebase", "Abort"] {
+        assert!(x_of(&dlg, other) < help, "{other} is right of Help");
+    }
+    dlg.hide().unwrap();
+    let dlg = ResetDialog::new().unwrap();
+    dlg.show().unwrap();
+    let help = x_of(&dlg, "Help");
+    for other in ["OK", "Cancel"] {
+        assert!(x_of(&dlg, other) < help, "{other} is right of Help");
+    }
+}

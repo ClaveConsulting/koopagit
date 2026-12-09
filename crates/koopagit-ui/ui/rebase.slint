@@ -397,8 +397,8 @@ export component RebaseDialog inherits KoopaWindow {
                         enabled: root.continue-enabled;
                         clicked => { root.go(); }
                     }
-                    HelpButton { topic: root.help-topic; }
                     abort-button := Button { text: root.abort-text; enabled: root.abort-enabled; clicked => { root.abort(); } }
+                    HelpButton { topic: root.help-topic; }
                 }
             }
         }
