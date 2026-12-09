@@ -1,0 +1,16 @@
+version: 1
+base: main
+setup: cargo fetch --locked
+verify: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked
+ci: { workflow: CI }
+paths:
+  specs: docs/superpowers/specs
+  plans: docs/superpowers/plans
+  inert: ["docs/**", ".claude/**", ".agents/**", "**/*.md"]
+copy: []
+context:
+  spec: []
+  build: []
+  ship: []
+needs: []
+guard: { deny: ["cargo publish*"] }
