@@ -12,6 +12,10 @@ shown, and fast reloads always end with the list that matches the controls.
 - The spec says the loader moves the working-tree row insertion off the UI callback. Today the
   graph is computed over `visible` (which includes the working-tree row). The loader computes it
   over all entries after inserting that row, so the unfiltered graph is the same as today.
+- `State` also gains `draw_graph`, set by `apply_filter`. The rows model needs it to know whether
+  row `r` may use `graph[r]`, because a filtered list draws no graph but keeps the loaded graph.
+- The rows model keeps the row height in a cell that `apply_filter` refreshes, so it reads the
+  theme's row height at the same moment as before.
 - The commit-graph's `committer_timestamp()` is unsigned. Commits with a negative committer time
   cannot be in a commit-graph, so the cast to `i64` is safe.
 
