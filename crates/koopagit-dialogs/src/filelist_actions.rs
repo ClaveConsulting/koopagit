@@ -82,6 +82,21 @@ pub struct CompareEnv {
     pub has_parent: bool,
 }
 
+/// The revision that still holds a deleted row that is not a folder: the
+/// base of a working tree list, else the row's parent. The dispatcher asks
+/// git whether the row is a gitlink there, since a deleted submodule has no
+/// folder left to say so. `None` for other rows.
+pub fn deleted_side_rev(row: &RowInfo, env: &CompareEnv) -> Option<String> {
+    if row.is_dir || row.flags & st::DEL == 0 {
+        return None;
+    }
+    match &env.current_version {
+        None if !env.has_commits => None,
+        None => Some(if env.amend { "HEAD~1" } else { "HEAD" }.to_owned()),
+        Some(cv) => Some(fm::parent_rev(cv, row.parent_no)),
+    }
+}
+
 /// Decides what Compare runs for `row`. Runs no git.
 pub fn compare_step(row: &RowInfo, env: &CompareEnv) -> CompareStep {
     let full = env.workdir.join(&row.path);
@@ -180,6 +195,21 @@ fn collect_unified(git: &Git, commands: &[Vec<String>]) -> (String, Option<Strin
         }
     }
     (text, None)
+}
+
+/// Whether "Show log of submodule" reads the commit `current_version`
+/// records for the row: in a commit list, for a row that is not deleted,
+/// with `LogSubmoduleShowRevision` (`setting`) on.
+pub fn wants_submodule_rev(
+    action: A,
+    row: &RowInfo,
+    current_version: Option<&str>,
+    setting: u32,
+) -> bool {
+    action == A::LogSubmodule
+        && current_version.is_some()
+        && row.flags & st::DEL == 0
+        && setting != 0
 }
 
 /// The command line of "Show log", "Show log before rename/copy" and "Show
@@ -904,9 +934,8 @@ impl FileListMenu {
         crate::worker::background(
             move || {
                 Repo::discover(&workdir)
-                    .and_then(|r| r.lfs_lock_owners())
+                    .and_then(|r| r.lfs_locked_paths())
                     .ok()
-                    .map(|m| m.into_keys().collect())
             },
             move |locks| {
                 if let Some(m) = me.upgrade()
@@ -1415,10 +1444,6 @@ impl FileListMenu {
             A::Commit => spawn_launcher(&Invocation::new("commit").with_paths(fulls)),
             A::Compare => {
                 let repo = Repo::discover_including_bare(&env.workdir).ok();
-                let rows: Vec<RowInfo> = items
-                    .iter()
-                    .map(|i| self.row_info(repo.as_ref(), i))
-                    .collect();
                 let resolves = |rev: &str| {
                     repo.as_ref().is_some_and(|r| {
                         r.git()
@@ -1436,6 +1461,19 @@ impl FileListMenu {
                         .as_ref()
                         .is_some_and(|cv| resolves(&format!("{cv}~1"))),
                 };
+                // A deleted submodule has no folder: ask git whether the row
+                // was a gitlink, so it opens the Submodule Diff window.
+                let rows: Vec<RowInfo> = items
+                    .iter()
+                    .map(|i| {
+                        let mut row = self.row_info(repo.as_ref(), i);
+                        if let (Some(r), Some(rev)) = (&repo, deleted_side_rev(&row, &cenv)) {
+                            row.is_dir =
+                                koopagit_core::subdiff::is_gitlink(r, &row.path, Some(&rev));
+                        }
+                        row
+                    })
+                    .collect();
                 let alternative = self.shift.get();
                 self.check_multiple_diffs(rows.len(), move |_| {
                     for row in &rows {
@@ -1555,16 +1593,6 @@ impl FileListMenu {
                         )
                 });
                 let go = move |m: &FileListMenu| {
-                    if Settings::load_default().bool("RevertWithRecycleBin", true) {
-                        let backup: Vec<PathBuf> = entries
-                            .iter()
-                            .filter(|e| e.action() != StatusAction::Added)
-                            .map(|e| m.full(&e.path))
-                            .filter(|p| p.is_file())
-                            .collect();
-                        // Keep the files: trash copies, the checkout restores them.
-                        trash_copies(&backup);
-                    }
                     // Amending reverts to the amended commit's parent.
                     let workdir = m.env.borrow().workdir.clone();
                     let targets = crate::fileops::revert_targets(&workdir, entries.clone());
@@ -1575,6 +1603,16 @@ impl FileListMenu {
                             return;
                         }
                     };
+                    if Settings::load_default().bool("RevertWithRecycleBin", true) {
+                        let backup: Vec<PathBuf> = entries
+                            .iter()
+                            .filter(|e| e.action() != StatusAction::Added)
+                            .map(|e| m.full(&e.path))
+                            .filter(|p| p.is_file())
+                            .collect();
+                        // Keep the files: trash copies, the checkout restores them.
+                        trash_copies(&backup);
+                    }
                     let post = crate::fileops::handle_submodules(&workdir, base, &plan.submodules)
                         .into_iter()
                         .collect();
@@ -1712,11 +1750,14 @@ impl FileListMenu {
                 let repo = Repo::discover_including_bare(&env.workdir).ok();
                 let row = self.row_info(repo.as_ref(), first);
                 let mut submodule_rev = None;
-                if action == A::LogSubmodule
-                    && let Some(cv) = &env.current_version
+                if let Some(cv) = &env.current_version
                     && let Some(r) = &repo
-                    && row.flags & st::DEL == 0
-                    && Settings::load_default().dword("LogSubmoduleShowRevision", 1) != 0
+                    && wants_submodule_rev(
+                        action,
+                        &row,
+                        Some(cv),
+                        Settings::load_default().dword("LogSubmoduleShowRevision", 1),
+                    )
                 {
                     match r.submodule_commit(cv, &first.entry.path) {
                         Ok(hash) => submodule_rev = Some(hash),
@@ -2519,6 +2560,51 @@ mod tests {
         let mut v = v.to_vec();
         v.sort();
         v
+    }
+
+    #[test]
+    fn deleted_rows_are_looked_up_at_the_revision_that_has_them() {
+        let gone = crow("sub", st::DEL);
+        assert_eq!(
+            deleted_side_rev(&gone, &cenv(None)).as_deref(),
+            Some("HEAD")
+        );
+        let amend = CompareEnv {
+            amend: true,
+            ..cenv(None)
+        };
+        assert_eq!(deleted_side_rev(&gone, &amend).as_deref(), Some("HEAD~1"));
+        let mut second = crow("sub", st::DEL);
+        second.parent_no = 1;
+        assert_eq!(
+            deleted_side_rev(&second, &cenv(Some("abc"))).as_deref(),
+            Some("abc^2")
+        );
+        // Rows that are not deleted, folders, and a repository without commits.
+        assert_eq!(
+            deleted_side_rev(&crow("a", st::MODIFIED), &cenv(None)),
+            None
+        );
+        let mut dir = crow("sub", st::DEL);
+        dir.is_dir = true;
+        assert_eq!(deleted_side_rev(&dir, &cenv(None)), None);
+        let none = CompareEnv {
+            has_commits: false,
+            ..cenv(None)
+        };
+        assert_eq!(deleted_side_rev(&gone, &none), None);
+    }
+
+    #[test]
+    fn submodule_log_reads_the_recorded_commit_only_when_upstream_does() {
+        let sub = crow("sub", st::MODIFIED);
+        let gone = crow("sub", st::DEL);
+        assert!(wants_submodule_rev(A::LogSubmodule, &sub, Some("abc"), 1));
+        // The setting off, a deleted row, the working tree, another entry.
+        assert!(!wants_submodule_rev(A::LogSubmodule, &sub, Some("abc"), 0));
+        assert!(!wants_submodule_rev(A::LogSubmodule, &gone, Some("abc"), 1));
+        assert!(!wants_submodule_rev(A::LogSubmodule, &sub, None, 1));
+        assert!(!wants_submodule_rev(A::Log, &sub, Some("abc"), 1));
     }
 
     #[test]

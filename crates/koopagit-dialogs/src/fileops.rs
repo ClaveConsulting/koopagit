@@ -528,6 +528,14 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
     if entries.is_empty() {
         return Ok(1);
     }
+    // The plan comes first: when it fails, nothing is trashed or run.
+    let plan = match fileops::revert("HEAD", &revert_targets(ctx.repo.workdir(), entries.clone())) {
+        Ok(plan) => plan,
+        Err(e) => {
+            msgbox::error("KoopaGit", &e);
+            return Ok(1);
+        }
+    };
     // `RevertWithRecycleBin`: move the files to the trash before git restores
     // them, except added files (and renamed ones unless
     // `RevertRenamedFilesWithRecycleBin`).
@@ -555,13 +563,6 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
             );
         }
     }
-    let plan = match fileops::revert("HEAD", &revert_targets(ctx.repo.workdir(), entries)) {
-        Ok(plan) => plan,
-        Err(e) => {
-            msgbox::error("KoopaGit", &e);
-            return Ok(1);
-        }
-    };
     let post: Vec<PostAction> = handle_submodules(ctx.repo.workdir(), "HEAD", &plan.submodules)
         .into_iter()
         .collect();
