@@ -163,25 +163,27 @@ pub struct RgLayout {
 }
 
 pub fn layout(nodes: &[RgNode]) -> RgLayout {
-    let rows = crate::history::graph(nodes.iter().map(|n| (n.id.as_str(), n.parents.as_slice())));
+    let lanes = crate::history::lanes(nodes.iter().map(|n| (n.id.as_str(), n.parents.as_slice())));
     let index: HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.id.as_str(), i))
         .collect();
-    let cells: Vec<(usize, usize)> = rows.iter().enumerate().map(|(r, g)| (r, g.node)).collect();
-    let edges = nodes
+    let cells: Vec<(usize, usize)> = lanes
         .iter()
         .enumerate()
-        .flat_map(|(i, n)| {
+        .map(|(r, &(lane, _))| (r, lane))
+        .collect();
+    let mut edges = Vec::with_capacity(nodes.len());
+    for (i, n) in nodes.iter().enumerate() {
+        edges.extend(
             n.parents
                 .iter()
-                .filter_map(|p| index.get(p.as_str()).map(|&pi| (i, pi)))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+                .filter_map(|p| index.get(p.as_str()).map(|&pi| (i, pi))),
+        );
+    }
     RgLayout {
-        columns: rows.iter().map(|r| r.width).max().unwrap_or(1).max(1),
+        columns: lanes.iter().map(|&(_, w)| w).max().unwrap_or(1).max(1),
         cells,
         edges,
     }
@@ -235,6 +237,13 @@ mod tests {
         // c folds (one parent, one child with one parent); b is a fork point.
         assert_eq!(ids, ["d", "e", "b", "a"]);
         assert_eq!(s[0].parents, ["b"]);
+        // `lanes` agrees with `graph` on the graph's own input.
+        let input = || s.iter().map(|n| (n.id.as_str(), n.parents.as_slice()));
+        let expected: Vec<(usize, usize)> = crate::history::graph(input())
+            .iter()
+            .map(|r| (r.node, r.width))
+            .collect();
+        assert_eq!(crate::history::lanes(input()), expected);
         let l = layout(&s);
         assert_eq!(l.cells.len(), 4);
         assert!(l.edges.contains(&(0, 2)) && l.edges.contains(&(1, 2)));
@@ -298,6 +307,12 @@ mod tests {
         git.run(["merge", "-q", "--no-ff", "side", "-m", "merge"])
             .unwrap();
         let g = repo.revision_graph(&RgOptions::default()).unwrap();
+        let input = || g.iter().map(|n| (n.id.as_str(), n.parents.as_slice()));
+        let expected: Vec<(usize, usize)> = crate::history::graph(input())
+            .iter()
+            .map(|r| (r.node, r.width))
+            .collect();
+        assert_eq!(crate::history::lanes(input()), expected);
         let ids: Vec<&str> = g.iter().map(|n| n.id.as_str()).collect();
         for n in &g {
             for p in &n.parents {

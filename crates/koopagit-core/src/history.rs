@@ -39,32 +39,59 @@ pub struct GraphRow {
 /// lane already waiting for them or open a new one.
 pub fn graph<'a>(commits: impl IntoIterator<Item = (&'a str, &'a [String])>) -> Vec<GraphRow> {
     let mut active: Vec<Option<String>> = Vec::new();
-    let mut rows = Vec::new();
-    for (id, parents) in commits {
-        let col = match active.iter().position(|l| l.as_deref() == Some(id)) {
+    commits
+        .into_iter()
+        .map(|(id, parents)| {
+            let mut lines = Vec::new();
+            let (node, width) = place(&mut active, id, parents, Some(&mut lines));
+            GraphRow { node, lines, width }
+        })
+        .collect()
+}
+
+/// Each commit's lane and its row's width, as [`graph`] assigns them, without
+/// building the lines (the revision graph only needs these two numbers).
+pub fn lanes<'a>(
+    commits: impl IntoIterator<Item = (&'a str, &'a [String])>,
+) -> Vec<(usize, usize)> {
+    let mut active: Vec<Option<String>> = Vec::new();
+    commits
+        .into_iter()
+        .map(|(id, parents)| place(&mut active, id, parents, None))
+        .collect()
+}
+
+/// Places one commit: returns its lane and the row width, and updates the
+/// lanes in `active`. Pushes the row's lines when `lines` is given. The one
+/// lane-assignment shared by [`graph`] and [`lanes`].
+fn place(
+    active: &mut Vec<Option<String>>,
+    id: &str,
+    parents: &[String],
+    mut lines: Option<&mut Vec<GraphLine>>,
+) -> (usize, usize) {
+    let col = match active.iter().position(|l| l.as_deref() == Some(id)) {
+        Some(c) => c,
+        None => match active.iter().position(Option::is_none) {
             Some(c) => c,
-            None => match active.iter().position(Option::is_none) {
-                Some(c) => c,
-                None => {
-                    active.push(None);
-                    active.len() - 1
-                }
-            },
-        };
-        let mut lines = Vec::new();
-        // Upper half: lanes waiting for this commit converge into the node,
-        // every other lane passes straight through.
-        for (i, lane) in active.iter_mut().enumerate() {
-            let Some(l) = lane.as_deref() else { continue };
-            let waits = l == id;
+            None => {
+                active.push(None);
+                active.len() - 1
+            }
+        },
+    };
+    // Upper half: lanes waiting for this commit converge into the node,
+    // every other lane passes straight through.
+    for (i, lane) in active.iter_mut().enumerate() {
+        let Some(l) = lane.as_deref() else { continue };
+        let waits = l == id;
+        if let Some(lines) = lines.as_deref_mut() {
             lines.push(GraphLine {
                 from: i,
                 to: if waits { col } else { i },
                 upper: true,
             });
-            if waits {
-                *lane = None;
-            } else {
+            if !waits {
                 lines.push(GraphLine {
                     from: i,
                     to: i,
@@ -72,41 +99,41 @@ pub fn graph<'a>(commits: impl IntoIterator<Item = (&'a str, &'a [String])>) -> 
                 });
             }
         }
-        // Lower half: lines from the node to each parent's lane.
-        let mut parent_lanes: Vec<usize> = Vec::new();
-        for (n, p) in parents.iter().enumerate() {
-            let lane = if n == 0 {
-                active[col] = Some(p.clone());
-                col
-            } else if let Some(waiting) = active.iter().position(|l| l.as_ref() == Some(p)) {
-                waiting
-            } else if let Some(free) = active.iter().position(Option::is_none) {
-                active[free] = Some(p.clone());
-                free
-            } else {
-                active.push(Some(p.clone()));
-                active.len() - 1
-            };
-            if !parent_lanes.contains(&lane) {
-                parent_lanes.push(lane);
-                lines.push(GraphLine {
-                    from: col,
-                    to: lane,
-                    upper: false,
-                });
-            }
+        if waits {
+            *lane = None;
         }
-        let width = active.len().max(col + 1);
-        while active.last().is_some_and(Option::is_none) {
-            active.pop();
-        }
-        rows.push(GraphRow {
-            node: col,
-            lines,
-            width,
-        });
     }
-    rows
+    // Lower half: lines from the node to each parent's lane.
+    let mut parent_lanes: Vec<usize> = Vec::new();
+    for (n, p) in parents.iter().enumerate() {
+        let lane = if n == 0 {
+            active[col] = Some(p.clone());
+            col
+        } else if let Some(waiting) = active.iter().position(|l| l.as_ref() == Some(p)) {
+            waiting
+        } else if let Some(free) = active.iter().position(Option::is_none) {
+            active[free] = Some(p.clone());
+            free
+        } else {
+            active.push(Some(p.clone()));
+            active.len() - 1
+        };
+        if let Some(lines) = lines.as_deref_mut()
+            && !parent_lanes.contains(&lane)
+        {
+            parent_lanes.push(lane);
+            lines.push(GraphLine {
+                from: col,
+                to: lane,
+                upper: false,
+            });
+        }
+    }
+    let width = active.len().max(col + 1);
+    while active.last().is_some_and(Option::is_none) {
+        active.pop();
+    }
+    (col, width)
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +680,53 @@ mod tests {
             upper: true
         }));
         assert_eq!(rows[3].width, 2);
+    }
+
+    #[test]
+    fn lanes_match_graph() {
+        let list: &[(&str, &[&str])] = &[
+            ("m5", &["m4"]),
+            ("t", &["x2"]),
+            ("m4", &["mf"]),
+            ("mf", &["m3", "a3"]),
+            ("a3", &["a2"]),
+            ("a2", &["a1"]),
+            ("a1", &["m1"]),
+            ("m3", &["m2"]),
+            ("c2", &["cm"]),
+            ("cm", &["c1", "h1"]),
+            ("h1", &["m2"]),
+            ("c1", &["m2"]),
+            ("b2", &["b1"]),
+            ("j", &["b1", "m2"]),
+            ("b1", &["m2"]),
+            ("m2", &["m1"]),
+            ("x2", &["x1"]),
+            ("m1", &["init"]),
+            ("init", &[]),
+            ("x1", &[]),
+        ];
+        let sideways: &[(&str, &[&str])] = &[
+            ("m", &["c", "f2"]),
+            ("f2", &["f1"]),
+            ("f1", &["a"]),
+            ("c", &["a"]),
+            ("a", &[]),
+        ];
+        let merge: &[(&str, &[&str])] =
+            &[("m", &["a", "b"]), ("b", &["c"]), ("a", &["c"]), ("c", &[])];
+        for list in [list, sideways, merge] {
+            let parents: Vec<Vec<String>> = list.iter().map(|(_, p)| ids(p)).collect();
+            let input = || {
+                list.iter()
+                    .zip(&parents)
+                    .map(|((id, _), p)| (*id, p.as_slice()))
+            };
+            let expected: Vec<(usize, usize)> =
+                graph(input()).iter().map(|r| (r.node, r.width)).collect();
+            assert_eq!(lanes(input()), expected);
+        }
+        assert!(lanes(std::iter::empty()).is_empty());
     }
 
     #[test]
