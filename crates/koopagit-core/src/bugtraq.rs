@@ -28,12 +28,25 @@ impl BugTraq {
         !self.message.is_empty()
     }
 
-    /// Whether `id` is acceptable when `bugtraq.number` is set.
+    /// Whether `id` is acceptable when `bugtraq.number` is set. An empty
+    /// Bug-ID is accepted (upstream's `CheckBugID`).
     pub fn valid_id(&self, id: &str) -> bool {
         !self.number
+            || id.trim().is_empty()
             || id
                 .split(',')
                 .all(|p| !p.trim().is_empty() && p.trim().chars().all(|c| c.is_ascii_digit()))
+    }
+
+    /// Whether the commit names an issue: a non-blank Bug-ID, or a match of
+    /// the first line of `bugtraq.logregex` in `message`. An invalid
+    /// expression counts as no match.
+    pub fn has_issue(&self, id: &str, message: &str) -> bool {
+        if !id.trim().is_empty() {
+            return true;
+        }
+        let first = self.logregex.lines().next().unwrap_or("").trim();
+        !first.is_empty() && regex::Regex::new(first).is_ok_and(|re| re.is_match(message))
     }
 
     /// Adds the `bugtraq.message` line with `%BUGID%` replaced (upstream
@@ -110,7 +123,7 @@ impl Repo {
             },
             append: truthy(&get("bugtraq.append"), true),
             number: truthy(&get("bugtraq.number"), true),
-            warn_if_no_issue: truthy(&get("bugtraq.warningifnoissue"), false),
+            warn_if_no_issue: truthy(&get("bugtraq.warnifnoissue"), false),
             logregex: get("bugtraq.logregex"),
         }
     }
@@ -181,5 +194,39 @@ mod tests {
         assert_eq!(b.url, "http://x/%BUGID%");
         assert_eq!(b.label, "Ticket:");
         assert!(!b.number && b.append && !b.warn_if_no_issue);
+    }
+
+    fn empty_bug_id_is_valid_and_issue_is_found() {
+        let b = BugTraq {
+            number: true,
+            logregex: r"#(\d+)".into(),
+            ..Default::default()
+        };
+        assert!(b.valid_id("") && b.valid_id("  "));
+        assert!(!b.valid_id("x") && !b.valid_id("1,,2"));
+        assert!(b.has_issue("12", "no ref"));
+        assert!(b.has_issue("", "Fix #42 now"));
+        assert!(!b.has_issue(" ", "no reference"));
+        let second_line = BugTraq {
+            logregex: "\\d+\n\\d+".into(),
+            ..Default::default()
+        };
+        assert!(second_line.has_issue("", "issue 7"));
+        let bad = BugTraq {
+            logregex: "(".into(),
+            ..Default::default()
+        };
+        assert!(!bad.has_issue("", "("));
+        assert!(!BugTraq::default().has_issue("", "x"));
+    }
+
+    #[test]
+    fn warn_if_no_issue_uses_upstreams_key() {
+        let (_dir, repo) = crate::repo::tests::fixture();
+        assert!(!repo.bugtraq().warn_if_no_issue);
+        repo.git()
+            .run(["config", "bugtraq.warnifnoissue", "true"])
+            .unwrap();
+        assert!(repo.bugtraq().warn_if_no_issue);
     }
 }
