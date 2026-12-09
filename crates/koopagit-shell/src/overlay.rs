@@ -237,4 +237,42 @@ mod tests {
         assert_eq!(overlay_for_path(&link, &s), Some(Overlay::Modified));
         assert_eq!(overlay_for_path(&v2, &s), Some(Overlay::Normal));
     }
+
+    fn repo_with_a_file() -> (tempfile::TempDir, PathBuf) {
+        use koopagit_core::git_cli::Git;
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        git.run(["config", "user.name", "T"]).unwrap();
+        git.run(["config", "user.email", "t@e"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "i"]).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn an_empty_folder_is_unversioned_and_a_missing_path_has_no_overlay() {
+        let (_dir, root) = repo_with_a_file();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        let s = OverlaySettings::default();
+        let paths = [root.join("empty"), root.join("missing"), root.join("a.txt")];
+        assert_eq!(
+            overlays_for_paths(&paths, &s),
+            [Some(Overlay::Unversioned), None, Some(Overlay::Normal)]
+        );
+    }
+
+    #[test]
+    fn a_failed_status_gives_no_overlay() {
+        let (_dir, root) = repo_with_a_file();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::fs::write(root.join(".git/index"), b"these bytes are not an index").unwrap();
+        let paths = [root.join("a.txt"), root.join("empty"), root.clone()];
+        assert_eq!(
+            overlays_for_paths(&paths, &OverlaySettings::default()),
+            [None, None, None]
+        );
+    }
 }
