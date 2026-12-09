@@ -1029,7 +1029,8 @@ impl FileListMenu {
                 let rev = env.current_version.clone().unwrap_or_default();
                 let workdir = env.workdir.clone();
                 crate::worker::background(
-                    move || match Repo::discover(&workdir) {
+                    // The Log may show a bare repository.
+                    move || match Repo::discover_including_bare(&workdir) {
                         Ok(repo) => listops::export_files(&repo, &rev, &paths, &dir),
                         Err(e) => BatchReport {
                             done: 0,

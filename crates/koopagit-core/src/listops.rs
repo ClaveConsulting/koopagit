@@ -462,6 +462,23 @@ mod tests {
     }
 
     #[test]
+    fn export_files_from_a_bare_repository() {
+        let (dir, _repo, _rev) = three_files();
+        let bare = tempfile::tempdir().unwrap();
+        Git::new(bare.path())
+            .run(["clone", "-q", "--bare", &dir.path().to_string_lossy(), "."])
+            .unwrap();
+        let repo = Repo::discover_including_bare(bare.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let report = export_files(&repo, "HEAD", &strings(&["a.txt"]), out.path());
+        assert_eq!((report.done, report.failed.len()), (1, 0), "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("a.txt")).unwrap(),
+            "a.txt two\n"
+        );
+    }
+
+    #[test]
     fn split_by_presence_reads_the_tree() {
         let (_dir, repo, rev) = three_files();
         let (checkout, unstage) =

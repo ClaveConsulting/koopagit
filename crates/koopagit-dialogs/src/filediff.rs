@@ -255,19 +255,39 @@ struct PatchReq {
     paths: Vec<String>,
 }
 
-/// Runs a patch request on the patch worker: the text, capped, with the cut
-/// note, or git's error. A long path list runs as one `git diff` per chunk
-/// of paths, until the cap.
+/// Runs a patch request on the patch worker.
 fn load_patch(git: &Git, req: PatchReq, emit: &Emit<String>) {
+    let text = patch_text(git, &req, PATCH_CAP, listops::PATH_BUDGET, || {
+        emit.is_stale()
+    });
+    emit.send(text);
+}
+
+/// The patch of `req`, at most `cap` bytes, with the cut note, or git's
+/// error. A long path list runs as one `git diff` per chunk of `budget`
+/// characters of paths, until the cap.
+fn patch_text(
+    git: &Git,
+    req: &PatchReq,
+    cap: usize,
+    budget: usize,
+    stop: impl Fn() -> bool,
+) -> String {
     let chunks = if req.paths.is_empty() {
         vec![&req.paths[..]]
     } else {
-        listops::path_chunks(&req.paths, listops::PATH_BUDGET)
+        listops::path_chunks(&req.paths, budget)
     };
     let mut text = String::new();
     for chunk in chunks {
+        // Lossy decoding can make the text longer than the bytes read.
+        let room = cap.saturating_sub(text.len());
+        if room == 0 {
+            text += PATCH_CUT_NOTE;
+            break;
+        }
         let args = patch_args(&req.rev1, &req.rev2, &req.opts, chunk);
-        match git.run_capped(&args, PATCH_CAP - text.len(), || emit.is_stale()) {
+        match git.run_capped(&args, room, &stop) {
             Ok(c) => {
                 text += &c.text;
                 if c.cut {
@@ -281,7 +301,7 @@ fn load_patch(git: &Git, req: PatchReq, emit: &Emit<String>) {
             }
         }
     }
-    emit.send(text);
+    text
 }
 
 fn build(
@@ -1120,7 +1140,8 @@ impl ChangedFilesMenu {
                     .collect();
                 let workdir = self.repo.workdir().to_owned();
                 crate::worker::background(
-                    move || match Repo::discover(&workdir) {
+                    // The Log may show a bare repository.
+                    move || match Repo::discover_including_bare(&workdir) {
                         Ok(repo) => listops::export_files(&repo, &rev2, &paths, &dir),
                         Err(e) => failed_all(paths, &e.to_string()),
                     },
@@ -1337,6 +1358,44 @@ mod tests {
             patch_paths(&files),
             ["new.rs", "old.rs", "copy.rs", "orig.rs", "m.rs"]
         );
+    }
+
+    #[test]
+    fn patch_text_in_chunks_stays_within_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let names = ["a.txt", "b.txt", "c.txt"];
+        for n in names {
+            std::fs::write(dir.path().join(n), "x\n").unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        // Latin-1 text: each byte decodes to a 3-byte replacement character.
+        for n in names {
+            std::fs::write(dir.path().join(n), vec![0xE9u8; 400]).unwrap();
+        }
+        let req = |paths: &[&str]| PatchReq {
+            rev1: "HEAD".into(),
+            rev2: String::new(),
+            opts: DiffOptions::default(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        };
+        // One path per chunk; the first chunk alone decodes past the cap.
+        let text = patch_text(&git, &req(&names), 1000, 1, || false);
+        assert!(text.contains("+++ b/a.txt"), "{text}");
+        assert!(text.len() > 1000 + PATCH_CUT_NOTE.len());
+        assert!(text.ends_with(PATCH_CUT_NOTE), "{text}");
+        assert!(!text.contains("b.txt"), "{text}");
+        // Under the cap, every chunk's patch is joined.
+        let text = patch_text(&git, &req(&names), 1 << 20, 1, || false);
+        for n in names {
+            assert!(text.contains(&format!("+++ b/{n}")), "{text}");
+        }
+        assert!(!text.contains(PATCH_CUT_NOTE));
     }
 
     fn cf(path: &str, old: Option<&str>, action: Action) -> ChangedFile {
