@@ -545,6 +545,12 @@ impl Actions {
         self.show_notice(text, buttons, error);
     }
 
+    /// Shows a question in the notice bar and remembers what it will do.
+    fn confirm(&self, text: &str, buttons: &[&str], pending: Pending) {
+        self.show_notice(text, buttons, false);
+        self.state.borrow_mut().confirm.ask(pending);
+    }
+
     fn show_notice(&self, text: &str, buttons: &[&str], error: bool) {
         if let Some(d) = self.weak.upgrade() {
             d.set_notice_text(text.into());
@@ -677,11 +683,11 @@ impl Actions {
         let unmerged = leaves.len() == 1
             && !Repo::discover(&self.workdir).is_ok_and(|r| r.is_ancestor(&leaves[0].full, "HEAD"));
         let text = menu::confirm_delete_text(&leaves, unmerged);
-        self.show_notice(&text, &["Yes", "No"], false);
-        self.state
-            .borrow_mut()
-            .confirm
-            .ask(Pending::Delete(pending_targets(refs)));
+        self.confirm(
+            &text,
+            &["Yes", "No"],
+            Pending::Delete(pending_targets(refs)),
+        );
     }
 
     fn list_action(&self, row: usize, id: i32) {
