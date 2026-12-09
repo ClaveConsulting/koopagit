@@ -511,6 +511,7 @@ install_linux_packages() {
 # or $KOOPAGIT_SRC.
 is_checkout() { [ -f "$1/Cargo.toml" ] && [ -d "$1/crates/koopagit-proc" ]; }
 default_src=${KOOPAGIT_SRC:-$HOME/.local/src/koopagit}
+# shellcheck disable=SC2015 # if cd fails, the current directory is used; pwd does not fail
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || pwd)
 if is_checkout "$here"; then
     src=$here

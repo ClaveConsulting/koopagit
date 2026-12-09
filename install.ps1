@@ -61,7 +61,7 @@ $G = @{
     Now = [string][char]0x25CF; Todo = [string][char]0x25CB
     Line = [string][char]0x2501; Full = [string][char]0x2588; Empty = [string][char]0x2591
 }
-try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { Write-Verbose 'The console keeps its encoding.' }
 
 # The full-screen wizard (screens, spinners, arrow-key menus) needs a real
 # console; otherwise everything is printed line by line.
@@ -165,7 +165,6 @@ function Select-Menu([int]$Default, [string[]]$Items) {
         for ($i = 0; $i -lt $Items.Count; $i++) {
             $p = $Items[$i] -split '\|', 2
             $desc = if ($p.Count -gt 1) { $p[1] } else { '' }
-            $line = '    ' + $p[0].PadRight($pad) + '  ' + $desc
             if ($i + 1 -eq $sel) {
                 Write-Host '  > ' -NoNewline -ForegroundColor Cyan
                 Write-Host $p[0].PadRight($pad) -NoNewline -ForegroundColor White
@@ -755,7 +754,7 @@ function Invoke-Install {
                 ForEach-Object { $_ -replace ' \(\*\)$', '' -replace ' \(proc-macro\)$', '' } | Sort-Object -Unique)
         $ws = @($tree | Where-Object { $_.Contains("($script:Src\") }).Count
         $totals = @(($tree.Count - $ws), $ws)
-    } catch { }
+    } catch { Write-Verbose 'No package count; the progress bar has no total.' }
     Invoke-Task 'Compiling' cargo (@('build', '--release', '--locked', '--manifest-path', "$script:Src\Cargo.toml") + $pkgs) -Totals $totals -Build
 
     # 5. Install
