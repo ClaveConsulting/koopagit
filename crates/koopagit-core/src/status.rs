@@ -246,8 +246,14 @@ impl Repo {
         unversioned_as_modified: bool,
     ) -> Result<WcStatus> {
         let path = path.as_ref();
-        let Some(rel) = self.relative_path(path) else {
-            return Ok(WcStatus::None);
+        let (rel, pathspec) = match self.relative_path(path) {
+            Ok(rel) if rel.is_empty() => (rel, vec![]),
+            Ok(rel) => (rel.clone(), vec![rel]),
+            Err(crate::Error::NonUtf8Path(_)) => match self.lossy_lookup(path) {
+                Some(found) => found,
+                None => return Ok(WcStatus::None),
+            },
+            Err(_) => return Ok(WcStatus::None),
         };
         if rel == ".git" || rel.starts_with(".git/") {
             return Ok(WcStatus::None);
@@ -257,14 +263,11 @@ impl Repo {
                 unversioned: true,
                 ignored: true,
             },
-            &if rel.is_empty() {
-                vec![]
-            } else {
-                vec![rel.clone()]
-            },
+            &pathspec,
         )?;
+        let is_dir = crate::repo::is_tree_dir(path);
         let uam = unversioned_as_modified
-            && path.is_dir()
+            && is_dir
             && (rel.is_empty() || self.has_tracked_under(&rel)?);
         let folded = entries
             .iter()
@@ -278,7 +281,7 @@ impl Repo {
                 }
             })
             .max();
-        if path.is_dir() {
+        if is_dir {
             // An untracked/ignored folder takes that status; any other folder is
             // "normal" unless a child is worse.
             return Ok(match folded {
@@ -292,6 +295,29 @@ impl Repo {
             });
         }
         Ok(folded.unwrap_or(WcStatus::Normal))
+    }
+
+    /// For a name that is not UTF-8: the lossy relative path to match status
+    /// entries against, and the pathspec of the nearest ancestor folder whose
+    /// relative path is UTF-8. The lossy path is only a lookup key; it never
+    /// reaches git or gix as a pathspec.
+    fn lossy_lookup(&self, path: &std::path::Path) -> Option<(String, Vec<String>)> {
+        let (ancestor, anc_rel) = path
+            .ancestors()
+            .skip(1)
+            .find_map(|a| self.relative_path(a).ok().map(|r| (a, r)))?;
+        let rest: Vec<_> = path
+            .strip_prefix(ancestor)
+            .ok()?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let rest = rest.join("/");
+        Some(if anc_rel.is_empty() {
+            (rest, vec![])
+        } else {
+            (format!("{anc_rel}/{rest}"), vec![anc_rel])
+        })
     }
 
     fn has_tracked_under(&self, rel: &str) -> Result<bool> {
@@ -434,6 +460,13 @@ mod tests {
         ));
         let porcelain = git.run(["status", "--porcelain", "-z"]).unwrap();
         assert_eq!(porcelain, " M caf\u{FFFD}.txt\0");
+        assert!(matches!(
+            repo.relative_path(&file),
+            Err(Error::NonUtf8Path(p)) if p == file
+        ));
+        // The overlay still finds the file's status.
+        assert_eq!(repo.path_status(&file).unwrap(), WcStatus::Modified);
+        assert_eq!(repo.index_flags(&file), (false, false));
         // The exact bytes still pass.
         git.run([std::ffi::OsStr::new("add"), file.as_os_str()])
             .unwrap();

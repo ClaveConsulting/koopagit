@@ -947,7 +947,7 @@ impl Selection {
         let v: Vec<PathBuf> = self
             .items
             .iter()
-            .filter(|p| !dirs_only || p.is_dir())
+            .filter(|p| !dirs_only || koopagit_core::repo::is_tree_dir(p))
             .cloned()
             .collect();
         if v.is_empty() {
@@ -1176,7 +1176,7 @@ fn ignore_submenu(row: &Row, sel: &Selection) -> Option<Node> {
             help: row.help.to_owned(),
             action: Action::Launch(base.clone()),
         });
-        if !item.is_dir()
+        if !koopagit_core::repo::is_tree_dir(item)
             && let Some(ext) = item.extension()
         {
             children.push(Node::Item {

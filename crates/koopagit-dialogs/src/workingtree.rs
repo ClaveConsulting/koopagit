@@ -54,7 +54,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     let model = Rc::new(VecModel::<crate::FileRow>::default());
     dlg.set_rows(ModelRc::from(model.clone()));
     let workdir = repo.workdir().to_owned();
-    let filters = ctx.rel_paths();
+    let filters = ctx.rel_paths()?;
 
     // File-list context menu and multi-selection (ChangedDlg mask).
     let list_menu = {

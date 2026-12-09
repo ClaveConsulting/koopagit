@@ -21,6 +21,9 @@ unchanged, or fail with a clear message.
 - Part 2 step 2 refuses "any argument that contains U+FFFD". An argument that is not valid
   UTF-8 holds a real name's exact bytes, not a lossy one, so the check looks only at arguments
   that are valid UTF-8. Raw names from `Invocation` still reach git unchanged.
+- `Error::PathOutsideWorkTree` carries the work tree as a second field, since its message
+  names both paths.
+- `commit::run` checks the selection once at its start. Its helpers then read the checked list.
 - `Invocation` keeps the path list in its own field on every platform. On Windows the list holds
   at most one `*`-joined entry, so Windows behaviour is unchanged.
 

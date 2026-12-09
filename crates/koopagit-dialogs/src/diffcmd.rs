@@ -138,8 +138,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         // Two repository paths at two revisions, else two files on disk.
         if let (Some(ctx), Some(s), Some(e)) = (ctx, start, end)
             && let (Some(r1), Some(r2)) = (
-                ctx.repo.relative_path(&path),
-                ctx.repo.relative_path(&path2),
+                ctx.repo.relative_path(&path).ok(),
+                ctx.repo.relative_path(&path2).ok(),
             )
         {
             let left = ctx.repo.extract_blob(s, &r1)?;
@@ -176,7 +176,7 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         return Ok(0);
     }
     let repo = &ctx.repo;
-    let rel = repo.relative_path(&path).unwrap_or_default();
+    let rel = repo.relative_path(&path)?;
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s, e], Some(&rel))?;
@@ -281,7 +281,7 @@ pub fn prevdiff(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     };
     let repo = &ctx.repo;
-    let rel = repo.relative_path(&path).unwrap_or_default();
+    let rel = repo.relative_path(&path)?;
     if path.is_dir() {
         // PrevDiffCommand: a folder shows HEAD~1 against the working tree in
         // the Changed Files dialog.
@@ -318,7 +318,8 @@ pub fn showcompare(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     let path = ctx.paths.first().cloned();
     let rel = path
         .as_ref()
-        .and_then(|p| repo.relative_path(p))
+        .map(|p| repo.relative_path(p))
+        .transpose()?
         .unwrap_or_default();
     // An all-zero revision means the working tree.
     let wt = rev2.is_empty() || is_zero_rev(rev2);
@@ -363,7 +364,7 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     };
     let repo = &ctx.repo;
-    let rel = repo.relative_path(&path).unwrap_or_default();
+    let rel = repo.relative_path(&path)?;
     let unmerged = repo
         .git()
         .run(["ls-files", "-u", "-z", "--", &rel])
@@ -419,7 +420,7 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     let Some(path) = ctx.paths.first().cloned() else {
         return Ok(1);
     };
-    let rel = ctx.repo.relative_path(&path).unwrap_or_default();
+    let rel = ctx.repo.relative_path(&path)?;
     if rel.is_empty() || path.is_dir() {
         msgbox::error("KoopaGit", "Blame needs a single file.");
         return Ok(1);

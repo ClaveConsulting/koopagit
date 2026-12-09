@@ -726,7 +726,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let mut settings = ctx.settings.clone();
     let wd_key = workdir_key(&workdir);
 
-    let rel = ctx.rel_paths();
+    let rel = ctx.rel_paths()?;
     let forced_whole = rel.is_empty();
     let whole_key = format!(r"TortoiseProc\ShowWholeProject\{wd_key}");
     let all_key = format!(r"LogDialog\AllBranch\{wd_key}");

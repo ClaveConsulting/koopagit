@@ -86,13 +86,18 @@ pub struct Context {
 
 impl Context {
     /// Target paths relative to the work-tree root (git pathspecs); the root
-    /// itself becomes an empty list.
-    pub fn rel_paths(&self) -> Vec<String> {
-        self.paths
-            .iter()
-            .filter_map(|p| self.repo.relative_path(p))
-            .filter(|p| !p.is_empty())
-            .collect()
+    /// itself becomes an empty list. Fails at the first path that cannot be
+    /// mapped into the tree, since dropping it would widen the dialog to the
+    /// whole work tree.
+    pub fn rel_paths(&self) -> koopagit_core::Result<Vec<String>> {
+        let mut rels = Vec::new();
+        for p in &self.paths {
+            let rel = self.repo.relative_path(p)?;
+            if !rel.is_empty() {
+                rels.push(rel);
+            }
+        }
+        Ok(rels)
     }
 
     /// The single path or common directory shown in window titles.
@@ -190,6 +195,32 @@ mod tests {
         assert_eq!(
             common_dir(&[PathBuf::from("/r/a/x"), PathBuf::from("/r/b")]),
             Some(PathBuf::from("/r"))
+        );
+    }
+
+    /// A selected path outside the tree is an error, not a dropped entry that
+    /// would widen the dialog to the whole work tree.
+    #[test]
+    fn rel_paths_refuses_a_path_outside_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        koopagit_core::git_cli::Git::new(dir.path())
+            .run(["init", "-q"])
+            .unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let repo = koopagit_core::Repo::discover(dir.path()).unwrap();
+        let mut ctx = Context {
+            repo,
+            settings: Settings::load(&other.path().join("s.ini")).unwrap(),
+            invocation: Invocation::new("commit"),
+            paths: vec![dir.path().join("a.txt")],
+        };
+        assert_eq!(ctx.rel_paths().unwrap(), ["a.txt"]);
+        ctx.paths.push(other.path().to_owned());
+        let err = ctx.rel_paths().unwrap_err();
+        assert!(
+            matches!(&err, koopagit_core::Error::PathOutsideWorkTree(p, _) if p == other.path()),
+            "{err}"
         );
     }
 }
