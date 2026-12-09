@@ -13,6 +13,7 @@
 //! real Explorer (see README.md).
 
 pub mod registry;
+pub mod text;
 
 #[cfg(windows)]
 mod com;

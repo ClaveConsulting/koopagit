@@ -1,6 +1,7 @@
 //! The COM classes and DLL exports (Windows only).
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU16, Ordering};
@@ -8,17 +9,20 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::registry;
+use crate::text::{copy_utf8, copy_utf16};
+use koopagit_core::Repo;
 use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
 use koopagit_shell::expiring::Expiring;
-use koopagit_shell::menu::{Action, ContextMenu, Node, SUBMENU_LABEL};
+use koopagit_shell::menu::{Action, ContextMenu, Node, SUBMENU_LABEL, strip_accelerators};
 use koopagit_shell::overlay::{Overlay, OverlaySet, OverlaySettings, overlay_for_path};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
     E_UNEXPECTED, HINSTANCE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, IClassFactory, IClassFactory_Impl, IDataObject, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC,
+    IClassFactory, IClassFactory_Impl, IDataObject, IPersistFile, STGM_READ, TYMED_HGLOBAL,
 };
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
@@ -26,13 +30,16 @@ use windows::Win32::System::Registry::HKEY;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMINVOKECOMMANDINFO, DragQueryFileW, HDROP, IContextMenu,
+    CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMF_VERBSONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+    DragQueryFileW, GCS_HELPTEXTA, GCS_HELPTEXTW, GCS_VERBA, GCS_VERBW, HDROP, IContextMenu,
     IContextMenu_Impl, ISIOI_ICONFILE, ISIOI_ICONINDEX, IShellExtInit, IShellExtInit_Impl,
-    IShellIconOverlayIdentifier, IShellIconOverlayIdentifier_Impl, SHGetPathFromIDListW,
+    IShellIconOverlayIdentifier, IShellIconOverlayIdentifier_Impl, IShellLinkW,
+    SHGetNameFromIDList, SIGDN_FILESYSPATH, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, HMENU, InsertMenuW, MF_BYPOSITION, MF_POPUP, MF_SEPARATOR,
-    MF_STRING,
+    CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, InsertMenuItemW,
+    MENU_ITEM_MASK, MENUITEMINFOW, MFT_SEPARATOR, MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STRING,
+    MIIM_SUBMENU,
 };
 use windows::core::{
     BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PSTR, PWSTR, Ref, implement,
@@ -200,12 +207,37 @@ impl IShellIconOverlayIdentifier_Impl for OverlayHandler_Impl {
 
 // ---- context menu -----------------------------------------------------------
 
+/// `CMIC_MASK_UNICODE`: `CMINVOKECOMMANDINFOEX.lpVerbW` is valid.
+const CMIC_MASK_UNICODE: u32 = 0x4000;
+/// Upstream's help text for an entry that has none (`IDS_MENUDESCDEFAULT`).
+const DEFAULT_HELP: &str = "no description for this command is available";
+/// Buffer for a shortcut's target (the longest extended-length path).
+const MAX_TARGET: usize = 32_768;
+
+/// Its address marks every item this extension inserts (`dwItemData`), so the
+/// menu is never added twice when a folder matches both `Directory` and
+/// `Folder` (spec-shell §1.1 exit 11).
+static MENU_MARKER: u8 = 0;
+
+fn marker() -> usize {
+    &MENU_MARKER as *const u8 as usize
+}
+
+/// One command of the inserted menu, at offset `idCmdFirst + index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuEntry {
+    action: Action,
+    /// The label without accelerators (`GCS_VERB*`, string `InvokeCommand`).
+    verb: String,
+    /// The status-bar text (`GCS_HELPTEXT*`).
+    help: String,
+}
+
 #[derive(Default)]
 struct MenuState {
     items: Vec<PathBuf>,
     background: Option<PathBuf>,
-    /// Action per command offset (`idCmdFirst + index`).
-    actions: Vec<Action>,
+    entries: Vec<MenuEntry>,
 }
 
 #[implement(IShellExtInit, IContextMenu)]
@@ -222,6 +254,15 @@ impl ContextMenuHandler_Impl {
     }
 }
 
+/// The file-system path of a folder's ID list, without a length limit.
+/// `None` for a library or another folder that is not on the file system.
+fn folder_path(pidl: *const ITEMIDLIST) -> Option<PathBuf> {
+    let name = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) }.ok()?;
+    let path = PathBuf::from(OsString::from_wide(unsafe { name.as_wide() }));
+    unsafe { CoTaskMemFree(Some(name.0 as *const c_void)) };
+    Some(path)
+}
+
 impl IShellExtInit_Impl for ContextMenuHandler_Impl {
     fn Initialize(
         &self,
@@ -233,11 +274,7 @@ impl IShellExtInit_Impl for ContextMenuHandler_Impl {
             let mut state = self.state();
             *state = MenuState::default();
             if !pidlfolder.is_null() {
-                let mut buf = [0u16; 260];
-                if unsafe { SHGetPathFromIDListW(pidlfolder, &mut buf) }.as_bool() {
-                    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                    state.background = Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
-                }
+                state.background = folder_path(pidlfolder);
             }
             if let Some(data) = pdtobj.as_ref() {
                 let format = FORMATETC {
@@ -265,48 +302,81 @@ impl IShellExtInit_Impl for ContextMenuHandler_Impl {
     }
 }
 
-/// Inserts `nodes` into `menu` at `pos`, recording actions; returns the next position.
+/// A `MENUITEMINFOW` that marks the item with [`marker`].
+fn marked_item(mask: MENU_ITEM_MASK) -> MENUITEMINFOW {
+    MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: mask | MIIM_DATA,
+        dwItemData: marker(),
+        ..Default::default()
+    }
+}
+
+/// Whether `menu` already holds an item this extension inserted.
+fn menu_has_marker(menu: HMENU) -> bool {
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    (0..count.max(0) as u32).any(|i| {
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(menu, i, true, &mut info) }.is_ok() && info.dwItemData == marker()
+    })
+}
+
+/// Inserts `nodes` into `menu` at `pos`, recording entries; returns the next position.
 ///
-/// `pos` advances only when `InsertMenuW` succeeds. A failed item gives its
-/// action back, so command ids stay contiguous and the count returned by
+/// Every inserted separator, item and popup carries [`marker`]. `pos`
+/// advances only when an insert succeeds. A failed item gives its entry back,
+/// so command ids stay contiguous and the count returned by
 /// `QueryContextMenu` matches the items that exist. A failed popup is
-/// destroyed, with its children's actions.
+/// destroyed, with its children's entries.
 fn insert_nodes(
     menu: HMENU,
     mut pos: u32,
     nodes: &[Node],
     first_id: u32,
     last_id: u32,
-    actions: &mut Vec<Action>,
+    entries: &mut Vec<MenuEntry>,
 ) -> u32 {
     for node in nodes {
         match node {
             Node::Separator => {
-                let inserted = unsafe {
-                    InsertMenuW(menu, pos, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null())
+                let info = MENUITEMINFOW {
+                    fType: MFT_SEPARATOR,
+                    ..marked_item(MIIM_FTYPE)
                 };
-                if inserted.is_err() {
+                if unsafe { InsertMenuItemW(menu, pos, true, &info) }.is_err() {
                     continue;
                 }
             }
-            Node::Item { label, action, .. } => {
-                let id = first_id + actions.len() as u32;
+            Node::Item {
+                label,
+                help,
+                action,
+            } => {
+                let id = first_id + entries.len() as u32;
                 if id > last_id {
                     break;
                 }
-                actions.push(action.clone());
-                let w = wide(label);
-                let inserted = unsafe {
-                    InsertMenuW(
-                        menu,
-                        pos,
-                        MF_BYPOSITION | MF_STRING,
-                        id as usize,
-                        PCWSTR(w.as_ptr()),
-                    )
+                entries.push(MenuEntry {
+                    action: action.clone(),
+                    verb: strip_accelerators(label),
+                    help: if help.is_empty() {
+                        DEFAULT_HELP.to_owned()
+                    } else {
+                        help.clone()
+                    },
+                });
+                let mut w = wide(label);
+                let info = MENUITEMINFOW {
+                    wID: id,
+                    dwTypeData: PWSTR(w.as_mut_ptr()),
+                    ..marked_item(MIIM_ID | MIIM_STRING)
                 };
-                if inserted.is_err() {
-                    actions.pop();
+                if unsafe { InsertMenuItemW(menu, pos, true, &info) }.is_err() {
+                    entries.pop();
                     continue;
                 }
             }
@@ -314,22 +384,18 @@ fn insert_nodes(
                 let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
                     continue;
                 };
-                let kept = actions.len();
-                insert_nodes(popup, 0, children, first_id, last_id, actions);
-                let w = wide(label);
-                let inserted = unsafe {
-                    InsertMenuW(
-                        menu,
-                        pos,
-                        MF_BYPOSITION | MF_POPUP | MF_STRING,
-                        popup.0 as usize,
-                        PCWSTR(w.as_ptr()),
-                    )
+                let kept = entries.len();
+                insert_nodes(popup, 0, children, first_id, last_id, entries);
+                let mut w = wide(label);
+                let info = MENUITEMINFOW {
+                    hSubMenu: popup,
+                    dwTypeData: PWSTR(w.as_mut_ptr()),
+                    ..marked_item(MIIM_SUBMENU | MIIM_STRING)
                 };
-                if inserted.is_err() {
+                if unsafe { InsertMenuItemW(menu, pos, true, &info) }.is_err() {
                     // Destroys the popup's own items too.
                     let _ = unsafe { DestroyMenu(popup) };
-                    actions.truncate(kept);
+                    entries.truncate(kept);
                     continue;
                 }
             }
@@ -337,6 +403,44 @@ fn insert_nodes(
         pos += 1;
     }
     pos
+}
+
+/// The target of a shortcut (`.lnk`, any case); any other path is its own
+/// target. `None` when the shortcut cannot be read or has no path.
+fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    let is_lnk = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if !is_lnk {
+        return Some(path.to_owned());
+    }
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let file: IPersistFile = link.cast().ok()?;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe { file.Load(PCWSTR(name.as_ptr()), STGM_READ) }.ok()?;
+    let mut buf = vec![0u16; MAX_TARGET];
+    unsafe { link.GetPath(&mut buf, std::ptr::null_mut(), 0) }.ok()?;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+/// The verb `InvokeCommand` was called with, or `None` for a command offset.
+///
+/// # Safety
+/// `info` points to a `CMINVOKECOMMANDINFO` of at least `info.cbSize` bytes.
+unsafe fn string_verb(info: &CMINVOKECOMMANDINFO) -> Option<String> {
+    let ex_size = std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32;
+    if info.cbSize >= ex_size && info.fMask & CMIC_MASK_UNICODE != 0 {
+        let ex = unsafe { &*(info as *const CMINVOKECOMMANDINFO).cast::<CMINVOKECOMMANDINFOEX>() };
+        if (ex.lpVerbW.0 as usize) >> 16 != 0 {
+            return Some(String::from_utf16_lossy(unsafe { ex.lpVerbW.as_wide() }));
+        }
+    }
+    if (info.lpVerb.0 as usize) >> 16 != 0 {
+        return Some(String::from_utf8_lossy(unsafe { info.lpVerb.as_bytes() }).into_owned());
+    }
+    None
 }
 
 impl IContextMenu_Impl for ContextMenuHandler_Impl {
@@ -352,18 +456,30 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
             if uflags & CMF_DEFAULTONLY != 0 {
                 return S_OK;
             }
-            let settings = Settings::load_default();
+            // Spec-shell §1.1 exit 11: another of our classes already added it.
+            if menu_has_marker(hmenu) {
+                return S_OK;
+            }
             let (items, background) = {
                 let s = self.state();
                 (s.items.clone(), s.background.clone())
             };
+            // Spec-shell §1.1 exit 10: a shortcut's menu (Start menu, desktop)
+            // shows entries only when its target is in a working tree.
+            if uflags & CMF_VERBSONLY != 0 && items.len() == 1 {
+                match shortcut_target(&items[0]) {
+                    Some(target) if Repo::is_in_working_tree(&target) => {}
+                    _ => return S_OK,
+                }
+            }
+            let settings = Settings::load_default();
             let extended = uflags & CMF_EXTENDEDVERBS != 0;
             let menu: ContextMenu =
                 actions::query_menu(&items, background.as_deref(), extended, &settings);
             if menu.top.is_empty() && menu.submenu.is_empty() {
                 return S_OK;
             }
-            let mut acts = Vec::new();
+            let mut entries = Vec::new();
             let mut nodes = vec![Node::Separator];
             nodes.extend(menu.top.iter().cloned());
             if !menu.submenu.is_empty() {
@@ -373,9 +489,16 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
                 });
             }
             nodes.push(Node::Separator);
-            insert_nodes(hmenu, indexmenu, &nodes, idcmdfirst, idcmdlast, &mut acts);
-            let count = acts.len() as u32;
-            self.state().actions = acts;
+            insert_nodes(
+                hmenu,
+                indexmenu,
+                &nodes,
+                idcmdfirst,
+                idcmdlast,
+                &mut entries,
+            );
+            let count = entries.len() as u32;
+            self.state().entries = entries;
             // MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_NULL, count)
             HRESULT(count as i32)
         })
@@ -384,17 +507,14 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
     fn InvokeCommand(&self, pici: *const CMINVOKECOMMANDINFO) -> windows::core::Result<()> {
         guard(|| {
             let info = unsafe { pici.as_ref() }.ok_or(E_POINTER)?;
-            let verb = info.lpVerb.0 as usize;
-            if verb >> 16 != 0 {
-                // String verbs are not supported.
-                return Err(E_INVALIDARG.into());
-            }
-            let action = self
-                .state()
-                .actions
-                .get(verb)
-                .cloned()
-                .ok_or(E_INVALIDARG)?;
+            let action = {
+                let state = self.state();
+                let entry = match unsafe { string_verb(info) } {
+                    Some(verb) => state.entries.iter().find(|e| e.verb == verb),
+                    None => state.entries.get(info.lpVerb.0 as usize),
+                };
+                entry.ok_or(E_INVALIDARG)?.action.clone()
+            };
             let dir = module_dir();
             let mut settings = Settings::load_default();
             actions::invoke_with(
@@ -409,14 +529,48 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
 
     fn GetCommandString(
         &self,
-        _idcmd: usize,
-        _utype: u32,
+        idcmd: usize,
+        utype: u32,
         _preserved: *const u32,
-        _pszname: PSTR,
-        _cchmax: u32,
+        pszname: PSTR,
+        cchmax: u32,
     ) -> windows::core::Result<()> {
-        // Help strings are optional; Explorer copes with E_NOTIMPL-like failures.
-        guard(|| Err(E_INVALIDARG.into()))
+        guard(|| {
+            if pszname.is_null() || cchmax == 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            let state = self.state();
+            let entry = state.entries.get(idcmd).ok_or(E_INVALIDARG)?;
+            let len = cchmax as usize;
+            let copied = match utype {
+                GCS_HELPTEXTW | GCS_VERBW => {
+                    let text = if utype == GCS_HELPTEXTW {
+                        &entry.help
+                    } else {
+                        &entry.verb
+                    };
+                    // The caller's buffer holds `cchmax` UTF-16 units.
+                    let buf =
+                        unsafe { std::slice::from_raw_parts_mut(pszname.0.cast::<u16>(), len) };
+                    copy_utf16(text, buf)
+                }
+                GCS_HELPTEXTA | GCS_VERBA => {
+                    let text = if utype == GCS_HELPTEXTA {
+                        &entry.help
+                    } else {
+                        &entry.verb
+                    };
+                    let buf = unsafe { std::slice::from_raw_parts_mut(pszname.0, len) };
+                    copy_utf8(text, buf)
+                }
+                _ => false,
+            };
+            if copied {
+                Ok(())
+            } else {
+                Err(E_INVALIDARG.into())
+            }
+        })
     }
 }
 
@@ -508,7 +662,6 @@ pub unsafe extern "system" fn DllMain(instance: HINSTANCE, reason: u32, _: *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
 
     fn item(label: &str) -> Node {
         Node::Item {
@@ -552,11 +705,44 @@ mod tests {
     #[test]
     fn insert_nodes_fills_a_menu() {
         let menu = unsafe { CreatePopupMenu() }.unwrap();
-        let mut actions = Vec::new();
-        let next = insert_nodes(menu, 3, &sample_nodes(), 100, 200, &mut actions);
+        let mut entries = Vec::new();
+        let next = insert_nodes(menu, 3, &sample_nodes(), 100, 200, &mut entries);
         assert_eq!(next, 3 + 4);
-        assert_eq!(actions.len(), 4);
+        assert_eq!(entries.len(), 4);
         assert_eq!(unsafe { GetMenuItemCount(Some(menu)) }, 4);
+        let _ = unsafe { DestroyMenu(menu) };
+    }
+
+    #[test]
+    fn insert_nodes_records_verbs_and_help() {
+        let menu = unsafe { CreatePopupMenu() }.unwrap();
+        let nodes = vec![
+            Node::Item {
+                label: "Git &Commit -> \"main\"...".to_owned(),
+                help: "Commit your changes".to_owned(),
+                action: Action::LaunchMerge(Vec::new()),
+            },
+            Node::Submenu {
+                label: SUBMENU_LABEL.to_owned(),
+                children: vec![item("Show &log")],
+            },
+        ];
+        let mut entries = Vec::new();
+        insert_nodes(menu, 0, &nodes, 100, 200, &mut entries);
+        let verbs: Vec<&str> = entries.iter().map(|e| e.verb.as_str()).collect();
+        assert_eq!(verbs, ["Git Commit -> \"main\"...", "Show log"]);
+        assert_eq!(entries[0].help, "Commit your changes");
+        assert_eq!(entries[1].help, DEFAULT_HELP);
+        let _ = unsafe { DestroyMenu(menu) };
+    }
+
+    #[test]
+    fn inserted_items_carry_the_marker() {
+        let menu = unsafe { CreatePopupMenu() }.unwrap();
+        assert!(!menu_has_marker(menu));
+        let mut entries = Vec::new();
+        insert_nodes(menu, 0, &sample_nodes(), 100, 200, &mut entries);
+        assert!(menu_has_marker(menu));
         let _ = unsafe { DestroyMenu(menu) };
     }
 
@@ -569,9 +755,9 @@ mod tests {
                 children: vec![item("Two"), item("Three")],
             },
         ];
-        let mut actions = Vec::new();
-        let next = insert_nodes(HMENU::default(), 5, &nodes, 100, 200, &mut actions);
+        let mut entries = Vec::new();
+        let next = insert_nodes(HMENU::default(), 5, &nodes, 100, 200, &mut entries);
         assert_eq!(next, 5);
-        assert!(actions.is_empty());
+        assert!(entries.is_empty());
     }
 }

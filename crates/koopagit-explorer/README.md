@@ -41,5 +41,15 @@ with TortoiseGit. `unregister.reg` removes the same keys.
 - A panic in any COM method or DLL export returns `E_UNEXPECTED` (`DllMain`
   fails the load) instead of unwinding into Explorer. Programs started from
   the menu get `CREATE_NO_WINDOW`, so no console window opens.
+- `GetCommandString` gives each entry's help text for the status bar
+  (`GCS_HELPTEXTA`/`W`, "no description for this command is available" when
+  an entry has none) and its verb (`GCS_VERBA`/`W`): the label without `&`.
+  `InvokeCommand` accepts that verb, as ANSI `lpVerb` or Unicode `lpVerbW`.
+- Every inserted separator, item and popup carries a marker in `dwItemData`.
+  When the menu already holds one (a folder matches both `Directory` and
+  `Folder`), the menu is not added again.
+- A shortcut's verbs-only menu (`CMF_VERBSONLY`, one `.lnk`) shows entries
+  only when the shortcut's target is inside a working tree.
+- The folder-background path has no 260-character limit.
 - Not implemented yet: Windows 11 `IExplorerCommand` menu, right-drag menu,
-  menu icons, `GetCommandString` help text.
+  menu icons.
