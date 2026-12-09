@@ -130,12 +130,26 @@ impl Git {
 
     /// A [`Command`] ready to run `git <args>` in the working directory, for callers
     /// that want to stream output (progress dialogs).
-    pub fn command<I, S>(&self, args: I) -> Command
+    ///
+    /// Every git process starts here, so this refuses an argument holding U+FFFD:
+    /// that is what a lossy UTF-8 conversion puts in place of a file name's
+    /// non-UTF-8 bytes, and git would act on a different, or no, file.
+    pub fn command<I, S>(&self, args: I) -> Result<Command>
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        let args = args.into_iter().map(Into::into).collect();
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        // An argument that is not UTF-8 is a real name's exact bytes and passes.
+        if let Some(arg) = args
+            .iter()
+            .filter_map(|a| a.to_str())
+            .find(|a| a.contains(char::REPLACEMENT_CHARACTER))
+        {
+            return Err(Error::UnrepresentablePath {
+                arg: arg.to_owned(),
+            });
+        }
         let args = compat_args(args, || version_of(&self.exe));
         let mut cmd = Command::new(&self.exe);
         cmd.current_dir(&self.workdir)
@@ -149,7 +163,7 @@ impl Git {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .args(args);
-        cmd
+        Ok(cmd)
     }
 
     /// Runs `git <args>`, capturing output, without treating a non-zero exit as an error.
@@ -158,11 +172,11 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        let out = self.command(args).output()?;
+        let out = self.command(args)?.output()?;
         Ok(GitOutput {
             code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout: decode(out.stdout),
+            stderr: decode(out.stderr),
         })
     }
 
@@ -175,7 +189,7 @@ impl Git {
         S: Into<OsString>,
     {
         let mut child = self
-            .command(args)
+            .command(args)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -193,8 +207,8 @@ impl Git {
         })?;
         Ok(GitOutput {
             code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout: decode(out.stdout),
+            stderr: decode(out.stderr),
         })
     }
 
@@ -235,7 +249,7 @@ impl Git {
 
         let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
         let mut child = self
-            .command(args.iter().cloned())
+            .command(args.iter().cloned())?
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -366,6 +380,13 @@ pub fn unquote_path(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Decodes git's output. Valid UTF-8 is taken as is, without a copy; other
+/// bytes are replaced with U+FFFD, which [`Git::command`] then refuses to hand
+/// back to git. NUL, tab and newline survive either way, so parsing stays correct.
+pub fn decode(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 type Version = (u32, u32);
@@ -633,7 +654,7 @@ mod tests {
 
     #[test]
     fn commands_do_not_take_optional_locks() {
-        let cmd = Git::new(".").command(["status"]);
+        let cmd = Git::new(".").command(["status"]).unwrap();
         let lock = cmd
             .get_envs()
             .find(|(k, _)| *k == "GIT_OPTIONAL_LOCKS")

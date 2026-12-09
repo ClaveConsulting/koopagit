@@ -308,7 +308,7 @@ pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool>
         post.push(PostAction::on_success(
             "Update submodules",
             ctx.launch("subupdate")
-                .with("bkpath", ctx.repo.workdir().to_string_lossy()),
+                .with("bkpath", ctx.repo.workdir().to_string_lossy().into_owned()),
         ));
     }
     post.push(PostAction::on_success("Merge", ctx.launch("merge")));

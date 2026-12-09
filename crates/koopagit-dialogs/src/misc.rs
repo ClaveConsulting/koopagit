@@ -30,26 +30,26 @@ fn run_job(
 }
 
 /// Paths of the selection relative to the repo root, for `-- <paths>`.
-fn pathspec(ctx: &Context) -> Vec<String> {
-    let rel = ctx.rel_paths();
-    if rel.is_empty() {
+fn pathspec(ctx: &Context) -> koopagit_core::Result<Vec<String>> {
+    let rel = ctx.rel_paths()?;
+    Ok(if rel.is_empty() {
         vec![]
     } else {
         std::iter::once(s("--")).chain(rel).collect()
-    }
+    })
 }
 
 /// `/command:subupdate` (Submodule Update): `git submodule update --init --recursive`.
 pub fn subupdate(ctx: &mut Context) -> DialogResult<i32> {
     let mut cmd = vec![s("submodule"), s("update"), s("--init"), s("--recursive")];
-    cmd.extend(pathspec(ctx));
+    cmd.extend(pathspec(ctx)?);
     run_job(ctx, "Submodule Update", vec![cmd], vec![])
 }
 
 /// `/command:subsync` (Submodule Sync): `git submodule sync --recursive`.
 pub fn subsync(ctx: &mut Context) -> DialogResult<i32> {
     let mut cmd = vec![s("submodule"), s("sync"), s("--recursive")];
-    cmd.extend(pathspec(ctx));
+    cmd.extend(pathspec(ctx)?);
     run_job(ctx, "Submodule Sync", vec![cmd], vec![])
 }
 
@@ -101,7 +101,7 @@ pub fn bisect(ctx: &mut Context) -> DialogResult<i32> {
 /// `/command:lfslock` / `/command:lfsunlock`.
 pub fn lfs(ctx: &mut Context, lock: bool) -> DialogResult<i32> {
     let commands = ctx
-        .rel_paths()
+        .rel_paths()?
         .into_iter()
         .map(|p| vec![s("lfs"), s(if lock { "lock" } else { "unlock" }), p])
         .collect();
@@ -122,7 +122,10 @@ pub fn lfs_locks(ctx: &mut Context) -> DialogResult<i32> {
 /// version to disk without UI.
 pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
     let inv = &ctx.invocation;
-    let (Some(rel), Some(out)) = (ctx.rel_paths().into_iter().next(), inv.get("savepath")) else {
+    let (Some(rel), Some(out)) = (
+        ctx.rel_paths()?.into_iter().next(),
+        inv.get_path("savepath"),
+    ) else {
         msgbox::error("KoopaGit", "/command:cat needs /path and /savepath.");
         return Ok(1);
     };
@@ -133,7 +136,7 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
     let output = ctx
         .repo
         .git()
-        .command(["show", &format!("{rev}:{rel}")])
+        .command(["show", &format!("{rev}:{rel}")])?
         .output()?;
     if !output.status.success() {
         msgbox::error("KoopaGit", &String::from_utf8_lossy(&output.stderr));

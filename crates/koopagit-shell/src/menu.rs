@@ -1,5 +1,6 @@
 //! The TortoiseGit context menu (`MenuInfo.cpp` table + `CShellExt::QueryContextMenu`).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use koopagit_core::launcher::Invocation;
@@ -839,7 +840,7 @@ pub enum Action {
     /// Start the launcher with this invocation.
     Launch(Invocation),
     /// Start the diff/merge viewer (`TortoiseGitMerge`) with these arguments.
-    LaunchMerge(Vec<String>),
+    LaunchMerge(Vec<OsString>),
     /// "Diff later": remember this path (stored in the `DiffLater` setting).
     RememberDiffPath(PathBuf),
 }
@@ -946,7 +947,7 @@ impl Selection {
         let v: Vec<PathBuf> = self
             .items
             .iter()
-            .filter(|p| !dirs_only || p.is_dir())
+            .filter(|p| !dirs_only || koopagit_core::repo::is_tree_dir(p))
             .cloned()
             .collect();
         if v.is_empty() {
@@ -1070,8 +1071,8 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
         S::Diff => {
             if sel.items.len() == 2 {
                 inv = Invocation::new("diff")
-                    .with("path", sel.items[0].to_string_lossy())
-                    .with("path2", sel.items[1].to_string_lossy());
+                    .with("path", sel.items[0].as_os_str())
+                    .with("path2", sel.items[1].as_os_str());
             }
             if flags & EXTENDED != 0 {
                 inv = inv.with_switch("alternative");
@@ -1090,8 +1091,8 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
                 Some(stored) => {
                     label = format!("Diff with \"{}\"", compact_path(stored, 39));
                     let mut inv = Invocation::new("diff")
-                        .with("path", first.to_string_lossy())
-                        .with("path2", stored.to_string_lossy());
+                        .with("path", first.as_os_str())
+                        .with("path2", stored.as_os_str());
                     if flags & EXTENDED != 0 {
                         inv = inv.with_switch("alternative");
                     }
@@ -1110,7 +1111,7 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
             if flags & SUBMODULECONTAINER != 0
                 && let Some(f) = &sel.folder
             {
-                inv = inv.with("bkpath", f.to_string_lossy());
+                inv = inv.with("bkpath", f.to_string_lossy().into_owned());
             }
             Action::Launch(inv)
         }
@@ -1120,17 +1121,19 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
             let first = sel.first()?;
             let mut args = Vec::new();
             if flags & PATCHFILE != 0 {
-                args.push(format!("/diff:{}", first.to_string_lossy()));
+                let mut diff = OsString::from("/diff:");
+                diff.push(first);
+                args.push(diff);
                 if flags & FOLDERINGIT != 0
                     && let Some(f) = &sel.folder
                 {
-                    args.push(format!("/patchpath:{}", f.to_string_lossy()));
+                    args.push(format!("/patchpath:{}", f.to_string_lossy()).into());
                 }
                 if flags & INVERSIONEDFOLDER != 0 {
-                    args.push("/wc".to_owned());
+                    args.push("/wc".into());
                 }
             } else {
-                args.push(format!("/patchpath:{}", first.to_string_lossy()));
+                args.push(format!("/patchpath:{}", first.to_string_lossy()).into());
             }
             Action::LaunchMerge(args)
         }
@@ -1173,7 +1176,7 @@ fn ignore_submenu(row: &Row, sel: &Selection) -> Option<Node> {
             help: row.help.to_owned(),
             action: Action::Launch(base.clone()),
         });
-        if !item.is_dir()
+        if !koopagit_core::repo::is_tree_dir(item)
             && let Some(ext) = item.extension()
         {
             children.push(Node::Item {

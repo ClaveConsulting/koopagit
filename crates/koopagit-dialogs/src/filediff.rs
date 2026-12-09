@@ -790,7 +790,8 @@ pub fn from_context(ctx: &Context, rev1: &str, rev2: &str) -> DialogResult<i32> 
     let filter = ctx
         .paths
         .first()
-        .and_then(|p| ctx.repo.relative_path(p))
+        .map(|p| ctx.repo.relative_path(p))
+        .transpose()?
         .unwrap_or_default();
     run(
         ctx.repo.workdir().to_owned(),

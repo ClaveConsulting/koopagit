@@ -273,7 +273,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         let weak = dlg.as_weak();
         // `/outfile:<file>`: OK with exactly one entry selected writes its
         // commit hash (`CRefLogDlg::OnBnClickedOk`, `m_SelectedHash`).
-        let outfile = ctx.invocation.get("outfile").map(PathBuf::from);
+        let outfile = ctx.invocation.get_path("outfile");
         let a = actions.clone();
         dlg.on_ok(move || {
             if let Some(file) = &outfile {

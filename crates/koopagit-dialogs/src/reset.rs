@@ -114,7 +114,7 @@ pub fn show(
                         "Update submodules",
                         Invocation::new("subupdate")
                             .with_paths([workdir.clone()])
-                            .with("bkpath", workdir.to_string_lossy()),
+                            .with("bkpath", workdir.to_string_lossy().into_owned()),
                     ));
                 }
             }

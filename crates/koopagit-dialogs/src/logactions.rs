@@ -236,7 +236,7 @@ impl LogActions {
             LogAction::SubmoduleUpdate => spawn_launcher(
                 &self
                     .launch("subupdate")
-                    .with("bkpath", self.workdir.to_string_lossy()),
+                    .with("bkpath", self.workdir.to_string_lossy().into_owned()),
             ),
             LogAction::Cleanup => spawn_launcher(&self.launch("cleanup")),
             LogAction::Log => spawn_launcher(

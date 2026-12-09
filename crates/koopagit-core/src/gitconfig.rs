@@ -98,13 +98,13 @@ impl GitConfig {
     }
 
     fn output(&self, args: &[String]) -> Result<GitOutput> {
-        let mut cmd = self.git.command(args);
+        let mut cmd = self.git.command(args)?;
         cmd.envs(self.envs.iter().map(|(k, v)| (k, v)));
         let out = cmd.output()?;
         Ok(GitOutput {
             code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            stdout: crate::git_cli::decode(out.stdout),
+            stderr: crate::git_cli::decode(out.stderr),
         })
     }
 

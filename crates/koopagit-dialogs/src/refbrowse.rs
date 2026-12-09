@@ -225,7 +225,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_dialog_title(crate::window_title(&workdir, "Browse References").into());
     // Picker mode (`CBrowseRefsDlg::PickRef`): `/outfile:<file>` receives the
     // chosen full ref name; `/rev:` is the initial ref, `/pickkind:` the kinds.
-    let outfile = ctx.invocation.get("outfile").map(PathBuf::from);
+    let outfile = ctx.invocation.get_path("outfile");
     let want_pick = outfile.is_some();
     let kind = ctx
         .invocation

@@ -134,12 +134,12 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         .map(|c| c.settings.clone())
         .unwrap_or_else(Settings::load_default);
 
-    if let Some(path2) = inv.get("path2").map(|p| abs(Path::new(p))) {
+    if let Some(path2) = inv.get_path("path2").map(|p| abs(&p)) {
         // Two repository paths at two revisions, else two files on disk.
         if let (Some(ctx), Some(s), Some(e)) = (ctx, start, end)
             && let (Some(r1), Some(r2)) = (
-                ctx.repo.relative_path(&path),
-                ctx.repo.relative_path(&path2),
+                ctx.repo.relative_path(&path).ok(),
+                ctx.repo.relative_path(&path2).ok(),
             )
         {
             let left = ctx.repo.extract_blob(s, &r1)?;
@@ -171,12 +171,12 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         msgbox::error("KoopaGit", "No working directory found.");
         return Ok(1);
     };
-    if path.is_dir() && !inv.has("submodule") {
+    if koopagit_core::repo::is_tree_dir(&path) && !inv.has("submodule") {
         spawn_launcher(&Invocation::new("repostatus").with_paths([path]));
         return Ok(0);
     }
     let repo = &ctx.repo;
-    let rel = repo.relative_path(&path).unwrap_or_default();
+    let rel = repo.relative_path(&path)?;
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s, e], Some(&rel))?;
@@ -281,8 +281,8 @@ pub fn prevdiff(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     };
     let repo = &ctx.repo;
-    let rel = repo.relative_path(&path).unwrap_or_default();
-    if path.is_dir() {
+    let rel = repo.relative_path(&path)?;
+    if koopagit_core::repo::is_tree_dir(&path) {
         // PrevDiffCommand: a folder shows HEAD~1 against the working tree in
         // the Changed Files dialog.
         return crate::filediff::from_context(ctx, "HEAD~1", "");
@@ -318,7 +318,8 @@ pub fn showcompare(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     let path = ctx.paths.first().cloned();
     let rel = path
         .as_ref()
-        .and_then(|p| repo.relative_path(p))
+        .map(|p| repo.relative_path(p))
+        .transpose()?
         .unwrap_or_default();
     // An all-zero revision means the working tree.
     let wt = rev2.is_empty() || is_zero_rev(rev2);
@@ -363,7 +364,7 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     };
     let repo = &ctx.repo;
-    let rel = repo.relative_path(&path).unwrap_or_default();
+    let rel = repo.relative_path(&path)?;
     let unmerged = repo
         .git()
         .run(["ls-files", "-u", "-z", "--", &rel])
@@ -419,8 +420,8 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     let Some(path) = ctx.paths.first().cloned() else {
         return Ok(1);
     };
-    let rel = ctx.repo.relative_path(&path).unwrap_or_default();
-    if rel.is_empty() || path.is_dir() {
+    let rel = ctx.repo.relative_path(&path)?;
+    if rel.is_empty() || koopagit_core::repo::is_tree_dir(&path) {
         msgbox::error("KoopaGit", "Blame needs a single file.");
         return Ok(1);
     }
@@ -436,7 +437,7 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
 /// `/base: /mine: [/theirs: /merged:] /basename: /minename: /theirsname:
 /// /mergedname: /line: /diff:<patch>`.
 pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
-    let p = |k: &str| inv.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let p = |k: &str| inv.get_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let name = |k: &str, file: &Option<PathBuf>| {
         inv.get(k)
             .filter(|v| !v.is_empty())

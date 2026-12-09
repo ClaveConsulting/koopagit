@@ -823,21 +823,28 @@ impl Controller {
                     break;
                 }
                 output.lock().unwrap().push_line(&git.command_line(args));
-                let out = output.clone();
-                let code = match thread_runner.run(git.command(args), move |text| {
-                    out.lock().unwrap().push_str(text)
-                }) {
-                    RunResult::Exited(code) => code,
-                    RunResult::NotStarted => {
-                        ok = false;
-                        break;
-                    }
-                    RunResult::SpawnFailed(e) => {
+                let cmd = match git.command(args) {
+                    Ok(cmd) => cmd,
+                    Err(e) => {
                         output.lock().unwrap().push_line(&format!("error: {e}"));
                         ok = false;
                         break;
                     }
                 };
+                let out = output.clone();
+                let code =
+                    match thread_runner.run(cmd, move |text| out.lock().unwrap().push_str(text)) {
+                        RunResult::Exited(code) => code,
+                        RunResult::NotStarted => {
+                            ok = false;
+                            break;
+                        }
+                        RunResult::SpawnFailed(e) => {
+                            output.lock().unwrap().push_line(&format!("error: {e}"));
+                            ok = false;
+                            break;
+                        }
+                    };
                 let line = if code == Some(0) {
                     "Success".to_owned()
                 } else {

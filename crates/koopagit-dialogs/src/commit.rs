@@ -80,6 +80,9 @@ struct State {
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
+    // Fails before the dialog opens on a path outside the tree; the helpers
+    // below then read the same list with `selected`.
+    ctx.rel_paths()?;
     if !check_user_data(ctx) {
         return Ok(1);
     }
@@ -92,7 +95,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     }
     let mut carry = Carry {
-        message: match (inv.get("logmsg"), inv.get("logmsgfile")) {
+        message: match (inv.get("logmsg"), inv.get_path("logmsgfile")) {
             (Some(m), _) => Some(m.to_owned()),
             (_, Some(f)) => std::fs::read_to_string(f).ok(),
             _ => None,
@@ -201,7 +204,13 @@ fn push_after_commit(ctx: &Context, amend: bool) -> DialogResult {
 }
 
 fn whole_project_forced(ctx: &Context) -> bool {
-    ctx.rel_paths().is_empty()
+    selected(ctx).is_empty()
+}
+
+/// The selection as pathspecs; [`run`] has already refused one that cannot be
+/// mapped into the tree.
+fn selected(ctx: &Context) -> Vec<String> {
+    ctx.rel_paths().unwrap_or_default()
 }
 
 fn whole_project_key(ctx: &Context) -> String {
@@ -215,7 +224,7 @@ fn whole_project_key(ctx: &Context) -> String {
 /// every staged change, optionally unversioned files; in amend mode also the
 /// files of the last commit.
 fn load_items(ctx: &Context, show_unversioned: bool, whole: bool, amend: bool) -> Vec<Item> {
-    let filters = if whole { vec![] } else { ctx.rel_paths() };
+    let filters = if whole { vec![] } else { selected(ctx) };
     let entries = ctx
         .repo
         .status(
@@ -322,7 +331,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
 
     let template = repo.initial_commit_message();
     let initial = carry.message.clone().unwrap_or_else(|| template.clone());
-    let initial = crate::hookrun::start_commit(repo.workdir(), &ctx.rel_paths(), initial);
+    let initial = crate::hookrun::start_commit(repo.workdir(), &selected(ctx), initial);
     dlg.set_message(initial.clone().into());
 
     let state = Rc::new(RefCell::new(State {
@@ -441,7 +450,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
 
     if state.borrow().items.is_empty() && !merge_active && !show_unversioned {
         let has_unversioned = !repo
-            .status(StatusOptions::with_unversioned(), &ctx.rel_paths())
+            .status(StatusOptions::with_unversioned(), &selected(ctx))
             .unwrap_or_default()
             .is_empty();
         if has_unversioned {

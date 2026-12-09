@@ -22,22 +22,22 @@ const PATH_HISTORY: (&str, &str) = (r"History\SubModulePath", "url");
 
 /// The folder the command was started on, relative to the work tree
 /// (`cmdLinePath.GetDirectory()`); a selected file means its folder.
-fn start_folder(ctx: &Context) -> String {
+fn start_folder(ctx: &Context) -> koopagit_core::Result<String> {
     let Some(p) = ctx.paths.first() else {
-        return String::new();
+        return Ok(String::new());
     };
     let dir = if p.is_dir() {
         p.clone()
     } else {
         p.parent().map(Path::to_owned).unwrap_or_default()
     };
-    ctx.repo.relative_path(&dir).unwrap_or_default()
+    ctx.repo.relative_path(&dir)
 }
 
 pub fn submodule_add(ctx: &mut Context) -> DialogResult<i32> {
     let dlg = SubmoduleAddDialog::new()?;
     let workdir = ctx.repo.workdir().to_owned();
-    let base = start_folder(ctx);
+    let base = start_folder(ctx)?;
     dlg.set_dialog_title(crate::window_title(&workdir.join(&base), "Submodule Add").into());
     dlg.set_project(workdir.to_string_lossy().as_ref().into());
     let repos = ctx.settings.history(REPO_HISTORY.0, REPO_HISTORY.1);

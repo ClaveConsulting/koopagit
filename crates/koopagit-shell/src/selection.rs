@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
+use koopagit_core::repo::is_tree_dir;
 use koopagit_core::status::WcStatus;
 
 use crate::flags::*;
@@ -11,7 +12,7 @@ use crate::menu::Selection;
 /// `GetAdminDirMask`: flags derived from the repository state around `path`.
 fn admin_dir_mask(path: &Path, repo: &Repo) -> ItemFlags {
     let mut mask = INGIT | INVERSIONEDFOLDER;
-    if path.is_dir() {
+    if is_tree_dir(path) {
         mask |= FOLDERINGIT;
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         if canonical == repo.workdir() {
@@ -49,7 +50,7 @@ fn is_submodule_root(repo: &Repo) -> bool {
     let Ok(outer) = Repo::discover(parent) else {
         return false;
     };
-    let Some(rel) = outer.relative_path(repo.workdir()) else {
+    let Ok(rel) = outer.relative_path(repo.workdir()) else {
         return false;
     };
     std::fs::read_to_string(outer.workdir().join(".gitmodules")).is_ok_and(|text| {
@@ -123,18 +124,19 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
                     flags &= !INGIT;
                 }
                 flags |= status_flags(status);
-                if first.is_dir() && !not_versioned(status) {
+                if is_tree_dir(first) && !not_versioned(status) {
                     flags |= FOLDERINGIT;
                 }
                 fill_repo_info(&mut sel, &repo);
             }
-            if first.is_dir() {
+            if is_tree_dir(first) {
                 flags |= FOLDER;
             }
             if first.parent().is_some_and(|p| Repo::discover(p).is_ok()) {
                 flags |= INVERSIONEDFOLDER;
             }
-            if first.is_dir() && flags & (INVERSIONEDFOLDER | INGIT) == 0 && inaccessible(first) {
+            if is_tree_dir(first) && flags & (INVERSIONEDFOLDER | INGIT) == 0 && inaccessible(first)
+            {
                 flags |= INACCESSIBLE;
             }
         }
@@ -167,7 +169,7 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
         2 => flags |= TWO,
         1 => {
             flags |= ONLYONE;
-            if items[0].is_dir() {
+            if is_tree_dir(&items[0]) {
                 sel.folder = Some(items[0].clone());
             }
         }

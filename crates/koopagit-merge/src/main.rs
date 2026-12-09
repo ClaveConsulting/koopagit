@@ -9,7 +9,7 @@ use koopagit_dialogs::{diffcmd, msgbox};
 
 fn main() -> ExitCode {
     koopagit_dialogs::platform::init();
-    let inv = match Invocation::parse(std::env::args().skip(1)) {
+    let inv = match Invocation::parse(std::env::args_os().skip(1)) {
         Ok(i) => i,
         Err(e) => {
             msgbox::error("KoopaGitMerge", &e.to_string());

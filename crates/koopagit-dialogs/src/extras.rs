@@ -483,7 +483,7 @@ pub fn firststart(repo: Option<&Repo>, mut settings: Settings) -> DialogResult<i
 
 fn drop_target(ctx: &Context) -> Option<PathBuf> {
     ctx.invocation
-        .get("droptarget")
+        .get_os("droptarget")
         .filter(|t| !t.is_empty())
         .map(PathBuf::from)
 }
@@ -503,7 +503,7 @@ pub fn dropmove(ctx: &mut Context) -> DialogResult<i32> {
         );
         return Ok(1);
     }
-    let target_rel = ctx.repo.relative_path(&target).unwrap_or_default();
+    let target_rel = ctx.repo.relative_path(&target)?;
     let sources: Vec<PathBuf> = ctx
         .paths
         .iter()
@@ -534,9 +534,7 @@ pub fn dropmove(ctx: &mut Context) -> DialogResult<i32> {
     let git = ctx.repo.git();
     let mut moved = 0usize;
     for src in &sources {
-        let Some(src_rel) = ctx.repo.relative_path(src) else {
-            continue;
-        };
+        let src_rel = ctx.repo.relative_path(src)?;
         let mut name = new_name.clone().unwrap_or_else(|| {
             src.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -615,9 +613,9 @@ pub fn dropcopyadd(ctx: &mut Context) -> DialogResult<i32> {
     }
     let rel: Vec<String> = copied
         .iter()
-        .filter_map(|p| ctx.repo.relative_path(p))
-        .filter(|p| !p.is_empty())
-        .collect();
+        .map(|p| ctx.repo.relative_path(p))
+        .filter(|p| !p.as_ref().is_ok_and(String::is_empty))
+        .collect::<Result<_, _>>()?;
     if rel.is_empty() {
         return Ok(0);
     }

@@ -243,13 +243,15 @@ fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
     if ids.is_empty() {
         return out;
     }
-    let mut cmd = Git::new(workdir).command([
+    let Ok(mut cmd) = Git::new(workdir).command([
         "log",
         "--no-walk=unsorted",
         "--stdin",
         "--name-only",
         "--format=%x1e%H%x1f%N%x1d",
-    ]);
+    ]) else {
+        return out;
+    };
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let Ok(mut child) = cmd.spawn() else {
         return out;
@@ -724,7 +726,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let mut settings = ctx.settings.clone();
     let wd_key = workdir_key(&workdir);
 
-    let rel = ctx.rel_paths();
+    let rel = ctx.rel_paths()?;
     let forced_whole = rel.is_empty();
     let whole_key = format!(r"TortoiseProc\ShowWholeProject\{wd_key}");
     let all_key = format!(r"LogDialog\AllBranch\{wd_key}");
@@ -2020,7 +2022,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let weak = dlg.as_weak();
         // `/outfile:<file>`: the dialog is a commit picker; OK writes the
         // selected commit's SHA-1 to the file (`LogCommand.cpp`).
-        let outfile = ctx.invocation.get("outfile").map(PathBuf::from);
+        let outfile = ctx.invocation.get_path("outfile");
         let state = state.clone();
         dlg.on_ok(move || {
             if let Some(file) = &outfile {

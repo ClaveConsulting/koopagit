@@ -5,6 +5,29 @@ use std::path::{Path, PathBuf};
 use crate::git_cli::Git;
 use crate::{Error, Result};
 
+/// Whether `path` is a folder of the working tree it lies in, rather than an
+/// entry. A symlink whose parent folder is inside a working tree is an entry
+/// (git stores it as a blob); a symlink elsewhere is followed, so a link to a
+/// repository still opens it.
+pub fn is_tree_dir(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let in_tree = path.parent().is_some_and(|p| {
+                let p = if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                };
+                gix::discover(p).is_ok_and(|r| r.workdir().is_some())
+            });
+            !in_tree && path.is_dir()
+        }
+        Ok(m) => m.is_dir(),
+        Err(_) => false,
+    }
+}
+
 /// An opened git working tree.
 pub struct Repo {
     gix: gix::Repository,
@@ -24,7 +47,7 @@ impl Repo {
     /// TortoiseGit's `GitAdminDir::HasAdminDir`.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        Repo::discover_with(path, path.is_dir())
+        Repo::discover_with(path, is_tree_dir(path))
     }
 
     /// Like [`Repo::discover`], but treats `path` as a file even when it is a
@@ -59,7 +82,7 @@ impl Repo {
         if let Ok(repo) = Repo::discover(path) {
             return Ok(repo);
         }
-        let start = if path.is_dir() {
+        let start = if is_tree_dir(path) {
             path
         } else {
             path.parent().unwrap_or(path)
@@ -107,7 +130,7 @@ impl Repo {
 
     /// `(assume_valid, skip_worktree)` index flags of a tracked path.
     pub fn index_flags(&self, path: impl AsRef<Path>) -> (bool, bool) {
-        let Some(rel) = self.relative_path(path) else {
+        let Ok(rel) = self.relative_path(path) else {
             return (false, false);
         };
         let Ok(index) = self.gix.index_or_empty() else {
@@ -132,16 +155,40 @@ impl Repo {
     }
 
     /// The path of `path` relative to the working tree root, with `/` separators,
-    /// as git expects in pathspecs. Returns `None` if `path` is outside the tree.
-    pub fn relative_path(&self, path: impl AsRef<Path>) -> Option<String> {
+    /// as git expects in pathspecs. Only the parent folder is resolved, so a
+    /// symlink stays itself. Fails with [`Error::PathOutsideWorkTree`] when
+    /// `path` is outside the tree, and with [`Error::NonUtf8Path`] when a
+    /// component is not valid UTF-8.
+    pub fn relative_path(&self, path: impl AsRef<Path>) -> Result<String> {
         let path = path.as_ref();
-        let abs = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        let rel = abs.strip_prefix(&self.workdir).ok()?;
-        let parts: Vec<_> = rel
+        let full = || path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let abs = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => match Path::new(".").join(parent).canonicalize() {
+                Ok(parent) => parent.join(name),
+                Err(_) => full(),
+            },
+            _ => full(),
+        };
+        // A link from outside the tree is followed, e.g. `~/proj -> ~/src/proj`.
+        let followed;
+        let rel = match abs.strip_prefix(&self.workdir) {
+            Ok(rel) => rel,
+            Err(_) => {
+                followed = full();
+                followed.strip_prefix(&self.workdir).map_err(|_| {
+                    Error::PathOutsideWorkTree(path.to_owned(), self.workdir.clone())
+                })?
+            }
+        };
+        let parts = rel
             .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        Some(parts.join("/"))
+            .map(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .ok_or_else(|| Error::NonUtf8Path(path.to_owned()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(parts.join("/"))
     }
 
     /// The short name of the checked-out branch, or `None` when HEAD is detached.
@@ -245,10 +292,7 @@ pub(crate) mod tests {
         assert_eq!(from_sub.workdir(), repo.workdir());
         let from_file = Repo::discover(dir.path().join("a.txt")).unwrap();
         assert_eq!(from_file.workdir(), repo.workdir());
-        assert_eq!(
-            repo.relative_path(dir.path().join("sub")).as_deref(),
-            Some("sub")
-        );
+        assert_eq!(repo.relative_path(dir.path().join("sub")).unwrap(), "sub");
     }
 
     #[test]
@@ -261,7 +305,7 @@ pub(crate) mod tests {
         assert_ne!(inner.workdir(), repo.workdir());
         let outer = Repo::discover_as_file(&sub).unwrap();
         assert_eq!(outer.workdir(), repo.workdir());
-        assert_eq!(outer.relative_path(&sub).as_deref(), Some("sub"));
+        assert_eq!(outer.relative_path(&sub).unwrap(), "sub");
     }
 
     #[test]
@@ -302,5 +346,50 @@ pub(crate) mod tests {
         git.run(["stash", "-q"]).unwrap();
         let repo = Repo::discover(dir.path()).unwrap();
         assert!(repo.has_stash());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_symlink_is_itself() {
+        use crate::status::WcStatus;
+        use std::os::unix::fs::symlink;
+        let (dir, repo) = fixture();
+        let v2 = dir.path().join("releases/v2");
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v2.join("f.txt"), "f\n").unwrap();
+        let link = dir.path().join("current");
+        symlink("releases/v2", &link).unwrap();
+        let git = repo.git();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "link"]).unwrap();
+
+        assert_eq!(repo.relative_path(&link).unwrap(), "current");
+        assert!(!is_tree_dir(&link));
+        assert!(is_tree_dir(&v2));
+        assert_eq!(Repo::discover(&link).unwrap().workdir(), repo.workdir());
+        assert_eq!(repo.path_status(&link).unwrap(), WcStatus::Normal);
+        std::fs::remove_file(&link).unwrap();
+        symlink("releases", &link).unwrap();
+        assert_eq!(repo.path_status(&link).unwrap(), WcStatus::Modified);
+        // The target folder keeps its own status.
+        assert_eq!(repo.path_status(&v2).unwrap(), WcStatus::Normal);
+
+        // A link from outside any tree is followed: it maps to the root.
+        let outside = tempfile::tempdir().unwrap();
+        let proj = outside.path().join("proj");
+        symlink(dir.path(), &proj).unwrap();
+        assert!(is_tree_dir(&proj));
+        assert_eq!(repo.relative_path(&proj).unwrap(), "");
+        assert_eq!(Repo::discover(&proj).unwrap().workdir(), repo.workdir());
+        let sub = outside.path().join("sub");
+        symlink(&v2, &sub).unwrap();
+        assert_eq!(repo.relative_path(&sub).unwrap(), "releases/v2");
+
+        let err = repo.relative_path(outside.path()).unwrap_err();
+        assert!(matches!(err, Error::PathOutsideWorkTree(..)), "{err}");
+        assert!(err.to_string().ends_with(&format!(
+            "is not inside the working tree '{}'.",
+            repo.workdir().display()
+        )));
     }
 }

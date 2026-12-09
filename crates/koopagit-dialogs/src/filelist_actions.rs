@@ -808,8 +808,8 @@ impl FileListMenu {
             A::CompareTwoFiles => {
                 if fulls.len() == 2 {
                     let mut inv = Invocation::new("diff")
-                        .with("path", fulls[0].to_string_lossy())
-                        .with("path2", fulls[1].to_string_lossy());
+                        .with("path", fulls[0].as_os_str())
+                        .with("path2", fulls[1].as_os_str());
                     if let Some(cv) = &env.current_version {
                         inv = inv.with("startrev", cv.clone()).with("endrev", cv.clone());
                     }
@@ -1100,8 +1100,8 @@ impl FileListMenu {
                 let _ = s.save();
                 spawn_launcher(
                     &Invocation::new("diff")
-                        .with("path", left.to_string_lossy())
-                        .with("path2", right.to_string_lossy()),
+                        .with("path", left.as_os_str())
+                        .with("path2", right.as_os_str()),
                 );
             }
             A::Delete => self.delete_files(items, false)?,

@@ -238,7 +238,7 @@ fn to_items(
 
 /// `/command:add`: files are added directly; folders open the Add dialog.
 pub fn add(ctx: &mut Context) -> DialogResult<i32> {
-    let rel = ctx.rel_paths();
+    let rel = ctx.rel_paths()?;
     let all_files = !ctx.paths.is_empty() && ctx.paths.iter().all(|p| p.is_file());
     let paths: Vec<String> = if all_files {
         rel
@@ -324,13 +324,13 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
 
 /// `/command:revert`.
 pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
-    let filters = ctx.rel_paths();
+    let filters = ctx.rel_paths()?;
     let direct: Vec<String> = ctx
         .paths
         .iter()
         .filter(|p| p.is_file() || !p.exists())
-        .filter_map(|p| ctx.repo.relative_path(p))
-        .collect();
+        .map(|p| ctx.repo.relative_path(p))
+        .collect::<Result<_, _>>()?;
     let entries: Vec<StatusEntry> = ctx
         .repo
         .status(StatusOptions::default(), &[])?
@@ -414,7 +414,7 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
 
 /// `/command:resolve [/noquestion] [/silent]`.
 pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
-    let filters = ctx.rel_paths();
+    let filters = ctx.rel_paths()?;
     let conflicted: Vec<StatusEntry> = ctx
         .repo
         .status(StatusOptions::default(), &[])?
@@ -507,8 +507,8 @@ pub fn remove(ctx: &mut Context) -> DialogResult<i32> {
     let rel: Vec<String> = ctx
         .paths
         .iter()
-        .filter_map(|p| ctx.repo.relative_path(p))
-        .collect();
+        .map(|p| ctx.repo.relative_path(p))
+        .collect::<Result<_, _>>()?;
     if rel.is_empty() {
         return Ok(1);
     }
@@ -591,9 +591,7 @@ pub fn rename(ctx: &mut Context) -> DialogResult<i32> {
     let Some(path) = ctx.paths.first().cloned() else {
         return Ok(1);
     };
-    let Some(old_rel) = ctx.repo.relative_path(&path) else {
-        return Ok(1);
-    };
+    let old_rel = ctx.repo.relative_path(&path)?;
     let old_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -682,9 +680,7 @@ pub fn ignore(ctx: &mut Context) -> DialogResult<i32> {
     let only_mask = ctx.invocation.has("onlymask");
     let mut targets = Vec::new();
     for p in &ctx.paths {
-        let Some(rel) = ctx.repo.relative_path(p) else {
-            continue;
-        };
+        let rel = ctx.repo.relative_path(p)?;
         if let Some(entry) = fileops::ignore_entry(&rel, p.is_dir(), kind, file, only_mask)
             && let Err(e) = ctx.repo.apply_ignore(&entry)
         {
@@ -785,7 +781,8 @@ pub fn cleanup(ctx: &mut Context) -> DialogResult<i32> {
         }
     });
     let rel = path
-        .and_then(|p| ctx.repo.relative_path(p))
+        .map(|p| ctx.repo.relative_path(p))
+        .transpose()?
         .filter(|r| !r.is_empty());
     let opts = CleanOptions {
         kind,

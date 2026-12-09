@@ -12,7 +12,7 @@ import os
 import shutil
 import subprocess
 import time
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote_to_bytes, urlparse
 
 from gi.repository import GObject, Nautilus
 
@@ -38,15 +38,17 @@ def _local_path(file_info):
     uri = file_info.get_uri()
     if not uri.startswith("file://"):
         return None
-    return unquote(urlparse(uri).path)
+    # Bytes, then the file-system decoding: a name that is not UTF-8 keeps its
+    # bytes (as surrogate escapes), like the names os.listdir returns.
+    return os.fsdecode(unquote_to_bytes(urlparse(uri).path))
 
 
-def _run(args):
+def _run(args, binary=False):
     try:
         out = subprocess.run(
             [HELPER] + args,
             capture_output=True,
-            text=True,
+            text=not binary,
             timeout=TIMEOUT,
             check=False,
         )
@@ -90,10 +92,13 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
         paths = [os.path.join(directory, n) for n in names if n != ".git"]
         result = {}
         if paths:
-            out = _run(["status"] + paths) or ""
-            for line in out.splitlines():
-                overlay, _, path = line.partition("\t")
-                result[path] = overlay
+            # NUL-terminated `<id>\t<path>` records with the path's raw bytes.
+            out = _run(["status"] + paths, binary=True) or b""
+            for record in out.split(b"\0"):
+                if not record:
+                    continue
+                overlay, _, path = record.partition(b"\t")
+                result[os.fsdecode(path)] = overlay.decode("ascii", "replace")
         self._status_cache[directory] = (now, result)
         return result
 

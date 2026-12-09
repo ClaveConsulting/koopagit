@@ -762,7 +762,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             {
                 spawn_launcher(
                     &Invocation::new("subupdate")
-                        .with("bkpath", workdir.to_string_lossy())
+                        .with("bkpath", workdir.to_string_lossy().into_owned())
                         .with("selectedpath", path),
                 );
             }

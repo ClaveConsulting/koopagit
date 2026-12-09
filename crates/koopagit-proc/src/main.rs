@@ -4,6 +4,7 @@
 
 mod cli;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -100,9 +101,9 @@ fn main() -> ExitCode {
         let root = koopagit_core::tools::temp_dir();
         let _ = koopagit_core::tempfiles::purge(&root, std::time::SystemTime::now());
     });
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let invocation = if cli::is_upstream_syntax(&args) {
-        match Invocation::parse(&args) {
+        match Invocation::parse(args) {
             Ok(i) => i,
             Err(e) => {
                 msgbox::error("KoopaGit", &e.to_string());
@@ -292,7 +293,11 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
                 "KoopaGit",
                 &format!(
                     "Command not implemented: /command:{other}\n\nArguments: {}",
-                    inv.to_args().join(" ")
+                    inv.to_args()
+                        .iter()
+                        .map(|a| a.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 ),
             );
             Ok(1)

@@ -142,7 +142,7 @@ pub fn overlay_for_path(path: &Path, s: &OverlaySettings) -> Option<Overlay> {
         return None;
     }
     let repo = Repo::discover(path).ok()?;
-    let is_dir = path.is_dir();
+    let is_dir = koopagit_core::repo::is_tree_dir(path);
     if !s.filter.is_allowed(path) {
         return (s.show_excluded_as_normal && is_dir).then_some(Overlay::Normal);
     }
@@ -192,5 +192,32 @@ mod tests {
             overlay_for(WcStatus::Ignored, false, false, false, &hide),
             None
         );
+    }
+
+    /// An overlay on a tracked symlink shows the link's own status.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_symlink_has_its_own_overlay() {
+        use koopagit_core::git_cli::Git;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let v2 = dir.path().join("releases/v2");
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v2.join("f.txt"), "f\n").unwrap();
+        let link = dir.path().join("current");
+        symlink("releases/v2", &link).unwrap();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "link"]).unwrap();
+        let s = OverlaySettings::default();
+        assert_eq!(overlay_for_path(&link, &s), Some(Overlay::Normal));
+        std::fs::remove_file(&link).unwrap();
+        symlink("releases", &link).unwrap();
+        assert_eq!(overlay_for_path(&link, &s), Some(Overlay::Modified));
+        assert_eq!(overlay_for_path(&v2, &s), Some(Overlay::Normal));
     }
 }
