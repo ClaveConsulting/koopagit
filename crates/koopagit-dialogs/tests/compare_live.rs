@@ -82,4 +82,18 @@ fn compare_revisions_browses_diffs_in_place() {
     ctrl(w, K::DownArrow);
     assert_eq!(dlg.get_current_row(), 1);
     assert!(dlg.window().is_visible());
+
+    // "View Patch>>" shows the selected file's patch, loaded in the background.
+    dlg.invoke_toggle_patch();
+    let weak = dlg.as_weak();
+    assert!(
+        spin_until(move || {
+            weak.upgrade().is_some_and(|d| {
+                let t = d.get_patch_text();
+                t.contains("+++ b/b.txt") && !t.contains("a.rs")
+            })
+        }),
+        "the patch pane shows only the selected file: {}",
+        dlg.get_patch_text()
+    );
 }

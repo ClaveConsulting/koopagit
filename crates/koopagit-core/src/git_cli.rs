@@ -25,6 +25,15 @@ impl GitOutput {
     }
 }
 
+/// Output of [`Git::run_capped`]: stdout up to the cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capped {
+    pub text: String,
+    /// Git wrote more than the cap (the text ends after the last full line
+    /// before it), or `stop` ended the read.
+    pub cut: bool,
+}
+
 /// A git invocation rooted in a working directory.
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -112,6 +121,88 @@ impl Git {
                 stderr: out.stderr,
             })
         }
+    }
+
+    /// Runs `git <args>` and reads at most `cap` bytes of stdout, in pieces.
+    /// Past the cap, the text is cut after its last full line and git is
+    /// killed. `stop` is asked between reads; when it holds, git is killed
+    /// and what was read so far comes back marked as cut. A non-zero exit
+    /// of a git that was not killed is an error.
+    pub fn run_capped<I, S>(&self, args: I, cap: usize, stop: impl Fn() -> bool) -> Result<Capped>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        use std::io::Read;
+
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        let mut child = self
+            .command(args.iter().cloned())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // Drained on its own thread, so a chatty stderr never blocks git.
+        let stderr = child.stderr.take().map(|mut e| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = e.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut cut = false;
+        loop {
+            if stop() {
+                cut = true;
+                break;
+            }
+            let n = match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.into());
+                }
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > cap {
+                let end = buf[..cap]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |p| p + 1);
+                buf.truncate(end);
+                cut = true;
+                break;
+            }
+        }
+        drop(stdout);
+        if cut {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        let stderr = stderr
+            .and_then(|t| t.join().ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if !cut && !status.success() {
+            return Err(Error::GitFailed {
+                args: args
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                code: status.code(),
+                stderr,
+            });
+        }
+        Ok(Capped {
+            text: String::from_utf8_lossy(&buf).into_owned(),
+            cut,
+        })
     }
 }
 
@@ -320,5 +411,66 @@ mod tests {
         git.run(["checkout", "-f", "--end-of-options", "HEAD", "--", "f"])
             .unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("f")).unwrap(), "1");
+    }
+
+    fn repo_with_lines(n: usize) -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
+            git.run(["config", k, v]).unwrap();
+        }
+        std::fs::write(dir.path().join("f"), "").unwrap();
+        git.run(["add", "f"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        let text: String = (0..n).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.path().join("f"), text).unwrap();
+        (dir, git)
+    }
+
+    #[test]
+    fn capped_output_is_whole_when_short() {
+        let (_dir, git) = repo_with_lines(3);
+        let full = git.run(["diff", "--no-color"]).unwrap();
+        let got = git
+            .run_capped(["diff", "--no-color"], 1 << 20, || false)
+            .unwrap();
+        assert!(!got.cut);
+        assert_eq!(got.text, full);
+    }
+
+    #[test]
+    fn capped_output_is_cut_at_a_line_end() {
+        let (_dir, git) = repo_with_lines(50_000);
+        let full = git.run(["diff", "--no-color"]).unwrap();
+        let got = git
+            .run_capped(["diff", "--no-color"], 1000, || false)
+            .unwrap();
+        assert!(got.cut);
+        assert!(
+            got.text.len() <= 1000 && got.text.len() > 900,
+            "{}",
+            got.text.len()
+        );
+        assert!(got.text.ends_with('\n'));
+        assert!(full.starts_with(&got.text));
+    }
+
+    #[test]
+    fn capped_output_reports_git_errors() {
+        let (_dir, git) = repo_with_lines(1);
+        let err = git
+            .run_capped(["diff", "no-such-rev"], 1000, || false)
+            .unwrap_err();
+        assert!(err.to_string().contains("no-such-rev"), "{err}");
+    }
+
+    #[test]
+    fn capped_output_stops_when_asked() {
+        let (_dir, git) = repo_with_lines(50_000);
+        let got = git
+            .run_capped(["diff", "--no-color"], 1 << 30, || true)
+            .unwrap();
+        assert!(got.cut);
     }
 }

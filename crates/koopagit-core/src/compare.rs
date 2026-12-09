@@ -205,6 +205,54 @@ impl Repo {
     }
 }
 
+/// One path of a [`RevTree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeBlob {
+    /// The raw blob, as `git show <rev>:<path>` writes it.
+    Bytes(Vec<u8>),
+    /// No file at this path (nothing there, or a folder).
+    Missing,
+    Submodule,
+}
+
+/// The tree of one revision, resolved once to read many paths.
+pub struct RevTree<'r> {
+    tree: gix::Tree<'r>,
+}
+
+impl Repo {
+    /// The tree of `rev` (a commit, tag or tree).
+    pub fn rev_tree(&self, rev: &str) -> Result<RevTree<'_>> {
+        let tree = self
+            .gix()
+            .rev_parse_single(rev)
+            .map_err(Error::gix)?
+            .object()
+            .map_err(Error::gix)?
+            .peel_to_tree()
+            .map_err(Error::gix)?;
+        Ok(RevTree { tree })
+    }
+}
+
+impl RevTree<'_> {
+    /// The file at `path` (with `/` separators).
+    pub fn blob(&self, path: &str) -> Result<TreeBlob> {
+        let Some(entry) = self.tree.lookup_entry_by_path(path).map_err(Error::gix)? else {
+            return Ok(TreeBlob::Missing);
+        };
+        let mode = entry.mode();
+        if mode.is_commit() {
+            return Ok(TreeBlob::Submodule);
+        }
+        if mode.is_tree() {
+            return Ok(TreeBlob::Missing);
+        }
+        let object = entry.object().map_err(Error::gix)?;
+        Ok(TreeBlob::Bytes(object.detach().data))
+    }
+}
+
 fn read_worktree(path: &Path) -> Result<Content> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -406,6 +454,37 @@ mod tests {
             got.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[test]
+    fn rev_tree_reads_raw_blobs() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/e.bin"), b"x\0y").unwrap();
+        git.run(["add", "-A"]).unwrap();
+        let c1 = head(&git);
+        git.run([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{c1},sub"),
+        ])
+        .unwrap();
+        git.run(["commit", "-q", "-m", "two"]).unwrap();
+        let tree = repo.rev_tree("HEAD").unwrap();
+        assert_eq!(
+            tree.blob("a.txt").unwrap(),
+            TreeBlob::Bytes(b"a\n".to_vec())
+        );
+        assert_eq!(
+            tree.blob("d/e.bin").unwrap(),
+            TreeBlob::Bytes(b"x\0y".to_vec())
+        );
+        assert_eq!(tree.blob("nope.txt").unwrap(), TreeBlob::Missing);
+        assert_eq!(tree.blob("d").unwrap(), TreeBlob::Missing);
+        assert_eq!(tree.blob("sub").unwrap(), TreeBlob::Submodule);
+        assert!(repo.rev_tree("no-such-rev").is_err());
     }
 
     #[test]

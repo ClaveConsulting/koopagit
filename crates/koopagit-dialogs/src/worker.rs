@@ -13,6 +13,30 @@ use std::sync::mpsc::{Receiver, Sender};
 thread_local! {
     /// `apply` closures by sink id; they only live on the UI thread.
     static SINKS: RefCell<HashMap<u64, Box<dyn Any>>> = RefCell::new(HashMap::new());
+    /// `done` closures of [`background`] jobs by job id.
+    static JOBS: RefCell<HashMap<u64, Box<dyn Any>>> = RefCell::new(HashMap::new());
+}
+
+/// Runs `job` on a new thread, then `done` with its result on the UI thread.
+/// Call it on the UI thread. `done` should hold weak handles: it runs even
+/// when the window that started the job is gone.
+pub fn background<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(T) + 'static,
+) {
+    static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+    let done: Box<dyn FnOnce(T)> = Box::new(done);
+    JOBS.with(|j| j.borrow_mut().insert(id, Box::new(done)));
+    std::thread::spawn(move || {
+        let result = job();
+        let _ = slint::invoke_from_event_loop(move || {
+            let done = JOBS.with(|j| j.borrow_mut().remove(&id));
+            if let Some(done) = done.and_then(|d| d.downcast::<Box<dyn FnOnce(T)>>().ok()) {
+                done(result);
+            }
+        });
+    });
 }
 
 /// The handle a worker uses to report results of one request.

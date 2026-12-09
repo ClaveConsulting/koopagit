@@ -21,7 +21,7 @@ use koopagit_core::Repo;
 use koopagit_core::fileops;
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
-use koopagit_core::listops::{self, IndexFlag};
+use koopagit_core::listops::{self, BatchReport, IndexFlag};
 use koopagit_core::settings::Settings;
 use koopagit_core::status::Action as StatusAction;
 use slint::{Model, ModelRc, VecModel};
@@ -966,34 +966,28 @@ impl FileListMenu {
                             .collect::<Vec<_>>(),
                     );
                 }
-                let git = self.git();
-                let mut done = 0;
+                // Added files are deleted and dropped from the index when
+                // reverted to the parent; the rest are checked out.
+                let (mut checkout, mut added) = (Vec::new(), Vec::new());
                 for it in items {
-                    let res = if action == A::RevertToParent
-                        && it.entry.action() == StatusAction::Added
-                    {
-                        let _ = std::fs::remove_file(self.full(&it.entry.path));
-                        git.run(listops::unstage_if_present(std::slice::from_ref(
-                            &it.entry.path,
-                        )))
+                    if action == A::RevertToParent && it.entry.action() == StatusAction::Added {
+                        added.push(it.entry.path.clone());
+                    } else if action == A::RevertToParent {
+                        checkout.push(it.entry.old_path.clone().unwrap_or(it.entry.path.clone()));
                     } else {
-                        let path = if action == A::RevertToParent {
-                            it.entry.old_path.clone().unwrap_or(it.entry.path.clone())
-                        } else {
-                            it.entry.path.clone()
-                        };
-                        git.run(listops::checkout_from(&rev, &[path]))
-                    };
-                    match res {
-                        Ok(_) => done += 1,
-                        Err(e) => msgbox::ask_async("KoopaGit", &e.to_string(), &["OK"], |_| {}),
+                        checkout.push(it.entry.path.clone());
                     }
                 }
-                msgbox::ask_async(
-                    "KoopaGit",
-                    &format!("{done} files reverted to {rev}."),
-                    &["OK"],
-                    |_| {},
+                let workdir = env.workdir.clone();
+                let job_rev = rev.clone();
+                crate::worker::background(
+                    move || {
+                        for path in &added {
+                            let _ = std::fs::remove_file(workdir.join(path));
+                        }
+                        listops::revert_batch(&Git::new(&workdir), &job_rev, &checkout, &added)
+                    },
+                    move |report: BatchReport| tell(&revert_summary(&rev, &report)),
                 );
             }
             A::Log | A::LogSubmodule | A::LogOldName => {
@@ -1027,13 +1021,28 @@ impl FileListMenu {
                 else {
                     return Ok(());
                 };
-                for it in items.iter().filter(|i| !i.is_dir) {
-                    let target = dir.join(&it.entry.path);
-                    if let Some(p) = target.parent() {
-                        std::fs::create_dir_all(p)?;
-                    }
-                    std::fs::write(&target, self.contents(&env, &it.entry.path)?)?;
-                }
+                let paths: Vec<String> = items
+                    .iter()
+                    .filter(|i| !i.is_dir)
+                    .map(|i| i.entry.path.clone())
+                    .collect();
+                let rev = env.current_version.clone().unwrap_or_default();
+                let workdir = env.workdir.clone();
+                crate::worker::background(
+                    // The Log may show a bare repository.
+                    move || match Repo::discover_including_bare(&workdir) {
+                        Ok(repo) => listops::export_files(&repo, &rev, &paths, &dir),
+                        Err(e) => BatchReport {
+                            done: 0,
+                            failed: paths.into_iter().map(|p| (p, e.to_string())).collect(),
+                        },
+                    },
+                    |report: BatchReport| {
+                        if let Some(text) = export_failures(&report) {
+                            tell(&text);
+                        }
+                    },
+                );
             }
             A::SaveAs => {
                 let name = save_as_name(&first.entry.path, env.current_version.as_deref());
@@ -1233,6 +1242,54 @@ pub fn save_as_name(rel: &str, rev: Option<&str>) -> String {
     }
 }
 
+/// The message after "Revert to revision" in Changed Files: none when every
+/// file was reverted.
+pub(crate) fn revert_failures(rev: &str, report: &BatchReport) -> Option<String> {
+    (!report.failed.is_empty()).then(|| {
+        let header = format!(
+            "{} of {} files could not be reverted to {rev}:",
+            report.failed.len(),
+            report.total()
+        );
+        with_failure_lines(header, report)
+    })
+}
+
+/// The message after "Revert to this revision" / "Revert to parent
+/// revision" in the file list: the count, then any failures.
+fn revert_summary(rev: &str, report: &BatchReport) -> String {
+    let done = format!("{} files reverted to {rev}.", report.done);
+    if report.failed.is_empty() {
+        done
+    } else {
+        with_failure_lines(done + "\n", report)
+    }
+}
+
+/// The message after "Export selection to...": none when every file was
+/// exported.
+pub(crate) fn export_failures(report: &BatchReport) -> Option<String> {
+    (!report.failed.is_empty()).then(|| {
+        let header = format!(
+            "{} of {} files could not be exported:",
+            report.failed.len(),
+            report.total()
+        );
+        with_failure_lines(header, report)
+    })
+}
+
+fn with_failure_lines(header: String, report: &BatchReport) -> String {
+    let mut lines = vec![header];
+    lines.extend(report.failure_lines());
+    lines.join("\n")
+}
+
+/// Shows `text` in one "KoopaGit" message box.
+pub(crate) fn tell(text: &str) {
+    msgbox::ask_async("KoopaGit", text, &["OK"], |_| {});
+}
+
 /// `RevertWithRecycleBin`: puts copies of the files in the trash before they
 /// are overwritten, so the old content can be recovered from there.
 fn trash_copies(files: &[PathBuf]) {
@@ -1326,6 +1383,33 @@ fn open_with(p: &Path) {
 mod tests {
     use super::*;
     use koopagit_core::status::StatusEntry;
+
+    #[test]
+    fn batch_messages() {
+        let ok = BatchReport {
+            done: 3,
+            failed: vec![],
+        };
+        assert_eq!(revert_failures("A", &ok), None);
+        assert_eq!(export_failures(&ok), None);
+        assert_eq!(revert_summary("A", &ok), "3 files reverted to A.");
+        let bad = BatchReport {
+            done: 2,
+            failed: vec![("x.txt".into(), "error: no".into())],
+        };
+        assert_eq!(
+            revert_failures("A", &bad).unwrap(),
+            "1 of 3 files could not be reverted to A:\nx.txt: error: no"
+        );
+        assert_eq!(
+            export_failures(&bad).unwrap(),
+            "1 of 3 files could not be exported:\nx.txt: error: no"
+        );
+        assert_eq!(
+            revert_summary("A", &bad),
+            "2 files reverted to A.\n\nx.txt: error: no"
+        );
+    }
 
     #[test]
     fn save_as_names() {

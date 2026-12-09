@@ -4,14 +4,17 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use koopagit_core::Repo;
 use koopagit_core::compare::{RevPair, Side};
 use koopagit_core::diff;
 use koopagit_core::diffload::{FileDiff, file_diff};
 use koopagit_core::extras::{ChangedFile, DiffOptions, is_working_tree};
+use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
+use koopagit_core::listops::{self, BatchReport};
 use koopagit_core::settings::Settings;
 use koopagit_core::status::Action;
 use koopagit_core::trace::Trace;
@@ -19,7 +22,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffcmd::{rev_title, start_diff, wt_title};
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
-use crate::filelist_actions::FileListHandler;
+use crate::filelist_actions::{FileListHandler, export_failures, revert_failures, tell};
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
@@ -141,6 +144,16 @@ pub fn open_for_test(repo_dir: PathBuf, rev1: &str, rev2: &str) -> DialogResult<
     build(repo_dir, Settings::default(), rev1, rev2, "")
 }
 
+/// The most patch text the patch pane shows.
+const PATCH_CAP: usize = 256 * 1024;
+
+/// The last line of a patch cut at [`PATCH_CAP`].
+const PATCH_CUT_NOTE: &str = "[The patch is longer than 256 KiB and was cut here. Open the files in KoopaGitMerge to see all changes.]";
+
+/// How long the patch pane waits after a selection change
+/// (`CFileDiffDlg`'s `FILEDIFF_TIMER`).
+const PATCH_DELAY: Duration = Duration::from_millis(100);
+
 /// Shown in the diff pane when a side can't be read.
 const READ_ERROR_TEXT: &str =
     "The file could not be read. Press Enter to open it in KoopaGitMerge.";
@@ -223,6 +236,74 @@ fn pane_options(d: &FileDiffDialog) -> diff::DiffOptions {
     crate::diffpane::pane_options(d, menu)
 }
 
+/// The list's whitespace options (the Diff Options menu).
+fn list_options(d: &FileDiffDialog) -> DiffOptions {
+    DiffOptions {
+        ignore_space_at_eol: d.get_opt_eol(),
+        ignore_space_change: d.get_opt_change(),
+        ignore_all_space: d.get_opt_all(),
+        ignore_blank_lines: d.get_opt_blank(),
+    }
+}
+
+/// One request of the patch pane.
+struct PatchReq {
+    rev1: String,
+    rev2: String,
+    opts: DiffOptions,
+    /// The selected files' paths; empty for the whole comparison.
+    paths: Vec<String>,
+}
+
+/// Runs a patch request on the patch worker.
+fn load_patch(git: &Git, req: PatchReq, emit: &Emit<String>) {
+    let text = patch_text(git, &req, PATCH_CAP, listops::PATH_BUDGET, || {
+        emit.is_stale()
+    });
+    emit.send(text);
+}
+
+/// The patch of `req`, at most `cap` bytes, with the cut note, or git's
+/// error. A long path list runs as one `git diff` per chunk of `budget`
+/// characters of paths, until the cap.
+fn patch_text(
+    git: &Git,
+    req: &PatchReq,
+    cap: usize,
+    budget: usize,
+    stop: impl Fn() -> bool,
+) -> String {
+    let chunks = if req.paths.is_empty() {
+        vec![&req.paths[..]]
+    } else {
+        listops::path_chunks(&req.paths, budget)
+    };
+    let mut text = String::new();
+    for chunk in chunks {
+        // Lossy decoding can make the text longer than the bytes read.
+        let room = cap.saturating_sub(text.len());
+        if room == 0 {
+            text += PATCH_CUT_NOTE;
+            break;
+        }
+        let args = patch_args(&req.rev1, &req.rev2, &req.opts, chunk);
+        match git.run_capped(&args, room, &stop) {
+            Ok(c) => {
+                text += &c.text;
+                if c.cut {
+                    text += PATCH_CUT_NOTE;
+                    break;
+                }
+            }
+            Err(e) => {
+                text = e.to_string();
+                break;
+            }
+        }
+    }
+    text
+}
+
 fn build(
     repo_dir: PathBuf,
     settings: Settings,
@@ -256,17 +337,12 @@ fn build(
     let repo = Rc::new(repo);
     let rows_model = Rc::new(VecModel::<FileRow>::default());
     dlg.set_rows(ModelRc::from(rows_model.clone()));
-    let menu = Rc::new(ChangedFilesMenu {
-        state: state.clone(),
-        rows: rows_model.clone(),
-        sel: RefCell::new(Selection::default()),
-        cache: MenuCache::default(),
-        repo: repo.clone(),
-        settings: settings.clone(),
-        reload: RefCell::new(None),
-        on_current: RefCell::new(None),
-        last_current: std::cell::Cell::new(None),
-    });
+    let menu = ChangedFilesMenu::new(
+        state.clone(),
+        rows_model.clone(),
+        repo.clone(),
+        settings.clone(),
+    );
     menu.install(&dlg.global::<FileListBridge>());
 
     // The built-in diff follows the current row, loaded off the UI thread.
@@ -367,13 +443,69 @@ fn build(
             });
     }
 
+    // The patch pane ("View Patch>>"): the selected files' patch, or the
+    // whole comparison when none is selected, loaded off the UI thread.
+    let request_patch: Rc<dyn Fn()> = {
+        let patch_worker = {
+            let git = repo.git();
+            let weak = dlg.as_weak();
+            Rc::new(LatestWorker::spawn(
+                move || git,
+                |git: &mut Git, req: PatchReq, emit: &Emit<String>| load_patch(git, req, emit),
+                move |text: String| {
+                    if let Some(d) = weak.upgrade() {
+                        d.set_patch_text(text.into());
+                    }
+                },
+            ))
+        };
+        let submit = {
+            let weak = dlg.as_weak();
+            let menu = Rc::downgrade(&menu);
+            move || {
+                let (Some(d), Some(menu)) = (weak.upgrade(), menu.upgrade()) else {
+                    return;
+                };
+                if !d.get_patch_visible() {
+                    return;
+                }
+                let paths = patch_paths(&menu.selected());
+                let st = menu.state.borrow();
+                if st.files.is_empty() {
+                    patch_worker.cancel();
+                    d.set_patch_text(SharedString::new());
+                    return;
+                }
+                patch_worker.submit(PatchReq {
+                    rev1: st.rev1.clone(),
+                    rev2: st.rev2.clone(),
+                    opts: list_options(&d),
+                    paths,
+                });
+            }
+        };
+        let submit = Rc::new(submit);
+        let timer = slint::Timer::default();
+        Rc::new(move || {
+            let submit = submit.clone();
+            timer.start(slint::TimerMode::SingleShot, PATCH_DELAY, move || submit());
+        })
+    };
+    {
+        let request_patch = request_patch.clone();
+        menu.set_on_selection(move || request_patch());
+    }
+
     let apply_filter = {
         let state = state.clone();
         let weak = dlg.as_weak();
         let rows_model = rows_model.clone();
-        let menu = menu.clone();
+        // Weak: `menu.reload` holds `reload`, which holds this closure.
+        let menu = Rc::downgrade(&menu);
         Rc::new(move || {
-            let Some(d) = weak.upgrade() else { return };
+            let (Some(d), Some(menu)) = (weak.upgrade(), menu.upgrade()) else {
+                return;
+            };
             let kept = menu.current_path();
             let mut st = state.borrow_mut();
             let filter = d.get_filter_text().to_string();
@@ -411,6 +543,7 @@ fn build(
         let weak = dlg.as_weak();
         let repo = repo.clone();
         let apply_filter = apply_filter.clone();
+        let request_patch = request_patch.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             let r1 = parse_shown(&d.get_rev1_text());
@@ -419,7 +552,11 @@ fn build(
                 if !rev.is_empty() && repo.resolve_commit(rev).is_none() {
                     // IDS_PROC_REFINVALID
                     d.set_list_text(format!("\"{rev}\" is invalid.").into());
-                    d.set_rows(ModelRc::default());
+                    // Empty the shared model rather than replacing it, so
+                    // the next reload still reaches the dialog.
+                    state.borrow_mut().files.clear();
+                    apply_filter();
+                    request_patch();
                     return;
                 }
             }
@@ -443,12 +580,7 @@ fn build(
             }
             d.set_log_enabled(!r1.is_empty() && !r2.is_empty());
             d.set_swap_enabled(!r2.is_empty());
-            let opts = DiffOptions {
-                ignore_space_at_eol: d.get_opt_eol(),
-                ignore_space_change: d.get_opt_change(),
-                ignore_all_space: d.get_opt_all(),
-                ignore_blank_lines: d.get_opt_blank(),
-            };
+            let opts = list_options(&d);
             d.set_list_text(SharedString::new());
             match repo.changed_files(&r1, &r2, &opts, d.get_opt_ancestor()) {
                 Ok(files) => {
@@ -463,9 +595,7 @@ fn build(
                 }
             }
             apply_filter();
-            if d.get_patch_visible() {
-                d.set_patch_text(patch_text(&repo, &state.borrow(), None).into());
-            }
+            request_patch();
         })
     };
     *menu.reload.borrow_mut() = Some(reload.clone());
@@ -565,15 +695,13 @@ fn build(
         });
     }
     {
-        let state = state.clone();
-        let repo = repo.clone();
         let weak = dlg.as_weak();
         dlg.on_toggle_patch(move || {
             let Some(d) = weak.upgrade() else { return };
             let show = !d.get_patch_visible();
             d.set_patch_visible(show);
             if show {
-                d.set_patch_text(patch_text(&repo, &state.borrow(), None).into());
+                request_patch();
             }
         });
     }
@@ -589,20 +717,36 @@ fn build(
     Ok(dlg)
 }
 
-/// The unified diff shown in the patch pane.
-fn patch_text(repo: &Repo, st: &ChangedFilesState, only: Option<&str>) -> String {
+/// `CFileDiffDlg::FillPatchView`'s `git diff`: the patch of `paths`, or the
+/// whole comparison with its stat when `paths` is empty.
+fn patch_args(rev1: &str, rev2: &str, opts: &DiffOptions, paths: &[String]) -> Vec<String> {
     let mut args = vec!["diff".to_owned(), "--no-color".to_owned(), "-M".to_owned()];
-    match (st.rev1.is_empty(), st.rev2.is_empty()) {
-        (false, false) => args.extend([st.rev1.clone(), st.rev2.clone()]),
-        (false, true) => args.push(st.rev1.clone()),
-        (true, false) => args.extend(["-R".to_owned(), st.rev2.clone()]),
+    if paths.is_empty() {
+        args.extend(["--stat".to_owned(), "-p".to_owned()]);
+    }
+    args.extend(opts.args());
+    match (rev1.is_empty(), rev2.is_empty()) {
+        (false, false) => args.extend([rev1.to_owned(), rev2.to_owned()]),
+        (false, true) => args.push(rev1.to_owned()),
+        (true, false) => args.extend(["-R".to_owned(), rev2.to_owned()]),
         (true, true) => {}
     }
     args.push("--".to_owned());
-    if let Some(p) = only {
-        args.push(p.to_owned());
+    args.extend(paths.iter().cloned());
+    args
+}
+
+/// The paths a patch of `files` covers: each path, and the old path of a
+/// rename or a copy.
+fn patch_paths(files: &[ChangedFile]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for f in files {
+        paths.push(f.path.clone());
+        if let (Some(old), Action::Renamed | Action::Copied) = (&f.old_path, f.action) {
+            paths.push(old.clone());
+        }
     }
-    repo.git().run(args).unwrap_or_else(|e| e.to_string())
+    paths
 }
 
 /// `CFileDiffDlg::DoDiff`: two-way diff of one row.
@@ -699,6 +843,11 @@ pub(crate) struct ChangedFilesMenu {
     /// Called when the current row changes (the built-in diff follows it).
     on_current: RefCell<Option<crate::filelist_actions::CurrentHook>>,
     last_current: std::cell::Cell<Option<usize>>,
+    /// Called when the set of selected rows changes (the patch pane).
+    on_selection: RefCell<Option<Rc<dyn Fn()>>>,
+    last_selected: RefCell<Vec<usize>>,
+    /// This menu, for background jobs that reload the list when they end.
+    me: Weak<ChangedFilesMenu>,
 }
 
 impl ChangedFilesMenu {
@@ -709,7 +858,7 @@ impl ChangedFilesMenu {
         repo: Rc<Repo>,
         settings: Settings,
     ) -> Rc<Self> {
-        Rc::new(ChangedFilesMenu {
+        Rc::new_cyclic(|me| ChangedFilesMenu {
             state,
             rows,
             sel: RefCell::new(Selection::default()),
@@ -719,6 +868,9 @@ impl ChangedFilesMenu {
             reload: RefCell::new(None),
             on_current: RefCell::new(None),
             last_current: std::cell::Cell::new(None),
+            on_selection: RefCell::new(None),
+            last_selected: RefCell::new(Vec::new()),
+            me: me.clone(),
         })
     }
 
@@ -737,6 +889,22 @@ impl ChangedFilesMenu {
         *self.on_current.borrow_mut() = Some(Rc::new(f));
     }
 
+    pub(crate) fn set_on_selection(&self, f: impl Fn() + 'static) {
+        *self.on_selection.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn notify_selection(&self) {
+        let rows: Vec<usize> = self.sel.borrow().rows().collect();
+        if *self.last_selected.borrow() == rows {
+            return;
+        }
+        *self.last_selected.borrow_mut() = rows;
+        let hook = self.on_selection.borrow().clone();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
     fn notify_current(&self) {
         let current = self.sel.borrow().current();
         if self.last_current.replace(current) != current {
@@ -751,7 +919,9 @@ impl ChangedFilesMenu {
     fn current_path(&self) -> Option<String> {
         let row = self.sel.borrow().current()?;
         let st = self.state.borrow();
-        st.filtered.get(row).map(|&i| st.files[i].path.clone())
+        // `filtered` may still index files a failed reload just cleared.
+        let &i = st.filtered.get(row)?;
+        st.files.get(i).map(|f| f.path.clone())
     }
 
     fn select_row(&self, row: usize) {
@@ -819,6 +989,7 @@ impl ChangedFilesMenu {
         *self.sel.borrow_mut() = Selection::default();
         self.cache.invalidate();
         self.notify_current();
+        self.notify_selection();
     }
 
     /// Updates the `selected` flags in place, so a row that owns an open
@@ -838,6 +1009,7 @@ impl ChangedFilesMenu {
         }
         self.cache.invalidate();
         self.notify_current();
+        self.notify_selection();
     }
 
     fn selected(&self) -> Vec<ChangedFile> {
@@ -910,33 +1082,32 @@ impl ChangedFilesMenu {
                 }
             }
             A::Revert1 | A::Revert2 => {
-                let rev = if action == A::Revert1 { &rev1 } else { &rev2 };
-                let git = self.repo.git();
-                let mut errors = Vec::new();
-                for f in &files {
-                    // Revert to rev1 restores the file under its old name.
-                    let path = match (&f.old_path, action) {
-                        (Some(old), A::Revert1) => old.clone(),
-                        _ => f.path.clone(),
-                    };
-                    let exists = git
-                        .output(["cat-file", "-e", &format!("{rev}:{path}")])
-                        .is_ok_and(|o| o.success());
-                    let args: Vec<String> = if exists {
-                        revert_args(rev, &path)
-                    } else {
-                        ["rm", "--cached", "--ignore-unmatch", "--", &path]
-                            .map(str::to_owned)
-                            .to_vec()
-                    };
-                    if let Err(e) = git.run(&args) {
-                        errors.push(e.to_string());
-                    }
-                }
-                if !errors.is_empty() {
-                    msgbox::ask_async("KoopaGit", &errors.join("\n"), &["OK"], |_| {});
-                }
-                self.after_change();
+                let rev = if action == A::Revert1 { rev1 } else { rev2 };
+                let paths = revert_paths(&files, action == A::Revert1);
+                let workdir = self.repo.workdir().to_owned();
+                let job_rev = rev.clone();
+                let me = self.me.clone();
+                crate::worker::background(
+                    move || {
+                        let repo = match Repo::discover(&workdir) {
+                            Ok(r) => r,
+                            Err(e) => return failed_all(paths, &e.to_string()),
+                        };
+                        // Paths missing at the revision leave the index;
+                        // the working-tree file stays.
+                        let (checkout, unstage) =
+                            listops::split_by_presence(&repo, &job_rev, paths);
+                        listops::revert_batch(&repo.git(), &job_rev, &checkout, &unstage)
+                    },
+                    move |report: BatchReport| {
+                        if let Some(text) = revert_failures(&rev, &report) {
+                            tell(&text);
+                        }
+                        if let Some(m) = me.upgrade() {
+                            m.after_change();
+                        }
+                    },
+                );
             }
             A::Log => {
                 let mut inv = Invocation::new("log").with_paths([self.full(&first.path)]);
@@ -962,9 +1133,24 @@ impl ChangedFilesMenu {
                 else {
                     return;
                 };
-                for f in files.iter().filter(|f| !f.is_submodule) {
-                    report(self.export_one(f, &rev2, &dir));
-                }
+                let paths: Vec<String> = files
+                    .iter()
+                    .filter(|f| !f.is_submodule)
+                    .map(|f| f.path.clone())
+                    .collect();
+                let workdir = self.repo.workdir().to_owned();
+                crate::worker::background(
+                    // The Log may show a bare repository.
+                    move || match Repo::discover_including_bare(&workdir) {
+                        Ok(repo) => listops::export_files(&repo, &rev2, &paths, &dir),
+                        Err(e) => failed_all(paths, &e.to_string()),
+                    },
+                    |report: BatchReport| {
+                        if let Some(text) = export_failures(&report) {
+                            tell(&text);
+                        }
+                    },
+                );
             }
             A::LogSubmodule => {
                 spawn_launcher(&Invocation::new("log").with_paths([self.full(&first.path)]));
@@ -992,33 +1178,26 @@ impl ChangedFilesMenu {
             }
         }
     }
-
-    /// Writes one file as of `rev` (working tree when empty) below `dir`.
-    fn export_one(&self, f: &ChangedFile, rev: &str, dir: &Path) -> DialogResult {
-        let target = dir.join(&f.path);
-        if let Some(p) = target.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        if rev.is_empty() {
-            std::fs::copy(self.full(&f.path), &target)?;
-        } else {
-            let out = self
-                .repo
-                .git()
-                .command(["show", &format!("{rev}:{}", f.path)])
-                .output()?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
-            }
-            std::fs::write(&target, out.stdout)?;
-        }
-        Ok(())
-    }
 }
 
-/// `git checkout <rev> -- <path>` (the old path for renames at rev1).
-fn revert_args(rev: &str, path: &str) -> Vec<String> {
-    ["checkout", rev, "--", path].map(str::to_owned).to_vec()
+/// The paths "Revert to revision" restores: a rename or a copy reverted to
+/// version 1 comes back under its old name.
+fn revert_paths(files: &[ChangedFile], to_rev1: bool) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| match &f.old_path {
+            Some(old) if to_rev1 => old.clone(),
+            _ => f.path.clone(),
+        })
+        .collect()
+}
+
+/// A report where every path failed with `error`.
+fn failed_all(paths: Vec<String>, error: &str) -> BatchReport {
+    BatchReport {
+        done: 0,
+        failed: paths.into_iter().map(|p| (p, error.to_owned())).collect(),
+    }
 }
 
 /// `/command:showcompare /unified` for one file; the working tree as rev1 is
@@ -1093,22 +1272,13 @@ mod tests {
         let rows = Rc::new(VecModel::from(
             files.iter().map(to_row).collect::<Vec<FileRow>>(),
         ));
-        let menu = Rc::new(ChangedFilesMenu {
-            state: Rc::new(RefCell::new(ChangedFilesState {
-                rev1: "a".into(),
-                rev2: "b".into(),
-                filtered: (0..n).collect(),
-                files,
-            })),
-            rows,
-            sel: RefCell::new(Selection::default()),
-            cache: MenuCache::default(),
-            repo: Rc::new(repo),
-            settings: Settings::default(),
-            reload: RefCell::new(None),
-            on_current: RefCell::new(None),
-            last_current: std::cell::Cell::new(None),
-        });
+        let state = Rc::new(RefCell::new(ChangedFilesState {
+            rev1: "a".into(),
+            rev2: "b".into(),
+            filtered: (0..n).collect(),
+            files,
+        }));
+        let menu = ChangedFilesMenu::new(state, rows, Rc::new(repo), Settings::default());
         (dir, menu)
     }
 
@@ -1127,6 +1297,105 @@ mod tests {
         m.pressed(2, false, false);
         m.reset_selection();
         assert_eq!(*seen.borrow(), [Some(0), Some(2), None]);
+    }
+
+    #[test]
+    fn selection_changes_are_reported_once() {
+        let (_dir, m) = test_menu(3);
+        let count = Rc::new(std::cell::Cell::new(0));
+        {
+            let count = count.clone();
+            m.set_on_selection(move || count.set(count.get() + 1));
+        }
+        m.pressed(0, false, false);
+        assert_eq!(count.get(), 1);
+        m.pressed(0, false, false);
+        assert_eq!(count.get(), 1, "same rows again: no call");
+        // Adding a row keeps the current row but changes the selection.
+        m.pressed(2, true, false);
+        assert_eq!(count.get(), 2);
+        m.reset_selection();
+        assert_eq!(count.get(), 3);
+        m.reset_selection();
+        assert_eq!(count.get(), 3);
+    }
+
+    #[test]
+    fn patch_arguments() {
+        let none = DiffOptions::default();
+        let paths = ["a.txt".to_owned(), "b.txt".to_owned()];
+        let line = |r1, r2, o: &DiffOptions, p: &[String]| patch_args(r1, r2, o, p).join(" ");
+        assert_eq!(
+            line("A", "B", &none, &paths),
+            "diff --no-color -M A B -- a.txt b.txt"
+        );
+        assert_eq!(
+            line("A", "", &none, &paths[..1]),
+            "diff --no-color -M A -- a.txt"
+        );
+        assert_eq!(
+            line("", "B", &none, &[]),
+            "diff --no-color -M --stat -p -R B --"
+        );
+        assert_eq!(line("", "", &none, &[]), "diff --no-color -M --stat -p --");
+        let all = DiffOptions {
+            ignore_space_at_eol: true,
+            ignore_space_change: true,
+            ignore_all_space: true,
+            ignore_blank_lines: true,
+        };
+        assert_eq!(
+            line("A", "B", &all, &[]),
+            "diff --no-color -M --stat -p --ignore-space-at-eol --ignore-space-change \
+             --ignore-all-space --ignore-blank-lines A B --"
+        );
+        let files = [
+            cf("new.rs", Some("old.rs"), Action::Renamed),
+            cf("copy.rs", Some("orig.rs"), Action::Copied),
+            cf("m.rs", Some("ignored.rs"), Action::Modified),
+        ];
+        assert_eq!(
+            patch_paths(&files),
+            ["new.rs", "old.rs", "copy.rs", "orig.rs", "m.rs"]
+        );
+    }
+
+    #[test]
+    fn patch_text_in_chunks_stays_within_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let names = ["a.txt", "b.txt", "c.txt"];
+        for n in names {
+            std::fs::write(dir.path().join(n), "x\n").unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        // Latin-1 text: each byte decodes to a 3-byte replacement character.
+        for n in names {
+            std::fs::write(dir.path().join(n), vec![0xE9u8; 400]).unwrap();
+        }
+        let req = |paths: &[&str]| PatchReq {
+            rev1: "HEAD".into(),
+            rev2: String::new(),
+            opts: DiffOptions::default(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        };
+        // One path per chunk; the first chunk alone decodes past the cap.
+        let text = patch_text(&git, &req(&names), 1000, 1, || false);
+        assert!(text.contains("+++ b/a.txt"), "{text}");
+        assert!(text.len() > 1000 + PATCH_CUT_NOTE.len());
+        assert!(text.ends_with(PATCH_CUT_NOTE), "{text}");
+        assert!(!text.contains("b.txt"), "{text}");
+        // Under the cap, every chunk's patch is joined.
+        let text = patch_text(&git, &req(&names), 1 << 20, 1, || false);
+        for n in names {
+            assert!(text.contains(&format!("+++ b/{n}")), "{text}");
+        }
+        assert!(!text.contains(PATCH_CUT_NOTE));
     }
 
     fn cf(path: &str, old: Option<&str>, action: Action) -> ChangedFile {
@@ -1184,6 +1453,11 @@ mod tests {
         let inv = unified_invocation(Path::new("/r/a"), "", "B");
         assert_eq!(inv.get("revision1"), Some("B"));
         assert!(inv.has("unified"));
-        assert_eq!(revert_args("HEAD", "x").join(" "), "checkout HEAD -- x");
+        let files = [
+            cf("new.rs", Some("old.rs"), Action::Renamed),
+            cf("m.rs", None, Action::Modified),
+        ];
+        assert_eq!(revert_paths(&files, true), ["old.rs", "m.rs"]);
+        assert_eq!(revert_paths(&files, false), ["new.rs", "m.rs"]);
     }
 }
