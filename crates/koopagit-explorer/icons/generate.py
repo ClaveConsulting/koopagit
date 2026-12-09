@@ -14,6 +14,9 @@ Sizes 16, 24, 32 and 48 px are 32-bit DIBs; 256 px is a PNG.
     python3 generate.py          write the nine files
     python3 generate.py --check  exit 1 when a committed file differs
 
+--check compares the images, not the compressed bytes: zlib builds (zlib,
+zlib-ng) compress the same PNG data differently.
+
 Standard library only.
 """
 
@@ -223,6 +226,30 @@ def icon(name, overlay_id):
     return out + b"".join(data for _, data in images)
 
 
+def canonical(ico):
+    """The ICO with each PNG entry's IDAT data decompressed, for --check."""
+    count = struct.unpack_from("<H", ico, 4)[0]
+    parts = [ico[:6]]
+    for i in range(count):
+        entry = ico[6 + 16 * i : 22 + 16 * i]
+        size, offset = struct.unpack_from("<II", entry, 8)
+        image = ico[offset : offset + size]
+        if image.startswith(b"\x89PNG"):
+            idat, at = b"", 8
+            while at < len(image):
+                length = struct.unpack_from(">I", image, at)[0]
+                kind = image[at + 4 : at + 8]
+                data = image[at + 8 : at + 8 + length]
+                idat += data if kind == b"IDAT" else b""
+                parts.append(kind + (data if kind == b"IHDR" else b""))
+                at += 12 + length
+            image = zlib.decompress(idat)
+            entry = entry[:8]
+        parts.append(entry)
+        parts.append(image)
+    return parts
+
+
 def main(argv):
     check = "--check" in argv[1:]
     differ = []
@@ -230,7 +257,11 @@ def main(argv):
         path = HERE / f"{name}Icon.ico"
         data = icon(name, overlay_id)
         if check:
-            if not path.exists() or path.read_bytes() != data:
+            try:
+                same = canonical(path.read_bytes()) == canonical(data)
+            except (OSError, struct.error, zlib.error):
+                same = False
+            if not same:
                 differ.append(path.name)
         else:
             path.write_bytes(data)

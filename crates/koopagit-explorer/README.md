@@ -35,7 +35,11 @@ The DLL writes and removes its own keys, with the path it was loaded from:
   user only (HKCU, no administrator rights);
   `regsvr32 /u /n /i:user koopagit_explorer.dll` removes it.
 
-Restart Explorer afterwards (`install.ps1` does both). The keys are listed in
+Restart Explorer afterwards (`install.ps1` does both). `install.ps1` registers
+per user when the install folder is under `%LOCALAPPDATA%` or
+`%USERPROFILE%`, or is writable and the installer does not run as
+administrator; it registers per machine otherwise, so an administrator's
+install into Program Files is for every user. The keys are listed in
 `src/registry.rs`: the ten COM classes, the context menu for `*`, `Directory`,
 `Directory\Background`, `Drive`, `Folder`, `lnkfile`, `InternetShortcut`,
 `LibraryFolder` and `LibraryFolder\background`, the nine overlay identifiers
@@ -70,8 +74,9 @@ are KoopaGit's own (`{5e1a8f0X-...}`), so it can coexist with TortoiseGit.
 - The folder-background path has no 260-character limit.
 - When Explorer did not load an overlay handler (it loads only 15 in all),
   that slot falls back one step as upstream: Added, Deleted and Conflict show
-  Modified, Modified shows Normal, Locked shows ReadOnly, ReadOnly shows
-  Normal. A handler counts as loaded once Explorer called its
-  `GetOverlayInfo`.
+  Modified, and Modified shows Normal. A skip-worktree file whose Locked slot
+  is not loaded shows ReadOnly when it is also assume-valid and ReadOnly is
+  loaded, and Normal otherwise. A handler counts as loaded once Explorer
+  called its `GetOverlayInfo`.
 - Not implemented yet: Windows 11 `IExplorerCommand` menu, right-drag menu,
   menu icons.
