@@ -1,0 +1,78 @@
+name: macOS nightly
+
+# macOS is left out of the per-PR CI (ci.yml) because the hosted macOS
+# runners are slow. This runs the same clippy + test job once a day, but
+# only when main has code changes since the last nightly run.
+
+on:
+  schedule:
+    - cron: "0 3 * * *" # 03:00 UTC daily
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Run even if nothing changed since the last nightly run
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "Forced run."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Commit tested by the last nightly run that finished (pass or fail).
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/macos-nightly.yml/runs?branch=main&status=completed&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0].head_sha // empty')
+          if [ -z "$last" ] || ! git cat-file -e "$last^{commit}" 2>/dev/null; then
+            echo "No usable previous run; running."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Ignore docs-only changes (specs, plans, markdown).
+          changed=$(git diff --name-only "$last" HEAD -- . ':(exclude)docs/**' ':(exclude)*.md')
+          if [ -n "$changed" ]; then
+            echo "Code changed since $last:"
+            echo "$changed"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No code changes since $last; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    name: clippy + test (macos-latest)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure git identity
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global core.autocrlf false
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
