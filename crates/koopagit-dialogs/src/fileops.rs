@@ -46,6 +46,28 @@ struct ListSpec {
     help_topic: &'static str,
 }
 
+/// The note under a file-list dialog's list, read on each load (Revert's
+/// unversioned note).
+type ListNote = Option<Rc<dyn Fn() -> String>>;
+
+/// `RevertDlg`'s note: with `UnversionedAsModified` on, an unversioned file
+/// under the selected `filters` (none: the whole tree) is pointed out.
+fn unversioned_note(
+    as_modified: bool,
+    entries: &[StatusEntry],
+    filters: &[String],
+) -> &'static str {
+    let found = as_modified
+        && entries
+            .iter()
+            .any(|e| e.action() == Action::Unversioned && under(&e.path, filters));
+    if found {
+        "Note: the folder contains unversioned items"
+    } else {
+        ""
+    }
+}
+
 /// Add (`IDD_ADD`).
 const ADD_LIST: ListSpec = ListSpec {
     title: "Add",
@@ -81,12 +103,16 @@ fn pick_files(
     ctx: &Context,
     spec: &ListSpec,
     load: Rc<dyn Fn(bool) -> Vec<Item>>,
+    note: ListNote,
 ) -> DialogResult<Option<Vec<StatusEntry>>> {
     let dlg = FileListDialog::new()?;
     dlg.set_dialog_title(ctx.window_title(spec.title).into());
     dlg.set_help_topic(spec.help_topic.into());
     dlg.set_empty_text(spec.empty.into());
     dlg.set_extra_check_text(spec.extra_check.into());
+    if let Some(note) = &note {
+        dlg.set_note_text(note().into());
+    }
     let items: Rc<RefCell<Vec<Item>>> = Rc::default();
     let numstat: Rc<RefCell<HashMap<String, (u32, u32)>>> = Rc::default();
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -251,8 +277,12 @@ fn pick_files(
         let items = items.clone();
         let sync = sync.clone();
         let weak = dlg.as_weak();
+        let note = note.clone();
         dlg.on_refresh(move || {
             let Some(d) = weak.upgrade() else { return };
+            if let Some(note) = &note {
+                d.set_note_text(note().into());
+            }
             let old: HashMap<String, bool> = items
                 .borrow()
                 .iter()
@@ -373,7 +403,7 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
                 .collect()
         });
         let spec = ADD_LIST;
-        let Some(entries) = pick_files(ctx, &spec, load)? else {
+        let Some(entries) = pick_files(ctx, &spec, load, None)? else {
             return Ok(1);
         };
         entries.into_iter().map(|e| e.path).collect()
@@ -475,7 +505,24 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
         })
     };
     let spec = REVERT_LIST;
-    let Some(entries) = pick_files(ctx, &spec, load)? else {
+    let note: ListNote = Some(Rc::new({
+        let workdir = ctx.repo.workdir().to_owned();
+        let filters = filters.clone();
+        let as_modified = ctx.settings.bool(
+            koopagit_core::settings::keys::UNVERSIONED_AS_MODIFIED,
+            false,
+        );
+        move || {
+            if !as_modified {
+                return String::new();
+            }
+            let entries = Repo::discover(&workdir)
+                .and_then(|r| r.status(StatusOptions::with_unversioned(), &[]))
+                .unwrap_or_default();
+            unversioned_note(as_modified, &entries, &filters).to_owned()
+        }
+    }));
+    let Some(entries) = pick_files(ctx, &spec, load, note)? else {
         return Ok(1);
     };
     if entries.is_empty() {
@@ -606,7 +653,7 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
             })
         };
         let spec = RESOLVE_LIST;
-        let Some(entries) = pick_files(ctx, &spec, load)? else {
+        let Some(entries) = pick_files(ctx, &spec, load, None)? else {
             return Ok(1);
         };
         entries.into_iter().map(|e| e.path).collect()
@@ -1192,6 +1239,26 @@ pub fn inaccessible(inv: &Invocation) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revert_notes_unversioned_items_under_the_selection() {
+        let e = |p: &str, a: Option<Action>| StatusEntry {
+            path: p.into(),
+            old_path: None,
+            staged: None,
+            unstaged: a,
+        };
+        let entries = [
+            e("src/a.rs", Some(Action::Modified)),
+            e("src/new.rs", Some(Action::Unversioned)),
+        ];
+        let note = "Note: the folder contains unversioned items";
+        assert_eq!(unversioned_note(true, &entries, &[]), note);
+        assert_eq!(unversioned_note(true, &entries, &["src".into()]), note);
+        assert_eq!(unversioned_note(true, &entries, &["docs".into()]), "");
+        assert_eq!(unversioned_note(false, &entries, &[]), "");
+        assert_eq!(unversioned_note(true, &entries[..1], &[]), "");
+    }
 
     fn args(inv: &Invocation) -> Vec<String> {
         inv.to_args()
