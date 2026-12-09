@@ -1,8 +1,8 @@
 //! Caret model of the diff pane: positions, selection and keyboard moves on
 //! one side of a diff, independent of any GUI types.
 
-use koopagit_core::diff::{char_at_col, display_col};
 use koopagit_core::diffload::{FileDiff, ViewRow, locate};
+use koopagit_core::linecols::Line;
 
 /// A caret position: `row` a diff row (`FileDiff::rows` index; a fold bar is
 /// its `first` row), `ch` a char index into that side's raw line.
@@ -63,18 +63,18 @@ pub struct SideView<'a> {
 }
 
 impl<'a> SideView<'a> {
-    /// Raw line at list row `i`; `None` for padding, a fold bar or past the end.
-    pub fn line(&self, i: usize) -> Option<&'a str> {
+    /// Raw line at list row `i`, with its index when it is long; `None` for
+    /// padding, a fold bar or past the end.
+    pub fn line_at(&self, i: usize) -> Option<Line<'a>> {
         let ViewRow::Row(k) = *self.view.get(i)? else {
             return None;
         };
-        let row = self.diff.rows.get(k)?;
-        if self.side == 0 {
-            self.diff.raw_left.get(row.left?)
-        } else {
-            self.diff.raw_right.get(row.right?)
-        }
-        .map(String::as_str)
+        row_line(self, k)
+    }
+
+    /// Raw text at list row `i`; `None` for padding, a fold bar or past the end.
+    pub fn line(&self, i: usize) -> Option<&'a str> {
+        self.line_at(i).map(|l| l.text)
     }
 
     /// List row showing diff row `row` (its fold bar when hidden).
@@ -94,8 +94,24 @@ impl<'a> SideView<'a> {
         }
     }
 
-    fn len_at(&self, i: usize) -> usize {
-        self.line(i).map_or(0, |l| l.chars().count())
+    /// Chars of the line at list row `i` (0 for none).
+    pub fn len_at(&self, i: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.len())
+    }
+
+    /// Byte offset of char `ch` in the line at list row `i`.
+    pub fn byte_at(&self, i: usize, ch: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.byte_of(ch))
+    }
+
+    /// Display column of char `ch` in the line at list row `i`.
+    pub fn display_col_at(&self, i: usize, ch: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.display_col(ch))
+    }
+
+    /// The char nearest display column `col` in the line at list row `i`.
+    pub fn char_at_col_at(&self, i: usize, col: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.char_at_col(col))
     }
 }
 
@@ -146,20 +162,21 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
                     },
                 }
             } else {
-                let chars: Vec<char> = v.line(i).unwrap_or("").chars().collect();
-                let mut to = ch - 1;
-                if m == Move::WordLeft {
-                    to = ch;
-                    while to > 0 && class(chars[to - 1]) == Class::Space {
-                        to -= 1;
+                let to = if m == Move::WordLeft {
+                    // Back from the caret: white space, then one class run.
+                    let line = v.line(i).unwrap_or("");
+                    let mut before = line[..v.byte_at(i, ch)].chars().rev().peekable();
+                    let mut back = 0;
+                    while before.next_if(|&x| class(x) == Class::Space).is_some() {
+                        back += 1;
                     }
-                    if to > 0 {
-                        let k = class(chars[to - 1]);
-                        while to > 0 && class(chars[to - 1]) == k {
-                            to -= 1;
-                        }
+                    if let Some(k) = before.peek().map(|&x| class(x)) {
+                        back += before.take_while(|&x| class(x) == k).count();
                     }
-                }
+                    ch - back
+                } else {
+                    ch - 1
+                };
                 Pos {
                     row: v.diff_row(i),
                     ch: to,
@@ -180,20 +197,22 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
                     },
                 }
             } else {
-                let chars: Vec<char> = v.line(i).unwrap_or("").chars().collect();
-                let mut to = ch + 1;
-                if m == Move::WordRight {
-                    to = ch;
-                    let k = class(chars[to]);
-                    if k != Class::Space {
-                        while to < len && class(chars[to]) == k {
-                            to += 1;
+                let to = if m == Move::WordRight {
+                    // On from the caret: its class run, then white space.
+                    let line = v.line(i).unwrap_or("");
+                    let mut after = line[v.byte_at(i, ch)..].chars().peekable();
+                    let mut on = 0;
+                    if let Some(k) = after.peek().map(|&x| class(x))
+                        && k != Class::Space
+                    {
+                        while after.next_if(|&x| class(x) == k).is_some() {
+                            on += 1;
                         }
                     }
-                    while to < len && class(chars[to]) == Class::Space {
-                        to += 1;
-                    }
-                }
+                    on + ch + after.take_while(|&x| class(x) == Class::Space).count()
+                } else {
+                    ch + 1
+                };
                 Pos {
                     row: v.diff_row(i),
                     ch: to,
@@ -224,9 +243,7 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
             ch: v.len_at(last),
         },
         Move::Up | Move::Down | Move::PageUp(_) | Move::PageDown(_) => {
-            let col = c
-                .goal
-                .unwrap_or_else(|| display_col(v.line(i).unwrap_or(""), ch));
+            let col = c.goal.unwrap_or_else(|| v.display_col_at(i, ch));
             let j = match m {
                 Move::Up => i.saturating_sub(1),
                 Move::Down => (i + 1).min(last),
@@ -245,7 +262,7 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
             goal = Some(col);
             Pos {
                 row: v.diff_row(j),
-                ch: v.line(j).map_or(0, |l| char_at_col(l, col)),
+                ch: v.char_at_col_at(j, col),
             }
         }
     };
@@ -268,8 +285,7 @@ pub struct Drawn {
 
 fn xy(v: &SideView, p: Pos) -> (i32, i32) {
     let i = v.list_row(p.row);
-    let col = v.line(i).map_or(0, |l| display_col(l, p.ch));
-    (i as i32, col as i32)
+    (i as i32, v.display_col_at(i, p.ch) as i32)
 }
 
 pub fn drawn(v: &SideView, c: &Caret) -> Drawn {
@@ -295,14 +311,10 @@ pub fn drawn(v: &SideView, c: &Caret) -> Drawn {
 }
 
 /// Raw line of diff row `row` on this side; `None` for padding or past the end.
-fn row_line<'a>(v: &SideView<'a>, row: usize) -> Option<&'a str> {
+fn row_line<'a>(v: &SideView<'a>, row: usize) -> Option<Line<'a>> {
     let r = v.diff.rows.get(row)?;
-    if v.side == 0 {
-        v.diff.raw_left.get(r.left?)
-    } else {
-        v.diff.raw_right.get(r.right?)
-    }
-    .map(String::as_str)
+    let idx = if v.side == 0 { r.left } else { r.right }?;
+    v.diff.raw_line_at(v.side, idx)
 }
 
 /// The caret at list row `i` (clamped) and display column `col` (clamped to
@@ -314,29 +326,32 @@ pub fn pos_at(v: &SideView, i: i32, col: i32) -> Pos {
     let i = i.clamp(0, v.view.len() as i32 - 1) as usize;
     Pos {
         row: v.diff_row(i),
-        ch: v.line(i).map_or(0, |l| char_at_col(l, col.max(0) as usize)),
+        ch: v.char_at_col_at(i, col.max(0) as usize),
     }
 }
 
 /// Selects the run of the class of the char at `at`, or of the char before it
 /// at the end of a line. On a padding row or empty line nothing is selected.
 pub fn select_word(v: &SideView, c: &mut Caret, at: Pos) {
-    let chars: Vec<char> = v.line(v.list_row(at.row)).unwrap_or("").chars().collect();
     c.goal = None;
-    if chars.is_empty() {
+    let line = v.line_at(v.list_row(at.row)).unwrap_or(Line::plain(""));
+    let len = line.len();
+    if len == 0 {
         *c = Caret::at(Pos { row: at.row, ch: 0 });
         return;
     }
-    let idx = at.ch.min(chars.len() - 1);
-    let k = class(chars[idx]);
-    let mut start = idx;
-    while start > 0 && class(chars[start - 1]) == k {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < chars.len() && class(chars[end]) == k {
-        end += 1;
-    }
+    // Scan both ways from the clicked char, never from the line's start.
+    let idx = at.ch.min(len - 1);
+    let b = line.byte_of(idx);
+    let mut after = line.text[b..].chars();
+    let k = after.next().map_or(Class::Space, class);
+    let start = idx
+        - line.text[..b]
+            .chars()
+            .rev()
+            .take_while(|&x| class(x) == k)
+            .count();
+    let end = idx + 1 + after.take_while(|&x| class(x) == k).count();
     c.anchor = Pos {
         row: at.row,
         ch: start,
@@ -362,7 +377,7 @@ pub fn select_all(v: &SideView, c: &mut Caret) {
             let row = first + count - 1;
             Pos {
                 row,
-                ch: row_line(v, row).map_or(0, |l| l.chars().count()),
+                ch: row_line(v, row).map_or(0, |l| l.len()),
             }
         }
         ViewRow::Row(_) => Pos {
@@ -381,7 +396,7 @@ pub fn clamp(v: &SideView, c: &mut Caret) {
     };
     let fix = |p: Pos| {
         let row = p.row.min(last);
-        let len = row_line(v, row).map_or(0, |l| l.chars().count());
+        let len = row_line(v, row).map_or(0, |l| l.len());
         Pos {
             row,
             ch: p.ch.min(len),
@@ -426,24 +441,28 @@ pub fn selection_text(v: &SideView, c: &Caret) -> Option<String> {
     if (la, ca) == (lb, cb) {
         return None;
     }
-    let lines = if v.side == 0 {
-        &v.diff.raw_left
-    } else {
-        &v.diff.raw_right
+    let line = |i: usize| v.diff.raw_line_at(v.side, i).unwrap_or(Line::plain(""));
+    // Sliced by byte offset: no walk over the chars before the selection.
+    let from = |i: usize, n: usize| {
+        let l = line(i);
+        &l.text[l.byte_of(n)..]
     };
-    let chars_of = |i: usize| lines.get(i).map_or("", String::as_str);
-    let from = |s: &str, n: usize| s.chars().skip(n).collect::<String>();
-    let upto = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let upto = |i: usize, n: usize| {
+        let l = line(i);
+        &l.text[..l.byte_of(n)]
+    };
     if la == lb {
-        return Some(from(&upto(chars_of(la), cb), ca));
+        let l = line(la);
+        let a = l.byte_of(ca);
+        return Some(l.text[a..l.byte_of(cb).max(a)].to_owned());
     }
-    let mut out = from(chars_of(la), ca);
+    let mut out = from(la, ca).to_owned();
     for i in la + 1..lb {
         out.push('\n');
-        out.push_str(chars_of(i));
+        out.push_str(line(i).text);
     }
     out.push('\n');
-    out.push_str(&upto(chars_of(lb), cb));
+    out.push_str(upto(lb, cb));
     Some(out)
 }
 
@@ -492,6 +511,7 @@ pub fn h_offset_to_col(col: usize, char_w: f32, text_w: f32, max_cols: usize, of
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koopagit_core::diff::{char_at_col, display_col};
     use koopagit_core::diffload::{Content, file_diff, fold};
     use std::collections::BTreeSet;
 
@@ -988,6 +1008,122 @@ mod tests {
                 "{m:?}"
             );
         }
+    }
+
+    /// Rows 0 "x\ty", 1 a 100,000-char line, 2 "short": both sides equal.
+    /// The long line is "  ", 11,110 times "ab\tæ€ cd," (9 chars, 12
+    /// display columns from a column that is 2 past a tab stop), then 8 'z'.
+    /// Unit `k` starts at char `2 + 9k` and display column `2 + 12k`.
+    fn long_line() -> (FileDiff, String) {
+        let long = format!("  {}{}", "ab\tæ€ cd,".repeat(11_110), "z".repeat(8));
+        assert_eq!(long.chars().count(), 100_000);
+        let text = format!("x\ty\n{long}\nshort\n");
+        let d = file_diff(
+            &Content::Text(text.clone()),
+            &Content::Text(text),
+            &Default::default(),
+        );
+        assert!(d.long_lines.left.iter().any(|l| l.line == 1));
+        (d, long)
+    }
+
+    #[test]
+    fn caret_on_a_long_line() {
+        let (d, long) = long_line();
+        let view = view_of(&d);
+        let l = SideView {
+            diff: &d,
+            view: &view,
+            side: 0,
+        };
+        // Unit 5000: 'a' at 45,002 (column 60,002), tab at 45,004
+        // (columns 60,004 to 60,008), 'æ' at 45,005 (column 60,008).
+        assert_eq!(display_col(&long, 45_002), 60_002);
+        assert_eq!(display_col(&long, 45_005), 60_008);
+        for (from, m, to) in [
+            (45_002, Move::Right, 45_003),
+            (45_002, Move::Left, 45_001),
+            (45_002, Move::WordRight, 45_005),
+            (45_005, Move::WordRight, 45_006),
+            (45_002, Move::WordLeft, 45_001),
+            (45_005, Move::WordLeft, 45_002),
+            (45_002, Move::Home, 2),
+            (2, Move::Home, 0),
+            (45_002, Move::End, 100_000),
+        ] {
+            assert_eq!(go(&l, at(1, from), m), at(1, to), "{m:?} from {from}");
+        }
+        assert_eq!(go(&l, at(1, 100_000), Move::Right), at(2, 0));
+        assert_eq!(go(&l, at(2, 0), Move::Left), at(1, 100_000));
+        assert_eq!(go(&l, at(1, 99_992), Move::WordLeft), at(1, 99_991));
+        assert_eq!(go(&l, at(1, 0), Move::WordRight), at(1, 2));
+        // Up and Down between the long line and the short ones.
+        let mut c = Caret::at(at(0, 2));
+        move_caret(&l, &mut c, Move::Down, false);
+        assert_eq!(c.pos, at(1, char_at_col(&long, 4)));
+        assert_eq!(c.pos, at(1, 4));
+        let mut c = Caret::at(at(1, 45_005));
+        move_caret(&l, &mut c, Move::Down, false);
+        assert_eq!((c.pos, c.goal), (at(2, 5), Some(60_008)));
+        move_caret(&l, &mut c, Move::Up, false);
+        assert_eq!(c.pos, at(1, 45_005));
+        move_caret(&l, &mut c, Move::Up, false);
+        assert_eq!(c.pos, at(0, 3));
+        // The pointer and the drawn caret.
+        assert_eq!(pos_at(&l, 1, 60_008), at(1, 45_005));
+        assert_eq!(pos_at(&l, 1, 60_005), at(1, char_at_col(&long, 60_005)));
+        assert_eq!(pos_at(&l, 1, 60_005), at(1, 45_004));
+        assert_eq!(pos_at(&l, 1, 60_007), at(1, 45_005));
+        assert_eq!(pos_at(&l, 1, 999_999), at(1, 100_000));
+        let dr = drawn(
+            &l,
+            &Caret {
+                pos: at(1, 45_005),
+                anchor: at(1, 100_000),
+                goal: None,
+            },
+        );
+        let end = display_col(&long, 100_000) as i32;
+        assert_eq!(end, 2 + 12 * 11_110 + 8);
+        assert_eq!((dr.row, dr.col), (1, 60_008));
+        assert_eq!((dr.sel_start, dr.sel_end), ((1, 60_008), (1, end)));
+        // Word selection and copy.
+        let mut c = Caret::default();
+        for (click, a, p) in [
+            (45_005, 45_005, 45_006),
+            (45_002, 45_002, 45_004),
+            (45_004, 45_004, 45_005),
+            (100_000, 99_992, 100_000),
+            (0, 0, 2),
+        ] {
+            select_word(&l, &mut c, at(1, click));
+            assert_eq!((c.anchor, c.pos), (at(1, a), at(1, p)), "click {click}");
+        }
+        let sel = |a: Pos, p: Pos| Caret {
+            pos: p,
+            anchor: a,
+            goal: None,
+        };
+        assert_eq!(
+            selection_text(&l, &sel(at(1, 45_002), at(1, 45_011))).as_deref(),
+            Some("ab\tæ€ cd,")
+        );
+        assert_eq!(
+            selection_text(&l, &sel(at(0, 2), at(1, 4))).as_deref(),
+            Some("y\n  ab")
+        );
+        assert_eq!(
+            selection_text(&l, &sel(at(1, 99_996), at(2, 2))).as_deref(),
+            Some("zzzz\nsh")
+        );
+        // Select All ends at the end of the last line; Ctrl+End too.
+        select_all(&l, &mut c);
+        assert_eq!(c.pos, at(2, 5));
+        assert_eq!(go(&l, at(1, 7), Move::DocEnd), at(2, 5));
+        // A stale char past the long line's end is clamped.
+        let mut c = Caret::at(at(1, 200_000));
+        clamp(&l, &mut c);
+        assert_eq!(c.pos, at(1, 100_000));
     }
 
     #[test]
