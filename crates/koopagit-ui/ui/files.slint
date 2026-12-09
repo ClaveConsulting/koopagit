@@ -32,7 +32,7 @@ export component FileListDialog inherits KoopaWindow {
     min-width: 420px;
     min-height: 280px;
     forward-focus: list;
-    help-topic: "HIDD_ADD";
+    in-out property <string> help-topic: "HIDD_ADD";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -151,7 +151,7 @@ export component CleanDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 460px;
     forward-focus: keys;
-    help-topic: "HIDD_CLEAN";
+    in-out property <string> help-topic: "HIDD_CLEAN";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -250,7 +250,7 @@ export component IgnoreDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 440px;
     forward-focus: keys;
-    help-topic: "HIDD_IGNORE";
+    in-out property <string> help-topic: "HIDD_IGNORE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -351,7 +351,9 @@ export component WorkingTreeDialog inherits KoopaWindow {
     min-width: 520px;
     min-height: 320px;
     forward-focus: list;
+    in-out property <string> help-topic: "HIDD_CHANGEDFILES";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.close-dialog(); }
         cancel => { root.close-dialog(); }
         // IDD_CHANGEDFILES: "Show un&versioned files", "Show i&gnored files",
@@ -551,7 +553,7 @@ export component CreateRepoDialog inherits KoopaWindow {
     max-width: 640px;
     min-height: 190px;
     forward-focus: keys;
-    help-topic: "HIDD_CREATEREPO";
+    in-out property <string> help-topic: "HIDD_CREATEREPO";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -608,7 +610,9 @@ export component InputDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 440px;
     forward-focus: edit;
+    in-out property <string> help-topic: "HIDD_INPUTDLG";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         FocusScope {

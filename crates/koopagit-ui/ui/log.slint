@@ -185,7 +185,7 @@ export component LogDialog inherits KoopaWindow {
         return Palette.color-scheme == ColorScheme.dark ? root.lane-colors-dark[i] : root.lane-colors[i];
     }
 
-    help-topic: "HIDD_LOGMESSAGE";
+    in-out property <string> help-topic: "HIDD_LOGMESSAGE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         // Enter does not close the Log: OnOK only acts when the OK button has focus.
@@ -666,7 +666,9 @@ export component StatisticsDialog inherits KoopaWindow {
     preferred-height: 520px;
     forward-focus: keys;
     // No buttons: Enter (IDOK) and Escape (IDCANCEL) both close it.
+    in-out property <string> help-topic: "HIDD_STATGRAPH";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.dismiss(); }
         cancel => { root.dismiss(); }
     }
@@ -718,7 +720,9 @@ export component NotesDialog inherits KoopaWindow {
     preferred-width: 520px;
     preferred-height: 300px;
     forward-focus: edit;
+    in-out property <string> help-topic: "HIDD_INPUTDLG";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // CInputDlg: Ctrl+Enter is OK; plain Enter is a newline in the editor.

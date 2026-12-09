@@ -86,7 +86,7 @@ export component RebaseDialog inherits KoopaWindow {
     forward-focus: commit-list;
 
     // Continue is the default button; Escape is OnCancel, i.e. Abort.
-    help-topic: "HIDD_REBASE";
+    in-out property <string> help-topic: "HIDD_REBASE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok-enabled: root.continue-enabled;

@@ -53,7 +53,7 @@ export component PushDialog inherits KoopaWindow {
     min-width: 480px;
     forward-focus: keys;
 
-    help-topic: "HIDD_PUSH";
+    in-out property <string> help-topic: "HIDD_PUSH";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

@@ -32,7 +32,7 @@ export component ExportDialog inherits KoopaWindow {
 
     // The zip file edit is the first tab stop.
     forward-focus: file-edit;
-    help-topic: "HIDD_EXPORT";
+    in-out property <string> help-topic: "HIDD_EXPORT";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok-enabled: root.file != "";
@@ -133,7 +133,7 @@ export component FormatPatchDialog inherits KoopaWindow {
 
     // IDD_FORMAT_PATCH has no access keys.
     forward-focus: keys;
-    help-topic: "HIDD_FORMAT_PATCH";
+    in-out property <string> help-topic: "HIDD_FORMAT_PATCH";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok-enabled: root.ok-enabled;

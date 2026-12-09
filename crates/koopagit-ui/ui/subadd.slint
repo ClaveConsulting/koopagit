@@ -28,7 +28,7 @@ export component SubmoduleAddDialog inherits KoopaWindow {
     min-width: 440px;
 
     forward-focus: keys;
-    help-topic: "HIDD_SUBMODULE_ADD";
+    in-out property <string> help-topic: "HIDD_SUBMODULE_ADD";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -106,7 +106,7 @@ export component RequestPullDialog inherits KoopaWindow {
     // IDD_REQUESTPULL's "&Start" and "Repository &URL" labels would focus the
     // EditCombos, which cannot take focus from outside (no forward-focus).
     forward-focus: keys;
-    help-topic: "HIDD_REQUESTPULL";
+    in-out property <string> help-topic: "HIDD_REQUESTPULL";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { if (!root.busy) { root.ok(); } }

@@ -31,7 +31,7 @@ export component CloneDialog inherits KoopaWindow {
     min-width: 480px;
     forward-focus: url-combo;
 
-    help-topic: "HIDD_CLONE";
+    in-out property <string> help-topic: "HIDD_CLONE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

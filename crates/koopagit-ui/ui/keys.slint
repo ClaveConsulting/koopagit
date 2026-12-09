@@ -9,6 +9,9 @@ export global KeyboardPrefs {
 
 // F1 and the Help button send the dialog's upstream help topic (`HIDD_RESET`);
 // Rust opens the TortoiseGit manual page for it (koopagit-dialogs `help.rs`).
+// Each dialog declares `in-out property <string> help-topic: "HIDD_<dialog>";`
+// and binds it to its DialogKeys and HelpButton; message boxes and the
+// viewers declare none.
 export global HelpBridge {
     callback open(string);
 }

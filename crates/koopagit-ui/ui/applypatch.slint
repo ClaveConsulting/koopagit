@@ -63,7 +63,7 @@ export component ApplyPatchDialog inherits KoopaWindow {
     }
 
     forward-focus: keys;
-    help-topic: "HIDD_APPLY_PATCH_LIST";
+    in-out property <string> help-topic: "HIDD_APPLY_PATCH_LIST";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok-enabled: root.apply-enabled;

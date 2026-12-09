@@ -12,11 +12,19 @@ cites its sections and does not restate them.
 
 ## Drift
 
-- None found yet. The spec says `prepare` calls `install_help`. `apply_theme` is the first call
-  every window makes, including the ones that skip `prepare`, so `apply_theme` will call
-  `install_help` and `prepare` inherits it. `install_help` stays public. This covers the spec's
-  "windows that call only `apply_theme`" without a per-call-site edit. The generic bounds of
-  `window.rs` gain the `HelpBridge` global.
+- The spec says `prepare` calls `install_help`. `apply_theme` is the first call every window
+  makes, including the ones that skip `prepare`, so `apply_theme` calls `install_help` and
+  `prepare` inherits it. `install_help` stays public. This covers the spec's "windows that call
+  only `apply_theme`" without a per-call-site edit.
+- The spec puts `help-topic` on `KoopaWindow`. Slint does not give Rust a setter for a property
+  that a window inherits, so `set_help_topic` would not exist for `FileListDialog` and
+  `InputDialog`. Each dialog declares `in-out property <string> help-topic` itself instead
+  (`out` for Settings and the First Start wizard, whose topic follows the page). The windows in
+  "Windows that get neither" declare none. Behaviour is as the spec describes.
+- The Settings page topics come from a `help_topic(id)` table in `settings/pages.rs` that fills
+  `Page.help`, so the long `pages()` builder keeps its call shape.
+- The Rename and Bisect start topics are the constants `fileops::RENAME_HELP` and
+  `misc::BISECT_START_HELP`, so the table test uses the same values the callers pass.
 
 ## Global constraints
 

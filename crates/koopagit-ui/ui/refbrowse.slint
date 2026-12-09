@@ -104,7 +104,7 @@ export component RefLogDialog inherits KoopaWindow {
     min-height: 320px;
     forward-focus: keys;
 
-    help-topic: "HIDD_REFLOG";
+    in-out property <string> help-topic: "HIDD_REFLOG";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -249,7 +249,7 @@ export component BrowseRefsDialog inherits KoopaWindow {
     min-height: 320px;
     forward-focus: keys;
 
-    help-topic: "HIDD_BROWSE_REFS";
+    in-out property <string> help-topic: "HIDD_BROWSE_REFS";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -439,7 +439,9 @@ export component DeleteRemoteTagDialog inherits KoopaWindow {
     preferred-width: 460px;
     preferred-height: 420px;
     forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_DELETEREMOTETAG";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_DELETEREMOTETAG captions: "Select/deselect &all", "&Delete" (IDOK).

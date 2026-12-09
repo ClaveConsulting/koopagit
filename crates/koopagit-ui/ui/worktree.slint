@@ -39,7 +39,7 @@ export component NewWorktreeDialog inherits KoopaWindow {
     min-width: 420px;
 
     forward-focus: keys;
-    help-topic: "HIDD_WORKTREE_CREATE";
+    in-out property <string> help-topic: "HIDD_WORKTREE_CREATE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -172,7 +172,7 @@ export component WorktreeListDialog inherits KoopaWindow {
     min-height: 240px;
 
     forward-focus: keys;
-    help-topic: "HIDD_WORKTREE_LIST";
+    in-out property <string> help-topic: "HIDD_WORKTREE_LIST";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

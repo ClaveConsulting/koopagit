@@ -54,21 +54,32 @@ pub fn subsync(ctx: &mut Context) -> DialogResult<i32> {
     run_job(ctx, "Submodule Sync", vec![cmd], vec![])
 }
 
+/// Help topic of the Bisect start prompts (`IDD_BISECTSTART`): upstream's one
+/// dialog with a Help button is two input boxes here, so F1 is the way to it.
+pub const BISECT_START_HELP: &str = "HIDD_BISECTSTART";
+
 /// `/command:bisect /start|/good|/bad|/skip|/reset`.
 pub fn bisect(ctx: &mut Context) -> DialogResult<i32> {
     let inv = &ctx.invocation;
     let log = ctx.launch("log");
     if inv.has("start") {
-        let Some(good) =
-            crate::fileops::input("Bisect start", "Good revision (known to work):", "", |v| {
-                v.trim().is_empty().then(|| s("Enter a revision"))
-            })?
+        let Some(good) = crate::fileops::input(
+            BISECT_START_HELP,
+            "Bisect start",
+            "Good revision (known to work):",
+            "",
+            |v| v.trim().is_empty().then(|| s("Enter a revision")),
+        )?
         else {
             return Ok(1);
         };
-        let bad = crate::fileops::input("Bisect start", "Bad revision:", "HEAD", |v| {
-            v.trim().is_empty().then(|| s("Enter a revision"))
-        })?
+        let bad = crate::fileops::input(
+            BISECT_START_HELP,
+            "Bisect start",
+            "Bad revision:",
+            "HEAD",
+            |v| v.trim().is_empty().then(|| s("Enter a revision")),
+        )?
         .unwrap_or_else(|| s("HEAD"));
         let cmd = vec![s("bisect"), s("start"), s("--")];
         let mark_bad = vec![s("bisect"), s("bad"), bad.trim().to_owned()];

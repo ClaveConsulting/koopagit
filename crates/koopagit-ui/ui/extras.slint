@@ -19,7 +19,7 @@ export component SvnDcommitDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 380px;
     forward-focus: keys;
-    help-topic: "HIDD_SVNDCOMMITTYPE";
+    in-out property <string> help-topic: "HIDD_SVNDCOMMITTYPE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -62,7 +62,9 @@ export component SvnIgnoreDialog inherits KoopaWindow {
     min-width: 460px;
     // IDD_SVNIGNORE has no access keys.
     forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_SVNIGNORE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         VerticalBox {
@@ -125,7 +127,7 @@ export component SendMailDialog inherits KoopaWindow {
     min-width: 480px;
     // IDD_SENDMAIL has no access keys; "Send" is the default button.
     forward-focus: keys;
-    help-topic: "HIDD_SENDMAIL";
+    in-out property <string> help-topic: "HIDD_SENDMAIL";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.send(); }
@@ -264,7 +266,9 @@ export component CommitIsOnRefsDialog inherits KoopaWindow {
     }
     // The commit edit has the focus initially (CommitIsOnRefsDlg.cpp:137).
     forward-focus: commit-edit;
+    in-out property <string> help-topic: "HIDD_COMMITISONREFS";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         // Escape in a non-empty filter clears it first.
         cancel => {
             if (filter-edit.has-focus && root.filter != "") {
@@ -394,7 +398,14 @@ export component FirstStartDialog inherits KoopaWindow {
         }
     }
     forward-focus: keys;
+    // Upstream's wizard pages: Start, Language, Git, User, Authentication.
+    out property <string> help-topic: root.page == 0 ? "HIDD_FIRSTSTARTWIZARD_START"
+        : root.page == 1 ? "HIDD_FIRSTSTARTWIZARD_LANGUAGE"
+        : root.page == 2 ? "HIDD_FIRSTSTARTWIZARD_GIT"
+        : root.page == 3 ? "HIDD_FIRSTSTARTWIZARD_USER"
+        : "HIDD_FIRSTSTARTWIZARD_AUTHENTICATION";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.default-button(); }
         cancel => { root.cancel(); }
         // Wizard buttons "< &Back" / "&Next >" (system captions, inferred) and the page

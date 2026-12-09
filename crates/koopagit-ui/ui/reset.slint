@@ -24,7 +24,7 @@ export component ResetDialog inherits KoopaWindow {
     callback cancel();
 
     title: root.dialog-title;
-    help-topic: "HIDD_RESET";
+    in-out property <string> help-topic: "HIDD_RESET";
     min-width: 480px;
     forward-focus: keys;
     keys := DialogKeys {

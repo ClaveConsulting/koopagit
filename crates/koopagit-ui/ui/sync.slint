@@ -139,7 +139,7 @@ export component SyncDialog inherits KoopaWindow {
 
     // Close is IDOK: Enter closes, but not while git runs. Escape closes, and
     // while git runs it aborts the command and then closes the dialog.
-    help-topic: "HIDD_SYNC";
+    in-out property <string> help-topic: "HIDD_SYNC";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok-enabled: !root.running;

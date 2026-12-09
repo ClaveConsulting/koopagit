@@ -69,7 +69,7 @@ export component RepoBrowserDialog inherits KoopaWindow {
     min-height: 360px;
 
     forward-focus: keys;
-    help-topic: "HIDD_REPOSITORY_BROWSER";
+    in-out property <string> help-topic: "HIDD_REPOSITORY_BROWSER";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

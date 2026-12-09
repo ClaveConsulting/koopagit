@@ -40,7 +40,39 @@ struct ListSpec {
     extra_check: &'static str,
     /// Context-menu entries this dialog allows (spec-menus §1.2).
     menu: PopMask,
+    /// Upstream help topic for F1 and the Help button (`crate::help`).
+    help_topic: &'static str,
 }
+
+/// Add (`IDD_ADD`).
+const ADD_LIST: ListSpec = ListSpec {
+    title: "Add",
+    empty: "There is nothing to add.\nAll the files and folders are either under version control,\nhave been ignored or the global ignore configuration setting.",
+    show_numstat: false,
+    extra_check: "Include ignored files",
+    menu: PopMask::ADD_DLG,
+    help_topic: "HIDD_ADD",
+};
+
+/// Revert (`IDD_REVERT`).
+const REVERT_LIST: ListSpec = ListSpec {
+    title: "Revert",
+    empty: "No files or folders were modified. There is nothing for KoopaGit to revert!",
+    show_numstat: true,
+    extra_check: "",
+    menu: PopMask::REVERT_DLG,
+    help_topic: "HIDD_REVERT",
+};
+
+/// Resolve (`IDD_RESOLVE`).
+const RESOLVE_LIST: ListSpec = ListSpec {
+    title: "Resolve",
+    empty: "No conflicted files.",
+    show_numstat: false,
+    extra_check: "",
+    menu: PopMask::RESOLVE_DLG,
+    help_topic: "HIDD_RESOLVE",
+};
 
 /// Shows a FileListDialog; returns the checked entries, or `None` on cancel.
 fn pick_files(
@@ -50,6 +82,7 @@ fn pick_files(
 ) -> DialogResult<Option<Vec<StatusEntry>>> {
     let dlg = FileListDialog::new()?;
     dlg.set_dialog_title(ctx.window_title(spec.title).into());
+    dlg.set_help_topic(spec.help_topic.into());
     dlg.set_empty_text(spec.empty.into());
     dlg.set_show_numstat(spec.show_numstat);
     dlg.set_extra_check_text(spec.extra_check.into());
@@ -280,13 +313,7 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
                 })
                 .collect()
         });
-        let spec = ListSpec {
-            title: "Add",
-            empty: "There is nothing to add.\nAll the files and folders are either under version control,\nhave been ignored or the global ignore configuration setting.",
-            show_numstat: false,
-            extra_check: "Include ignored files",
-            menu: PopMask::ADD_DLG,
-        };
+        let spec = ADD_LIST;
         let Some(entries) = pick_files(ctx, &spec, load)? else {
             return Ok(1);
         };
@@ -386,13 +413,7 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
                 .collect()
         })
     };
-    let spec = ListSpec {
-        title: "Revert",
-        empty: "No files or folders were modified. There is nothing for KoopaGit to revert!",
-        show_numstat: true,
-        extra_check: "",
-        menu: PopMask::REVERT_DLG,
-    };
+    let spec = REVERT_LIST;
     let Some(entries) = pick_files(ctx, &spec, load)? else {
         return Ok(1);
     };
@@ -471,13 +492,7 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
                     .collect()
             })
         };
-        let spec = ListSpec {
-            title: "Resolve",
-            empty: "No conflicted files.",
-            show_numstat: false,
-            extra_check: "",
-            menu: PopMask::RESOLVE_DLG,
-        };
+        let spec = RESOLVE_LIST;
         let Some(entries) = pick_files(ctx, &spec, load)? else {
             return Ok(1);
         };
@@ -567,14 +582,20 @@ pub fn remove(ctx: &mut Context) -> DialogResult<i32> {
 
 // ---------------------------------------------------------------- Rename
 
+/// Help topic of the Rename prompts (`IDD_RENAME`).
+pub const RENAME_HELP: &str = "HIDD_RENAME";
+
 /// Shows an input box; returns the entered text or `None` on cancel.
+/// `help_topic` is the upstream dialog's help topic for F1.
 pub fn input(
+    help_topic: &str,
     title: &str,
     label: &str,
     value: &str,
     validate: impl Fn(&str) -> Option<String> + 'static,
 ) -> DialogResult<Option<String>> {
     let dlg = InputDialog::new()?;
+    dlg.set_help_topic(help_topic.into());
     dlg.set_dialog_title(title.into());
     dlg.set_label(label.into());
     dlg.set_value(value.into());
@@ -620,6 +641,7 @@ pub fn rename(ctx: &mut Context) -> DialogResult<i32> {
     let check_dir = dir.clone();
     let original = old_name.clone();
     let Some(new_name) = input(
+        RENAME_HELP,
         &ctx.window_title("Rename"),
         &format!("Enter the new name for \"{old_name}\":"),
         &old_name,
@@ -1057,6 +1079,16 @@ pub fn inaccessible(inv: &Invocation) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_lists_send_their_help_topic() {
+        assert_eq!(ADD_LIST.help_topic, "HIDD_ADD");
+        assert_eq!(REVERT_LIST.help_topic, "HIDD_REVERT");
+        assert_eq!(RESOLVE_LIST.help_topic, "HIDD_RESOLVE");
+        for spec in [ADD_LIST, REVERT_LIST, RESOLVE_LIST] {
+            assert_ne!(crate::help::page(spec.help_topic), "index.html");
+        }
+    }
 
     #[test]
     fn symlink_commands_hash_each_file_or_fail() {

@@ -133,6 +133,8 @@ export component SettingsDialog inherits KoopaWindow {
     in property <string> dialog-title: "Settings - KoopaGit";
     in property <[TreeRow]> tree;
     in-out property <int> page;
+    // One upstream help topic per page, in page order (Rust fills it).
+    in property <[string]> page-help-topics;
     in property <string> page-title;
     in property <bool> stub;
 
@@ -202,7 +204,7 @@ export component SettingsDialog inherits KoopaWindow {
 
     // The page tree has the focus initially.
     forward-focus: tree-keys;
-    help-topic: "HIDD_SETTINGSMAIN";
+    out property <string> help-topic: root.page-help-topics[root.page];
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

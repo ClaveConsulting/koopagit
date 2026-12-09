@@ -113,7 +113,7 @@ export component SwitchDialog inherits KoopaWindow {
         }
     }
     forward-focus: keys;
-    help-topic: "HIDD_GITSWITCH";
+    in-out property <string> help-topic: "HIDD_GITSWITCH";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -238,7 +238,7 @@ export component BranchTagDialog inherits KoopaWindow {
     preferred-height: 560px;
     // The name edit is the first tab stop.
     forward-focus: name-edit;
-    help-topic: "HIDD_NEW_BRANCH_TAG";
+    in-out property <string> help-topic: "HIDD_NEW_BRANCH_TAG";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -384,7 +384,7 @@ export component MergeDialog inherits KoopaWindow {
         }
     }
     forward-focus: keys;
-    help-topic: "HIDD_MERGE";
+    in-out property <string> help-topic: "HIDD_MERGE";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -541,7 +541,7 @@ export component AbortMergeDialog inherits KoopaWindow {
     title: root.dialog-title;
     min-width: 480px;
     forward-focus: keys;
-    help-topic: "HIDD_MERGEABORT";
+    in-out property <string> help-topic: "HIDD_MERGEABORT";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }
@@ -622,7 +622,7 @@ export component StashDialog inherits KoopaWindow {
     min-width: 440px;
     // The message edit is the first tab stop.
     forward-focus: message-edit;
-    help-topic: "HIDD_STASH";
+    in-out property <string> help-topic: "HIDD_STASH";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

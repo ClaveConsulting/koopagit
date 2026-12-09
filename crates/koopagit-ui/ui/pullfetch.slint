@@ -51,7 +51,7 @@ export component PullFetchDialog inherits KoopaWindow {
     min-width: 460px;
     forward-focus: keys;
 
-    help-topic: "HIDD_PULLFETCH";
+    in-out property <string> help-topic: "HIDD_PULLFETCH";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok => { root.ok(); }

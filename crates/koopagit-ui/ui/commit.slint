@@ -70,7 +70,7 @@ export component CommitDialog inherits KoopaWindow {
     min-height: 460px;
     forward-focus: msg;
 
-    help-topic: "HIDD_COMMITDLG";
+    in-out property <string> help-topic: "HIDD_COMMITDLG";
     keys := DialogKeys {
         help-topic: root.help-topic;
         ok-enabled: root.ok-enabled;
