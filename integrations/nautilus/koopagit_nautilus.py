@@ -72,6 +72,11 @@ def _invoke(args):
         pass
 
 
+def _activate(args):
+    """The "activate" handler of a menu item: runs the helper's invoke command."""
+    return lambda _item: _invoke(args)
+
+
 class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoProvider):
     def __init__(self):
         super().__init__()
@@ -120,15 +125,15 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
             if kind == "separator":
                 # Nautilus menus have no separators; group boundaries are implicit.
                 continue
-            name = "KoopaGit::%s_%d" % (prefix, i)
+            name = f"KoopaGit::{prefix}_{i}"
             item = Nautilus.MenuItem(name=name, label=node.get("label", ""), tip=node.get("help", ""))
             if kind == "submenu":
                 sub = Nautilus.Menu()
-                for child in self._build_items(node.get("children", []), "%s_%d" % (prefix, i)):
+                for child in self._build_items(node.get("children", []), f"{prefix}_{i}"):
                     sub.append_item(child)
                 item.set_submenu(sub)
             else:
-                item.connect("activate", lambda _item, args=node.get("invoke", []): _invoke(args))
+                item.connect("activate", _activate(node.get("invoke", [])))
             items.append(item)
         return items
 
