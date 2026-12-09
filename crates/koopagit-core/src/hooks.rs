@@ -225,11 +225,19 @@ pub fn run(hook: &Hook, workdir: &Path, args: HookArgs<'_>) -> std::io::Result<H
     if let HookArgs::PostCommit { amend } = args {
         cmd.push_str(if amend { " \"true\"" } else { " \"false\"" });
     }
-    let mut c = if cfg!(windows) {
+    // `cmd /S /C "<line>"` strips exactly the outer quotes and runs the rest
+    // as written, like the command line TortoiseGit hands to `CreateProcess`.
+    // `raw_arg` skips the C-runtime quoting std would apply, which turns each
+    // `"` into `\"` and gives every quoted hook argument a stray backslash.
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.args(["/C", &cmd]);
+        c.arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut c = {
         let mut c = Command::new("sh");
         c.args(["-c", &cmd]);
         c
@@ -337,6 +345,50 @@ mod tests {
         assert_eq!(r.exit_code, 3);
     }
 
+    /// A `.cmd` script in `dir`, as the command of a hook: its path in quotes.
+    #[cfg(windows)]
+    fn cmd_script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        quote(&path)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_hook_can_rewrite_message_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook {
+            kind: HookType::PreCommit,
+            path: "*".into(),
+            // %2 is the message file; `%~2` drops its quotes.
+            command: cmd_script(
+                dir.path(),
+                "rewrite.cmd",
+                "@echo off\r\nset /p MSG=<\"%~2\"\r\n>\"%~2\" echo [checked] %MSG%\r\n",
+            ),
+            wait: true,
+            show: false,
+            enabled: true,
+        };
+        let r = run(
+            &hook,
+            dir.path(),
+            HookArgs::Commit {
+                paths: &["a.txt".into()],
+                message: "msg",
+            },
+        )
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.error);
+        assert_eq!(r.message.as_deref().map(str::trim), Some("[checked] msg"));
+        let failing = Hook {
+            command: cmd_script(dir.path(), "fail.cmd", "@echo off\r\nexit /b 3\r\n"),
+            ..hook
+        };
+        let r = run(&failing, dir.path(), HookArgs::PostCommit { amend: false }).unwrap();
+        assert_eq!(r.exit_code, 3);
+    }
+
     #[cfg(unix)]
     #[test]
     fn rebase_hook_gets_upstream_branch_error_file_and_cwd() {
@@ -359,6 +411,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.exit_code, 1);
+        assert_eq!(
+            r.error.trim(),
+            format!("origin/main|topic|{}", dir.path().display())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebase_hook_gets_upstream_branch_error_file_and_cwd_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook {
+            kind: HookType::PreRebase,
+            path: "*".into(),
+            // %3 must be a file; the hook prints `%1|%2|%4` to stderr.
+            command: cmd_script(
+                dir.path(),
+                "rebase.cmd",
+                "@echo off\r\nif not exist \"%~3\" exit /b 2\r\n>&2 echo %~1^|%~2^|%~4\r\nexit /b 1\r\n",
+            ),
+            wait: true,
+            show: false,
+            enabled: true,
+        };
+        let r = run(
+            &hook,
+            dir.path(),
+            HookArgs::Rebase {
+                upstream: "origin/main",
+                branch: "topic",
+            },
+        )
+        .unwrap();
+        assert_eq!(r.exit_code, 1, "{}", r.error);
         assert_eq!(
             r.error.trim(),
             format!("origin/main|topic|{}", dir.path().display())

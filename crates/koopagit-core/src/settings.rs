@@ -347,6 +347,9 @@ mod tests {
         );
     }
 
+    // No Windows counterpart: Windows has no mode bits. `std::fs::Permissions`
+    // there holds only the read-only flag, and access to the file comes from
+    // the folder's inherited ACL, which the save keeps without copying anything.
     #[cfg(unix)]
     #[test]
     fn saving_keeps_the_file_permissions() {
