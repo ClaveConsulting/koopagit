@@ -305,6 +305,22 @@ impl CloseOnEnd {
             _ => CloseOnEnd::Manual,
         }
     }
+
+    /// The mode both progress dialogs' constructors pick: `/closeonend:N`
+    /// when given, else the `AutoCloseGitProgress` setting.
+    pub fn choose(command_line: Option<CloseOnEnd>, setting: u32) -> CloseOnEnd {
+        command_line.unwrap_or_else(|| CloseOnEnd::from_value(i64::from(setting)))
+    }
+
+    /// Whether a window closes itself when its job ends (`OnCmdEnd`): never
+    /// on failure; with IfNoOptions only when no post-command button is offered.
+    pub fn closes(self, ok: bool, has_post_actions: bool) -> bool {
+        ok && match self {
+            CloseOnEnd::Manual => false,
+            CloseOnEnd::IfNoOptions => !has_post_actions,
+            CloseOnEnd::IfNoErrors => true,
+        }
+    }
 }
 
 /// Reads a value as `CCmdLineParser` does: one that starts with `"` runs to the
@@ -463,6 +479,38 @@ mod tests {
         assert_eq!(inv.close_on_end(), Some(CloseOnEnd::IfNoErrors));
         assert!(inv.has("amend"));
         assert_eq!(inv.get("amend"), Some(""));
+    }
+
+    #[test]
+    fn close_mode_command_line_beats_the_setting() {
+        use CloseOnEnd::*;
+        assert_eq!(CloseOnEnd::choose(Some(Manual), 2), Manual);
+        assert_eq!(CloseOnEnd::choose(Some(IfNoErrors), 0), IfNoErrors);
+        let from_setting: Vec<CloseOnEnd> = (0..4).map(|v| CloseOnEnd::choose(None, v)).collect();
+        assert_eq!(from_setting, [Manual, IfNoOptions, IfNoErrors, Manual]);
+    }
+
+    #[test]
+    fn close_mode_table() {
+        use CloseOnEnd::*;
+        // (mode, ok, has_post_actions) -> closes
+        let table = [
+            (Manual, true, false, false),
+            (Manual, true, true, false),
+            (Manual, false, false, false),
+            (Manual, false, true, false),
+            (IfNoOptions, true, false, true),
+            (IfNoOptions, true, true, false),
+            (IfNoOptions, false, false, false),
+            (IfNoOptions, false, true, false),
+            (IfNoErrors, true, false, true),
+            (IfNoErrors, true, true, true),
+            (IfNoErrors, false, false, false),
+            (IfNoErrors, false, true, false),
+        ];
+        for (mode, ok, post, want) in table {
+            assert_eq!(mode.closes(ok, post), want, "{mode:?} ok={ok} post={post}");
+        }
     }
 
     #[test]

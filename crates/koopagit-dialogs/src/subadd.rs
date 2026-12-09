@@ -157,7 +157,7 @@ pub fn submodule_add(ctx: &mut Context) -> DialogResult<i32> {
             force,
         )],
         post_actions: Vec::new(),
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_default(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }

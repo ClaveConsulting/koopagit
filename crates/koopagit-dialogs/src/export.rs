@@ -184,7 +184,7 @@ pub fn export(ctx: &mut Context) -> DialogResult<i32> {
         git: Git::new(&job.cwd),
         commands: vec![extras::export_args(&job.file, &job.version)],
         post_actions: Vec::new(),
-        close_on_end: ctx.close_on_end(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }
@@ -430,7 +430,7 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
         git: ctx.repo.git(),
         commands: vec![args],
         post_actions: Vec::new(),
-        close_on_end: ctx.close_on_end(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     if ok && dlg.get_send_mail() {
         // `FormatPatchCommand` hands the files git printed to Send Patch.

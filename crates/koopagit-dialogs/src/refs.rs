@@ -332,7 +332,7 @@ pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool>
         git: ctx.repo.git(),
         commands: vec![commands::switch(opts)],
         post_actions: post,
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_default(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(ok)
 }
@@ -755,7 +755,7 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
         git: ctx.repo.git(),
         commands: vec![commands::merge(&opts)],
         post_actions: post,
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_default(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     if let Some(f) = &opts.message_file {
         let _ = std::fs::remove_file(f);
@@ -808,7 +808,7 @@ fn merge_abort(ctx: &mut Context) -> DialogResult<i32> {
         git: ctx.repo.git(),
         commands: vec![commands::reset(kind, "HEAD")],
         post_actions: vec![],
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_default(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }
@@ -891,7 +891,7 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
             PostAction::on_success("Stash Pop", ctx.launch("stashpop")),
             PostAction::on_success("Stash Apply", ctx.launch("stashapply")),
         ],
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_default(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }
@@ -941,7 +941,7 @@ pub(crate) fn run_job(
         git: ctx.repo.git(),
         commands,
         post_actions,
-        close_on_end: ctx.close_on_end(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?)
 }
 

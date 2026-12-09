@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::misccmds;
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -61,7 +61,7 @@ pub fn daemon(ctx: &mut Context) -> DialogResult<i32> {
         git: ctx.repo.git(),
         commands: vec![misccmds::daemon_args(ctx.repo.workdir())],
         post_actions: vec![],
-        close_on_end: CloseOnEnd::Manual,
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }

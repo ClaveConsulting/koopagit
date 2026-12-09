@@ -600,7 +600,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
             git: repo.git(),
             commands: vec![cmd],
             post_actions: post,
-            close_on_end: CloseOnEnd::Manual,
+            close_on_end: crate::progress::default_close_on_end(),
         },
         after,
         pull: !fetch_like,

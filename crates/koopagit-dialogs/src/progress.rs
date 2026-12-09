@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use koopagit_core::commands::ResetType;
@@ -15,6 +15,26 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::gitrun::{RunResult, Runner};
 use crate::output::{OutputBuffer, output_limit};
 use crate::{ProgressDialog, spawn_launcher};
+
+/// `/closeonend:N` of this process's command line (`None` when absent).
+static COMMAND_LINE: OnceLock<Option<CloseOnEnd>> = OnceLock::new();
+
+/// Records `/closeonend:N` from the process's command line. The first call
+/// wins; later calls are ignored.
+pub fn set_command_line_close_on_end(v: Option<CloseOnEnd>) {
+    let _ = COMMAND_LINE.set(v);
+}
+
+/// The auto-close mode a progress window uses unless its caller forces one:
+/// `/closeonend:N`, else "Autoclose Git.exe dialog" (`AutoCloseGitProgress`).
+/// The settings file is read each time, as upstream's constructor reads the
+/// registry, so a change in Settings applies to the next window.
+pub fn default_close_on_end() -> CloseOnEnd {
+    CloseOnEnd::choose(
+        COMMAND_LINE.get().copied().flatten(),
+        Settings::load_default().dword(koopagit_core::settings::keys::AUTO_CLOSE_GIT_PROGRESS, 0),
+    )
+}
 
 /// When a post-command button is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,12 +435,7 @@ fn start_inner(
             .filter(|a| a.when.matches(ok, &text))
             .cloned()
             .collect();
-        let close = ok
-            && match job.close_on_end {
-                CloseOnEnd::Manual => false,
-                CloseOnEnd::IfNoOptions => actions.is_empty(),
-                CloseOnEnd::IfNoErrors => true,
-            };
+        let close = job.close_on_end.closes(ok, !actions.is_empty());
         // The callback is queued apart from the window update, so it runs even when the
         // progress window was closed and dropped before the job ended. When the event loop
         // has already ended, the process is ending and the map goes with it.
@@ -483,7 +498,7 @@ fn start_inner(
                             git: post_git.clone(),
                             commands: a.git.clone(),
                             post_actions: Vec::new(),
-                            close_on_end: CloseOnEnd::Manual,
+                            close_on_end: default_close_on_end(),
                             prepare: a.prepare.clone(),
                         };
                         if let Err(e) = start(follow_up, |_| {}) {

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use koopagit_core::Repo;
 use koopagit_core::commands::{self, ResetType};
 use koopagit_core::git_cli::Git;
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use slint::ComponentHandle;
 
 use crate::progress::{PostAction, ProgressJob};
@@ -154,7 +154,7 @@ fn show_inner(
                 git,
                 commands: vec![commands::reset(kind, &rev)],
                 post_actions: post,
-                close_on_end: CloseOnEnd::Manual,
+                close_on_end: crate::progress::default_close_on_end(),
             };
             let _ = d.hide();
             let on_done = on_done.clone();

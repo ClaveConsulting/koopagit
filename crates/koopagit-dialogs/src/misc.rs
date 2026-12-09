@@ -20,7 +20,7 @@ fn run_job(
         git: ctx.repo.git(),
         commands,
         post_actions: post,
-        close_on_end: ctx.close_on_end(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }

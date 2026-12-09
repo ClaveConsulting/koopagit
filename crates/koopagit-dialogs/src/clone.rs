@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use koopagit_core::commands::{self, CloneOptions};
 use koopagit_core::git_cli::Git;
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::remote::{clone_module_name, clone_target_dir};
 use koopagit_core::settings::Settings;
 use slint::ComponentHandle;
@@ -175,7 +175,7 @@ pub fn run(cwd: &Path, inv: &Invocation, settings: &Settings) -> DialogResult<i3
                 LocalAction::ExploreTo(target.clone()),
             ),
         ],
-        close_on_end: CloseOnEnd::Manual,
+        close_on_end: crate::progress::default_close_on_end(),
     };
     Ok(if crate::progress::run(job)? { 0 } else { 1 })
 }

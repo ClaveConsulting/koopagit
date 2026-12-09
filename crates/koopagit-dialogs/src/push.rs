@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use koopagit_core::commands::{self, PushOptions, RecurseSubmodules};
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::remote::{ALL_REMOTES, remote_choices};
 use slint::{ComponentHandle, Model};
 
@@ -646,7 +646,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Rc<Snapshot>) {
         git: repo.git(),
         commands: commands_list,
         post_actions: post,
-        close_on_end: CloseOnEnd::Manual,
+        close_on_end: crate::progress::default_close_on_end(),
     });
     let _ = d.hide();
 }
