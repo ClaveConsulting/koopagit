@@ -751,12 +751,16 @@ mod tests {
         }
         assert_eq!(String::from_utf8(decoded).unwrap(), subject);
 
+        // A backslash is a folder separator on Windows, so the rendered
+        // message only carries a `"`; the backslash escape is checked on
+        // the quoting itself.
         let odd = MailSource {
-            path: PathBuf::from("/p/a\"b\\c.patch"),
+            path: PathBuf::from("/p/a\"b.patch"),
             text: "x".into(),
         };
-        let m = render_message(&mail("S", "", &["/p/a\"b\\c.patch"]), &[odd], "B");
-        assert!(m.contains("filename=\"a\\\"b\\\\c.patch\""), "{m}");
+        let m = render_message(&mail("S", "", &["/p/a\"b.patch"]), &[odd], "B");
+        assert!(m.contains("filename=\"a\\\"b.patch\""), "{m}");
+        assert_eq!(quote_param("a\"b\\c"), "a\\\"b\\\\c");
     }
 
     fn req() -> SendEmail {
