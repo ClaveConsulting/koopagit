@@ -15,6 +15,9 @@ pub struct Item {
     pub is_dir: bool,
     /// Last Modified, Size and LFS Lock Owner, read only when shown.
     pub meta: FileMeta,
+    /// The parent this row was diffed against (`filelist_menu::PARENT_MASK`),
+    /// with `filelist_menu::MERGE_MASK` for a merge-combined row.
+    pub parent_no: u32,
 }
 
 /// The cells read from the file system or from `git lfs locks`.
@@ -276,6 +279,7 @@ mod tests {
             checked: false,
             is_dir,
             meta: FileMeta::default(),
+            parent_no: 0,
         }
     }
 

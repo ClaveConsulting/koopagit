@@ -757,6 +757,8 @@ enum LogMsg {
     Files {
         pair: Option<RevPair>,
         files: LogFiles,
+        /// The merge-combined paths of a single merge commit.
+        merge_paths: HashSet<String>,
         notes: Option<String>,
         keep: Option<usize>,
         trace: Trace,
@@ -809,6 +811,7 @@ impl LogWorker {
                     emit.send(LogMsg::Files {
                         pair: None,
                         files: LogFiles::Changes(Vec::new()),
+                        merge_paths: HashSet::new(),
                         notes: None,
                         keep: None,
                         trace: r.trace,
@@ -816,6 +819,13 @@ impl LogWorker {
                     return;
                 };
                 let wc_only = matches!(r.picked.as_slice(), [p] if p.wc);
+                // A single merge commit marks the files that changed against
+                // every parent: Merged, and a merge-combined row in the menu.
+                // A failure leaves every row a first-parent row.
+                let merge_paths = match &r.merge {
+                    Some(merge) if !wc_only => repo.merged_paths(merge).unwrap_or_default(),
+                    _ => HashSet::new(),
+                };
                 let files = if wc_only {
                     LogFiles::Status(
                         repo.status(StatusOptions::default(), &[])
@@ -827,9 +837,7 @@ impl LogWorker {
                     // An error (a bad ref, or a working-tree side whose index refresh failed
                     // because `index.lock` is held) leaves the file list empty.
                     let mut list = repo.pair_changes(&pair).unwrap_or_default();
-                    if let Some(merge) = &r.merge {
-                        mark_merged(&mut list, &repo.merged_paths(merge).unwrap_or_default());
-                    }
+                    mark_merged(&mut list, &merge_paths);
                     LogFiles::Changes(list)
                 };
                 let notes = match r.picked.as_slice() {
@@ -870,6 +878,7 @@ impl LogWorker {
                 emit.send(LogMsg::Files {
                     pair: Some(pair.clone()),
                     files,
+                    merge_paths,
                     notes,
                     keep,
                     trace: r.trace.clone(),
@@ -1084,6 +1093,8 @@ struct State {
     files: Vec<StatusEntry>,
     /// The line counts of `files` (for the header sort).
     files_numstat: HashMap<String, (u32, u32)>,
+    /// Paths of `files` that are merge-combined rows (`MERGE_MASK`).
+    merge_paths: HashSet<String>,
     /// What the file list compares, and its files when they came from a
     /// revision pair (not from the working-tree status).
     pair: Option<RevPair>,
@@ -1171,6 +1182,7 @@ fn log_file_items(files: &[StatusEntry]) -> Vec<Item> {
             entry: f.clone(),
             checked: false,
             is_dir: false,
+            parent_no: 0,
         })
         .collect()
 }
@@ -1458,6 +1470,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         head: repo.head_id()?,
         files: Vec::new(),
         files_numstat: HashMap::new(),
+        merge_paths: HashSet::new(),
         pair: None,
         changes: None,
         sel: Selection::default(),
@@ -1514,15 +1527,25 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             env,
             FileListHost {
                 items: Box::new(move || {
-                    state
-                        .borrow()
-                        .files
+                    let st = state.borrow();
+                    st.files
                         .iter()
-                        .map(|f| Item {
+                        .enumerate()
+                        .map(|(i, f)| Item {
                             meta: Default::default(),
                             entry: f.clone(),
                             checked: false,
-                            is_dir: false,
+                            // Index-aligned with `files` when it came from a pair.
+                            is_dir: st
+                                .changes
+                                .as_ref()
+                                .and_then(|c| c.get(i))
+                                .is_some_and(|c| c.is_submodule),
+                            parent_no: if st.merge_paths.contains(&f.path) {
+                                crate::filelist_menu::MERGE_MASK
+                            } else {
+                                0
+                            },
                         })
                         .collect()
                 }),
@@ -1646,6 +1669,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     LogMsg::Files {
                         pair,
                         files,
+                        merge_paths,
                         notes,
                         keep,
                         trace,
@@ -1686,6 +1710,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         files_model.set_vec(rows);
                         st.files = entries;
                         st.files_numstat = numstat;
+                        st.merge_paths = merge_paths;
                         st.changes = changes;
                         d.set_files_note(
                             pair.as_ref()
@@ -1904,6 +1929,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 d.set_details("".into());
                 files_model.set_vec(Vec::new());
                 st.files.clear();
+                st.merge_paths.clear();
                 st.changes = None;
                 st.pair = None;
                 d.set_files_note("".into());
@@ -3221,6 +3247,7 @@ mod tests {
             head: None,
             files: Vec::new(),
             files_numstat: HashMap::new(),
+            merge_paths: HashSet::new(),
             pair: None,
             changes: None,
             sel: Selection::default(),
@@ -3563,6 +3590,7 @@ mod tests {
             head: Some(head.clone()),
             files: Vec::new(),
             files_numstat: HashMap::new(),
+            merge_paths: HashSet::new(),
             pair: None,
             changes: None,
             sel: Selection::default(),

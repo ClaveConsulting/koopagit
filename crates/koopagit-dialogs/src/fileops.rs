@@ -322,6 +322,7 @@ fn to_items(
             meta: Default::default(),
             checked: check(&entry),
             is_dir: ctx.repo.workdir().join(&entry.path).is_dir(),
+            parent_no: 0,
             entry,
         })
         .collect()
@@ -366,6 +367,7 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
                     meta: Default::default(),
                     checked: entry.action() == Action::Unversioned,
                     is_dir: repo.workdir().join(&entry.path).is_dir(),
+                    parent_no: 0,
                     entry,
                 })
                 .collect()
@@ -466,6 +468,7 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
                     meta: Default::default(),
                     checked: false,
                     is_dir: repo.workdir().join(&entry.path).is_dir(),
+                    parent_no: 0,
                     entry,
                 })
                 .collect()
@@ -546,6 +549,7 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
                         meta: Default::default(),
                         checked: true,
                         is_dir: repo.workdir().join(&entry.path).is_dir(),
+                        parent_no: 0,
                         entry,
                     })
                     .collect()

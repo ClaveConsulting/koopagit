@@ -904,15 +904,25 @@ impl FileListMenu {
             lfs_locked: self
                 .wants_lfs()
                 .then(|| item.meta.lfs_owner.as_ref().is_some_and(|o| !o.is_empty())),
+            parent_no: item.parent_no,
         }
     }
 
-    fn list_info(&self, repo: Option<&Repo>) -> ListInfo {
+    /// The list's state; the parent title is that of the focused row's parent.
+    fn list_info(&self, repo: Option<&Repo>, parent_no: u32) -> ListInfo {
         let env = self.env.borrow();
         let state = repo.map(Repo::state).unwrap_or_default();
         let parent_title = env.current_version.as_ref().and_then(|cv| {
+            let parent = fm::parent_rev(cv, parent_no);
             let out = Git::new(&env.workdir)
-                .run(["log", "-1", "--format=%s%x00%h", &format!("{cv}^"), "--"])
+                .run([
+                    "log",
+                    "-1",
+                    "--format=%s%x00%h",
+                    "--end-of-options",
+                    &parent,
+                    "--",
+                ])
                 .ok()?;
             let (subject, short) = out.trim_end().split_once('\0')?;
             Some((subject.to_owned(), short.to_owned()))
@@ -958,7 +968,8 @@ impl FileListMenu {
             return Vec::new();
         };
         let mask = self.env.borrow().mask;
-        fm::build(&sel, &focused, mask, &self.list_info(repo.as_ref()))
+        let info = self.list_info(repo.as_ref(), focused.parent_no);
+        fm::build(&sel, &focused, mask, &info)
     }
 
     // ------------------------------------------------------------ actions
@@ -1039,6 +1050,13 @@ impl FileListMenu {
         let env = self.env.borrow().clone();
         let base = if env.amend { "HEAD~1" } else { "HEAD" };
         let first = &items[0];
+        // The parent entries follow the row the menu was opened on.
+        let focus_parent = self
+            .selection
+            .borrow()
+            .current()
+            .and_then(|c| (self.host.items)().get(c).map(|i| i.parent_no))
+            .unwrap_or(first.parent_no);
         let first_full = fulls[0].clone();
         match action {
             A::EditConflict => {
@@ -1108,7 +1126,7 @@ impl FileListMenu {
             A::CompareWc | A::CompareParentWc => {
                 if let Some(cv) = &env.current_version {
                     let rev = if action == A::CompareParentWc {
-                        format!("{cv}^")
+                        fm::parent_rev(cv, focus_parent)
                     } else {
                         cv.clone()
                     };
@@ -1291,7 +1309,7 @@ impl FileListMenu {
                     return Ok(());
                 };
                 let rev = if action == A::RevertToParent {
-                    format!("{cv}~1")
+                    fm::parent_rev(&cv, focus_parent)
                 } else {
                     cv
                 };
@@ -1808,6 +1826,7 @@ mod tests {
             },
             checked: false,
             is_dir: false,
+            parent_no: 0,
         }
     }
 

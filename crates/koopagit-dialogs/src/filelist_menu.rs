@@ -148,6 +148,16 @@ impl PopMask {
     }
 }
 
+/// `CTGitPath::m_ParentNo`'s 0-based parent index (`PARENT_MASK`, `TGitPath.h`).
+pub const PARENT_MASK: u32 = 0x00FF_FFFF;
+/// `CTGitPath::m_ParentNo` bit of a merge-combined row (`MERGE_MASK`).
+pub const MERGE_MASK: u32 = 0x0100_0000;
+
+/// `<rev>^<n+1>`: the parent of `rev` that a row with `parent_no` was diffed against.
+pub fn parent_rev(rev: &str, parent_no: u32) -> String {
+    format!("{rev}^{}", (parent_no & PARENT_MASK) + 1)
+}
+
 /// `CTGitPath::LOGACTIONS_*` bits of one row.
 pub mod st {
     pub const ADD: u32 = 0x1;
@@ -194,6 +204,8 @@ pub struct RowInfo {
     pub has_backup: bool,
     /// LFS lock state when the lock column is known.
     pub lfs_locked: Option<bool>,
+    /// Parent index (`PARENT_MASK`) and [`MERGE_MASK`] of the row.
+    pub parent_no: u32,
 }
 
 /// Dialog-level state (`m_CurrentVersion`, `m_amend`, `m_Rev1/2`, ...).
@@ -290,7 +302,11 @@ pub fn build(sel: &[RowInfo], focused: &RowInfo, mask: PopMask, info: &ListInfo)
     let mut compare_added = false;
     if versioned {
         if mask.allows(A::Compare) {
-            m.item(A::Compare, "Compare with base");
+            if focused.parent_no & MERGE_MASK != 0 {
+                m.item(A::Compare, "Three way diff");
+            } else {
+                m.item(A::Compare, "Compare with base");
+            }
             compare_added = true;
         }
         if !info.initial_repo && mask.allows(A::GnuDiff1) {
@@ -767,6 +783,35 @@ mod tests {
         assert!(!e.contains(&FileAction::RevertToRev));
         assert!(!e.contains(&FileAction::Explore));
         assert!(!e.contains(&FileAction::CompareWc));
+    }
+
+    #[test]
+    fn merge_row_offers_three_way_diff() {
+        let info = ListInfo {
+            current_version: Some("abc123".into()),
+            ..wt()
+        };
+        let plain = row("m.txt", st::MODIFIED);
+        let merged = RowInfo {
+            parent_no: MERGE_MASK,
+            ..plain.clone()
+        };
+        let a = build(&[plain.clone()], &plain, PopMask::LOG_DLG, &info);
+        let b = build(&[merged.clone()], &merged, PopMask::LOG_DLG, &info);
+        let (ta, tb) = (titles(&a), titles(&b));
+        let pos = ta.iter().position(|t| t == "Compare with base").unwrap();
+        assert_eq!(tb[pos], "Three way diff");
+        assert!(!tb.contains(&"Compare with base".to_owned()));
+        assert_eq!(ids(&a), ids(&b), "same ids in the same order");
+        assert_eq!(ta.len(), tb.len());
+    }
+
+    #[test]
+    fn parent_revisions() {
+        assert_eq!(parent_rev("abc", 0), "abc^1");
+        assert_eq!(parent_rev("abc", 1), "abc^2");
+        assert_eq!(parent_rev("abc", MERGE_MASK), "abc^1");
+        assert_eq!(parent_rev("abc", MERGE_MASK | 2), "abc^3");
     }
 
     #[test]

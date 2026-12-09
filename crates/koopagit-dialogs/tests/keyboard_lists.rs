@@ -26,6 +26,7 @@ fn item(path: &str, a: Action) -> Item {
             unstaged: Some(a),
         },
         checked: false,
+        parent_no: 0,
         is_dir: false,
     }
 }

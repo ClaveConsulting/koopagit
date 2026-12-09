@@ -150,6 +150,7 @@ platform forces a change.
 | Recycle bin on revert | Moves the working-tree file to the Recycle Bin before reverting. | Moves a copy of the file to the OS trash, then reverts. | Same recoverability with the `trash` crate. |
 | Revert to this / parent revision, Export | Runs on the UI thread; a failure asks "Ignore / Abort" for each file. | Runs in the background with a few batched commands. One message at the end gives the count of reverted files and lists all failures (up to 20); Export shows a message only when files failed. | Many files froze the dialog, and one message box per file is slow to dismiss. |
 | "Restore after commit" | After a successful commit the marked files are restored silently; after a failed commit, or on Cancel, the user picks "Restore old state" / "Keep current state" (plus Cancel). | Same. The failed-commit question is a message box; the Cancel-time question is shown in the Commit dialog's notice bar. | Slint does not support nested modal event loops. |
+| Merge commit file list | The Log lists a merge's files once per parent, in "Diff with parent N" groups. | The Log lists a merge's files against the first parent, and marks the files that changed against every parent (`git diff-tree -c`) as merge rows. Those rows offer "Three way diff" in place of "Compare with base". | KoopaGit's file list has no group headers. |
 ## Log menus
 
 | Area | TortoiseGit | koopagit | Reason |

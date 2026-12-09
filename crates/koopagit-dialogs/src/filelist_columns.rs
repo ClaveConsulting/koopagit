@@ -460,6 +460,7 @@ mod tests {
             },
             checked: false,
             is_dir: false,
+            parent_no: 0,
             meta: FileMeta::default(),
         }
     }
