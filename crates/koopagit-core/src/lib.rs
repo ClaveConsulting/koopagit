@@ -20,6 +20,7 @@ pub mod gitconfig;
 pub mod highlight;
 pub mod history;
 pub mod launcher;
+pub mod linecols;
 pub mod listops;
 pub mod log;
 pub mod mergeview;

@@ -9,6 +9,7 @@ use crate::diff::{
     AlignedRow, DiffOptions, RowKind, Segments, align, diff_lines, difference_blocks, display_line,
     raw_line, row_segments, split_lines,
 };
+use crate::linecols::{LONG_LINE_COLS, Line, LineCols};
 
 pub const BINARY_TEXT: &str = "Binary files differ. Press Enter to open them in KoopaGitMerge.";
 pub const TOO_LARGE_TEXT: &str = "This file is too large for the built-in diff (over 1 MB or 20,000 lines). Press Enter to open it in KoopaGitMerge.";
@@ -31,6 +32,86 @@ pub struct FileDiff {
     pub blocks: Vec<usize>,
     /// Shown instead of the rows when set.
     pub placeholder: Option<&'static str>,
+    /// The index of every long line, for bounded-cost caret moves and
+    /// drawing.
+    pub long_lines: LongLines,
+}
+
+/// One indexed line of a side: its line number and the index of its raw
+/// and display text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LongLine {
+    pub line: usize,
+    pub raw: LineCols,
+    pub display: LineCols,
+}
+
+/// Per side, the lines whose raw or display text is over `LONG_LINE_COLS`
+/// bytes, sorted by line number. Other lines are short enough to walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LongLines {
+    pub left: Vec<LongLine>,
+    pub right: Vec<LongLine>,
+}
+
+impl LongLines {
+    /// Indexes the long lines of both sides (`raw_*` and display `*` lines,
+    /// one per line).
+    pub fn build(
+        raw_left: &[String],
+        raw_right: &[String],
+        left: &[String],
+        right: &[String],
+    ) -> Self {
+        let side = |raw: &[String], shown: &[String]| -> Vec<LongLine> {
+            raw.iter()
+                .zip(shown)
+                .enumerate()
+                .filter(|(_, (r, d))| r.len() > LONG_LINE_COLS || d.len() > LONG_LINE_COLS)
+                .map(|(line, (r, d))| LongLine {
+                    line,
+                    raw: LineCols::new(r),
+                    display: LineCols::new(d),
+                })
+                .collect()
+        };
+        LongLines {
+            left: side(raw_left, left),
+            right: side(raw_right, right),
+        }
+    }
+
+    /// The index of line `line` of side `side` (0 left, 1 right).
+    pub fn get(&self, side: usize, line: usize) -> Option<&LongLine> {
+        let v = if side == 0 { &self.left } else { &self.right };
+        v.binary_search_by_key(&line, |l| l.line)
+            .ok()
+            .map(|i| &v[i])
+    }
+}
+
+impl FileDiff {
+    /// The raw line `idx` of side `side` (0 left, 1 right), with its index.
+    pub fn raw_line_at(&self, side: usize, idx: usize) -> Option<Line<'_>> {
+        let lines = if side == 0 {
+            &self.raw_left
+        } else {
+            &self.raw_right
+        };
+        Some(Line {
+            text: lines.get(idx)?,
+            cols: self.long_lines.get(side, idx).map(|l| &l.raw),
+        })
+    }
+
+    /// The display line `idx` of side `side`, with its index.
+    pub fn shown_line_at(&self, side: usize, idx: usize) -> Option<Line<'_>> {
+        let lines = if side == 0 { &self.left } else { &self.right };
+        Some(Line {
+            text: lines.get(idx)?,
+            cols: self.long_lines.get(side, idx).map(|l| &l.display),
+        })
+    }
 }
 
 fn placeholder(text: &'static str) -> FileDiff {
@@ -68,10 +149,13 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let rows = align(&diff_lines(&a, &b, &opts), &a, &b);
     let left: Vec<String> = a.iter().map(|l| display_line(l)).collect();
     let right: Vec<String> = b.iter().map(|l| display_line(l)).collect();
+    let raw_left: Vec<String> = a.iter().map(|l| raw_line(l)).collect();
+    let raw_right: Vec<String> = b.iter().map(|l| raw_line(l)).collect();
     FileDiff {
         segments: row_segments(&rows, &left, &right),
-        raw_left: a.iter().map(|l| raw_line(l)).collect(),
-        raw_right: b.iter().map(|l| raw_line(l)).collect(),
+        long_lines: LongLines::build(&raw_left, &raw_right, &left, &right),
+        raw_left,
+        raw_right,
         left,
         right,
         blocks: difference_blocks(&rows),
@@ -205,7 +289,6 @@ pub fn locate(view: &[ViewRow], row: usize) -> Option<Result<usize, usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::RowKind;
     use std::collections::BTreeSet;
 
     #[test]
@@ -327,6 +410,36 @@ mod tests {
         );
         assert_eq!(d.placeholder, None);
         assert_eq!(d.rows.len(), 1);
+    }
+
+    #[test]
+    fn long_lines_are_indexed_per_side() {
+        let long = "x".repeat(LONG_LINE_COLS + 1);
+        let tabs = "\t".repeat(2000);
+        let d = file_diff(
+            &Content::Text(format!("short\n{long}\n")),
+            &Content::Text(format!("{tabs}\nshort\n{long}é\n")),
+            &DiffOptions::default(),
+        );
+        let lines = |v: &[LongLine]| v.iter().map(|l| l.line).collect::<Vec<_>>();
+        assert_eq!(lines(&d.long_lines.left), [1]);
+        // A raw line of 2000 tabs is short, but its display line is not.
+        assert_eq!(lines(&d.long_lines.right), [0, 2]);
+        let r = d.raw_line_at(1, 2).unwrap();
+        assert_eq!(
+            (r.len(), r.byte_of(LONG_LINE_COLS + 1)),
+            (LONG_LINE_COLS + 2, LONG_LINE_COLS + 1)
+        );
+        assert!(r.cols.is_some());
+        assert_eq!(d.shown_line_at(1, 0).unwrap().len(), 8000);
+        assert!(d.raw_line_at(0, 0).unwrap().cols.is_none());
+        assert!(d.raw_line_at(0, 9).is_none());
+        assert!(
+            file_diff(&Content::Binary, &Content::Binary, &DiffOptions::default())
+                .long_lines
+                .left
+                .is_empty()
+        );
     }
 
     #[test]
