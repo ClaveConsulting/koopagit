@@ -46,6 +46,8 @@ export component RebaseDialog inherits KoopaWindow {
     in property <bool> continue-enabled: true;
     in property <bool> skip-visible;
     in property <string> abort-text: "Abort";
+    // False while an abort is under way.
+    in property <bool> abort-enabled: true;
     in-out property <string> message-text;
     in property <bool> message-editable;
     in property <string> output-text;
@@ -391,7 +393,7 @@ export component RebaseDialog inherits KoopaWindow {
                         enabled: root.continue-enabled;
                         clicked => { root.go(); }
                     }
-                    abort-button := Button { text: root.abort-text; clicked => { root.abort(); } }
+                    abort-button := Button { text: root.abort-text; enabled: root.abort-enabled; clicked => { root.abort(); } }
                 }
             }
         }

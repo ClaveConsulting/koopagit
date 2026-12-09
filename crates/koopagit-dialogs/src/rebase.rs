@@ -9,6 +9,8 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use koopagit_core::Repo;
 use koopagit_core::git_cli::Git;
@@ -143,8 +145,12 @@ fn condition(repo: &Repo, branch: &str, upstream: &str, force: bool) -> Conditio
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Choose,
+    /// A worker thread owns the sequencer (or runs the Start job).
+    Running,
     Stopped,
     Finished,
+    /// The sequence was aborted, or the start was cancelled: only closing is left.
+    Aborted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +246,272 @@ fn stash_gate(repo: &Repo, cherry_pick: bool, stashed: Stashed) -> StashGate {
     }
 }
 
+/// A command the worker thread runs on the sequencer.
+enum Job {
+    Run,
+    /// Continue, with the Edit step's message when the message box is editable.
+    Continue(Option<String>),
+    Skip,
+    Abort,
+}
+
+/// How a [`Job`] ended.
+#[derive(Debug)]
+enum Driven {
+    /// Every step was replayed and `finish` moved the branch.
+    Finished,
+    /// Every step was replayed; `finish` failed with this text.
+    FinishFailed(String),
+    Stopped(Stop),
+    /// The run failed with this text.
+    Failed(String),
+    /// The sequence was aborted: an Abort job, or the abort flag.
+    Aborted,
+    /// Aborting failed; `head` is HEAD's short hash.
+    AbortFailed {
+        error: String,
+        head: String,
+    },
+}
+
+/// Runs `job` on `seq`; `report` is called before every step. Runs `finish` after a
+/// finished run, and `abort` when `abort` is set when the run returns.
+fn drive(
+    workdir: &Path,
+    seq: &mut Sequencer,
+    job: Job,
+    abort: &AtomicBool,
+    report: &mut dyn FnMut(&Sequencer),
+) -> Driven {
+    let repo = match Repo::discover(workdir) {
+        Ok(repo) => repo,
+        Err(e) if matches!(job, Job::Abort) => {
+            return Driven::AbortFailed {
+                error: e.to_string(),
+                head: String::new(),
+            };
+        }
+        Err(e) => return Driven::Failed(e.to_string()),
+    };
+    let mut between = |s: &Sequencer| {
+        report(s);
+        !abort.load(Ordering::SeqCst)
+    };
+    let run = match job {
+        Job::Abort => return abort_sequence(&repo, seq),
+        Job::Run => seq.run(&repo, &mut between),
+        Job::Continue(message) => seq.continue_with(&repo, message.as_deref(), &mut between),
+        Job::Skip => seq.skip_current(&repo, &mut between),
+    };
+    if abort.load(Ordering::SeqCst) {
+        return abort_sequence(&repo, seq);
+    }
+    match run {
+        Err(e) => Driven::Failed(e.to_string()),
+        Ok(Progress::Finished) => match seq.finish(&repo) {
+            Ok(_) => Driven::Finished,
+            Err(e) => Driven::FinishFailed(e.to_string()),
+        },
+        Ok(Progress::Stopped(stop)) => Driven::Stopped(stop),
+        // `between` only stops when the flag is set; abort as asked.
+        Ok(Progress::Interrupted) => abort_sequence(&repo, seq),
+    }
+}
+
+fn abort_sequence(repo: &Repo, seq: &mut Sequencer) -> Driven {
+    match seq.abort(repo) {
+        Ok(()) => Driven::Aborted,
+        Err(e) => Driven::AbortFailed {
+            error: e.to_string(),
+            head: repo
+                .git()
+                .run(["rev-parse", "--short", "HEAD"])
+                .map(|h| h.trim().to_owned())
+                .unwrap_or_default(),
+        },
+    }
+}
+
+/// What the Start job needs, read on the UI thread before it starts.
+struct StartInput {
+    workdir: PathBuf,
+    cherry_pick: bool,
+    stashed: Stashed,
+    /// The user clicked "Stash" in the notice: `git stash` first.
+    stash_first: bool,
+    hook_overridden: bool,
+    /// Rebase mode: (branch, upstream).
+    refs: Option<(String, String)>,
+    /// "Onto" is checked and holds a commit.
+    onto: bool,
+    force: bool,
+    plan: Plan,
+}
+
+/// How the Start job ended.
+enum Started {
+    AskStash,
+    /// `git stash` failed (autostash, or "Stash" in the notice).
+    StashFailed(String),
+    /// The pre-rebase hook failed: the notice text.
+    HookFailed(String),
+    FastForwarded,
+    FastForwardFailed(String),
+    StartFailed(String),
+    /// The abort flag was set before the branch was touched.
+    Cancelled,
+    Sequence(Box<Sequencer>, Driven),
+}
+
+struct StartDone {
+    stashed: Stashed,
+    started: Started,
+}
+
+/// The Start button's work (`CheckRebaseCondition`, then the fast-forward or
+/// the replay): the stash gate, the pre-rebase hook, then the fast-forward or
+/// `Sequencer::start` and [`drive`]. The abort flag is checked after the stash
+/// gate, after the hook and before the branch is touched.
+fn start_job(
+    input: StartInput,
+    abort: &AtomicBool,
+    report: &mut dyn FnMut(&Sequencer),
+) -> StartDone {
+    let mut stashed = input.stashed;
+    let cancelled = || abort.load(Ordering::SeqCst);
+    let started = 'job: {
+        let repo = match Repo::discover(&input.workdir) {
+            Ok(repo) => repo,
+            Err(e) => break 'job Started::StartFailed(e.to_string()),
+        };
+        if input.stash_first {
+            match stash(&input.workdir) {
+                Ok(()) => stashed = Stashed::Asked,
+                Err(text) => break 'job Started::StashFailed(text),
+            }
+        } else {
+            match stash_gate(&repo, input.cherry_pick, stashed) {
+                StashGate::Go(s) => stashed = s,
+                StashGate::Ask => break 'job Started::AskStash,
+                StashGate::Failed(text) => break 'job Started::StashFailed(text),
+            }
+        }
+        if cancelled() {
+            break 'job Started::Cancelled;
+        }
+        if let Some((branch, upstream)) = &input.refs {
+            if !input.hook_overridden
+                && let Err(e) = crate::hookrun::pre_rebase(repo.workdir(), upstream, branch)
+            {
+                break 'job Started::HookFailed(format!("Hook script failed\n{e}"));
+            }
+            if cancelled() {
+                break 'job Started::Cancelled;
+            }
+            if !input.onto
+                && condition(&repo, branch, upstream, input.force) == Condition::FastForward
+            {
+                if cancelled() {
+                    break 'job Started::Cancelled;
+                }
+                // Fast-forward: move the branch to the upstream.
+                let git = repo.git();
+                let r = git
+                    .run([
+                        "checkout",
+                        "--no-track",
+                        "-f",
+                        "-B",
+                        branch,
+                        "--end-of-options",
+                        upstream,
+                        "--",
+                    ])
+                    .and_then(|_| git.run(["reset", "--hard", "--end-of-options", upstream, "--"]));
+                break 'job match r {
+                    Ok(_) => Started::FastForwarded,
+                    Err(e) => Started::FastForwardFailed(e.to_string()),
+                };
+            }
+        }
+        if cancelled() {
+            break 'job Started::Cancelled;
+        }
+        match Sequencer::start(&repo, input.plan) {
+            Ok(mut seq) => {
+                let driven = drive(&input.workdir, &mut seq, Job::Run, abort, report);
+                Started::Sequence(Box::new(seq), driven)
+            }
+            Err(e) => Started::StartFailed(e.to_string()),
+        }
+    };
+    // A question or error answered after the user asked to abort closes instead.
+    let started = match started {
+        Started::AskStash
+        | Started::StashFailed(_)
+        | Started::HookFailed(_)
+        | Started::StartFailed(_)
+            if cancelled() =>
+        {
+            Started::Cancelled
+        }
+        other => other,
+    };
+    StartDone { stashed, started }
+}
+
+/// What Abort, Escape and the title-bar close button do (`OnCancel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseStep {
+    /// Choose, Finished or Aborted stage: restore the stash (`close_stash`), then hide.
+    Close,
+    /// Stopped stage: ask "Are you sure you want to abort the rebase process?" (Yes / No).
+    ConfirmAbort,
+    /// Running stage: the same question; Yes sets the abort flag.
+    ConfirmStop,
+    /// An abort is already under way: do nothing.
+    Wait,
+    /// The last abort failed and the user was told: hide without touching the repository.
+    CloseAnyway,
+}
+
+fn close_step(stage: Stage, aborting: bool, abort_failed: bool) -> CloseStep {
+    if aborting {
+        return CloseStep::Wait;
+    }
+    if abort_failed {
+        return CloseStep::CloseAnyway;
+    }
+    match stage {
+        Stage::Choose | Stage::Finished | Stage::Aborted => CloseStep::Close,
+        Stage::Stopped => CloseStep::ConfirmAbort,
+        Stage::Running => CloseStep::ConfirmStop,
+    }
+}
+
+/// `IDS_PROC_REBASE_ABORT`, also in cherry-pick mode.
+const CONFIRM_ABORT: &str = "Are you sure you want to abort the rebase process?";
+
+/// The notice after a failed abort: what is left behind.
+fn abort_failed_text(error: &str, branch: Option<&str>, head: &str, stash_held: bool) -> String {
+    let state = match branch {
+        Some(b) => format!(
+            "The repository is still in the middle of the rebase. {b} has not been restored, \
+             and HEAD is at {head}."
+        ),
+        None => {
+            format!("The repository is still in the middle of the cherry-pick. HEAD is at {head}.")
+        }
+    };
+    let mut text = format!("Aborting failed: {error}\n{state}");
+    if stash_held {
+        text.push_str(
+            "\nYour local changes are stashed. Close anyway keeps them in the stash list.",
+        );
+    }
+    text
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
     None,
@@ -251,6 +523,10 @@ enum Pending {
     PopOnClose,
     Finished,
     Conflict,
+    /// "Are you sure you want to abort the rebase process?": Yes / No.
+    ConfirmAbort,
+    /// Aborting failed: Retry / Close anyway.
+    AbortFailed,
 }
 
 struct State {
@@ -266,6 +542,12 @@ struct State {
     pending: Pending,
     /// The user chose "Proceed anyway" after the pre-rebase hook failed.
     hook_overridden: bool,
+    /// Counts the worker jobs; results of another job are dropped.
+    job: u64,
+    /// Set to stop the running job between two steps.
+    abort_flag: Arc<AtomicBool>,
+    /// An abort is under way: the flag is set, or an Abort job runs.
+    aborting: bool,
     settings: Settings,
 }
 
@@ -355,6 +637,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         stashed: Stashed::No,
         pending: Pending::None,
         hook_overridden: false,
+        job: 0,
+        abort_flag: Arc::new(AtomicBool::new(false)),
+        aborting: false,
         settings: ctx.settings.clone(),
     }));
     let sel = Rc::new(ListSel::default());
@@ -440,10 +725,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
     {
         let ui = ui.clone();
-        dlg.on_skip(move || {
-            let r = ui.with_seq(|seq, repo| seq.skip_current(repo, &mut |_| true));
-            ui.after(r);
-        });
+        dlg.on_skip(move || ui.skip());
     }
     {
         let ui = ui.clone();
@@ -461,7 +743,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             slint::CloseRequestResponse::KeepWindowShown
         });
     }
+    UI.with(|u| *u.borrow_mut() = Rc::downgrade(&ui));
     crate::window::run(&dlg, crate::window::names::REBASE)?;
+    UI.with(|u| *u.borrow_mut() = std::rc::Weak::new());
     let finished = state.borrow().stage == Stage::Finished;
     Ok(if finished { 0 } else { 1 })
 }
@@ -720,202 +1004,314 @@ impl Ui {
         }
     }
 
-    fn with_seq(
-        &self,
-        f: impl FnOnce(&mut Sequencer, &Repo) -> koopagit_core::Result<Progress>,
-    ) -> koopagit_core::Result<Progress> {
-        let repo = Repo::discover(&self.state.borrow().workdir)?;
-        let mut st = self.state.borrow_mut();
-        match st.seq.as_mut() {
-            Some(seq) => f(seq, &repo),
-            None => Ok(Progress::Finished),
-        }
-    }
-
     fn go(&self) {
         let stage = self.state.borrow().stage;
         match stage {
-            Stage::Choose => self.start(),
+            Stage::Choose => self.start(false),
             Stage::Stopped => {
                 let msg = self
                     .dlg()
                     .filter(|d| d.get_message_editable())
                     .map(|d| d.get_message_text().to_string());
-                let r = self
-                    .with_seq(|seq, repo| seq.continue_with(repo, msg.as_deref(), &mut |_| true));
-                self.after(r);
+                self.run_job(Job::Continue(msg));
             }
             // Done closes like Close, so a stash still held is restored or asked about.
             Stage::Finished => self.abort(),
+            Stage::Running | Stage::Aborted => {}
         }
     }
 
-    fn start(&self) {
+    fn skip(&self) {
+        if self.state.borrow().stage == Stage::Stopped {
+            self.run_job(Job::Skip);
+        }
+    }
+
+    /// Enters the Running stage for a new worker job. Returns the job's id and
+    /// its abort flag.
+    fn begin_job(&self, aborting: bool) -> (u64, Arc<AtomicBool>) {
+        let (id, flag) = {
+            let mut st = self.state.borrow_mut();
+            st.job += 1;
+            st.stage = Stage::Running;
+            st.aborting = aborting;
+            st.abort_flag = Arc::new(AtomicBool::new(false));
+            (st.job, st.abort_flag.clone())
+        };
+        // The notice of the last stop (or failed abort) no longer applies.
+        self.notice(Pending::None, "", &[], false);
+        if let Some(d) = self.dlg() {
+            d.set_editable(false);
+            d.set_message_editable(false);
+            d.set_continue_enabled(false);
+            d.set_skip_visible(false);
+            d.set_abort_text("Abort".into());
+            d.set_abort_enabled(!aborting);
+        }
+        (id, flag)
+    }
+
+    /// Hands the sequencer to a worker thread that runs `job` on it.
+    fn run_job(&self, job: Job) {
+        let Some(mut seq) = self.state.borrow_mut().seq.take() else {
+            return;
+        };
+        let aborting = matches!(job, Job::Abort);
+        let (id, flag) = self.begin_job(aborting);
+        if aborting && let Some(d) = self.dlg() {
+            d.set_status_text("Aborting...".into());
+        }
+        let workdir = self.state.borrow().workdir.clone();
+        let weak = self.weak.clone();
+        std::thread::spawn(move || {
+            let mut report = reporter(weak.clone(), id);
+            let driven = drive(&workdir, &mut seq, job, &flag, &mut report);
+            post(
+                &weak,
+                Msg::Driven {
+                    job: id,
+                    seq: Box::new(seq),
+                    driven,
+                },
+            );
+        });
+    }
+
+    /// Start (`Stage::Choose`): runs the Start job on a worker thread.
+    /// `stash_first` is the "Stash" answer to "Do you want to stash the changes?".
+    fn start(&self, stash_first: bool) {
         let Some(d) = self.dlg() else { return };
-        let Some(repo) = self.repo() else { return };
-        let cherry_pick = self.state.borrow().cherry_pick;
-        let git = repo.git();
-        // `CheckRebaseCondition` (RebaseDlg.cpp:946): a dirty working tree
-        // is stashed first, then the pre-rebase hook runs, and only then the
-        // fast-forward or the rebase itself.
-        let held = self.state.borrow().stashed;
-        match stash_gate(&repo, cherry_pick, held) {
-            StashGate::Go(s) => self.state.borrow_mut().stashed = s,
-            StashGate::Failed(text) => {
-                self.notice(Pending::None, &text, &[], true);
-                return;
+        let (cherry_pick, stashed, hook_overridden, workdir) = {
+            let st = self.state.borrow();
+            (
+                st.cherry_pick,
+                st.stashed,
+                st.hook_overridden,
+                st.workdir.clone(),
+            )
+        };
+        let refs = if cherry_pick {
+            None
+        } else {
+            match self.selection() {
+                Some(refs) => Some(refs),
+                None => return,
             }
-            StashGate::Ask => {
+        };
+        let onto_text = d.get_onto_text().trim().to_owned();
+        let onto = d.get_onto_enabled() && !onto_text.is_empty();
+        // Oldest first for the engine.
+        let mut steps = self.state.borrow().steps.clone();
+        steps.reverse();
+        let (branch, onto_ref) = match &refs {
+            Some((b, u)) => (Some(b.clone()), if onto { onto_text } else { u.clone() }),
+            None => (None, String::new()),
+        };
+        let input = StartInput {
+            workdir: workdir.clone(),
+            cherry_pick,
+            stashed,
+            stash_first,
+            hook_overridden,
+            refs,
+            onto,
+            force: d.get_force(),
+            plan: Plan {
+                branch,
+                onto: onto_ref,
+                steps,
+                cherry_pick,
+                add_cherry_picked_from: cherry_pick && d.get_add_cherry_picked_from(),
+                preserve_merges: !cherry_pick && d.get_preserve_merges(),
+            },
+        };
+        let (id, flag) = self.begin_job(false);
+        let weak = self.weak.clone();
+        std::thread::spawn(move || {
+            let mut report = reporter(weak.clone(), id);
+            let done = start_job(input, &flag, &mut report);
+            post(&weak, Msg::Started { job: id, done });
+        });
+    }
+
+    /// A message from a worker thread, on the UI thread.
+    fn receive(&self, msg: Msg) {
+        let (stage, job) = {
+            let st = self.state.borrow();
+            (st.stage, st.job)
+        };
+        match msg {
+            Msg::Snapshot {
+                job: j,
+                steps,
+                next,
+                log,
+            } => {
+                // A snapshot after the job's own result is dropped.
+                if j == job && stage == Stage::Running {
+                    self.snapshot(steps, next, log);
+                }
+            }
+            Msg::Driven {
+                job: j,
+                seq,
+                driven,
+            } if j == job => self.job_done(*seq, driven),
+            Msg::Started { job: j, done } if j == job => self.start_done(done),
+            _ => {}
+        }
+    }
+
+    /// Progress of the running job: `steps` oldest first, `next` about to run.
+    fn snapshot(&self, mut steps: Vec<Step>, next: usize, log: String) {
+        let Some(d) = self.dlg() else { return };
+        if let Some(s) = steps.get_mut(next) {
+            s.state = StepState::Current;
+        }
+        let total = steps.len();
+        let done = steps.iter().filter(|s| s.state == StepState::Done).count();
+        let label = steps
+            .get(next)
+            .map(|s| format!("{} {}", &s.id[..s.id.len().min(8)], s.subject))
+            .unwrap_or_default();
+        steps.reverse();
+        let aborting = {
+            let mut st = self.state.borrow_mut();
+            st.steps = steps;
+            st.aborting
+        };
+        self.paint();
+        d.set_output_text(log.into());
+        d.set_progress(done as f32 / total.max(1) as f32);
+        if !aborting {
+            d.set_status_text(format!("Applying {}/{total}: {label}", next + 1).into());
+        }
+    }
+
+    /// Leaves the Running stage: no abort is under way, and a question about
+    /// aborting that is still showing is replaced by what the job did.
+    fn end_job(&self, stage: Stage) {
+        let confirm_showing = {
+            let mut st = self.state.borrow_mut();
+            st.stage = stage;
+            st.aborting = false;
+            st.pending == Pending::ConfirmAbort
+        };
+        if confirm_showing {
+            self.notice(Pending::None, "", &[], false);
+        }
+        if let Some(d) = self.dlg() {
+            d.set_abort_enabled(true);
+            d.set_continue_enabled(stage != Stage::Aborted);
+        }
+    }
+
+    /// The Start job returned.
+    fn start_done(&self, done: StartDone) {
+        self.state.borrow_mut().stashed = done.stashed;
+        let back_to_choose = || {
+            self.end_job(Stage::Choose);
+            if let Some(d) = self.dlg() {
+                d.set_editable(true);
+            }
+        };
+        match done.started {
+            Started::AskStash => {
+                back_to_choose();
                 self.notice(
                     Pending::StashBeforeStart,
                     "The current working tree is not clean. Do you want to stash the changes?",
                     &["Stash", "Abort"],
                     false,
                 );
-                return;
             }
-        }
-        if !cherry_pick {
-            let Some((branch, upstream)) = self.selection() else {
-                return;
-            };
-            if !self.state.borrow().hook_overridden
-                && let Err(e) = crate::hookrun::pre_rebase(repo.workdir(), &upstream, &branch)
-            {
+            Started::StashFailed(text) => {
+                back_to_choose();
+                self.notice(Pending::None, &text, &[], true);
+            }
+            Started::HookFailed(text) => {
+                back_to_choose();
                 // IDS_HOOKFAILED_TASK2..4; "Abort" is the default.
                 self.notice(
                     Pending::HookFailed,
-                    &self.with_stash_note(&format!("Hook script failed\n{e}")),
+                    &self.with_stash_note(&text),
                     &["Abort", "Proceed anyway"],
                     true,
                 );
-                return;
             }
-            let onto = d.get_onto_enabled() && !d.get_onto_text().trim().is_empty();
-            if !onto
-                && condition(&repo, &branch, &upstream, d.get_force()) == Condition::FastForward
-            {
-                // Fast-forward: move the branch to the upstream.
-                let r = git
-                    .run([
-                        "checkout",
-                        "--no-track",
-                        "-f",
-                        "-B",
-                        &branch,
-                        "--end-of-options",
-                        &upstream,
-                        "--",
-                    ])
-                    .and_then(|_| {
-                        git.run(["reset", "--hard", "--end-of-options", &upstream, "--"])
-                    });
-                match r {
-                    Ok(_) => self.finished("Fast-forwarded."),
-                    Err(e) => self.notice(
-                        Pending::None,
-                        &self.with_stash_note(&e.to_string()),
-                        &[],
-                        true,
-                    ),
+            Started::FastForwarded => {
+                self.end_job(Stage::Finished);
+                self.finished("Fast-forwarded.");
+            }
+            Started::FastForwardFailed(text) | Started::StartFailed(text) => {
+                back_to_choose();
+                self.notice(Pending::None, &self.with_stash_note(&text), &[], true);
+            }
+            Started::Cancelled => {
+                self.end_job(Stage::Aborted);
+                self.close();
+            }
+            Started::Sequence(seq, driven) => {
+                if let Some(d) = self.dlg() {
+                    d.set_continue_text("Continue".into());
                 }
-                return;
+                self.job_done(*seq, driven);
             }
-        }
-        // Oldest first for the engine.
-        let mut steps = self.state.borrow().steps.clone();
-        steps.reverse();
-        let (branch, onto) = match self.selection() {
-            Some((b, u)) if !cherry_pick => {
-                let onto = if d.get_onto_enabled() && !d.get_onto_text().trim().is_empty() {
-                    d.get_onto_text().trim().to_owned()
-                } else {
-                    u
-                };
-                (Some(b), onto)
-            }
-            _ => (None, String::new()),
-        };
-        let plan = Plan {
-            branch,
-            onto,
-            steps,
-            cherry_pick,
-            add_cherry_picked_from: cherry_pick && d.get_add_cherry_picked_from(),
-            preserve_merges: !cherry_pick && d.get_preserve_merges(),
-        };
-        match Sequencer::start(&repo, plan) {
-            Ok(seq) => {
-                let mut st = self.state.borrow_mut();
-                st.seq = Some(seq);
-                st.stage = Stage::Stopped;
-                drop(st);
-                d.set_editable(false);
-                d.set_continue_text("Continue".into());
-                let r = self.with_seq(|seq, repo| seq.run(repo, &mut |_| true));
-                self.after(r);
-            }
-            Err(e) => self.notice(
-                Pending::None,
-                &self.with_stash_note(&e.to_string()),
-                &[],
-                true,
-            ),
         }
     }
 
-    /// `text`, with a line that says so when a stash is held.
-    fn with_stash_note(&self, text: &str) -> String {
-        if self.state.borrow().stashed == Stashed::No {
-            text.to_owned()
-        } else {
-            format!("{text}\n{STASH_HELD}")
-        }
-    }
-
-    /// Updates the UI after the sequencer ran.
-    fn after(&self, r: koopagit_core::Result<Progress>) {
+    /// A sequencer job returned: shows what happened, as the stops always did.
+    fn job_done(&self, seq: Sequencer, driven: Driven) {
         let Some(d) = self.dlg() else { return };
         // Mirror the engine's step states into the list (newest first).
-        let (log, done, total) = {
-            let mut st = self.state.borrow_mut();
-            let Some(seq) = st.seq.as_ref() else { return };
-            let mut steps = seq.plan.steps.clone();
-            steps.reverse();
-            let log = seq.log.join("\n");
-            let done = steps.iter().filter(|s| s.state == StepState::Done).count();
-            let total = steps.len().max(1);
-            st.steps = steps;
-            (log, done, total)
-        };
-        self.paint();
-        d.set_output_text(log.into());
+        let mut steps = seq.plan.steps.clone();
+        steps.reverse();
+        let done = steps.iter().filter(|s| s.state == StepState::Done).count();
+        let total = steps.len().max(1);
+        let branch = seq.plan.branch.clone();
+        d.set_output_text(seq.log.join("\n").into());
         d.set_progress(done as f32 / total as f32);
+        {
+            let mut st = self.state.borrow_mut();
+            st.steps = steps;
+            st.seq = Some(seq);
+        }
+        self.paint();
+        if matches!(driven, Driven::Aborted) {
+            // Aborted: a second close must not reset the working tree again.
+            self.state.borrow_mut().seq = None;
+            self.end_job(Stage::Aborted);
+            d.set_skip_visible(false);
+            d.set_abort_text("Close".into());
+            d.set_status_text("Aborted.".into());
+            self.close();
+            return;
+        }
+        self.end_job(Stage::Stopped);
         d.set_message_editable(false);
         d.set_skip_visible(false);
-        match r {
-            Err(e) => {
+        match driven {
+            Driven::Aborted => {}
+            Driven::AbortFailed { error, head } => {
+                d.set_tab(1);
+                d.set_skip_visible(true);
+                d.set_status_text("Aborting failed.".into());
+                let stash_held = self.state.borrow().stashed != Stashed::No;
+                self.notice(
+                    Pending::AbortFailed,
+                    &abort_failed_text(&error, branch.as_deref(), &head, stash_held),
+                    &["Retry", "Close anyway"],
+                    true,
+                );
+            }
+            Driven::Failed(e) => {
                 d.set_tab(1);
                 d.set_skip_visible(true);
                 d.set_status_text(format!("Error: {e}").into());
             }
-            Ok(Progress::Finished) => {
-                let finish = {
-                    let mut st = self.state.borrow_mut();
-                    let repo = Repo::discover(&st.workdir);
-                    match (st.seq.as_mut(), repo) {
-                        (Some(seq), Ok(repo)) => seq.finish(&repo).map(|_| ()),
-                        _ => Ok(()),
-                    }
-                };
-                match finish {
-                    Ok(()) => self.finished("Success"),
-                    Err(e) => d.set_status_text(format!("Error: {e}").into()),
-                }
-            }
-            // Never produced: every `between` here returns `true`.
-            Ok(Progress::Interrupted) => {}
-            Ok(Progress::Stopped(stop)) => {
+            Driven::FinishFailed(e) => d.set_status_text(format!("Error: {e}").into()),
+            Driven::Finished => self.finished("Success"),
+            Driven::Stopped(stop) => {
                 d.set_skip_visible(true);
                 let subject = |i: usize| {
                     let st = self.state.borrow();
@@ -971,6 +1367,15 @@ impl Ui {
         }
     }
 
+    /// `text`, with a line that says so when a stash is held.
+    fn with_stash_note(&self, text: &str) -> String {
+        if self.state.borrow().stashed == Stashed::No {
+            text.to_owned()
+        } else {
+            format!("{text}\n{STASH_HELD}")
+        }
+    }
+
     fn finished(&self, text: &str) {
         let Some(d) = self.dlg() else { return };
         let stashed = {
@@ -981,7 +1386,9 @@ impl Ui {
         d.set_editable(false);
         d.set_progress(1.0);
         d.set_continue_text("Done".into());
+        d.set_continue_enabled(true);
         d.set_abort_text("Close".into());
+        d.set_abort_enabled(true);
         d.set_skip_visible(false);
         d.set_status_text(text.into());
         match stashed {
@@ -1020,26 +1427,43 @@ impl Ui {
 
     /// Abort, Close, Escape and the title-bar close button (`OnCancel`).
     fn abort(&self) {
-        let (stage, has_seq) = {
+        let (stage, aborting, abort_failed) = {
             let st = self.state.borrow();
-            (st.stage, st.seq.is_some())
+            (st.stage, st.aborting, st.pending == Pending::AbortFailed)
         };
-        if stage == Stage::Stopped && has_seq {
-            let r = {
-                let mut st = self.state.borrow_mut();
-                let repo = Repo::discover(&st.workdir);
-                match (st.seq.as_mut(), repo) {
-                    (Some(seq), Ok(repo)) => seq.abort(&repo),
-                    _ => Ok(()),
-                }
-            };
-            if let Err(e) = r {
-                self.notice(Pending::None, &e.to_string(), &[], true);
-                return;
+        match close_step(stage, aborting, abort_failed) {
+            CloseStep::Close => self.close(),
+            CloseStep::ConfirmAbort | CloseStep::ConfirmStop => {
+                self.notice(Pending::ConfirmAbort, CONFIRM_ABORT, &["Yes", "No"], false)
             }
-            // Aborted: a second close must not reset the working tree again.
-            self.state.borrow_mut().seq = None;
+            CloseStep::Wait => {}
+            CloseStep::CloseAnyway => self.hide(),
         }
+    }
+
+    /// Yes to "Are you sure you want to abort the rebase process?".
+    fn confirm_abort(&self) {
+        let stage = self.state.borrow().stage;
+        match stage {
+            Stage::Stopped => self.run_job(Job::Abort),
+            Stage::Running => {
+                let flag = {
+                    let mut st = self.state.borrow_mut();
+                    st.aborting = true;
+                    st.abort_flag.clone()
+                };
+                flag.store(true, Ordering::SeqCst);
+                if let Some(d) = self.dlg() {
+                    d.set_status_text("Aborting after the current step...".into());
+                    d.set_abort_enabled(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Restores a held stash (`CheckRestoreStash`), then hides the window.
+    fn close(&self) {
         let stashed = self.state.borrow().stashed;
         match close_stash(stashed) {
             CloseStash::Close => self.hide(),
@@ -1068,16 +1492,7 @@ impl Ui {
         let pending = self.state.borrow().pending;
         self.notice(Pending::None, "", &[], false);
         match (pending, i) {
-            (Pending::StashBeforeStart, 0) => {
-                let workdir = self.state.borrow().workdir.clone();
-                match stash(&workdir) {
-                    Ok(()) => {
-                        self.state.borrow_mut().stashed = Stashed::Asked;
-                        self.start();
-                    }
-                    Err(text) => self.notice(Pending::None, &text, &[], true),
-                }
-            }
+            (Pending::StashBeforeStart, 0) => self.start(true),
             (Pending::HookFailed, 0) => {
                 // The notice closes, so the status line says that a stash is held.
                 if let Some(d) = self.dlg()
@@ -1088,7 +1503,7 @@ impl Ui {
             }
             (Pending::HookFailed, 1) => {
                 self.state.borrow_mut().hook_overridden = true;
-                self.start();
+                self.start(false);
             }
             (Pending::PopAfter, 0) => {
                 self.stash_pop();
@@ -1108,8 +1523,61 @@ impl Ui {
             (Pending::Finished, 1) => spawn_launcher(&self.launch("push")),
             (Pending::Conflict, 0) => spawn_launcher(&self.launch("resolve")),
             (Pending::Conflict, 1) => spawn_launcher(&self.launch("repostatus")),
+            (Pending::ConfirmAbort, 0) => self.confirm_abort(),
+            (Pending::AbortFailed, 0) => self.run_job(Job::Abort),
+            // Close anyway: the stash stays in the stash list, the repository as it is.
+            (Pending::AbortFailed, 1) => self.hide(),
             _ => {}
         }
+    }
+}
+
+/// What a worker thread sends to the UI thread.
+enum Msg {
+    /// Before each step: the step states (oldest first), the step about to
+    /// run and the log so far.
+    Snapshot {
+        job: u64,
+        steps: Vec<Step>,
+        next: usize,
+        log: String,
+    },
+    /// A sequencer job returned, with the sequencer.
+    Driven {
+        job: u64,
+        seq: Box<Sequencer>,
+        driven: Driven,
+    },
+    /// The Start job returned.
+    Started { job: u64, done: StartDone },
+}
+
+thread_local! {
+    /// The open dialog's `Ui`, for messages from worker threads.
+    static UI: RefCell<std::rc::Weak<Ui>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Delivers `msg` to the dialog on the UI thread.
+fn post(weak: &slint::Weak<RebaseDialog>, msg: Msg) {
+    let _ = weak.upgrade_in_event_loop(move |_| {
+        if let Some(ui) = UI.with(|u| u.borrow().upgrade()) {
+            ui.receive(msg);
+        }
+    });
+}
+
+/// The `report` of a worker job: sends a snapshot to the UI thread.
+fn reporter(weak: slint::Weak<RebaseDialog>, job: u64) -> impl FnMut(&Sequencer) {
+    move |seq: &Sequencer| {
+        post(
+            &weak,
+            Msg::Snapshot {
+                job,
+                steps: seq.plan.steps.clone(),
+                next: seq.next_index(),
+                log: seq.log.join("\n"),
+            },
+        )
     }
 }
 
@@ -1264,6 +1732,196 @@ mod tests {
         assert_eq!(close_stash(Stashed::Auto), CloseStash::PopThenClose);
         assert_eq!(close_stash(Stashed::Asked), CloseStash::AskThenClose);
         assert_eq!(close_stash(Stashed::No), CloseStash::Close);
+    }
+
+    /// main: a-b (and "main t2" with `conflict`, so t2 conflicts);
+    /// topic (from a): t1 t2 t3, each touching its own file. `topic` is checked out.
+    fn topic_repo(conflict: bool) -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        let commit = |file: &str, text: &str, msg: &str| {
+            std::fs::write(dir.path().join(file), text).unwrap();
+            git.run(["add", file]).unwrap();
+            git.run(["commit", "-qm", msg]).unwrap();
+        };
+        commit("a.txt", "a\n", "a");
+        git.run(["checkout", "-qb", "topic"]).unwrap();
+        commit("t1.txt", "1\n", "t1");
+        commit("t2.txt", "2\n", "t2");
+        commit("t3.txt", "3\n", "t3");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        commit("b.txt", "b\n", "b");
+        if conflict {
+            commit("t2.txt", "main\n", "main t2");
+        }
+        git.run(["checkout", "-q", "topic"]).unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    /// Pick every commit of `main..topic` onto `main`.
+    fn topic_plan(repo: &Repo) -> Plan {
+        Plan {
+            branch: Some("topic".into()),
+            onto: "main".into(),
+            steps: engine::rebase_steps(repo, "main", "topic", false).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn subjects(repo: &Repo, range: &str) -> Vec<String> {
+        repo.git()
+            .run(["log", "--reverse", "--format=%s", range])
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn close_while_stopped_asks_then_restores_the_repository() {
+        let (dir, repo) = topic_repo(true);
+        let git = repo.git();
+        git.run(["config", "rebase.autostash", "true"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        let tip = repo.rev_parse("topic").unwrap();
+
+        let stashed = match stash_gate(&repo, false, Stashed::No) {
+            StashGate::Go(s) => s,
+            _ => panic!("the stash gate did not stash"),
+        };
+        assert_eq!(stashed, Stashed::Auto);
+        let mut seq = Sequencer::start(&repo, topic_plan(&repo)).unwrap();
+        let flag = AtomicBool::new(false);
+        match drive(dir.path(), &mut seq, Job::Run, &flag, &mut |_| {}) {
+            Driven::Stopped(Stop::Conflict { index: 1, .. }) => {}
+            other => panic!("{other:?}"),
+        }
+
+        assert_eq!(
+            close_step(Stage::Stopped, false, false),
+            CloseStep::ConfirmAbort
+        );
+        match drive(dir.path(), &mut seq, Job::Abort, &flag, &mut |_| {}) {
+            Driven::Aborted => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(close_stash(stashed), CloseStash::PopThenClose);
+        stash_pop(dir.path()).unwrap();
+
+        assert_eq!(repo.rev_parse("topic").unwrap(), tip);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
+        assert!(!repo.git_dir().join(engine::ACTIVE_MARKER).exists());
+        assert!(!repo.git_dir().join("CHERRY_PICK_HEAD").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(git.run(["stash", "list"]).unwrap().trim(), "");
+    }
+
+    #[test]
+    fn close_step_rules() {
+        use CloseStep::*;
+        assert_eq!(close_step(Stage::Choose, false, false), Close);
+        assert_eq!(close_step(Stage::Finished, false, false), Close);
+        assert_eq!(close_step(Stage::Aborted, false, false), Close);
+        assert_eq!(close_step(Stage::Stopped, false, false), ConfirmAbort);
+        assert_eq!(close_step(Stage::Running, false, false), ConfirmStop);
+        assert_eq!(close_step(Stage::Running, true, false), Wait);
+        assert_eq!(close_step(Stage::Stopped, false, true), CloseAnyway);
+    }
+
+    #[test]
+    fn abort_flag_stops_a_run_and_aborts() {
+        let (dir, repo) = topic_repo(false);
+        let tip = repo.rev_parse("topic").unwrap();
+        let mut seq = Sequencer::start(&repo, topic_plan(&repo)).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut calls = 0;
+        let driven = drive(dir.path(), &mut seq, Job::Run, &flag, &mut |_| {
+            calls += 1;
+            if calls == 2 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(calls, 2);
+        match driven {
+            Driven::Aborted => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(repo.rev_parse("topic").unwrap(), tip);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
+        assert!(!engine::is_active(&repo));
+    }
+
+    #[test]
+    fn report_is_called_per_step() {
+        let (dir, repo) = topic_repo(false);
+        let mut seq = Sequencer::start(&repo, topic_plan(&repo)).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut calls = 0;
+        let driven = drive(dir.path(), &mut seq, Job::Run, &flag, &mut |_| calls += 1);
+        assert_eq!(calls, 3);
+        match driven {
+            Driven::Finished => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(subjects(&repo, "main..topic"), ["t1", "t2", "t3"]);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
+    }
+
+    #[test]
+    fn start_cancelled_before_start_leaves_the_branch() {
+        let (dir, repo) = topic_repo(false);
+        repo.git()
+            .run(["config", "rebase.autostash", "true"])
+            .unwrap();
+        std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        let tip = repo.rev_parse("topic").unwrap();
+        let flag = AtomicBool::new(true);
+        let input = StartInput {
+            workdir: dir.path().to_owned(),
+            cherry_pick: false,
+            stashed: Stashed::No,
+            stash_first: false,
+            hook_overridden: false,
+            refs: Some(("topic".into(), "main".into())),
+            onto: false,
+            force: false,
+            plan: topic_plan(&repo),
+        };
+        let done = start_job(input, &flag, &mut |_| panic!("no step may run"));
+        assert!(matches!(done.started, Started::Cancelled));
+        // The stash is held, so closing restores it.
+        assert_eq!(done.stashed, Stashed::Auto);
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), tip);
+        assert_eq!(repo.current_branch().unwrap().as_deref(), Some("topic"));
+        assert!(!engine::is_active(&repo));
+    }
+
+    #[test]
+    fn abort_failed_text_says_what_is_left() {
+        assert_eq!(
+            abort_failed_text("boom", Some("topic"), "abc1234", true),
+            "Aborting failed: boom\n\
+             The repository is still in the middle of the rebase. topic has not been \
+             restored, and HEAD is at abc1234.\n\
+             Your local changes are stashed. Close anyway keeps them in the stash list."
+        );
+        assert_eq!(
+            abort_failed_text("boom", None, "abc1234", false),
+            "Aborting failed: boom\n\
+             The repository is still in the middle of the cherry-pick. HEAD is at abc1234."
+        );
     }
 
     #[test]
