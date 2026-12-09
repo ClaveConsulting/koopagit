@@ -265,11 +265,19 @@ impl Repo {
         tips.dedup();
         // An unreadable commit-graph is no commit-graph.
         let graph = repo.commit_graph_if_enabled().ok().flatten();
+        // A shallow clone's boundary commits list parents it does not have.
+        let mut shallow: Vec<gix::ObjectId> = repo
+            .shallow_commits()
+            .map_err(Error::gix)?
+            .map(|c| c.iter().copied().collect())
+            .unwrap_or_default();
+        shallow.sort();
         let mut walk = TopoWalk {
             repo,
             graph: graph.as_ref(),
             first_parent: options.first_parent,
             since: options.since,
+            shallow,
             cancelled,
             nodes: Vec::new(),
             index: HashMap::new(),
@@ -335,6 +343,8 @@ struct TopoWalk<'a> {
     graph: Option<&'a gix::commitgraph::Graph>,
     first_parent: bool,
     since: Option<i64>,
+    /// Shallow boundary commits (sorted): their parents are not walked.
+    shallow: Vec<gix::ObjectId>,
     cancelled: &'a dyn Fn() -> bool,
     nodes: Vec<Node>,
     index: HashMap<gix::ObjectId, usize>,
@@ -410,6 +420,9 @@ impl TopoWalk<'_> {
         }
         self.nodes[i].expanded = true;
         self.stats.expanded += 1;
+        if self.shallow.binary_search(&self.nodes[i].id).is_ok() {
+            return Ok(());
+        }
         for n in 0..self.nodes[i].parents.len() {
             let p = self.nodes[i].parents[n];
             if let Some(pi) = self.discover(p)? {
@@ -1017,6 +1030,35 @@ mod walk_tests {
         assert_eq!(log.len(), 10);
         assert_eq!(log[0].subject, "c300");
         assert_eq!(log[9].subject, "c291");
+    }
+
+    #[test]
+    fn shallow_clone_stops_at_its_boundary() {
+        let src = linear(5);
+        let dst = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", src.dir.path().display());
+        Git::new(dst.path())
+            .run(["clone", "-q", "--depth", "2", &url, "."])
+            .unwrap();
+        let repo = Repo::discover(dst.path()).unwrap();
+        for limit in [None, Some(1), Some(2), Some(3)] {
+            let log = repo
+                .log(&LogOptions {
+                    limit,
+                    ..Default::default()
+                })
+                .unwrap();
+            let subjects: Vec<&str> = log.iter().map(|e| e.subject.as_str()).collect();
+            let want = ["c5", "c4"];
+            assert_eq!(
+                subjects,
+                want[..limit.unwrap_or(2).min(2)],
+                "limit {limit:?}"
+            );
+        }
+        // The boundary commit still lists its parent, as before.
+        let log = repo.log(&LogOptions::default()).unwrap();
+        assert_eq!(log[1].parents, [src.ids["c3"].clone()]);
     }
 
     #[test]
