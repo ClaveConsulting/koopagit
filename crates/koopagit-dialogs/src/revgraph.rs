@@ -473,6 +473,7 @@ fn run_git_then_reload(
 ) {
     let workdir = state.borrow().workdir.clone();
     let job = ProgressJob {
+        prepare: None,
         title: crate::window_title(&workdir, title),
         git: koopagit_core::git_cli::Git::new(&workdir),
         commands: cmds,

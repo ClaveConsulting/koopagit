@@ -356,12 +356,14 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
     } else {
         let mut post = vec![
             PostAction {
+                prepare: None,
                 label: "Resolve...".into(),
                 when: When::FailureWith("CONFLICT"),
                 invocation: launch("resolve"),
                 git: Vec::new(),
             },
             PostAction {
+                prepare: None,
                 label: "Commit...".into(),
                 when: When::FailureWith("CONFLICT"),
                 invocation: launch("commit"),
@@ -403,6 +405,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
     });
     Some(Decision {
         job: ProgressJob {
+            prepare: None,
             title: i.title.clone(),
             git: repo.git(),
             commands: vec![cmd],
@@ -445,6 +448,7 @@ fn rebase_after_fetch(repo: &Repo, upstream: &str) {
         ) {
             Some(0) => {
                 let _ = crate::progress::run(ProgressJob {
+                    prepare: None,
                     title: "Merge".to_owned(),
                     git: repo.git(),
                     commands: vec![vec![

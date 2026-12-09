@@ -56,6 +56,7 @@ pub fn daemon(ctx: &mut Context) -> DialogResult<i32> {
         None => "git://localhost/".to_owned(),
     };
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: format!("{urls} - Daemon - KoopaGit"),
         git: ctx.repo.git(),
         commands: vec![misccmds::daemon_args(ctx.repo.workdir())],

@@ -92,6 +92,7 @@ impl LogActions {
     /// Runs git commands in a non-blocking progress window, then reloads.
     pub fn git_job(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
         let job = ProgressJob {
+            prepare: None,
             title: crate::window_title(&self.workdir, title),
             git: self.git(),
             commands,

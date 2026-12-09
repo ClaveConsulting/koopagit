@@ -33,6 +33,20 @@ pub struct PostAction {
     pub when: When,
     pub invocation: Invocation,
     pub git: Vec<Vec<String>>,
+    /// Builds the follow-up window's git commands on its worker thread when the
+    /// button is clicked (e.g. "Add as Symlink" hashes its files then).
+    pub prepare: Option<Prepare>,
+}
+
+/// Builds git command lines from a file list; an `Err` is shown as the output.
+pub type PrepareFn = fn(&Git, &[String]) -> Result<Vec<Vec<String>>, String>;
+
+/// A first step of a [`ProgressJob`] that makes its git commands on the job's
+/// worker thread before they run.
+#[derive(Debug, Clone)]
+pub struct Prepare {
+    pub build: PrepareFn,
+    pub files: Vec<String>,
 }
 
 impl PostAction {
@@ -42,6 +56,7 @@ impl PostAction {
             when: When::Success,
             invocation,
             git: Vec::new(),
+            prepare: None,
         }
     }
 
@@ -51,6 +66,7 @@ impl PostAction {
             when: When::Failure,
             invocation,
             git: Vec::new(),
+            prepare: None,
         }
     }
 
@@ -61,6 +77,18 @@ impl PostAction {
             when,
             invocation: Invocation::new("about"),
             git: commands,
+            prepare: None,
+        }
+    }
+
+    /// A button that opens a progress window whose commands `prepare` builds there.
+    pub fn prepared(label: &str, when: When, prepare: Prepare) -> Self {
+        PostAction {
+            label: label.to_owned(),
+            when,
+            invocation: Invocation::new("about"),
+            git: Vec::new(),
+            prepare: Some(prepare),
         }
     }
 }
@@ -107,6 +135,20 @@ pub struct ProgressJob {
     pub commands: Vec<Vec<String>>,
     pub post_actions: Vec<PostAction>,
     pub close_on_end: CloseOnEnd,
+    /// Runs first, on the job's thread, and adds its commands before `commands`.
+    pub prepare: Option<Prepare>,
+}
+
+impl ProgressJob {
+    /// The prepared commands followed by `commands`.
+    fn all_commands(&self) -> Result<Vec<Vec<String>>, String> {
+        let mut all = match &self.prepare {
+            Some(p) => (p.build)(&self.git, &p.files)?,
+            None => Vec::new(),
+        };
+        all.extend(self.commands.iter().cloned());
+        Ok(all)
+    }
 }
 
 /// A job whose window is set up and whose thread runs.
@@ -336,7 +378,7 @@ fn start_inner(
             let w = d.as_weak();
             d.on_post_action(move |i| {
                 if let Some(a) = actions.get(i as usize) {
-                    if a.git.is_empty() {
+                    if a.git.is_empty() && a.prepare.is_none() {
                         spawn_launcher(&a.invocation);
                     } else {
                         let follow_up = ProgressJob {
@@ -345,6 +387,7 @@ fn start_inner(
                             commands: a.git.clone(),
                             post_actions: Vec::new(),
                             close_on_end: CloseOnEnd::Manual,
+                            prepare: a.prepare.clone(),
                         };
                         if let Err(e) = start(follow_up, |_| {}) {
                             eprintln!("koopagit: {e}");
@@ -374,7 +417,14 @@ fn start_inner(
 }
 
 fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &Runner) -> bool {
-    for args in &job.commands {
+    let commands = match job.all_commands() {
+        Ok(c) => c,
+        Err(e) => {
+            output.lock().unwrap().push_line(&e);
+            return false;
+        }
+    };
+    for args in &commands {
         if runner.is_aborted() {
             return false;
         }
@@ -424,6 +474,47 @@ fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two(_: &Git, files: &[String]) -> Result<Vec<Vec<String>>, String> {
+        Ok(files
+            .iter()
+            .map(|f| vec!["add".to_owned(), f.clone()])
+            .collect())
+    }
+
+    fn broken(_: &Git, _: &[String]) -> Result<Vec<Vec<String>>, String> {
+        Err("fatal: no".to_owned())
+    }
+
+    #[test]
+    fn prepare_step_comes_before_the_commands() {
+        let mut job = ProgressJob {
+            title: String::new(),
+            git: Git::new("."),
+            commands: vec![vec!["status".to_owned()]],
+            post_actions: vec![],
+            close_on_end: CloseOnEnd::Manual,
+            prepare: Some(Prepare {
+                build: two,
+                files: vec!["a".into(), "b".into()],
+            }),
+        };
+        assert_eq!(
+            job.all_commands().unwrap(),
+            [vec!["add", "a"], vec!["add", "b"], vec!["status"]]
+        );
+        job.prepare = Some(Prepare {
+            build: broken,
+            files: vec![],
+        });
+        assert_eq!(job.all_commands().unwrap_err(), "fatal: no");
+        let post = PostAction::prepared(
+            "Add as Symlink",
+            When::Success,
+            job.prepare.clone().unwrap(),
+        );
+        assert!(post.git.is_empty() && post.prepare.is_some());
+    }
 
     #[test]
     fn post_command_access_keys() {

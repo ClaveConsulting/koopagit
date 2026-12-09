@@ -327,6 +327,7 @@ pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool>
         ctx.launch("switch").with("rev", opts.version.clone()),
     ));
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Switch/Checkout"),
         git: ctx.repo.git(),
         commands: vec![commands::switch(opts)],
@@ -749,6 +750,7 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
         post.push(PostAction::on_success("Push", ctx.launch("push")));
     }
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Merge"),
         git: ctx.repo.git(),
         commands: vec![commands::merge(&opts)],
@@ -801,6 +803,7 @@ fn merge_abort(ctx: &mut Context) -> DialogResult<i32> {
         _ => ResetType::Merge,
     };
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Reset"),
         git: ctx.repo.git(),
         commands: vec![commands::reset(kind, "HEAD")],
@@ -880,6 +883,7 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     };
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Stash"),
         git: ctx.repo.git(),
         commands: vec![commands::stash_save(&message, untracked)],
@@ -932,6 +936,7 @@ pub(crate) fn run_job(
     post_actions: Vec<PostAction>,
 ) -> DialogResult<bool> {
     Ok(crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title(title),
         git: ctx.repo.git(),
         commands,

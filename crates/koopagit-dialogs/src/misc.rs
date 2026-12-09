@@ -15,6 +15,7 @@ fn run_job(
     post: Vec<PostAction>,
 ) -> DialogResult<i32> {
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title(title),
         git: ctx.repo.git(),
         commands,

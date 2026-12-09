@@ -65,6 +65,7 @@ fn close_while_running_waits_for_git_then_closes(tmp: &std::path::Path) {
         commands: vec![vec!["-c".into(), script]],
         post_actions: Vec::new(),
         close_on_end: CloseOnEnd::Manual,
+        prepare: None,
     };
     let done = Rc::new(Cell::new(None::<bool>));
     let d = done.clone();
@@ -97,6 +98,7 @@ fn close_after_git_exited_but_before_the_end_is_shown_still_aborts(tmp: &std::pa
         commands: vec![vec!["-c".into(), "exit 0".into()]],
         post_actions: Vec::new(),
         close_on_end: CloseOnEnd::Manual,
+        prepare: None,
     };
     let done = Rc::new(Cell::new(None::<bool>));
     let d = done.clone();

@@ -62,6 +62,7 @@ fn on_done_runs_after_the_progress_window_closed_early(dir: &std::path::Path) {
         commands: vec![vec!["--version".to_owned()]],
         post_actions: Vec::new(),
         close_on_end: CloseOnEnd::Manual,
+        prepare: None,
     };
     let dlg = progress::start(job, move |_| flag.set(true)).unwrap();
     dlg.hide().unwrap();

@@ -700,6 +700,7 @@ impl FileListMenu {
     /// Runs git command lines in a progress window, refreshing the list after.
     fn progress(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
         let job = ProgressJob {
+            prepare: None,
             title: format!("{} - {title}", self.env.borrow().title),
             git: self.git(),
             commands,

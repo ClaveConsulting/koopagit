@@ -196,6 +196,7 @@ fn push_after_commit(ctx: &Context, amend: bool) -> DialogResult {
         ..Default::default()
     });
     crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Push"),
         git: ctx.repo.git(),
         commands: cmd,
@@ -1105,6 +1106,7 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
     state.borrow_mut().decision = Some(Decision {
         action,
         job: ProgressJob {
+            prepare: None,
             title: ci.title.clone(),
             git: koopagit_core::git_cli::Git::new(&ci.workdir),
             commands,
