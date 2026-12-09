@@ -9,6 +9,9 @@
 - The spec places the "Save revision to" callers "around lines 1035 and 1044" of `filelist_actions.rs`. Line 1035 is the Export action and 1044 is Save As. Both read the whole blob through the private `contents` helper, so both move to `save_blob` (revision) or `std::fs::copy` (working tree), and `contents` goes away.
 - `temp_message_file` (lib.rs) is used by commit, refs and log actions to hand a message file to git or the launcher. It moves into the session directory as the spec says; its callers are unchanged.
 - `trash_copies` in `filelist_actions.rs` writes `revert-<pid>-<now>` into the temp root and removes it itself. The spec does not list it. It stays as it is; the purge removes any copy left behind.
+- `/deletebasetheirsmineonclose` was honoured only in the conflict editor. It now applies to `/base`, `/mine` and `/theirs` in every KoopaGitMerge mode, as upstream; the launcher still passes it only for conflicts.
+- Export and Save As of a working-tree file now copy with `std::fs::copy`. A copy onto the same file is skipped, because it would truncate the file; the old read-then-write did not.
+- Session claims and the in-use probe unlock explicitly before closing. A child process started at the same moment holds a copy of the handle until it runs its program, so closing alone could keep a session "in use" for a moment.
 - The spec says the purge and Clear both take the root and the current time. Clear has no age limit, so it takes only the root; the purge takes the root and "now".
 
 ## Global constraints

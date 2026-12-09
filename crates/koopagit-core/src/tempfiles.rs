@@ -122,7 +122,15 @@ pub fn is_inside(root: &Path, path: &Path) -> bool {
 /// as in use, so Clear and the purge keep it.
 #[derive(Debug)]
 pub struct SessionClaim {
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        // Unlock explicitly: a child process forked meanwhile holds a copy of
+        // the handle until it execs, and closing alone would not release it.
+        let _ = self.lock.unlock();
+    }
 }
 
 /// Claims the session directory below `root` that holds `path`, so its files
@@ -134,7 +142,7 @@ pub fn claim(root: &Path, path: &Path) -> Option<SessionClaim> {
     }
     let lock = File::open(dir.join(LOCK_FILE)).ok()?;
     lock.lock_shared().ok()?;
-    Some(SessionClaim { _lock: lock })
+    Some(SessionClaim { lock })
 }
 
 /// How old an entry must be before the launcher purges it (`DeleteOldTempFiles`).
@@ -150,8 +158,17 @@ fn is_session(dir: &Path) -> bool {
 /// Whether a process holds a lock on the session directory `dir`: an exclusive
 /// `try_lock` on its `.lock` would block. The probe's lock is released on return.
 pub fn in_use(dir: &Path) -> bool {
-    File::open(dir.join(LOCK_FILE))
-        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    let Ok(f) = File::open(dir.join(LOCK_FILE)) else {
+        return false;
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            // Released explicitly, see `SessionClaim`'s `Drop`.
+            let _ = f.unlock();
+            false
+        }
+        Err(e) => matches!(e, std::fs::TryLockError::WouldBlock),
+    }
 }
 
 /// The entries directly inside `root` that a cleaner may remove: every entry but
@@ -308,7 +325,7 @@ mod tests {
     #[test]
     fn claims_hold_the_session_of_a_path() {
         let (root, held) = sample_root();
-        drop(held);
+        held.unlock().unwrap();
         let r = root.path();
         assert!(!in_use(&r.join("s1-1")));
         let claim = claim(r, &r.join("s1-1/f.000.txt")).unwrap();
