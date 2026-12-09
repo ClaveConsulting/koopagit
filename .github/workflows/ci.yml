@@ -9,6 +9,67 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Decides which of the extra jobs below run. The macOS rule reads file
+  # contents, which a path filter cannot do. On a pull request the checked-out
+  # commit is GitHub's merge commit, so `HEAD^1..HEAD` is the pull request's
+  # own change against its base.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.detect.outputs.macos }}
+      nautilus: ${{ steps.detect.outputs.nautilus }}
+      scripts: ${{ steps.detect.outputs.scripts }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: detect
+        run: |
+          macos=false
+          nautilus=false
+          scripts=false
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            # A push to main: the macOS nightly already runs for each change
+            # on main, so only the cheap Linux and Windows jobs run.
+            nautilus=true
+            scripts=true
+          else
+            list=$(mktemp)
+            git -c core.quotepath=off diff --name-only HEAD^1 HEAD > "$list"
+            echo "Changed files:"
+            sed 's/^/  /' "$list"
+            rust=()
+            while IFS= read -r f; do
+              case "$f" in
+                integrations/macos/*) macos=true ;;
+                integrations/nautilus/*) nautilus=true ;;
+                .github/workflows/*) macos=true; nautilus=true; scripts=true ;;
+                *.sh | install.ps1 | PSScriptAnalyzerSettings.psd1) scripts=true ;;
+              esac
+              # Rust files that still exist; a deleted file has no text to search.
+              case "$f" in
+                *.rs) if [ -f "$f" ]; then rust+=("$f"); fi ;;
+              esac
+            done < "$list"
+            rm -f "$list"
+            if [ "$macos" = false ] && [ "${#rust[@]}" -gt 0 ]; then
+              # Catches #[cfg(target_os = "macos")] and cfg!(target_os = "macos").
+              if found=$(git --literal-pathspecs grep -l -F 'target_os = "macos"' HEAD -- "${rust[@]}"); then
+                echo "Rust files with macOS code:"
+                echo "$found" | sed 's/^HEAD:/  /'
+                macos=true
+              fi
+            fi
+          fi
+          echo "macos=$macos"
+          echo "nautilus=$nautilus"
+          echo "scripts=$scripts"
+          {
+            echo "macos=$macos"
+            echo "nautilus=$nautilus"
+            echo "scripts=$scripts"
+          } >> "$GITHUB_OUTPUT"
+
   fmt:
     runs-on: ubuntu-latest
     steps:
@@ -62,3 +123,92 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig-dev
       - run: cargo check --workspace --all-targets --locked
+
+  # Runs only on pull requests that change macOS code (see `changes`); `main`
+  # is covered by macos-nightly.yml. Same job name and cache key as the
+  # nightly, which saves the cache that pull requests start from.
+  macos:
+    name: clippy + test (macos-latest)
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure git identity
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+          git config --global core.autocrlf false
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Build KoopaGit.app
+        run: |
+          integrations/macos/build.sh
+          codesign --verify --deep --strict target/macos/KoopaGit.app
+      - name: Installer check
+        run: ./install.sh --check
+
+  nautilus:
+    needs: changes
+    if: needs.changes.outputs.nautilus == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # ruff's default rules: pyflakes and the pycodestyle error rules.
+      - run: pipx run ruff check integrations/nautilus
+      - run: python3 -m py_compile integrations/nautilus/koopagit_nautilus.py
+      - run: python3 -m unittest discover -s integrations/nautilus -p 'test_*.py' -v
+
+  shell:
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
+      # The packages ./install.sh needs on Ubuntu. Keep this list the same as
+      # `linux_packages` in install.sh for apt, without Nautilus.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libfontconfig-dev \
+            libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 \
+            libxrandr2 libxi6 libwayland-client0 libwayland-cursor0 \
+            libwayland-egl1 libegl1 libgl1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Installer check
+        run: ./install.sh --check
+
+  powershell:
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: PSScriptAnalyzer
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          }
+          $findings = @(Invoke-ScriptAnalyzer -Path install.ps1 -Settings PSScriptAnalyzerSettings.psd1)
+          $findings | Format-List RuleName, Severity, Line, Message
+          if ($findings.Count -gt 0) {
+            Write-Error "PSScriptAnalyzer found $($findings.Count) problem(s)."
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Installer check
+        run: |
+          .\install.ps1 -Check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
