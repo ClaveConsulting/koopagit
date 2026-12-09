@@ -39,6 +39,7 @@ fn fixture() -> Fixture {
     std::fs::write(&settings, "").unwrap();
     std::fs::write(one.path().join("a.txt"), "changed").unwrap();
     std::fs::write(two.path().join("new.txt"), "n").unwrap();
+    std::fs::create_dir(one.path().join("empty")).unwrap();
 
     let one_root = one.path().canonicalize().unwrap();
     let two_root = two.path().canonicalize().unwrap();
@@ -55,6 +56,9 @@ fn fixture() -> Fixture {
         (one_root.join("a.txt"), "modified"),
         (one_root.join("sub/b.txt"), "normal"),
         (out_root.join("missing.txt"), "none"),
+        (one_root.join("empty"), "unversioned"),
+        (one_root.join("missing.txt"), "none"),
+        (one_root.join("sub/missing.txt"), "none"),
     ];
     let expected = cases
         .iter()

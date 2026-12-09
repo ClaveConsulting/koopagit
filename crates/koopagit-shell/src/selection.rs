@@ -170,7 +170,7 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
                 } else {
                     found.repo.path_status(first)
                 }
-                .unwrap_or(WcStatus::Normal);
+                .unwrap_or(WcStatus::None);
                 if not_versioned(status) {
                     flags &= !INGIT;
                 }
@@ -213,7 +213,7 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
             };
             if let Some(found) = found {
                 folder_flags |= admin_dir_mask(folder, is_tree_dir(folder), found);
-                let status = found.repo.folder_status(folder).unwrap_or(WcStatus::Normal);
+                let status = found.repo.folder_status(folder).unwrap_or(WcStatus::None);
                 folder_flags |= status_flags(status);
                 if sel.branch.is_none() && sel.head_id.is_none() {
                     fill_repo_info(&mut sel, found);
@@ -402,5 +402,57 @@ mod tests {
         let sel = analyse(&[sub.join("i.txt")], Some(&sub), false);
         assert!(sel.is_submodule);
         assert_ne!(sel.flags & (SUBMODULE | WCROOT), 0);
+    }
+
+    #[test]
+    fn an_empty_folder_is_not_versioned() {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        let sel = analyse(&[root.join("empty")], None, false);
+        assert_eq!(sel.flags & (INGIT | NORMAL), 0, "{:#x}", sel.flags);
+        assert_ne!(sel.flags & (FOLDER | FOLDERINGIT), 0, "{:#x}", sel.flags);
+        assert_eq!(sel.flags & (FOLDER | FOLDERINGIT), FOLDER | FOLDERINGIT);
+
+        let settings = koopagit_core::settings::Settings::default();
+        let menu = crate::actions::query_menu(&[root.join("empty")], None, false, &settings);
+        let json = crate::actions::menu_json(&menu);
+        assert!(json.contains("Add to ignore list"), "{json}");
+        assert!(json.contains("Add..."), "{json}");
+        // A folder with tracked files has no such entry.
+        std::fs::create_dir(root.join("tracked")).unwrap();
+        std::fs::write(root.join("tracked/f"), "f").unwrap();
+        Git::new(&root).run(["add", "."]).unwrap();
+        let menu = crate::actions::query_menu(&[root.join("tracked")], None, false, &settings);
+        assert!(!crate::actions::menu_json(&menu).contains("Add to ignore list"));
+    }
+
+    #[test]
+    fn a_nonexistent_file_is_not_versioned() {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        let flags = analyse(&[root.join("missing.txt")], None, false).flags;
+        assert_eq!(flags & (INGIT | NORMAL), 0, "{flags:#x}");
+        assert_ne!(flags & INVERSIONEDFOLDER, 0, "{flags:#x}");
+    }
+
+    #[test]
+    fn a_failed_status_gives_no_status() {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/f"), "f").unwrap();
+        Git::new(&root).run(["add", "."]).unwrap();
+        std::fs::write(root.join(".git/index"), b"these bytes are not an index").unwrap();
+
+        let file = analyse(&[root.join("a.txt")], None, false).flags;
+        assert_eq!(file & (INGIT | NORMAL), 0, "{file:#x}");
+        let folder = analyse(&[root.join("sub")], None, false).flags;
+        assert_eq!(folder & (INGIT | NORMAL), 0, "{folder:#x}");
+        assert_ne!(folder & FOLDER, 0, "{folder:#x}");
+        let background = analyse(&[], Some(&root), false).flags;
+        assert_eq!(background & NORMAL, 0, "{background:#x}");
+        // The admin mask still puts INGIT on a background click in a work tree.
+        assert_ne!(background & INGIT, 0, "{background:#x}");
     }
 }
