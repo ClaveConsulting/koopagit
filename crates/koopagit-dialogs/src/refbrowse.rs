@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::git_cli::{Git, chunk_args};
+use koopagit_core::git_cli::{Git, GitOutput, chunk_args};
 use koopagit_core::history::{RefInfo, RefType};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -972,6 +972,19 @@ pub fn parse_remote_tags(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// The status text and tag names for an `ls-remote --tags` result:
+/// `<n> tag(s)`, or git's error text and no tags.
+fn remote_tags_result(out: &Result<GitOutput, String>) -> (String, Vec<String>) {
+    match out {
+        Ok(o) if o.success() => {
+            let tags = parse_remote_tags(&o.stdout);
+            (format!("{} tag(s)", tags.len()), tags)
+        }
+        Ok(o) => (o.stderr.trim().to_owned(), Vec::new()),
+        Err(e) => (e.clone(), Vec::new()),
+    }
+}
+
 /// `CDeleteRemoteTagDlg`: lists the remote's tags; OK pushes their deletion.
 fn delete_remote_tags(workdir: PathBuf, remote: &str) {
     let Ok(dlg) = DeleteRemoteTagDialog::new() else {
@@ -982,32 +995,44 @@ fn delete_remote_tags(workdir: PathBuf, remote: &str) {
     dlg.set_remote(remote.into());
     let model = Rc::new(VecModel::<RefCheckRow>::default());
     dlg.set_tags(ModelRc::from(model.clone()));
-    // Lists the remote's tags; F5 runs it again.
-    let load = {
+    // Lists the remote's tags on a worker thread; F5 lists them again, and
+    // a newer request makes an older answer stale.
+    let worker = {
         let weak = dlg.as_weak();
         let model = model.clone();
         let git = Git::new(&workdir);
         let remote = remote.to_owned();
+        Rc::new(crate::worker::LatestWorker::spawn(
+            move || (git, remote),
+            |(git, remote): &mut (Git, String), (), emit| {
+                let out = git
+                    .output(["ls-remote", "--tags", "--", remote.as_str()])
+                    .map_err(|e| e.to_string());
+                emit.send(out);
+            },
+            move |out: Result<GitOutput, String>| {
+                let Some(d) = weak.upgrade() else { return };
+                let (status, tags) = remote_tags_result(&out);
+                d.set_status_text(status.into());
+                model.set_vec(
+                    tags.iter()
+                        .map(|t| RefCheckRow {
+                            text: t.as_str().into(),
+                            checked: false,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            },
+        ))
+    };
+    let load = {
+        let weak = dlg.as_weak();
+        let model = model.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
-            let out = git.output(["ls-remote", "--tags", "--", remote.as_str()]);
-            let tags = match &out {
-                Ok(o) if o.success() => parse_remote_tags(&o.stdout),
-                _ => Vec::new(),
-            };
-            d.set_status_text(match &out {
-                Ok(o) if !o.success() => o.stderr.trim().into(),
-                Err(e) => e.to_string().into(),
-                _ => format!("{} tag(s)", tags.len()).into(),
-            });
-            model.set_vec(
-                tags.iter()
-                    .map(|t| RefCheckRow {
-                        text: t.as_str().into(),
-                        checked: false,
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            model.set_vec(Vec::new());
+            d.set_status_text("Loading...".into());
+            worker.submit(());
         }
     };
     load();
@@ -1248,6 +1273,30 @@ mod tests {
             }
             seen.insert(&n.path);
         }
+    }
+
+    #[test]
+    fn remote_tags_status_text() {
+        use koopagit_core::git_cli::GitOutput;
+        let out = |code, stdout: &str, stderr: &str| {
+            Ok(GitOutput {
+                code: Some(code),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        };
+        assert_eq!(
+            remote_tags_result(&out(0, "a\trefs/tags/v1\nb\trefs/tags/v1^{}\n", "")),
+            ("1 tag(s)".to_owned(), vec!["v1".to_owned()])
+        );
+        assert_eq!(
+            remote_tags_result(&out(128, "", "fatal: no remote\n")),
+            ("fatal: no remote".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            remote_tags_result(&Err("failed to run git".into())),
+            ("failed to run git".to_owned(), Vec::new())
+        );
     }
 
     #[test]
