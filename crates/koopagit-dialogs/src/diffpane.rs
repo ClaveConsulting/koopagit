@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use koopagit_core::Repo;
 use koopagit_core::compare::RevPair;
@@ -200,27 +201,26 @@ pub struct Highlight {
     pub right: Option<Vec<Vec<Span>>>,
 }
 
-/// What the worker needs to colour a diff after it has been sent.
+/// What the worker needs to colour a diff after it has been sent: the same
+/// diff the pane shows, shared, not a copy of its lines.
 pub struct HighlightJob {
     path: String,
-    left: Vec<String>,
-    right: Vec<String>,
+    diff: Arc<FileDiff>,
 }
 
 impl HighlightJob {
-    pub fn of(path: &str, diff: &FileDiff) -> Self {
+    pub fn of(path: &str, diff: Arc<FileDiff>) -> Self {
         HighlightJob {
             path: path.to_owned(),
-            left: diff.left.clone(),
-            right: diff.right.clone(),
+            diff,
         }
     }
 
     /// Colours both sides (slow for big files: worker thread only). `None`
     /// when the file type is unknown or `cancelled` fired.
     pub fn run(self, cancelled: impl Fn() -> bool) -> Option<Highlight> {
-        let left = highlight_until(&self.path, &self.left, &cancelled);
-        let right = highlight_until(&self.path, &self.right, &cancelled);
+        let left = highlight_until(&self.path, &self.diff.left, &cancelled);
+        let right = highlight_until(&self.path, &self.diff.right, &cancelled);
         (left.is_some() || right.is_some()).then_some(Highlight { left, right })
     }
 }
@@ -545,7 +545,7 @@ where
 /// indices: `jump`, `DiffPane.current`); the model maps them to list rows.
 pub struct DiffPaneModel {
     model: Rc<VecModel<DiffRow>>,
-    diff: RefCell<Rc<FileDiff>>,
+    diff: RefCell<Arc<FileDiff>>,
     /// The colouring of `diff`, kept to colour rows a fold bar reveals.
     hl: RefCell<Highlight>,
     view: RefCell<Vec<ViewRow>>,
@@ -654,7 +654,7 @@ impl DiffPaneModel {
         &self,
         pair: &RevPair,
         path: &str,
-        diff: Rc<FileDiff>,
+        diff: Arc<FileDiff>,
         left_title: &str,
         right_title: &str,
     ) {
@@ -674,7 +674,7 @@ impl DiffPaneModel {
     }
 
     /// Shows `diff` folded and jumps to its first change.
-    pub fn set(&self, diff: Rc<FileDiff>, left_title: &str, right_title: &str) {
+    pub fn set(&self, diff: Arc<FileDiff>, left_title: &str, right_title: &str) {
         self.file.borrow_mut().take();
         self.window.set_titles(left_title, right_title);
         let first = diff.blocks.first().copied();
@@ -696,7 +696,7 @@ impl DiffPaneModel {
     /// Shows `diff` in place of the current one, keeping the scroll position,
     /// the current difference and the opened folds that still start at the
     /// same row (after an edit in KoopaGitMerge).
-    pub fn replace(&self, diff: Rc<FileDiff>) {
+    pub fn replace(&self, diff: Arc<FileDiff>) {
         let rows = diff.rows.len() as i32;
         let folds: BTreeSet<usize> = fold(&diff.rows, false, &BTreeSet::new())
             .into_iter()
@@ -728,7 +728,7 @@ impl DiffPaneModel {
         self.window.set_path(path);
     }
 
-    fn show(&self, diff: Rc<FileDiff>) {
+    fn show(&self, diff: Arc<FileDiff>) {
         self.window
             .set_placeholder(diff.placeholder.unwrap_or_default());
         let lines = |n: usize| match (diff.placeholder, n) {
@@ -893,7 +893,7 @@ impl DiffPaneModel {
         self.expanded.borrow_mut().clear();
         self.window.set_current(-1);
         *self.carets.borrow_mut() = Default::default();
-        self.show(Rc::default());
+        self.show(Arc::default());
         self.window.set_scroll_y(0.0);
     }
 
@@ -927,7 +927,7 @@ impl DiffPaneModel {
         prev.map(|row| self.jump(row)).is_some()
     }
 
-    pub fn current_diff(&self) -> Rc<FileDiff> {
+    pub fn current_diff(&self) -> Arc<FileDiff> {
         self.diff.borrow().clone()
     }
 
@@ -1226,6 +1226,20 @@ mod tests {
         s.set(r"TortoiseGitMerge\LogFontName", "");
         s.set(r"TortoiseGitMerge\LogFontSize", "big");
         assert_eq!(font_from_settings(&s), ("Cascadia Code".to_owned(), 13.0));
+    }
+
+    #[test]
+    fn highlight_job_shares_the_diff() {
+        use koopagit_core::diffload::{Content, file_diff};
+        let old = Content::Text("fn a() {}\n".into());
+        let new = Content::Text("fn b() {}\n".into());
+        let d = std::sync::Arc::new(file_diff(&old, &new, &Default::default()));
+        let job = HighlightJob::of("x.rs", d.clone());
+        // The job holds the pane's diff, not a copy of its lines.
+        assert_eq!(std::sync::Arc::strong_count(&d), 2);
+        let hl = job.run(|| false).expect("Rust is coloured");
+        assert_eq!(hl.left.map(|l| l.len()), Some(1));
+        assert_eq!(std::sync::Arc::strong_count(&d), 1);
     }
 
     #[test]

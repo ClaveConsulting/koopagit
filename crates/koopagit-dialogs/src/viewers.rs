@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use koopagit_core::Repo;
 use koopagit_core::blame::{Blame, BlameOptions};
@@ -139,15 +140,28 @@ fn notice_buttons(choices: &[(&'static str, SaveChoice)]) -> ModelRc<SharedStrin
 // ---------------------------------------------------------------------------
 // Two-way diff
 
-/// The pane content for two sides' lines (as KoopaGitMerge edits them).
-pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff {
-    let rows = diff::align(&diff::diff_lines(left, right, opts), left, right);
-    let dl: Vec<String> = left.iter().map(|l| display(l)).collect();
-    let dr: Vec<String> = right.iter().map(|l| display(l)).collect();
+/// The pane content for two sides' lines (as KoopaGitMerge edits them). The
+/// lines become the diff's raw lines, so the diff holds no other copy.
+pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> FileDiff {
+    let (rows, dl, dr) = {
+        let a: Vec<&str> = left.iter().map(String::as_str).collect();
+        let b: Vec<&str> = right.iter().map(String::as_str).collect();
+        let rows = diff::align(&diff::diff_lines(&a, &b, opts), &a, &b);
+        let dl: Vec<String> = a.iter().map(|l| display(l)).collect();
+        let dr: Vec<String> = b.iter().map(|l| display(l)).collect();
+        (rows, dl, dr)
+    };
+    // `diff::raw_line`, in place.
+    let raw = |mut v: Vec<String>| {
+        for l in &mut v {
+            l.retain(|c| c != '\r');
+        }
+        v
+    };
     FileDiff {
         segments: diff::row_segments(&rows, &dl, &dr),
-        raw_left: left.iter().map(|l| diff::raw_line(l)).collect(),
-        raw_right: right.iter().map(|l| diff::raw_line(l)).collect(),
+        raw_left: raw(left),
+        raw_right: raw(right),
         left: dl,
         right: dr,
         blocks: diff::difference_blocks(&rows),
@@ -278,22 +292,18 @@ pub fn run_diff(
             let doc = doc.borrow();
             menu_cache.invalidate();
             d.set_can_save(doc.left_modified || doc.right_modified);
-            let a = doc.left_texts();
-            let b = doc.right_texts();
-            let fd = lines_diff(&a, &b, &opts);
-            let differences = fd.blocks.len();
+            let owned = |f: &TextFile| f.texts().into_iter().map(str::to_owned).collect();
+            let fd = Arc::new(lines_diff(owned(&doc.left), owned(&doc.right), &opts));
+            let (differences, a, b) = (fd.blocks.len(), fd.left.len(), fd.right.len());
             *hunks.borrow_mut() = mergeview::hunks_of_rows(&fd.rows);
-            let job = HighlightJob::of(&highlight_path, &fd);
-            pane.replace(Rc::new(fd));
-            highlighter.submit(job);
+            highlighter.submit(HighlightJob::of(&highlight_path, fd.clone()));
+            pane.replace(fd);
             let mut status = if differences == 0 {
                 "The files are identical".to_owned()
             } else {
                 format!(
                     "{} difference(s)  -  Left: {} lines  Right: {} lines",
-                    differences,
-                    a.len(),
-                    b.len()
+                    differences, a, b
                 )
             };
             if !note.is_empty() {
@@ -1323,9 +1333,15 @@ mod tests {
 
     #[test]
     fn lines_diff_keeps_raw_lines() {
-        let d = lines_diff(&["\tx\r"], &["\tx"], &Default::default());
-        assert_eq!(d.raw_left, ["\tx"]);
+        let owned = |v: &[&str]| v.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let d = lines_diff(
+            owned(&["\tx\r", "a\rb"]),
+            owned(&["\tx"]),
+            &Default::default(),
+        );
+        assert_eq!(d.raw_left, ["\tx", "ab"]);
         assert_eq!(d.raw_right, ["\tx"]);
+        assert_eq!(d.left, ["    x", "ab"]);
     }
 
     #[test]
@@ -1354,7 +1370,9 @@ mod tests {
     fn diff_row_texts() {
         let a = diff::split_lines("x\n\ty = 1\n");
         let b = diff::split_lines("x\nz = 1\nw\n");
-        let r = crate::diffpane::diff_rows(&lines_diff(&a, &b, &DiffOptions::default()));
+        let owned = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect();
+        let r =
+            crate::diffpane::diff_rows(&lines_diff(owned(a), owned(b), &DiffOptions::default()));
         assert_eq!(r.len(), 3);
         use crate::diffpane::side_text;
         use slint::Model;

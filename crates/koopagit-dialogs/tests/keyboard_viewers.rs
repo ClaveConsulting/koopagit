@@ -347,7 +347,7 @@ fn merge_opens_with_the_caret_on_the_right_side() {
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
-    let d = Rc::new(two_block_diff());
+    let d = std::sync::Arc::new(two_block_diff());
     let blocks = d.blocks.clone();
     pane.set(d, "left.txt", "right.txt");
     {
@@ -428,7 +428,7 @@ fn merge_end_released_after_another_key_in_a_side_keeps_the_view() {
     let old: String = (0..500).map(|i| format!("line {i}\n")).collect();
     let new = old.replace("line 3\n", "line 3x\n");
     pane.set(
-        Rc::new(koopagit_core::diffload::file_diff(
+        std::sync::Arc::new(koopagit_core::diffload::file_diff(
             &koopagit_core::diffload::Content::Text(old),
             &koopagit_core::diffload::Content::Text(new),
             &Default::default(),
@@ -478,7 +478,7 @@ fn merge_difference_keys_start_from_the_caret() {
         &Default::default(),
     );
     assert_eq!(d.blocks, [10, 20, 30, 40, 50]);
-    pane.set(Rc::new(d), "l", "r");
+    pane.set(std::sync::Arc::new(d), "l", "r");
     pane.set_whole_file(true);
     {
         let next = pane.clone();

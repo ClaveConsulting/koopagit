@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use koopagit_core::Repo;
@@ -170,7 +171,7 @@ struct FileReq {
 /// What the worker reports for one file: its diff, then its colouring.
 enum Loaded {
     Diff {
-        diff: Box<FileDiff>,
+        diff: Arc<FileDiff>,
         pair: RevPair,
         path: String,
         left_title: String,
@@ -196,11 +197,12 @@ fn load_file(repo: &Repo, req: FileReq) -> (Loaded, HighlightJob, Trace) {
         },
     };
     req.trace.stage("diff computed");
-    let job = HighlightJob::of(&req.path, &diff);
+    let diff = Arc::new(diff);
+    let job = HighlightJob::of(&req.path, diff.clone());
     let (left_title, right_title) =
         crate::diffpane::side_labels(repo, &req.pair, &req.old_path, &req.path);
     let loaded = Loaded::Diff {
-        diff: Box::new(diff),
+        diff,
         pair: req.pair,
         path: req.path,
         left_title,
@@ -372,7 +374,7 @@ fn build(
                     right_title,
                     trace,
                 } => {
-                    pane.show_file(&pair, &path, Rc::from(diff), &left_title, &right_title);
+                    pane.show_file(&pair, &path, diff, &left_title, &right_title);
                     trace.stage("model set");
                 }
                 Loaded::Highlight(hl, trace) => {

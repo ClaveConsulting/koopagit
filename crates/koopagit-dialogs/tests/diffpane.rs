@@ -159,7 +159,7 @@ fn pane_model_sets_rows_and_walks_changes() {
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
-    let d = std::rc::Rc::new(two_block_diff());
+    let d = std::sync::Arc::new(two_block_diff());
     let blocks = d.blocks.clone();
     pane.set(d, "left.txt", "right.txt");
     let g = dlg.global::<DiffPane>();
@@ -181,7 +181,6 @@ fn the_same_file_diffed_again_keeps_the_place() {
     use koopagit_core::compare::{RevPair, Side};
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
@@ -191,7 +190,7 @@ fn the_same_file_diffed_again_keeps_the_place() {
         target: Side::Commit(id.into()),
         note: None,
     };
-    let d = Rc::new(two_block_diff());
+    let d = std::sync::Arc::new(two_block_diff());
     let blocks = d.blocks.clone();
     pane.show_file(&pair("a"), "x.txt", d.clone(), "l", "r");
     assert_eq!(g.get_path_name(), "x.txt");
@@ -272,7 +271,7 @@ fn shift_wheel_scrolls_both_sides_horizontally_and_clamps() {
     let old = Content::Text("a\n".into());
     let new = Content::Text(format!("a\n{long}\n"));
     pane.set(
-        std::rc::Rc::new(file_diff(&old, &new, &Default::default())),
+        std::sync::Arc::new(file_diff(&old, &new, &Default::default())),
         "l",
         "r",
     );
@@ -310,7 +309,7 @@ fn shift_wheel_scrolls_both_sides_horizontally_and_clamps() {
     });
     // A new file starts at the left again.
     pane.set(
-        std::rc::Rc::new(file_diff(&old, &new, &Default::default())),
+        std::sync::Arc::new(file_diff(&old, &new, &Default::default())),
         "l",
         "r",
     );
@@ -336,14 +335,13 @@ fn clicking_a_fold_bar_expands_it() {
     use koopagit_dialogs::diffpane::{DiffPaneModel, Highlight};
     use koopagit_dialogs::{DiffPane, DiffViewer};
     use slint::Model;
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
     dlg.show().unwrap();
     dlg.window()
         .set_size(slint::LogicalSize::new(1000.0, 600.0));
-    let d = Rc::new(one_change_in_41_lines());
+    let d = std::sync::Arc::new(one_change_in_41_lines());
     pane.set(d.clone(), "l", "r");
     let g = dlg.global::<DiffPane>();
     // Fold(0, 7), rows 7..=13 around the change at 10, Fold(14, 27).
@@ -439,7 +437,7 @@ fn ruler_thumb_and_marks_share_whole_file_fractions() {
         &Content::Text(new),
         &Default::default(),
     );
-    pane.set(std::rc::Rc::new(d), "l", "r");
+    pane.set(std::sync::Arc::new(d), "l", "r");
     let g = dlg.global::<DiffPane>();
     assert_eq!(g.get_rows().row_count(), 18, "folded");
     let marks: Vec<_> = g.get_marks().iter().collect();
@@ -536,7 +534,6 @@ fn pane_keys_move_the_caret_and_the_view_follows() {
     use koopagit_dialogs::diffcaret::{Pos, page_rows};
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
@@ -545,7 +542,7 @@ fn pane_keys_move_the_caret_and_the_view_follows() {
         .set_size(slint::LogicalSize::new(1000.0, 600.0));
     settle();
     let (old, d) = long_file();
-    pane.set(Rc::new(d), "l", "r");
+    pane.set(std::sync::Arc::new(d), "l", "r");
     // Whole file: list row = diff row.
     pane.set_whole_file(true);
     let g = dlg.global::<DiffPane>();
@@ -619,12 +616,11 @@ fn enter_opens_a_fold_bar_and_rediffs_keep_the_caret() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
     use slint::Model;
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
     let g = dlg.global::<DiffPane>();
-    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    pane.set(std::sync::Arc::new(one_change_in_41_lines()), "l", "r");
     // Fold(0, 7), rows 7..=13, Fold(14, 27): the change is list row 4.
     assert_eq!(g.get_caret_row(), 4);
     for _ in 0..4 {
@@ -650,12 +646,12 @@ fn enter_opens_a_fold_bar_and_rediffs_keep_the_caret() {
         &Content::Text("a\n".into()),
         &Default::default(),
     );
-    pane.replace(Rc::new(short));
+    pane.replace(std::sync::Arc::new(short));
     assert_eq!(pane.caret(0).pos.row, 0);
     assert_eq!(g.get_caret_row(), 0);
 
     // Another file starts at its first change.
-    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    pane.set(std::sync::Arc::new(one_change_in_41_lines()), "l", "r");
     assert_eq!(pane.caret(0).pos, Pos { row: 10, ch: 0 });
 
     // An empty pane leaves the movement keys to the window (KoopaGitMerge
@@ -672,7 +668,7 @@ fn enter_opens_a_fold_bar_and_rediffs_keep_the_caret() {
     // So does a placeholder.
     let binary = file_diff(&Content::Binary, &Content::Binary, &Default::default());
     assert!(binary.placeholder.is_some());
-    pane.set(Rc::new(binary), "l", "r");
+    pane.set(std::sync::Arc::new(binary), "l", "r");
     assert_eq!(g.get_caret_row(), -1);
     assert!(!key(&g, 0, K::DownArrow, false, false));
     assert!(g.invoke_pane_key(0, "c".into(), false, true, false));
@@ -686,11 +682,10 @@ fn enter_opens_a_fold_bar_and_rediffs_keep_the_caret() {
 fn tab_reaches_both_sides_and_real_keys_follow_focus() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
-    let d = Rc::new(two_block_diff());
+    let d = std::sync::Arc::new(two_block_diff());
     let first = d.blocks[0] as i32;
     pane.set(d, "l", "r");
     dlg.show().unwrap();
@@ -719,14 +714,13 @@ fn tab_reaches_both_sides_and_real_keys_follow_focus() {
 fn keys_a_side_takes_are_not_seen_by_the_window() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
     let (next, on_next) = counter();
     dlg.on_next_difference(on_next);
     let (_, d) = long_file();
-    pane.set(Rc::new(d), "l", "r");
+    pane.set(std::sync::Arc::new(d), "l", "r");
     pane.set_whole_file(true);
     dlg.show().unwrap();
     dlg.window()
@@ -754,12 +748,11 @@ fn refolds_tabs_and_crlf_keep_the_caret_right() {
     use koopagit_dialogs::diffcaret::Pos;
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
     let g = dlg.global::<DiffPane>();
-    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    pane.set(std::sync::Arc::new(one_change_in_41_lines()), "l", "r");
     pane.set_whole_file(true);
     for _ in 0..8 {
         key(&g, 0, K::UpArrow, false, false);
@@ -788,7 +781,7 @@ fn refolds_tabs_and_crlf_keep_the_caret_right() {
         &Content::Text("\tæy\r\nnew\r\n".into()),
         &Default::default(),
     );
-    pane.set(Rc::new(d), "l", "r");
+    pane.set(std::sync::Arc::new(d), "l", "r");
     key(&g, 1, K::UpArrow, false, false);
     key(&g, 1, K::End, false, false);
     assert_eq!(pane.caret(1).pos, Pos { row: 0, ch: 3 });
@@ -804,12 +797,11 @@ fn refolds_tabs_and_crlf_keep_the_caret_right() {
 fn a_recreated_pane_forgets_focus_and_takes_pending_requests() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, LogDialog};
-    use std::rc::Rc;
     init();
     // The Log creates its pane with `if root.diff-visible:`.
     let dlg = LogDialog::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
-    pane.set(Rc::new(two_block_diff()), "l", "r");
+    pane.set(std::sync::Arc::new(two_block_diff()), "l", "r");
     dlg.show().unwrap();
     settle();
     let g = dlg.global::<DiffPane>();
@@ -839,7 +831,6 @@ fn mouse_places_extends_and_selects_words() {
     use koopagit_dialogs::diffcaret::Pos;
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
@@ -847,7 +838,7 @@ fn mouse_places_extends_and_selects_words() {
     dlg.window()
         .set_size(slint::LogicalSize::new(1000.0, 600.0));
     settle();
-    pane.set(Rc::new(two_block_diff()), "l", "r");
+    pane.set(std::sync::Arc::new(two_block_diff()), "l", "r");
     let g = dlg.global::<DiffPane>();
     let w = dlg.window();
     let at = |row, ch| Pos { row, ch };
@@ -915,7 +906,6 @@ fn mouse_click_on_a_fold_bar_opens_it_without_moving_focus() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
     use slint::Model;
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
@@ -923,7 +913,7 @@ fn mouse_click_on_a_fold_bar_opens_it_without_moving_focus() {
     dlg.window()
         .set_size(slint::LogicalSize::new(1000.0, 600.0));
     settle();
-    pane.set(Rc::new(one_change_in_41_lines()), "l", "r");
+    pane.set(std::sync::Arc::new(one_change_in_41_lines()), "l", "r");
     let g = dlg.global::<DiffPane>();
     let w = dlg.window();
     // Probe down from the top until the fold bar (the first list row) opens.
@@ -1010,7 +1000,7 @@ fn log_pane_keys_stay_in_the_pane_and_ctrl_d_returns_to_the_list() {
     dlg.on_copy_selection(on_copy);
     dlg.on_cancel(on_cancel);
     let pane = DiffPaneModel::attach(&dlg);
-    pane.set(Rc::new(two_block_diff()), "l", "r");
+    pane.set(std::sync::Arc::new(two_block_diff()), "l", "r");
     dlg.show().unwrap();
     settle();
     let w = dlg.window();
@@ -1079,11 +1069,10 @@ fn ctrl_end_in_a_side_reaches_the_bottom(w: &slint::Window, g: &koopagit_dialogs
 fn merge_ctrl_end_in_a_side_reaches_the_bottom_at_any_height() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
-    pane.set(Rc::new(five_hundred_lines()), "l", "r");
+    pane.set(std::sync::Arc::new(five_hundred_lines()), "l", "r");
     pane.set_whole_file(true);
     dlg.show().unwrap();
     settle();
@@ -1096,12 +1085,11 @@ fn merge_ctrl_end_in_a_side_reaches_the_bottom_at_any_height() {
 fn compare_ctrl_end_in_a_side_reaches_the_bottom_at_any_height() {
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, FileDiffDialog};
-    use std::rc::Rc;
     init();
     let dlg = FileDiffDialog::new().unwrap();
     dlg.set_rows(file_rows(3));
     let pane = DiffPaneModel::attach(&dlg);
-    pane.set(Rc::new(five_hundred_lines()), "l", "r");
+    pane.set(std::sync::Arc::new(five_hundred_lines()), "l", "r");
     pane.set_whole_file(true);
     dlg.show().unwrap();
     settle();
@@ -1138,7 +1126,7 @@ fn log_placeholder_pane_keeps_copy_and_select_all() {
     let pane = DiffPaneModel::attach(&dlg);
     let binary = file_diff(&Content::Binary, &Content::Binary, &Default::default());
     assert!(binary.placeholder.is_some());
-    pane.set(Rc::new(binary), "l", "r");
+    pane.set(std::sync::Arc::new(binary), "l", "r");
     dlg.show().unwrap();
     settle();
     let w = dlg.window();
@@ -1192,7 +1180,6 @@ fn ctrl_up_down_in_a_side_start_from_the_caret() {
     use koopagit_dialogs::diffcaret::Pos;
     use koopagit_dialogs::diffpane::DiffPaneModel;
     use koopagit_dialogs::{DiffPane, DiffViewer};
-    use std::rc::Rc;
     init();
     let dlg = DiffViewer::new().unwrap();
     let pane = DiffPaneModel::attach(&dlg);
@@ -1200,7 +1187,7 @@ fn ctrl_up_down_in_a_side_start_from_the_caret() {
     dlg.window()
         .set_size(slint::LogicalSize::new(1000.0, 600.0));
     settle();
-    pane.set(Rc::new(five_blocks()), "l", "r");
+    pane.set(std::sync::Arc::new(five_blocks()), "l", "r");
     pane.set_whole_file(true);
     let g = dlg.global::<DiffPane>();
     let at = |row| Pos { row, ch: 0 };
