@@ -1,7 +1,7 @@
 //! `/command:log` — `CLogDlg` ("Log Messages").
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -252,6 +252,9 @@ struct Extra {
 
 /// How long typing in the filter box waits before filtering (`LOGFILTER_TIMER`).
 const FILTER_DELAY_MS: u64 = 1000;
+
+/// The most commit ids "Selection History" keeps; the oldest goes first.
+const SELECTION_HISTORY_MAX: usize = 1000;
 
 /// Commits per paths/notes `git` run: the most output held at once.
 const EXTRA_CHUNK: usize = 1000;
@@ -937,8 +940,10 @@ struct State {
     sel: Selection,
     /// The selection the row flags show (only changed rows are updated).
     shown: Selection,
-    /// Visible rows visited, for "Selection History" jumps.
-    history: Vec<usize>,
+    /// Commit ids visited, oldest first, for "Selection History" jumps; the
+    /// working-tree row is its id, the empty string. Kept across filters and
+    /// reloads, at most [`SELECTION_HISTORY_MAX`].
+    history: VecDeque<String>,
     mode: RefMode,
     repo_state: RepoState,
     highlight: Option<String>,
@@ -1152,7 +1157,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         changes: None,
         sel: Selection::default(),
         shown: Selection::default(),
-        history: Vec::new(),
+        history: VecDeque::new(),
         mode,
         repo_state: repo.state(),
         // `/rev` may be any revision expression; select the commit it names.
@@ -1519,10 +1524,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let mut st = state.borrow_mut();
             let current = st.sel.current();
             d.set_current_row(current.map_or(-1, |c| c as i32));
-            if let Some(c) = current
-                && st.history.last() != Some(&c)
+            if let Some(id) = current.and_then(|c| st.entry(c)).map(|e| e.id.clone())
+                && st.history.back() != Some(&id)
             {
-                st.history.push(c);
+                if st.history.len() >= SELECTION_HISTORY_MAX {
+                    st.history.pop_front();
+                }
+                st.history.push_back(id);
             }
             let Some(e) = current.and_then(|c| st.entry(c).cloned()) else {
                 d.set_details("".into());
@@ -2332,6 +2340,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let target = {
                 let st = state.borrow();
                 let Some(cur) = st.sel.current() else { return };
+                if cur >= st.visible.len() {
+                    return;
+                }
                 let rows: Vec<&LogEntry> = st.visible.iter().map(|&i| &st.entries[i]).collect();
                 if !text.is_empty() && kind <= 1 {
                     // Email jumps with text: search for that text instead.
@@ -2349,7 +2360,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         (cur + 1..rows.len()).find(|&i| hit(rows[i]))
                     }
                 } else {
-                    let hist: Vec<usize> = st.history.clone();
+                    let hist: Vec<&str> = st.history.iter().map(String::as_str).collect();
                     logtools::jump(&rows, cur, kind, up, &hist)
                 }
             };
@@ -2726,7 +2737,7 @@ mod tests {
             changes: None,
             sel: Selection::default(),
             shown: Selection::default(),
-            history: Vec::new(),
+            history: VecDeque::new(),
             mode: RefMode::Head,
             repo_state: RepoState::default(),
             highlight: None,
