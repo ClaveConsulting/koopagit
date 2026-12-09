@@ -674,7 +674,18 @@ pub struct ConflictArgs {
 
 /// Three-way conflict editor on a file with conflict markers. After saving it
 /// offers to mark the file resolved (`/command:resolve /noquestion /silent`).
-pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
+/// The files in `args.cleanup` are deleted on every exit path, also when the
+/// window cannot be created.
+pub fn run_conflict(mut args: ConflictArgs) -> DialogResult<i32> {
+    let cleanup = std::mem::take(&mut args.cleanup);
+    let res = conflict_window(args);
+    for f in &cleanup {
+        let _ = std::fs::remove_file(f);
+    }
+    res
+}
+
+fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     let file = Rc::new(conflict::parse(
         &std::fs::read(&args.merged).unwrap_or_default(),
     ));
@@ -1011,11 +1022,7 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
     if count > 0 {
         go(0);
     }
-    let res = crate::window::run(&dlg, crate::window::names::MERGE_CONFLICT);
-    for f in &args.cleanup {
-        let _ = std::fs::remove_file(f);
-    }
-    res?;
+    crate::window::run(&dlg, crate::window::names::MERGE_CONFLICT)?;
     Ok(if saved.get() { 0 } else { 1 })
 }
 

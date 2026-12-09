@@ -216,6 +216,29 @@ impl Repo {
         Ok(out)
     }
 
+    /// The BASE, LOCAL and REMOTE stages of a conflicted path, as the conflict
+    /// editor needs them ([`Repo::extract_stage`] for stages 1, 2 and 3). When
+    /// one fails, the stages already written are removed again.
+    pub fn extract_stages(&self, rel_path: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
+        let mut done = Vec::new();
+        for (stage, kind) in [(1, "BASE"), (2, "LOCAL"), (3, "REMOTE")] {
+            match self.extract_stage(stage, rel_path, kind) {
+                Ok(p) => done.push(p),
+                Err(e) => {
+                    for p in &done {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let mut it = done.into_iter();
+        match (it.next(), it.next(), it.next()) {
+            (Some(b), Some(m), Some(t)) => Ok((b, m, t)),
+            _ => unreachable!("three stages were extracted"),
+        }
+    }
+
     /// Runs `git show <spec>` with its output going straight into `file` (at
     /// `out`). On failure, `missing` decides: true truncates the file to zero
     /// bytes; false removes it and returns git's message.
@@ -422,6 +445,43 @@ mod tests {
         assert_eq!(std::fs::read(&base).unwrap(), b"");
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), "ours\n");
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs\n");
+    }
+
+    #[test]
+    fn failed_stage_extraction_leaves_no_files() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "theirs\n").unwrap();
+        git.run(["commit", "-qam", "side"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "ours\n").unwrap();
+        git.run(["commit", "-qam", "main"]).unwrap();
+        assert!(!git.output(["merge", "side"]).unwrap().success());
+        let (b, m, t) = repo.extract_stages("a.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(&t).unwrap(), "theirs\n");
+        for f in [&b, &m, &t] {
+            std::fs::remove_file(f).unwrap();
+        }
+        // Lose the object of stage 3, so `git show :3:a.txt` fails.
+        let ls = git.run(["ls-files", "-s", "--", "a.txt"]).unwrap();
+        let id = ls
+            .lines()
+            .find(|l| l.split(' ').nth(2).is_some_and(|s| s.starts_with('3')))
+            .and_then(|l| l.split(' ').nth(1))
+            .unwrap()
+            .to_owned();
+        let obj = repo
+            .workdir()
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]);
+        std::fs::remove_file(obj).unwrap();
+        let err = repo.extract_stages("a.txt").unwrap_err();
+        assert!(matches!(err, Error::Extract { .. }), "{err:?}");
+        for f in [&b, &m, &t] {
+            assert!(!f.exists(), "{}", f.display());
+        }
     }
 
     #[test]

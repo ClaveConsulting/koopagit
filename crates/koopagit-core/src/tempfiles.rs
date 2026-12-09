@@ -81,8 +81,13 @@ pub fn create_unique(dir: &Path, stem: &str, ext: &str) -> io::Result<(PathBuf, 
 }
 
 /// A new, unique file `<stem>.<nnn><ext>` in this process's session directory.
+/// A Clear in another process that ran while this session was being created
+/// can remove its directory; the file then goes into a new session.
 pub fn new_file(stem: &str, ext: &str) -> io::Result<(PathBuf, File)> {
-    create_unique(&session_dir()?, stem, ext)
+    match create_unique(&session_dir()?, stem, ext) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_unique(&session_dir()?, stem, ext),
+        r => r,
+    }
 }
 
 /// A revision as part of a file name: characters outside `A-Z a-z 0-9 . _ -`

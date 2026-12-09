@@ -373,9 +373,7 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         );
         return Ok(1);
     }
-    let base = repo.extract_stage(1, &rel, "BASE")?;
-    let mine = repo.extract_stage(2, &rel, "LOCAL")?;
-    let theirs = repo.extract_stage(3, &rel, "REMOTE")?;
+    let (base, mine, theirs) = repo.extract_stages(&rel)?;
     let (bname, yname, tname) = ("Base", "Mine", "Theirs");
     let mname = format!("Merged: {rel}");
     match tools::pick_merge_tool(&ctx.settings, &path, inv.has("alternative")) {
