@@ -381,6 +381,16 @@ fn drive(
     }
 }
 
+/// Whether a job's result must be followed by an Abort job: the user said Yes
+/// after the worker last looked at the flag, and the sequence is still open.
+fn abort_late(driven: &Driven, asked: bool) -> bool {
+    asked
+        && matches!(
+            driven,
+            Driven::Stopped(_) | Driven::Failed(_) | Driven::FinishFailed(_)
+        )
+}
+
 fn abort_sequence(repo: &Repo, seq: &mut Sequencer) -> Driven {
     match seq.abort(repo) {
         Ok(()) => Driven::Aborted,
@@ -508,16 +518,10 @@ fn start_job(
             Err(e) => Started::StartFailed(e.to_string()),
         }
     };
-    // A question or error answered after the user asked to abort closes instead.
+    // A question that comes after the user asked to abort closes instead.
+    // Errors are still shown.
     let started = match started {
-        Started::AskStash
-        | Started::StashFailed(_)
-        | Started::HookFailed(_)
-        | Started::StartFailed(_)
-            if cancelled() =>
-        {
-            Started::Cancelled
-        }
+        Started::AskStash | Started::HookFailed(_) if cancelled() => Started::Cancelled,
         other => other,
     };
     StartDone { stashed, started }
@@ -1399,6 +1403,12 @@ impl Ui {
             st.seq = Some(seq);
         }
         self.paint();
+        let asked = self.state.borrow().abort_flag.load(Ordering::SeqCst);
+        if abort_late(&driven, asked) {
+            self.end_job(Stage::Stopped);
+            self.run_job(Job::Abort);
+            return;
+        }
         if matches!(driven, Driven::Aborted) {
             // Aborted: a second close must not reset the working tree again.
             self.state.borrow_mut().seq = None;
@@ -1415,8 +1425,10 @@ impl Ui {
         match driven {
             Driven::Aborted => {}
             Driven::AbortFailed { error, head } => {
+                // The abort may have got part of the way, so Continue and Skip
+                // would replay a step: only Retry and Close anyway are left.
                 d.set_tab(1);
-                d.set_skip_visible(true);
+                d.set_continue_enabled(false);
                 d.set_status_text("Aborting failed.".into());
                 let stash_held = self.state.borrow().stashed != Stashed::No;
                 self.notice(
@@ -2082,6 +2094,45 @@ mod tests {
             choose_status(&up_to_date, false),
             ("Current branch is up to date.".to_owned(), false)
         );
+    }
+
+    #[test]
+    fn a_failed_start_is_shown_even_after_abort_was_asked() {
+        let (dir, repo) = topic_repo(false);
+        std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        // A held index lock makes `git stash` fail.
+        std::fs::write(repo.git_dir().join("index.lock"), "").unwrap();
+        let input = StartInput {
+            workdir: dir.path().to_owned(),
+            cherry_pick: false,
+            stashed: Stashed::No,
+            stash_first: true,
+            hook_overridden: false,
+            refs: Some(("topic".into(), "main".into())),
+            onto: false,
+            force: false,
+            plan: topic_plan(&repo),
+        };
+        let done = start_job(input, &AtomicBool::new(true), &mut |_| {});
+        assert!(matches!(done.started, Started::StashFailed(_)));
+        assert_eq!(done.stashed, Stashed::No);
+    }
+
+    #[test]
+    fn a_yes_after_the_last_check_still_aborts() {
+        let stop = || {
+            Driven::Stopped(Stop::Failed {
+                index: 0,
+                output: String::new(),
+            })
+        };
+        assert!(abort_late(&stop(), true));
+        assert!(!abort_late(&stop(), false));
+        assert!(abort_late(&Driven::Failed("x".into()), true));
+        assert!(abort_late(&Driven::FinishFailed("x".into()), true));
+        // A finished rebase cannot be undone from the dialog.
+        assert!(!abort_late(&Driven::Finished, true));
+        assert!(!abort_late(&Driven::Aborted, true));
     }
 
     #[test]
