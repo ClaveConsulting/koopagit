@@ -19,9 +19,9 @@ per path, with the same overlays and menu flags as before (except Decision 5).
 - Part 1, item 1: `gix::discover::upwards` returns the repository's location. Opening it goes
   through `gix::discover` on the found work tree, which applies the same trust rules and finds the
   `.git` entry at once. That is still one open per distinct repository.
-- Part 1, item 2 asks for `:(literal)<rel>`. The build uses `:(top,literal)<rel>`: gix reads a
-  pathspec relative to the current folder when that folder lies inside the work tree, and `top`
-  anchors it to the root. With the current folder outside the work tree, both read the same.
+- Part 1, item 2 asks for `:(literal)<rel>`. The build uses `:(top,literal)<rel>`. `top` says
+  that the path is relative to the work-tree root, so the result never depends on the folder the
+  process runs in. The integration test runs from inside a work tree and passes either way.
 
 ## Global constraints
 

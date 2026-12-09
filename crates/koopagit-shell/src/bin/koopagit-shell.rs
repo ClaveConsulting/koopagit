@@ -3,27 +3,55 @@
 //! ```text
 //! koopagit-shell menu [--extended] [--background <dir>] [-- <paths...>]
 //! koopagit-shell status <paths...>
+//! koopagit-shell status --stdin
 //! koopagit-shell invoke <action> [args...]
+//! koopagit-shell --help
 //! ```
 //!
 //! `menu` prints the context menu as JSON, `status` prints one
-//! `<overlay-id>\t<path>\0` record per path (`none` when no overlay applies;
-//! the path's raw bytes, then one NUL byte and no newline), and `invoke`
-//! performs the `invoke` array of a menu item.
+//! `<overlay-id>\t<path>\0` record per path in input order (`none` when no
+//! overlay applies; the path's raw bytes, then one NUL byte and no newline),
+//! and `invoke` performs the `invoke` array of a menu item.
+//!
+//! With --stdin, paths are read from standard input, separated by NUL when the
+//! input contains one, else by newlines. Without it, `status` never reads
+//! standard input.
 
 use std::ffi::OsString;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
-use koopagit_shell::overlay::{OverlaySettings, overlay_for_path};
+use koopagit_shell::overlay::{OverlaySettings, overlays_for_paths};
 
 const USAGE: &str = "usage:
   koopagit-shell menu [--extended] [--background <dir>] [-- <paths...>]
   koopagit-shell status <paths...>    (prints <id>\t<path>\0 records)
-  koopagit-shell invoke <launch|merge-viewer|remember-diff|forget-diff> [args...]";
+  koopagit-shell status --stdin
+  koopagit-shell invoke <launch|merge-viewer|remember-diff|forget-diff> [args...]
+  koopagit-shell --help
+
+With --stdin, paths are read from standard input, separated by NUL when the input contains one, else by newlines.";
+
+/// Splits a `status --stdin` path list: by NUL when the input holds one, else
+/// by newlines (dropping a `\r` before each). Empty entries are skipped.
+fn split_path_list(input: &[u8]) -> Vec<OsString> {
+    let entries: Vec<&[u8]> = if input.contains(&0) {
+        input.split(|&b| b == 0).collect()
+    } else {
+        input
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .collect()
+    };
+    entries
+        .into_iter()
+        .filter(|e| !e.is_empty())
+        .map(path_from_bytes)
+        .collect()
+}
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -31,6 +59,10 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
+    if matches!(cmd.to_str(), Some("--help" | "-h" | "help")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let mut settings = Settings::load_default();
     match cmd.to_str().unwrap_or_default() {
         "menu" => {
@@ -51,11 +83,22 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "status" => {
-            let s = OverlaySettings::from_settings(&settings);
+            let names: Vec<OsString> = if rest.first().is_some_and(|a| a == "--stdin") {
+                let mut input = Vec::new();
+                if let Err(e) = std::io::stdin().read_to_end(&mut input) {
+                    eprintln!("koopagit-shell: cannot read standard input: {e}");
+                    return ExitCode::FAILURE;
+                }
+                split_path_list(&input)
+            } else {
+                rest.to_vec()
+            };
+            let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+            let overlays = overlays_for_paths(&paths, &OverlaySettings::from_settings(&settings));
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-            for p in rest {
-                let id = overlay_for_path(Path::new(p), &s).map_or("none", |o| o.id());
-                let record = [id.as_bytes(), b"\t", &path_bytes(p), b"\0"].concat();
+            for (name, overlay) in names.iter().zip(overlays) {
+                let id = overlay.map_or("none", |o| o.id());
+                let record = [id.as_bytes(), b"\t", &path_bytes(name), b"\0"].concat();
                 if out.write_all(&record).is_err() {
                     return ExitCode::FAILURE;
                 }
@@ -89,4 +132,16 @@ fn path_bytes(p: &std::ffi::OsStr) -> Vec<u8> {
 #[cfg(not(unix))]
 fn path_bytes(p: &std::ffi::OsStr) -> Vec<u8> {
     p.to_string_lossy().into_owned().into_bytes()
+}
+
+/// A path read from standard input: raw bytes on Unix, lossy UTF-8 elsewhere.
+#[cfg(unix)]
+fn path_from_bytes(b: &[u8]) -> OsString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(b).to_owned()
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(b: &[u8]) -> OsString {
+    String::from_utf8_lossy(b).into_owned().into()
 }

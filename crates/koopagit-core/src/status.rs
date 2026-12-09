@@ -345,7 +345,7 @@ impl Repo {
         let patterns = if targets.iter().flatten().any(|(rel, _)| rel.is_empty()) {
             Vec::new()
         } else {
-            // `top`: relative to the root, whatever the current folder is.
+            // `top`: relative to the root, never to the current folder.
             // `literal`: `[draft].txt` matches itself, not `d.txt`.
             targets
                 .iter()
