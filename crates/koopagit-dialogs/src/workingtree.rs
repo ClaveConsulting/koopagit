@@ -69,6 +69,7 @@ fn load(repo: &Repo, req: &WorkingTreeRequest) -> (Vec<Item>, HashMap<String, (u
                 || (req.show_staged && e.staged.is_some())
         })
         .map(|entry| Item {
+            meta: Default::default(),
             checked: false,
             is_dir: repo.workdir().join(&entry.path).is_dir(),
             entry,

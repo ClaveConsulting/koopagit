@@ -1,6 +1,7 @@
 //! Model helpers for the GitStatusListCtrl-like [`crate::FileRow`] list.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use koopagit_core::status::{Action, StatusEntry};
 
@@ -12,6 +13,47 @@ pub struct Item {
     pub entry: StatusEntry,
     pub checked: bool,
     pub is_dir: bool,
+    /// Last Modified, Size and LFS Lock Owner, read only when shown.
+    pub meta: FileMeta,
+}
+
+/// The cells read from the file system or from `git lfs locks`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileMeta {
+    /// Seconds since the epoch.
+    pub mtime: Option<i64>,
+    pub size: Option<u64>,
+    pub lfs_owner: Option<String>,
+}
+
+/// Fills [`FileMeta`]: with `want_time_size` the time (not for a deleted or
+/// missing row) and the size (not for a folder) of each working-tree file;
+/// with `lfs` the lock owner of each listed path.
+pub fn fill_meta(
+    workdir: &Path,
+    items: &mut [Item],
+    want_time_size: bool,
+    lfs: Option<&HashMap<String, String>>,
+) {
+    for item in items {
+        if want_time_size {
+            let deleted = matches!(item.entry.action(), Action::Deleted | Action::Missing);
+            let md = std::fs::symlink_metadata(workdir.join(&item.entry.path)).ok();
+            item.meta.mtime = md
+                .as_ref()
+                .filter(|_| !deleted)
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64);
+            item.meta.size = md
+                .as_ref()
+                .filter(|m| !item.is_dir && !m.is_dir())
+                .map(std::fs::Metadata::len);
+        }
+        if let Some(lfs) = lfs {
+            item.meta.lfs_owner = lfs.get(&item.entry.path).cloned();
+        }
+    }
 }
 
 /// The "Check:" links of the commit dialog, in order.
@@ -99,6 +141,30 @@ pub fn extension(path: &str) -> String {
 }
 
 pub fn to_row(item: &Item, numstat: &HashMap<String, (u32, u32)>) -> FileRow {
+    to_row_styled(item, numstat, None)
+}
+
+/// Last Modified as a short local date and time, or with `relative_now`
+/// (the `RelativeTimes` setting on) as "3 days ago".
+fn modified_text(mtime: Option<i64>, relative_now: Option<i64>) -> String {
+    let Some(t) = mtime else {
+        return String::new();
+    };
+    if let Some(now) = relative_now {
+        return crate::format::relative_time(t, now);
+    }
+    let offset = jiff::Timestamp::from_second(t)
+        .map(|ts| ts.to_zoned(jiff::tz::TimeZone::system()).offset().seconds())
+        .unwrap_or(0);
+    crate::format::short_datetime(t, offset)
+}
+
+/// [`to_row`], with Last Modified relative to `relative_now` when set.
+pub fn to_row_styled(
+    item: &Item,
+    numstat: &HashMap<String, (u32, u32)>,
+    relative_now: Option<i64>,
+) -> FileRow {
     let a = item.entry.action();
     let (add, del) = numstat
         .get(&item.entry.path)
@@ -112,6 +178,21 @@ pub fn to_row(item: &Item, numstat: &HashMap<String, (u32, u32)>) -> FileRow {
         added: add.into(),
         removed: del.into(),
         kind: kind(a),
+        filename: item
+            .entry
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .into(),
+        modified: modified_text(item.meta.mtime, relative_now).into(),
+        size: item
+            .meta
+            .size
+            .map(koopagit_core::extras::format_size)
+            .unwrap_or_default()
+            .into(),
+        lfs_owner: item.meta.lfs_owner.clone().unwrap_or_default().into(),
         // Set by `FileListMenu::after_rebuild` from the list's selection.
         selected: false,
     }
@@ -121,6 +202,33 @@ pub fn to_row(item: &Item, numstat: &HashMap<String, (u32, u32)>) -> FileRow {
 pub fn stats_text(items: &[Item]) -> String {
     let selected = items.iter().filter(|i| i.checked).count();
     format!("{selected} files selected, {} files total", items.len())
+}
+
+/// Working Tree's info line (`GetStatisticsString`, as `CChangedDlg`
+/// shows it): line totals of the listed rows and the file counts. "normal"
+/// is always 0, as upstream, and index-flagged rows count nowhere.
+pub fn statistics_line(items: &[Item], numstat: &HashMap<String, (u32, u32)>) -> String {
+    let (mut plus, mut minus) = (0u64, 0u64);
+    let mut n = [0usize; 5];
+    for item in items {
+        if let Some((a, d)) = numstat.get(&item.entry.path) {
+            plus += u64::from(*a);
+            minus += u64::from(*d);
+        }
+        let slot = match item.entry.action() {
+            Action::Unversioned | Action::Ignored => 0,
+            Action::Modified | Action::Renamed | Action::Merged => 1,
+            Action::Added | Action::Copied => 2,
+            Action::Deleted | Action::Missing => 3,
+            Action::Unmerged => 4,
+            Action::AssumeValid | Action::SkipWorktree => continue,
+        };
+        n[slot] += 1;
+    }
+    format!(
+        "line: {plus}(+) {minus}(-) files: normal=0, non-versioned={}, modified={}, added={}, deleted={}, conflicted={}",
+        n[0], n[1], n[2], n[3], n[4]
+    )
 }
 
 #[cfg(test)]
@@ -137,7 +245,89 @@ mod tests {
             },
             checked: false,
             is_dir,
+            meta: FileMeta::default(),
         }
+    }
+
+    #[test]
+    fn fill_meta_skips_missing_times_and_folder_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "hello").unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let mut items = vec![
+            item("f.txt", Action::Modified, false),
+            item("gone.txt", Action::Missing, false),
+            item("d", Action::Modified, true),
+            item("f.txt", Action::Deleted, false),
+        ];
+        fill_meta(dir.path(), &mut items, false, None);
+        assert!(items.iter().all(|i| i.meta == FileMeta::default()));
+        let locks: HashMap<String, String> = [
+            ("f.txt".to_owned(), "Ada".to_owned()),
+            ("other.bin".to_owned(), "Bob".to_owned()),
+        ]
+        .into();
+        fill_meta(dir.path(), &mut items, true, Some(&locks));
+        assert!(items[0].meta.mtime.is_some());
+        assert_eq!(items[0].meta.size, Some(5));
+        assert_eq!(items[0].meta.lfs_owner.as_deref(), Some("Ada"));
+        assert_eq!(items[1].meta, FileMeta::default());
+        assert!(items[2].meta.mtime.is_some());
+        assert_eq!(items[2].meta.size, None);
+        assert_eq!(items[3].meta.mtime, None);
+        assert_eq!(items[3].meta.size, Some(5));
+        assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn to_row_fills_new_cells() {
+        let mut it = item("dir/name.rs", Action::Modified, false);
+        let empty = to_row(&it, &HashMap::new());
+        assert_eq!(empty.filename.as_str(), "name.rs");
+        assert_eq!(empty.modified.as_str(), "");
+        assert_eq!(empty.size.as_str(), "");
+        assert_eq!(empty.lfs_owner.as_str(), "");
+        it.meta = FileMeta {
+            mtime: Some(1_000),
+            size: Some(2048),
+            lfs_owner: Some("Ada".into()),
+        };
+        let row = to_row_styled(&it, &HashMap::new(), Some(1_000 + 3 * 86_400));
+        assert_eq!(
+            row.modified.as_str(),
+            crate::format::relative_time(1_000, 1_000 + 3 * 86_400)
+        );
+        assert_eq!(row.size.as_str(), koopagit_core::extras::format_size(2048));
+        assert_eq!(row.lfs_owner.as_str(), "Ada");
+        assert!(!to_row(&it, &HashMap::new()).modified.is_empty());
+    }
+
+    #[test]
+    fn statistics_counts_every_kind() {
+        let items = vec![
+            item("m", Action::Modified, false),
+            item("r", Action::Renamed, false),
+            item("g", Action::Merged, false),
+            item("a", Action::Added, false),
+            item("c", Action::Copied, false),
+            item("d", Action::Deleted, false),
+            item("x", Action::Missing, false),
+            item("u", Action::Unmerged, false),
+            item("n", Action::Unversioned, false),
+            item("i", Action::Ignored, false),
+            item("s", Action::SkipWorktree, false),
+            item("v", Action::AssumeValid, false),
+        ];
+        let numstat: HashMap<String, (u32, u32)> = [
+            ("m".to_owned(), (10, 2)),
+            ("a".to_owned(), (2, 1)),
+            ("s".to_owned(), (0, 0)),
+        ]
+        .into();
+        assert_eq!(
+            statistics_line(&items, &numstat),
+            "line: 12(+) 3(-) files: normal=0, non-versioned=2, modified=3, added=2, deleted=2, conflicted=1"
+        );
     }
 
     #[test]

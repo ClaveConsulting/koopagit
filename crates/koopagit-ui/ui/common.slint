@@ -15,6 +15,11 @@ export struct FileRow {
     removed: string,
     // Colour class: 0 normal, 1 added, 2 deleted/missing, 3 modified, 4 conflict, 5 renamed, 6 unversioned
     kind: int,
+    // Filename, Last Modified, Size and LFS Lock Owner cells.
+    filename: string,
+    modified: string,
+    size: string,
+    lfs-owner: string,
 }
 
 // Status colours used across dialogs; values come from the active theme.

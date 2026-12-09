@@ -1423,6 +1423,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         .files
                         .iter()
                         .map(|f| Item {
+                            meta: Default::default(),
                             entry: f.clone(),
                             checked: false,
                             is_dir: false,
@@ -1532,6 +1533,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                             .map(|f| {
                                 filelist::to_row(
                                     &Item {
+                                        meta: Default::default(),
                                         entry: f.clone(),
                                         checked: false,
                                         is_dir: false,

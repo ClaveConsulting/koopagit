@@ -1484,6 +1484,7 @@ mod tests {
 
     fn item(path: &str, a: StatusAction) -> Item {
         Item {
+            meta: Default::default(),
             entry: StatusEntry {
                 path: path.into(),
                 old_path: None,

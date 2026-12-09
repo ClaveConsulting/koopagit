@@ -16,6 +16,8 @@ slint = { version = "1.18", features = ["unstable-winit-030"] }
 arboard = { version = "3.6", default-features = false }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
 trash = "5.2"
+# Last Modified: the local time-zone offset of a file time.
+jiff = "0.2"
 
 # Not used directly: caps the zbus Slint uses. Slint 1.18.1 treats a missing D-Bus
 # session bus (WSLg, bare compositors) as normal only for zbus < 5.19's error variants;

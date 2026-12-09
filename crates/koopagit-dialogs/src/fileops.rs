@@ -264,6 +264,7 @@ fn to_items(
     entries
         .into_iter()
         .map(|entry| Item {
+            meta: Default::default(),
             checked: check(&entry),
             is_dir: ctx.repo.workdir().join(&entry.path).is_dir(),
             entry,
@@ -307,6 +308,7 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
             entries
                 .into_iter()
                 .map(|entry| Item {
+                    meta: Default::default(),
                     checked: entry.action() == Action::Unversioned,
                     is_dir: repo.workdir().join(&entry.path).is_dir(),
                     entry,
@@ -406,6 +408,7 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
                 .into_iter()
                 .filter(|e| under(&e.path, &filters))
                 .map(|entry| Item {
+                    meta: Default::default(),
                     checked: false,
                     is_dir: repo.workdir().join(&entry.path).is_dir(),
                     entry,
@@ -485,6 +488,7 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
                     .into_iter()
                     .filter(|e| e.action() == Action::Unmerged && under(&e.path, &filters))
                     .map(|entry| Item {
+                        meta: Default::default(),
                         checked: true,
                         is_dir: repo.workdir().join(&entry.path).is_dir(),
                         entry,

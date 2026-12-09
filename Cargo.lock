@@ -3548,6 +3548,7 @@ dependencies = [
  "arboard",
  "i-slint-backend-testing",
  "i-slint-common",
+ "jiff",
  "koopagit-core",
  "koopagit-shell",
  "koopagit-ui",

@@ -18,6 +18,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 fn item(path: &str, a: Action) -> Item {
     Item {
+        meta: Default::default(),
         entry: StatusEntry {
             path: path.into(),
             old_path: None,

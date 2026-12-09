@@ -449,6 +449,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
                 && !(req.skip_missing && action == Action::Missing)
                 && !(req.skip_submodules && is_dir);
             Item {
+                meta: Default::default(),
                 entry,
                 checked,
                 is_dir,
@@ -1490,6 +1491,7 @@ mod tests {
 
     fn item(path: &str) -> Item {
         Item {
+            meta: Default::default(),
             entry: StatusEntry {
                 path: path.into(),
                 old_path: None,

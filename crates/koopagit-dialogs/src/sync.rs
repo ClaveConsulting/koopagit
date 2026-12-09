@@ -210,6 +210,7 @@ impl ChangeList {
         let list: Vec<Item> = items
             .into_iter()
             .map(|f| Item {
+                meta: Default::default(),
                 entry: StatusEntry {
                     path: f.path,
                     old_path: f.old_path,
