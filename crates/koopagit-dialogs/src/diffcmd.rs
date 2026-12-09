@@ -171,7 +171,7 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         msgbox::error("KoopaGit", "No working directory found.");
         return Ok(1);
     };
-    if path.is_dir() && !inv.has("submodule") {
+    if koopagit_core::repo::is_tree_dir(&path) && !inv.has("submodule") {
         spawn_launcher(&Invocation::new("repostatus").with_paths([path]));
         return Ok(0);
     }
@@ -282,7 +282,7 @@ pub fn prevdiff(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     };
     let repo = &ctx.repo;
     let rel = repo.relative_path(&path)?;
-    if path.is_dir() {
+    if koopagit_core::repo::is_tree_dir(&path) {
         // PrevDiffCommand: a folder shows HEAD~1 against the working tree in
         // the Changed Files dialog.
         return crate::filediff::from_context(ctx, "HEAD~1", "");
@@ -421,7 +421,7 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     };
     let rel = ctx.repo.relative_path(&path)?;
-    if rel.is_empty() || path.is_dir() {
+    if rel.is_empty() || koopagit_core::repo::is_tree_dir(&path) {
         msgbox::error("KoopaGit", "Blame needs a single file.");
         return Ok(1);
     }

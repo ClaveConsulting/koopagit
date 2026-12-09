@@ -13,10 +13,14 @@ pub fn is_tree_dir(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
-            let in_tree = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .is_some_and(|p| gix::discover(p).is_ok_and(|r| r.workdir().is_some()));
+            let in_tree = path.parent().is_some_and(|p| {
+                let p = if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                };
+                gix::discover(p).is_ok_and(|r| r.workdir().is_some())
+            });
             !in_tree && path.is_dir()
         }
         Ok(m) => m.is_dir(),
@@ -165,15 +169,15 @@ impl Repo {
             },
             _ => full(),
         };
+        // A link from outside the tree is followed, e.g. `~/proj -> ~/src/proj`.
+        let followed;
         let rel = match abs.strip_prefix(&self.workdir) {
             Ok(rel) => rel,
-            // A link to the repository root, e.g. `~/proj -> ~/src/proj`.
-            Err(_) if full() == self.workdir => Path::new(""),
             Err(_) => {
-                return Err(Error::PathOutsideWorkTree(
-                    path.to_owned(),
-                    self.workdir.clone(),
-                ));
+                followed = full();
+                followed.strip_prefix(&self.workdir).map_err(|_| {
+                    Error::PathOutsideWorkTree(path.to_owned(), self.workdir.clone())
+                })?
             }
         };
         let parts = rel
@@ -377,6 +381,10 @@ pub(crate) mod tests {
         assert!(is_tree_dir(&proj));
         assert_eq!(repo.relative_path(&proj).unwrap(), "");
         assert_eq!(Repo::discover(&proj).unwrap().workdir(), repo.workdir());
+        let sub = outside.path().join("sub");
+        symlink(&v2, &sub).unwrap();
+        assert_eq!(repo.relative_path(&sub).unwrap(), "releases/v2");
+
         let err = repo.relative_path(outside.path()).unwrap_err();
         assert!(matches!(err, Error::PathOutsideWorkTree(..)), "{err}");
         assert!(err.to_string().ends_with(&format!(
