@@ -14,13 +14,13 @@
 #
 # Outside a checkout it clones the sources into $KOOPAGIT_SRC
 # (default: ~/.local/src/koopagit), so it also works as
-#   curl -fsSL https://raw.githubusercontent.com/jonassaa/koopagit/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh | sh
 set -eu
 
 MIN_RUST=1.92
 MIN_MACOS=12
 MIN_NAUTILUS=43
-REPO_URL=https://github.com/jonassaa/koopagit.git
+REPO_URL=https://github.com/ClaveConsulting/koopagit.git
 FINDER_EXT_ID=dev.koopagit.FinderSync
 MARKER="# added by the KoopaGit installer"
 CRATES="koopagit-shell koopagit-proc koopagit-merge"

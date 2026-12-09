@@ -1,6 +1,6 @@
 # KoopaGit
 
-[![CI](https://github.com/jonassaa/koopagit/actions/workflows/ci.yml/badge.svg)](https://github.com/jonassaa/koopagit/actions/workflows/ci.yml)
+[![CI](https://github.com/ClaveConsulting/koopagit/actions/workflows/ci.yml/badge.svg)](https://github.com/ClaveConsulting/koopagit/actions/workflows/ci.yml)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 A clone of [TortoiseGit](https://tortoisegit.org/) written in Rust that runs on
@@ -24,14 +24,14 @@ conflict viewer.
 **macOS and Linux**, in a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jonassaa/koopagit/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh | sh
 ```
 
 **Windows**, in PowerShell (not as administrator; it asks for admin rights
 once, when it needs them):
 
 ```powershell
-irm https://raw.githubusercontent.com/jonassaa/koopagit/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1 | iex
 ```
 
 The installer is a full-screen wizard with a progress bar: **Check →
@@ -79,13 +79,13 @@ some folders, list them one per line in `~/.config/koopagit/finder-roots`.
 or **uninstall**:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jonassaa/koopagit/main/install.sh | sh -s -- --check
-curl -fsSL https://raw.githubusercontent.com/jonassaa/koopagit/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh | sh -s -- --check
+curl -fsSL https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh | sh -s -- --uninstall
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jonassaa/koopagit/main/install.ps1))) -Check
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jonassaa/koopagit/main/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1))) -Check
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1))) -Uninstall
 ```
 
 From a clone, run `./install.sh` (Windows:
@@ -108,7 +108,7 @@ one parallel build job per 3 GiB of RAM so the build doesn't run out of
 memory.
 
 The Windows installer is new. If it fails, follow the [manual steps](#windows)
-and [open an issue](https://github.com/jonassaa/koopagit/issues).
+and [open an issue](https://github.com/ClaveConsulting/koopagit/issues).
 
 ## Manual install
 
@@ -123,7 +123,7 @@ These are the steps the installer runs, if you'd rather do them yourself.
 Then get the source:
 
 ```sh
-git clone https://github.com/jonassaa/koopagit.git
+git clone https://github.com/ClaveConsulting/koopagit.git
 cd koopagit
 ```
 

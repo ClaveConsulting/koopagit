@@ -14,7 +14,7 @@ Explorer extension ask for administrator rights (one UAC prompt).
 
 Outside a checkout it clones the sources into $env:KOOPAGIT_SRC (default:
 %LOCALAPPDATA%\KoopaGit\src), so it also works as
-    irm https://raw.githubusercontent.com/jonassaa/koopagit/main/install.ps1 | iex
+    irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1 | iex
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -44,7 +44,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $MinRust = [version]'1.92'
-$RepoUrl = 'https://github.com/jonassaa/koopagit.git'
+$RepoUrl = 'https://github.com/ClaveConsulting/koopagit.git'
 $MenuClsid = '{5e1a8f00-6b4c-4d1f-9a2e-7c0d3b1e4a00}'
 $Binaries = 'koopagit-proc.exe', 'koopagit-merge.exe', 'koopagit_explorer.dll'
 $Crates = 'koopagit-proc', 'koopagit-merge', 'koopagit-explorer'

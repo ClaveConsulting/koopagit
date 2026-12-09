@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         KoopaGit aims to match TortoiseGit. Features TortoiseGit doesn't have are out of scope.
-        Known, deliberate differences are listed in [docs/divergences.md](https://github.com/jonassaa/koopagit/blob/main/docs/divergences.md).
+        Known, deliberate differences are listed in [docs/divergences.md](https://github.com/ClaveConsulting/koopagit/blob/main/docs/divergences.md).
   - type: input
     id: feature
     attributes:

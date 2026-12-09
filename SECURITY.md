@@ -7,7 +7,7 @@ KoopaGit hasn't had a release yet. Security fixes go into `main`.
 ## Reporting a vulnerability
 
 Please **don't** open a public issue. Report the vulnerability privately with
-GitHub's [private vulnerability reporting](https://github.com/jonassaa/koopagit/security/advisories/new).
+GitHub's [private vulnerability reporting](https://github.com/ClaveConsulting/koopagit/security/advisories/new).
 
 Please include:
 
