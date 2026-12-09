@@ -20,6 +20,11 @@ koopagit-askpass.exe     credential prompt git and ssh run (next to koopagit-pro
 icons\<Name>Icon.ico     Conflict, Modified, Deleted, ReadOnly, Locked, Added, Normal, Ignored, Unversioned
 ```
 
+The icons come from `icons/` in the repository. `icons/generate.py` (Python 3
+standard library only) draws them from the Nautilus emblems' colours and
+writes them; `python3 icons/generate.py --check` exits 1 when a committed
+file differs from what it makes. `install.ps1` copies them next to the DLL.
+
 ## Register
 
 The DLL writes and removes its own keys, with the path it was loaded from:

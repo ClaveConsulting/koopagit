@@ -250,9 +250,10 @@ cargo build --release -p koopagit-proc -p koopagit-merge -p koopagit-askpass -p 
 
 ```powershell
 $dest = "$env:ProgramFiles\KoopaGit"
-New-Item -ItemType Directory -Force $dest | Out-Null
+New-Item -ItemType Directory -Force $dest, "$dest\icons" | Out-Null
 Copy-Item target\release\koopagit-proc.exe, target\release\koopagit-merge.exe,
           target\release\koopagit-askpass.exe, target\release\koopagit_explorer.dll $dest
+Copy-Item crates\koopagit-explorer\icons\*.ico "$dest\icons"
 ```
 
 At this point you can open the dialogs from a terminal, for example
@@ -275,9 +276,8 @@ for such a registration: Windows documents the overlay keys only for all users.
 On Windows 11 the menu is under **Show more options**. The extension uses its
 own CLSIDs, so it can be installed next to TortoiseGit.
 
-Status overlay icons don't work yet, because the extension expects
-`icons\<Name>Icon.ico` files next to the DLL and the repository doesn't ship
-any.
+Status overlay icons need the `icons` folder next to the DLL (copied above)
+and an Explorer restart.
 
 For details, see [crates/koopagit-explorer/README.md](crates/koopagit-explorer/README.md).
 

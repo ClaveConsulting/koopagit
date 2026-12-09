@@ -437,6 +437,14 @@ function Install-Files($srcRoot, $dest, [bool]$register, [string]$scope) {
     foreach ($f in $Binaries) {
         Get-ChildItem -LiteralPath $dest -Filter "$f.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
     }
+    # Overlay icons, also when the extension is not registered, so registering later finds them.
+    $icons = Join-Path $dest 'icons'
+    New-Item -ItemType Directory -Force $icons | Out-Null
+    Get-ChildItem (Join-Path $srcRoot 'crates\koopagit-explorer\icons') -Filter '*.ico' |
+        ForEach-Object { Copy-Replacing $_.FullName (Join-Path $icons $_.Name) }
+    foreach ($n in $OverlayIcons) {
+        Get-ChildItem -LiteralPath $icons -Filter "${n}Icon.ico.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     # `koopagit` command, like the macOS and Linux installs.
     Set-Content (Join-Path $dest 'koopagit.cmd') '@"%~dp0koopagit-proc.exe" %*' -Encoding ASCII
     Ok "Copied the program files to $dest"
