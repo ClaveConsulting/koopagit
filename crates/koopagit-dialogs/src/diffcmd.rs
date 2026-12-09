@@ -254,9 +254,7 @@ fn diff_with_head(
     let left = if has_head {
         repo.extract_blob("HEAD", &base_rel)?
     } else {
-        let empty = tools::temp_dir().join("empty");
-        std::fs::write(&empty, b"")?;
-        empty
+        koopagit_core::tempfiles::new_file("empty", "")?.0
     };
     let left_title = if has_head {
         rev_title(repo, &base_rel, "HEAD")
@@ -375,9 +373,7 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         );
         return Ok(1);
     }
-    let base = repo.extract_stage(1, &rel, "BASE")?;
-    let mine = repo.extract_stage(2, &rel, "LOCAL")?;
-    let theirs = repo.extract_stage(3, &rel, "REMOTE")?;
+    let (base, mine, theirs) = repo.extract_stages(&rel)?;
     let (bname, yname, tname) = ("Base", "Mine", "Theirs");
     let mname = format!("Merged: {rel}");
     match tools::pick_merge_tool(&ctx.settings, &path, inv.has("alternative")) {
@@ -446,22 +442,36 @@ pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
             .or_else(|| file.as_ref().map(|f| f.display().to_string()))
             .unwrap_or_default()
     };
-    if let Some(patch) = p("diff").or_else(|| p("patchfile")) {
-        let text = std::fs::read_to_string(&patch)?;
-        viewers::run_udiff(&patch.display().to_string(), &text)?;
+    let (base, mine, theirs, merged) = (p("base"), p("mine"), p("theirs"), p("merged"));
+    let patch = p("diff").or_else(|| p("patchfile"));
+    // Keep the sessions of the inputs alive while they are shown, and delete
+    // the inputs in the temp directory (and the others with the switch) on close.
+    let root = tools::temp_dir();
+    let _claims: Vec<_> = [&base, &mine, &theirs, &patch]
+        .into_iter()
+        .flatten()
+        .filter_map(|f| koopagit_core::tempfiles::claim(&root, f))
+        .collect();
+    let cleanup = delete_on_close(
+        &root,
+        &[&base, &mine, &theirs],
+        &patch,
+        inv.has("deletebasetheirsmineonclose"),
+    );
+    let remove = |files: &[PathBuf]| {
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
+    };
+    if let Some(patch) = patch {
+        let res = std::fs::read_to_string(&patch)
+            .map_err(Into::into)
+            .and_then(|text| viewers::run_udiff(&patch.display().to_string(), &text));
+        remove(&cleanup);
+        res?;
         return Ok(0);
     }
-    let (base, mine, theirs, merged) = (p("base"), p("mine"), p("theirs"), p("merged"));
     if let Some(merged) = merged {
-        let cleanup = if inv.has("deletebasetheirsmineonclose") {
-            [&base, &mine, &theirs]
-                .into_iter()
-                .flatten()
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
         return viewers::run_conflict(ConflictArgs {
             theirs_title: name("theirsname", &theirs),
             mine_title: name("minename", &mine),
@@ -473,13 +483,15 @@ pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
     match (base, mine) {
         (Some(b), Some(m)) => {
             let line = inv.get_long("line").and_then(|l| usize::try_from(l).ok());
-            viewers::run_diff(
+            let res = viewers::run_diff(
                 &b,
                 &m,
                 &name("basename", &Some(b.clone())),
                 &name("minename", &Some(m.clone())),
                 line,
-            )?;
+            );
+            remove(&cleanup);
+            res?;
             Ok(0)
         }
         _ => {
@@ -492,9 +504,56 @@ pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
     }
 }
 
+/// The inputs KoopaGitMerge deletes when its window closes: each of `sides`
+/// (base, mine, theirs) and `patch` that lies inside the temp `root`, and with
+/// `/deletebasetheirsmineonclose` every side wherever it is.
+fn delete_on_close(
+    root: &Path,
+    sides: &[&Option<PathBuf>],
+    patch: &Option<PathBuf>,
+    switch: bool,
+) -> Vec<PathBuf> {
+    let sides = sides.iter().map(|f| (*f, switch));
+    sides
+        .chain([(patch, false)])
+        .filter_map(|(f, any)| f.as_ref().map(|f| (f, any)))
+        .filter(|(f, any)| *any || koopagit_core::tempfiles::is_inside(root, f))
+        .map(|(f, _)| f.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_deletes_temp_inputs_and_others_only_with_the_switch() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let tmp = root.path().join("a.000.rs");
+        let wt = work.path().join("a.rs");
+        let base = work.path().join("a.rs.BASE.rs");
+        for f in [&tmp, &wt, &base] {
+            std::fs::write(f, "").unwrap();
+        }
+        let none = None;
+        let inputs = [&Some(tmp.clone()), &Some(wt.clone()), &none];
+        assert_eq!(
+            delete_on_close(root.path(), &inputs, &none, false),
+            std::slice::from_ref(&tmp)
+        );
+        let conflict = [&Some(base.clone()), &Some(wt.clone()), &Some(tmp.clone())];
+        assert_eq!(
+            delete_on_close(root.path(), &conflict, &none, true),
+            [base.clone(), wt.clone(), tmp.clone()]
+        );
+        let patch = Some(root.path().join("x.000.diff"));
+        std::fs::write(patch.as_ref().unwrap(), "").unwrap();
+        assert_eq!(
+            delete_on_close(root.path(), &[&none, &none, &none], &patch, true),
+            [patch.clone().unwrap()]
+        );
+    }
 
     #[test]
     fn zero_revisions_mean_working_tree() {

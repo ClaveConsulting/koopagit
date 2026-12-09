@@ -12,6 +12,7 @@ use koopagit_core::Repo;
 use koopagit_core::gitconfig::{self, ConfigScope, GitConfig};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::{Settings, keys};
+use koopagit_core::{tempfiles, tools};
 use koopagit_shell::menu::{bits, settings_entries};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -323,9 +324,7 @@ impl State {
                 .iter()
                 .filter(|k| self.settings.get(k).is_some())
                 .count(),
-            ClearTarget::TempFiles => std::fs::read_dir(temp_dir())
-                .map(|d| d.count())
-                .unwrap_or(0),
+            ClearTarget::TempFiles => tempfiles::clear_count(&tools::temp_dir()),
             ClearTarget::LogCache | ClearTarget::Authentication => 0,
         }
     }
@@ -355,7 +354,7 @@ impl State {
                 }
             }
             ClearTarget::TempFiles => {
-                let _ = std::fs::remove_dir_all(temp_dir());
+                tempfiles::clear(&tools::temp_dir());
             }
             ClearTarget::LogCache | ClearTarget::Authentication => {}
         }
@@ -1057,9 +1056,11 @@ impl State {
             Action::ViewSystemConfig => open(self.cfg.file_of(ConfigScope::System)),
             Action::ViewEffectiveConfig => {
                 let text = self.cfg.effective_listing().map_err(|e| e.to_string())?;
-                let path = temp_dir().join("effective-config.txt");
-                std::fs::create_dir_all(temp_dir()).map_err(|e| e.to_string())?;
-                std::fs::write(&path, text).map_err(|e| e.to_string())?;
+                let (path, mut file) =
+                    koopagit_core::tempfiles::new_file("effective-config", ".txt")
+                        .map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| e.to_string())?;
+                drop(file);
                 open(Some(path))
             }
             Action::RemoteSave => self.save_remote(),
@@ -1153,16 +1154,12 @@ impl State {
     }
 }
 
-fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join("koopagit")
-}
-
 /// KoopaGit does not write an action log yet; the path mirrors upstream's
 /// `%LOCALAPPDATA%\TortoiseGit\logfile.txt` next to the settings file.
 fn action_log() -> PathBuf {
     Settings::default_path()
         .and_then(|p| p.parent().map(|d| d.join("logfile.txt")))
-        .unwrap_or_else(|| temp_dir().join("logfile.txt"))
+        .unwrap_or_else(|| tools::temp_dir().join("logfile.txt"))
 }
 
 fn kind_code(k: &Kind) -> i32 {

@@ -907,9 +907,7 @@ impl FileListMenu {
                 });
             }
             A::CreateRestore => {
-                let dir = std::env::temp_dir()
-                    .join("koopagit")
-                    .join(format!("restore-{}", std::process::id()));
+                let dir = koopagit_core::tempfiles::session_dir()?.join("restore");
                 for (rel, full) in rels.iter().zip(&fulls) {
                     if !full.is_file() {
                         continue;
@@ -1050,7 +1048,7 @@ impl FileListMenu {
                 if let Some(dest) =
                     crate::pick::save_file("Save revision to", start.as_deref(), &name)
                 {
-                    std::fs::write(dest, self.contents(&env, &first.entry.path)?)?;
+                    self.save(&env, &first.entry.path, &dest)?;
                 }
             }
             A::ViewRev | A::Open | A::OpenWith => {
@@ -1198,12 +1196,24 @@ impl FileListMenu {
         Ok(())
     }
 
-    /// The file at the shown revision (working tree or `git show rev:path`).
-    fn contents(&self, env: &FileListEnv, rel: &str) -> crate::DialogResult<Vec<u8>> {
-        Ok(match &env.current_version {
-            None => std::fs::read(env.workdir.join(rel))?,
-            Some(cv) => listops::blob_at(&Git::new(&env.workdir), cv, rel)?,
-        })
+    /// Writes the file at the shown revision to `dest`: a copy of the working
+    /// tree file, or `git show rev:path` streamed to disk.
+    fn save(&self, env: &FileListEnv, rel: &str, dest: &Path) -> crate::DialogResult {
+        match &env.current_version {
+            None => {
+                let src = env.workdir.join(rel);
+                // Copying a file onto itself would truncate it.
+                let same = matches!(
+                    (src.canonicalize(), dest.canonicalize()),
+                    (Ok(a), Ok(b)) if a == b
+                );
+                if !same {
+                    std::fs::copy(&src, dest)?;
+                }
+            }
+            Some(cv) => listops::save_blob(&Git::new(&env.workdir), cv, rel, dest)?,
+        }
+        Ok(())
     }
 
     /// `COPYEXT`: header line, then every visible column tab-separated (CRLF).
