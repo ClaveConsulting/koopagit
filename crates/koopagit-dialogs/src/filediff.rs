@@ -5,12 +5,14 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use koopagit_core::Repo;
 use koopagit_core::compare::{RevPair, Side};
 use koopagit_core::diff;
 use koopagit_core::diffload::{FileDiff, file_diff};
 use koopagit_core::extras::{ChangedFile, DiffOptions, is_working_tree};
+use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
 use koopagit_core::status::Action;
@@ -141,6 +143,16 @@ pub fn open_for_test(repo_dir: PathBuf, rev1: &str, rev2: &str) -> DialogResult<
     build(repo_dir, Settings::default(), rev1, rev2, "")
 }
 
+/// The most patch text the patch pane shows.
+const PATCH_CAP: usize = 256 * 1024;
+
+/// The last line of a patch cut at [`PATCH_CAP`].
+const PATCH_CUT_NOTE: &str = "[The patch is longer than 256 KiB and was cut here. Open the files in KoopaGitMerge to see all changes.]";
+
+/// How long the patch pane waits after a selection change
+/// (`CFileDiffDlg`'s `FILEDIFF_TIMER`).
+const PATCH_DELAY: Duration = Duration::from_millis(100);
+
 /// Shown in the diff pane when a side can't be read.
 const READ_ERROR_TEXT: &str =
     "The file could not be read. Press Enter to open it in KoopaGitMerge.";
@@ -223,6 +235,27 @@ fn pane_options(d: &FileDiffDialog) -> diff::DiffOptions {
     crate::diffpane::pane_options(d, menu)
 }
 
+/// The list's whitespace options (the Diff Options menu).
+fn list_options(d: &FileDiffDialog) -> DiffOptions {
+    DiffOptions {
+        ignore_space_at_eol: d.get_opt_eol(),
+        ignore_space_change: d.get_opt_change(),
+        ignore_all_space: d.get_opt_all(),
+        ignore_blank_lines: d.get_opt_blank(),
+    }
+}
+
+/// Runs a patch request on the patch worker: the text, capped, with the
+/// cut note, or git's error.
+fn load_patch(git: &Git, args: Vec<String>, emit: &Emit<String>) {
+    let text = match git.run_capped(&args, PATCH_CAP, || emit.is_stale()) {
+        Ok(c) if c.cut => c.text + PATCH_CUT_NOTE,
+        Ok(c) => c.text,
+        Err(e) => e.to_string(),
+    };
+    emit.send(text);
+}
+
 fn build(
     repo_dir: PathBuf,
     settings: Settings,
@@ -256,17 +289,12 @@ fn build(
     let repo = Rc::new(repo);
     let rows_model = Rc::new(VecModel::<FileRow>::default());
     dlg.set_rows(ModelRc::from(rows_model.clone()));
-    let menu = Rc::new(ChangedFilesMenu {
-        state: state.clone(),
-        rows: rows_model.clone(),
-        sel: RefCell::new(Selection::default()),
-        cache: MenuCache::default(),
-        repo: repo.clone(),
-        settings: settings.clone(),
-        reload: RefCell::new(None),
-        on_current: RefCell::new(None),
-        last_current: std::cell::Cell::new(None),
-    });
+    let menu = ChangedFilesMenu::new(
+        state.clone(),
+        rows_model.clone(),
+        repo.clone(),
+        settings.clone(),
+    );
     menu.install(&dlg.global::<FileListBridge>());
 
     // The built-in diff follows the current row, loaded off the UI thread.
@@ -367,6 +395,54 @@ fn build(
             });
     }
 
+    // The patch pane ("View Patch>>"): the selected files' patch, or the
+    // whole comparison when none is selected, loaded off the UI thread.
+    let request_patch: Rc<dyn Fn()> = {
+        let patch_worker = {
+            let git = repo.git();
+            let weak = dlg.as_weak();
+            Rc::new(LatestWorker::spawn(
+                move || git,
+                |git: &mut Git, args: Vec<String>, emit: &Emit<String>| load_patch(git, args, emit),
+                move |text: String| {
+                    if let Some(d) = weak.upgrade() {
+                        d.set_patch_text(text.into());
+                    }
+                },
+            ))
+        };
+        let submit = {
+            let weak = dlg.as_weak();
+            let menu = Rc::downgrade(&menu);
+            move || {
+                let (Some(d), Some(menu)) = (weak.upgrade(), menu.upgrade()) else {
+                    return;
+                };
+                if !d.get_patch_visible() {
+                    return;
+                }
+                let paths = patch_paths(&menu.selected());
+                let st = menu.state.borrow();
+                if st.files.is_empty() {
+                    patch_worker.cancel();
+                    d.set_patch_text(SharedString::new());
+                    return;
+                }
+                patch_worker.submit(patch_args(&st.rev1, &st.rev2, &list_options(&d), &paths));
+            }
+        };
+        let submit = Rc::new(submit);
+        let timer = slint::Timer::default();
+        Rc::new(move || {
+            let submit = submit.clone();
+            timer.start(slint::TimerMode::SingleShot, PATCH_DELAY, move || submit());
+        })
+    };
+    {
+        let request_patch = request_patch.clone();
+        menu.set_on_selection(move || request_patch());
+    }
+
     let apply_filter = {
         let state = state.clone();
         let weak = dlg.as_weak();
@@ -414,6 +490,7 @@ fn build(
         let weak = dlg.as_weak();
         let repo = repo.clone();
         let apply_filter = apply_filter.clone();
+        let request_patch = request_patch.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             let r1 = parse_shown(&d.get_rev1_text());
@@ -426,6 +503,7 @@ fn build(
                     // the next reload still reaches the dialog.
                     state.borrow_mut().files.clear();
                     apply_filter();
+                    request_patch();
                     return;
                 }
             }
@@ -449,12 +527,7 @@ fn build(
             }
             d.set_log_enabled(!r1.is_empty() && !r2.is_empty());
             d.set_swap_enabled(!r2.is_empty());
-            let opts = DiffOptions {
-                ignore_space_at_eol: d.get_opt_eol(),
-                ignore_space_change: d.get_opt_change(),
-                ignore_all_space: d.get_opt_all(),
-                ignore_blank_lines: d.get_opt_blank(),
-            };
+            let opts = list_options(&d);
             d.set_list_text(SharedString::new());
             match repo.changed_files(&r1, &r2, &opts, d.get_opt_ancestor()) {
                 Ok(files) => {
@@ -469,9 +542,7 @@ fn build(
                 }
             }
             apply_filter();
-            if d.get_patch_visible() {
-                d.set_patch_text(patch_text(&repo, &state.borrow(), None).into());
-            }
+            request_patch();
         })
     };
     *menu.reload.borrow_mut() = Some(reload.clone());
@@ -571,15 +642,13 @@ fn build(
         });
     }
     {
-        let state = state.clone();
-        let repo = repo.clone();
         let weak = dlg.as_weak();
         dlg.on_toggle_patch(move || {
             let Some(d) = weak.upgrade() else { return };
             let show = !d.get_patch_visible();
             d.set_patch_visible(show);
             if show {
-                d.set_patch_text(patch_text(&repo, &state.borrow(), None).into());
+                request_patch();
             }
         });
     }
@@ -595,20 +664,36 @@ fn build(
     Ok(dlg)
 }
 
-/// The unified diff shown in the patch pane.
-fn patch_text(repo: &Repo, st: &ChangedFilesState, only: Option<&str>) -> String {
+/// `CFileDiffDlg::FillPatchView`'s `git diff`: the patch of `paths`, or the
+/// whole comparison with its stat when `paths` is empty.
+fn patch_args(rev1: &str, rev2: &str, opts: &DiffOptions, paths: &[String]) -> Vec<String> {
     let mut args = vec!["diff".to_owned(), "--no-color".to_owned(), "-M".to_owned()];
-    match (st.rev1.is_empty(), st.rev2.is_empty()) {
-        (false, false) => args.extend([st.rev1.clone(), st.rev2.clone()]),
-        (false, true) => args.push(st.rev1.clone()),
-        (true, false) => args.extend(["-R".to_owned(), st.rev2.clone()]),
+    if paths.is_empty() {
+        args.extend(["--stat".to_owned(), "-p".to_owned()]);
+    }
+    args.extend(opts.args());
+    match (rev1.is_empty(), rev2.is_empty()) {
+        (false, false) => args.extend([rev1.to_owned(), rev2.to_owned()]),
+        (false, true) => args.push(rev1.to_owned()),
+        (true, false) => args.extend(["-R".to_owned(), rev2.to_owned()]),
         (true, true) => {}
     }
     args.push("--".to_owned());
-    if let Some(p) = only {
-        args.push(p.to_owned());
+    args.extend(paths.iter().cloned());
+    args
+}
+
+/// The paths a patch of `files` covers: each path, and the old path of a
+/// rename or a copy.
+fn patch_paths(files: &[ChangedFile]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for f in files {
+        paths.push(f.path.clone());
+        if let (Some(old), Action::Renamed | Action::Copied) = (&f.old_path, f.action) {
+            paths.push(old.clone());
+        }
     }
-    repo.git().run(args).unwrap_or_else(|e| e.to_string())
+    paths
 }
 
 /// `CFileDiffDlg::DoDiff`: two-way diff of one row.
@@ -705,6 +790,9 @@ pub(crate) struct ChangedFilesMenu {
     /// Called when the current row changes (the built-in diff follows it).
     on_current: RefCell<Option<crate::filelist_actions::CurrentHook>>,
     last_current: std::cell::Cell<Option<usize>>,
+    /// Called when the set of selected rows changes (the patch pane).
+    on_selection: RefCell<Option<Rc<dyn Fn()>>>,
+    last_selected: RefCell<Vec<usize>>,
 }
 
 impl ChangedFilesMenu {
@@ -725,6 +813,8 @@ impl ChangedFilesMenu {
             reload: RefCell::new(None),
             on_current: RefCell::new(None),
             last_current: std::cell::Cell::new(None),
+            on_selection: RefCell::new(None),
+            last_selected: RefCell::new(Vec::new()),
         })
     }
 
@@ -741,6 +831,22 @@ impl ChangedFilesMenu {
 
     pub(crate) fn set_on_current(&self, f: impl Fn(Option<usize>) + 'static) {
         *self.on_current.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub(crate) fn set_on_selection(&self, f: impl Fn() + 'static) {
+        *self.on_selection.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn notify_selection(&self) {
+        let rows: Vec<usize> = self.sel.borrow().rows().collect();
+        if *self.last_selected.borrow() == rows {
+            return;
+        }
+        *self.last_selected.borrow_mut() = rows;
+        let hook = self.on_selection.borrow().clone();
+        if let Some(f) = hook {
+            f();
+        }
     }
 
     fn notify_current(&self) {
@@ -827,6 +933,7 @@ impl ChangedFilesMenu {
         *self.sel.borrow_mut() = Selection::default();
         self.cache.invalidate();
         self.notify_current();
+        self.notify_selection();
     }
 
     /// Updates the `selected` flags in place, so a row that owns an open
@@ -846,6 +953,7 @@ impl ChangedFilesMenu {
         }
         self.cache.invalidate();
         self.notify_current();
+        self.notify_selection();
     }
 
     fn selected(&self) -> Vec<ChangedFile> {
@@ -1101,22 +1209,13 @@ mod tests {
         let rows = Rc::new(VecModel::from(
             files.iter().map(to_row).collect::<Vec<FileRow>>(),
         ));
-        let menu = Rc::new(ChangedFilesMenu {
-            state: Rc::new(RefCell::new(ChangedFilesState {
-                rev1: "a".into(),
-                rev2: "b".into(),
-                filtered: (0..n).collect(),
-                files,
-            })),
-            rows,
-            sel: RefCell::new(Selection::default()),
-            cache: MenuCache::default(),
-            repo: Rc::new(repo),
-            settings: Settings::default(),
-            reload: RefCell::new(None),
-            on_current: RefCell::new(None),
-            last_current: std::cell::Cell::new(None),
-        });
+        let state = Rc::new(RefCell::new(ChangedFilesState {
+            rev1: "a".into(),
+            rev2: "b".into(),
+            filtered: (0..n).collect(),
+            files,
+        }));
+        let menu = ChangedFilesMenu::new(state, rows, Rc::new(repo), Settings::default());
         (dir, menu)
     }
 
@@ -1135,6 +1234,67 @@ mod tests {
         m.pressed(2, false, false);
         m.reset_selection();
         assert_eq!(*seen.borrow(), [Some(0), Some(2), None]);
+    }
+
+    #[test]
+    fn selection_changes_are_reported_once() {
+        let (_dir, m) = test_menu(3);
+        let count = Rc::new(std::cell::Cell::new(0));
+        {
+            let count = count.clone();
+            m.set_on_selection(move || count.set(count.get() + 1));
+        }
+        m.pressed(0, false, false);
+        assert_eq!(count.get(), 1);
+        m.pressed(0, false, false);
+        assert_eq!(count.get(), 1, "same rows again: no call");
+        // Adding a row keeps the current row but changes the selection.
+        m.pressed(2, true, false);
+        assert_eq!(count.get(), 2);
+        m.reset_selection();
+        assert_eq!(count.get(), 3);
+        m.reset_selection();
+        assert_eq!(count.get(), 3);
+    }
+
+    #[test]
+    fn patch_arguments() {
+        let none = DiffOptions::default();
+        let paths = ["a.txt".to_owned(), "b.txt".to_owned()];
+        let line = |r1, r2, o: &DiffOptions, p: &[String]| patch_args(r1, r2, o, p).join(" ");
+        assert_eq!(
+            line("A", "B", &none, &paths),
+            "diff --no-color -M A B -- a.txt b.txt"
+        );
+        assert_eq!(
+            line("A", "", &none, &paths[..1]),
+            "diff --no-color -M A -- a.txt"
+        );
+        assert_eq!(
+            line("", "B", &none, &[]),
+            "diff --no-color -M --stat -p -R B --"
+        );
+        assert_eq!(line("", "", &none, &[]), "diff --no-color -M --stat -p --");
+        let all = DiffOptions {
+            ignore_space_at_eol: true,
+            ignore_space_change: true,
+            ignore_all_space: true,
+            ignore_blank_lines: true,
+        };
+        assert_eq!(
+            line("A", "B", &all, &[]),
+            "diff --no-color -M --stat -p --ignore-space-at-eol --ignore-space-change \
+             --ignore-all-space --ignore-blank-lines A B --"
+        );
+        let files = [
+            cf("new.rs", Some("old.rs"), Action::Renamed),
+            cf("copy.rs", Some("orig.rs"), Action::Copied),
+            cf("m.rs", Some("ignored.rs"), Action::Modified),
+        ];
+        assert_eq!(
+            patch_paths(&files),
+            ["new.rs", "old.rs", "copy.rs", "orig.rs", "m.rs"]
+        );
     }
 
     fn cf(path: &str, old: Option<&str>, action: Action) -> ChangedFile {

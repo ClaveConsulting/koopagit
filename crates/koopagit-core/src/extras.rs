@@ -39,7 +39,8 @@ impl DiffOptions {
             || self.ignore_blank_lines
     }
 
-    fn args(&self) -> Vec<String> {
+    /// The `git diff` flags of the checked options.
+    pub fn args(&self) -> Vec<String> {
         let mut v = Vec::new();
         if self.ignore_space_at_eol {
             v.push(s("--ignore-space-at-eol"));
