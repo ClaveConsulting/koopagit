@@ -15,6 +15,7 @@ use crate::menu_actions;
 use crate::menus::{Entry, Menu, MenuCache};
 use crate::progress::ProgressJob;
 use crate::refs::run_job;
+use crate::worker::{Emit, LatestWorker};
 use crate::{
     CommitIsOnRefsDialog, Context, DialogResult, FirstStartDialog, msgbox, spawn_launcher,
 };
@@ -111,6 +112,34 @@ pub fn refs_menu(selected: Option<&str>) -> Vec<Entry> {
     m.finish()
 }
 
+/// The result of one "References commit is on" lookup.
+#[derive(Debug, Default)]
+struct RefsFound {
+    subject: String,
+    refs: Vec<String>,
+    empty_text: String,
+}
+
+/// Resolves `rev` and lists the refs containing it. Runs on the dialog's
+/// worker thread; `repo` is `None` when the repository could not be opened.
+fn lookup_refs(repo: Option<&Repo>, rev: &str) -> RefsFound {
+    match repo.map(|r| (r, r.rev_parse(rev))) {
+        Some((r, Ok(id))) => RefsFound {
+            subject: r
+                .git()
+                .run(["log", "-1", "--format=%h %s", &id])
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default(),
+            refs: r.refs_containing(&id).unwrap_or_default(),
+            empty_text: "No references found.".to_owned(),
+        },
+        _ => RefsFound {
+            empty_text: format!("\"{rev}\" is not a valid ref."),
+            ..RefsFound::default()
+        },
+    }
+}
+
 /// `/command:commitisonrefs /rev:<commit>`.
 pub fn commit_is_on_refs(ctx: &mut Context) -> DialogResult<i32> {
     let dlg = CommitIsOnRefsDialog::new()?;
@@ -141,35 +170,38 @@ pub fn commit_is_on_refs(ctx: &mut Context) -> DialogResult<i32> {
             menu.invalidate();
         })
     };
-    let load = {
+    // rev-parse, the subject and `refs_containing` run on one worker; a newer
+    // revision makes an older result stale.
+    let worker = {
         let all = all.clone();
         let weak = dlg.as_weak();
         let workdir = workdir.clone();
         let apply_filter = apply_filter.clone();
+        Rc::new(LatestWorker::spawn(
+            move || Repo::discover(&workdir).ok(),
+            |repo: &mut Option<Repo>, rev: String, emit: &Emit<RefsFound>| {
+                emit.send(lookup_refs(repo.as_ref(), &rev));
+            },
+            move |found: RefsFound| {
+                let Some(d) = weak.upgrade() else { return };
+                d.set_subject(found.subject.into());
+                d.set_empty_text(found.empty_text.into());
+                *all.borrow_mut() = found.refs;
+                apply_filter();
+            },
+        ))
+    };
+    let load = {
+        let all = all.clone();
+        let weak = dlg.as_weak();
+        let apply_filter = apply_filter.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
-            let rev = d.get_commit().to_string();
-            let repo = Repo::discover(&workdir);
-            let (subject, refs, empty) = match repo.as_ref().map(|r| (r, r.rev_parse(&rev))) {
-                Ok((r, Ok(id))) => {
-                    let subject = r
-                        .git()
-                        .run(["log", "-1", "--format=%h %s", &id])
-                        .map(|s| s.trim().to_owned())
-                        .unwrap_or_default();
-                    let refs = r.refs_containing(&id).unwrap_or_default();
-                    (subject, refs, "No references found.".to_owned())
-                }
-                _ => (
-                    String::new(),
-                    vec![],
-                    format!("\"{rev}\" is not a valid ref."),
-                ),
-            };
-            d.set_subject(subject.into());
-            d.set_empty_text(empty.into());
-            *all.borrow_mut() = refs;
+            d.set_subject("".into());
+            d.set_empty_text("Please wait...".into());
+            all.borrow_mut().clear();
             apply_filter();
+            worker.submit(d.get_commit().to_string());
         })
     };
     load();
@@ -626,6 +658,37 @@ pub fn dropcopyadd(ctx: &mut Context) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refs_lookup_reports_bad_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        git.run([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "hello",
+        ])
+        .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let found = lookup_refs(Some(&repo), "HEAD");
+        assert!(found.subject.ends_with(" hello"), "{}", found.subject);
+        assert_eq!(found.refs, ["main"]);
+        assert_eq!(found.empty_text, "No references found.");
+        let bad = lookup_refs(Some(&repo), "nope");
+        assert!(bad.subject.is_empty() && bad.refs.is_empty());
+        assert_eq!(bad.empty_text, "\"nope\" is not a valid ref.");
+        assert_eq!(
+            lookup_refs(None, "x").empty_text,
+            "\"x\" is not a valid ref."
+        );
+    }
 
     #[test]
     fn refs_menu_and_choices() {
