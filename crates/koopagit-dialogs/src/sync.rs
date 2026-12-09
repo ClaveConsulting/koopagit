@@ -193,6 +193,7 @@ impl ChangeList {
     fn fill(&self, repo: &Repo, rev1: Option<&str>, rev2: Option<&str>) {
         let (items, revs) = match (rev1, rev2) {
             (Some(r1), Some(r2)) => {
+                // An error (including a failed index refresh) leaves the list empty.
                 let files = repo
                     .changed_files(r2, r1, &DiffOptions::default(), false)
                     .unwrap_or_default();
