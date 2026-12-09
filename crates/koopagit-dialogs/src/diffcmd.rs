@@ -254,9 +254,7 @@ fn diff_with_head(
     let left = if has_head {
         repo.extract_blob("HEAD", &base_rel)?
     } else {
-        let empty = tools::temp_dir().join("empty");
-        std::fs::write(&empty, b"")?;
-        empty
+        koopagit_core::tempfiles::new_file("empty", "")?.0
     };
     let left_title = if has_head {
         rev_title(repo, &base_rel, "HEAD")

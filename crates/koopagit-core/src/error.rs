@@ -17,6 +17,14 @@ pub enum Error {
     Gix(String),
     #[error("invalid command line: {0}")]
     InvalidCommandLine(String),
+    /// `git show` could not write a revision of a file (RC:4062), with git's message.
+    #[error("Failed to checkout file \"{path}\" of revision {rev} to \"{}\".\n{stderr}", dest.display())]
+    Extract {
+        path: String,
+        rev: String,
+        dest: PathBuf,
+        stderr: String,
+    },
 }
 
 impl Error {

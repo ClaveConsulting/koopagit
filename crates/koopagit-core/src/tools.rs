@@ -148,38 +148,43 @@ impl Repo {
             .to_owned())
     }
 
-    /// Writes `<rev>:<rel_path>` to a temp file named `<file>-<shorthash>.<ext>`
-    /// (`GetOneFile`) and returns it. A path missing at that revision yields an
-    /// empty file (`DiffNull`).
+    /// Writes `<rev>:<rel_path>` to a new file `<stem>-<rev>.<nnn><.ext>` in this
+    /// process's temp session (`GetOneFile`, `GetTempFilePath`) and returns it.
+    /// A path missing at that revision yields an empty file (`DiffNull`); any
+    /// other failure removes the file and returns [`Error::Extract`].
     pub fn extract_blob(&self, rev: &str, rel_path: &str) -> Result<PathBuf> {
-        let short = self
-            .short_id(rev)
-            .unwrap_or_else(|_| rev.replace(['/', ':'], "_"));
         let p = Path::new(rel_path);
         let stem = p
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".into());
-        let name = match p.extension() {
-            Some(e) => format!("{stem}-{short}.{}", e.to_string_lossy()),
-            None => format!("{stem}-{short}"),
+        let ext = p
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let stem = format!("{stem}-{}", crate::tempfiles::rev_for_name(rev));
+        let (out, file) = crate::tempfiles::new_file(&stem, &ext)?;
+        let spec = format!("{rev}:{rel_path}");
+        let missing = || {
+            // `ls-tree` succeeds with no entry when the path is not in `rev`.
+            self.git()
+                .output(["ls-tree", "-z", "--full-tree", rev, "--", rel_path])
+                .is_ok_and(|o| o.success() && o.stdout.is_empty())
         };
-        let out = temp_dir().join(name);
-        let res = self
-            .git()
-            .command(["show", &format!("{rev}:{rel_path}")])
-            .output()?;
-        let bytes = if res.status.success() {
-            res.stdout
-        } else {
-            Vec::new()
-        };
-        std::fs::write(&out, bytes).map_err(Error::Spawn)?;
+        self.stream_show(&spec, file, &out, missing)
+            .map_err(|stderr| Error::Extract {
+                path: rel_path.to_owned(),
+                rev: rev.to_owned(),
+                dest: out.clone(),
+                stderr,
+            })?;
         Ok(out)
     }
 
     /// Index stage of a conflicted path (1 base, 2 ours, 3 theirs) into
-    /// `<path>.<TYPE><ext>` next to the file, like `GetMergeTempFile`.
+    /// `<path>.<TYPE><ext>` next to the file, like `GetMergeTempFile`. A stage
+    /// the conflict does not have (no base in an add/add conflict) gives an
+    /// empty file; any other failure removes it and returns [`Error::Extract`].
     pub fn extract_stage(&self, stage: u8, rel_path: &str, kind: &str) -> Result<PathBuf> {
         let abs = self.workdir().join(rel_path);
         let ext = abs
@@ -187,17 +192,56 @@ impl Repo {
             .map(|e| format!(".{}", e.to_string_lossy()))
             .unwrap_or_default();
         let out = PathBuf::from(format!("{}.{kind}{ext}", abs.to_string_lossy()));
+        let file = std::fs::File::create(&out)?;
+        let rev = format!(":{stage}");
+        let missing = || {
+            // `<mode> <object> <stage>\t<path>` per entry.
+            self.git()
+                .output(["ls-files", "-s", "-z", "--", rel_path])
+                .is_ok_and(|o| {
+                    o.success()
+                        && !o.stdout.split('\0').any(|e| {
+                            e.split('\t').next().and_then(|meta| meta.split(' ').nth(2))
+                                == Some(&stage.to_string())
+                        })
+                })
+        };
+        self.stream_show(&format!("{rev}:{rel_path}"), file, &out, missing)
+            .map_err(|stderr| Error::Extract {
+                path: rel_path.to_owned(),
+                rev,
+                dest: out.clone(),
+                stderr,
+            })?;
+        Ok(out)
+    }
+
+    /// Runs `git show <spec>` with its output going straight into `file` (at
+    /// `out`). On failure, `missing` decides: true truncates the file to zero
+    /// bytes; false removes it and returns git's message.
+    fn stream_show(
+        &self,
+        spec: &str,
+        file: std::fs::File,
+        out: &Path,
+        missing: impl FnOnce() -> bool,
+    ) -> std::result::Result<(), String> {
         let res = self
             .git()
-            .command(["show", &format!(":{stage}:{rel_path}")])
-            .output()?;
-        let bytes = if res.status.success() {
-            res.stdout
-        } else {
-            Vec::new()
+            .command(["show", spec])
+            .stdout(file)
+            .stderr(std::process::Stdio::piped())
+            .output();
+        let stderr = match res {
+            Ok(o) if o.status.success() => return Ok(()),
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim_end().to_owned(),
+            Err(e) => e.to_string(),
         };
-        std::fs::write(&out, bytes).map_err(Error::Spawn)?;
-        Ok(out)
+        if missing() && std::fs::File::create(out).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(out);
+        Err(stderr)
     }
 
     /// For a file added in the index, the path it was renamed/copied from at HEAD
@@ -290,5 +334,102 @@ mod tests {
 
         repo.git().run(["mv", "a.txt", "moved.txt"]).unwrap();
         assert_eq!(repo.rename_source("moved.txt").as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn same_named_files_get_their_own_temp_paths() {
+        let (dir, repo) = fixture();
+        for (sub, text) in [("a", "first\n"), ("b", "second\n")] {
+            std::fs::create_dir_all(dir.path().join("src").join(sub)).unwrap();
+            std::fs::write(dir.path().join("src").join(sub).join("mod.rs"), text).unwrap();
+        }
+        repo.git().run(["add", "src"]).unwrap();
+        repo.git().run(["commit", "-qm", "mods"]).unwrap();
+        let a = repo.extract_blob("HEAD", "src/a/mod.rs").unwrap();
+        let b = repo.extract_blob("HEAD", "src/b/mod.rs").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "first\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "second\n");
+        for p in [&a, &b] {
+            assert_eq!(p.extension().unwrap(), "rs", "{}", p.display());
+            assert_eq!(
+                p.parent(),
+                Some(crate::tempfiles::session_dir().unwrap().as_path())
+            );
+        }
+        let again = repo.extract_blob("HEAD", "src/a/mod.rs").unwrap();
+        assert_ne!(again, a);
+        assert_eq!(std::fs::read_to_string(&again).unwrap(), "first\n");
+    }
+
+    #[test]
+    fn extract_reports_failures_other_than_a_missing_path() {
+        let (_dir, repo) = fixture();
+        let missing = repo.extract_blob("HEAD", "src/gone/absent.txt").unwrap();
+        assert_eq!(std::fs::read(&missing).unwrap(), b"");
+
+        let err = repo
+            .extract_blob("no-such-rev", "lost-blob.txt")
+            .unwrap_err();
+        let Error::Extract {
+            path,
+            rev,
+            dest,
+            stderr,
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            (path.as_str(), rev.as_str()),
+            ("lost-blob.txt", "no-such-rev")
+        );
+        assert!(!stderr.is_empty());
+        assert!(!dest.exists());
+        let text = err.to_string();
+        assert!(
+            text.starts_with(&format!(
+                "Failed to checkout file \"lost-blob.txt\" of revision no-such-rev to \"{}\".\n",
+                dest.display()
+            )),
+            "{text}"
+        );
+        let left: Vec<_> = std::fs::read_dir(crate::tempfiles::session_dir().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("lost-blob-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn missing_conflict_stage_gives_an_empty_file() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        std::fs::write(dir.path().join("new.txt"), "theirs\n").unwrap();
+        git.run(["add", "new.txt"]).unwrap();
+        git.run(["commit", "-qm", "side"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("new.txt"), "ours\n").unwrap();
+        git.run(["add", "new.txt"]).unwrap();
+        git.run(["commit", "-qm", "main"]).unwrap();
+        assert!(!git.output(["merge", "side"]).unwrap().success());
+        let base = repo.extract_stage(1, "new.txt", "BASE").unwrap();
+        let mine = repo.extract_stage(2, "new.txt", "LOCAL").unwrap();
+        let theirs = repo.extract_stage(3, "new.txt", "REMOTE").unwrap();
+        assert_eq!(base, repo.workdir().join("new.txt.BASE.txt"));
+        assert_eq!(std::fs::read(&base).unwrap(), b"");
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "ours\n");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs\n");
+    }
+
+    #[test]
+    fn revisions_are_made_safe_for_file_names() {
+        use crate::tempfiles::rev_for_name;
+        assert_eq!(rev_for_name("0123456789abcdef0123"), "01234567");
+        assert_eq!(rev_for_name("0123456789a"), "0123456789a");
+        assert_eq!(rev_for_name("origin/main~2"), "origin_main_2");
+        assert_eq!(rev_for_name(&"x".repeat(40)), "x".repeat(32));
     }
 }
