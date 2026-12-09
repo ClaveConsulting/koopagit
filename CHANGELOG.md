@@ -16,6 +16,8 @@ building from source; see the [README](README.md).
   separated by NUL when the input contains one, else by newlines, so callers
   are not limited by the command-line length. `koopagit-shell --help` prints
   the usage.
+- `koopagit-shell menu --stdin` reads the selected paths from standard input
+  with the same separator rule, so a selection of any size gets a context menu.
 
 ### Changed
 
