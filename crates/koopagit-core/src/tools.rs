@@ -262,15 +262,15 @@ impl Repo {
                     .stderr(std::process::Stdio::piped())
                     .output()
             });
-        let stderr = match res {
+        let output = match res {
             Err(e) => {
                 // Refused before git ran: nothing was written.
                 let _ = std::fs::remove_file(out);
                 return Err(e.to_string());
             }
-            Ok(res) => res,
+            Ok(output) => output,
         };
-        let stderr = match stderr {
+        let stderr = match output {
             Ok(o) if o.status.success() => return Ok(()),
             Ok(o) => String::from_utf8_lossy(&o.stderr).trim_end().to_owned(),
             Err(e) => e.to_string(),
