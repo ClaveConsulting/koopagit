@@ -348,6 +348,8 @@ struct LoadRequest {
     select_files: bool,
     /// `AutoSelectMissingFiles`.
     skip_missing: bool,
+    /// `DoNotAutoselectSubmodules`: directory rows are not pre-checked.
+    skip_submodules: bool,
     /// Find out whether unversioned files exist when the list comes back empty
     /// (the first load's "No files were changed" notice).
     check_unversioned: bool,
@@ -425,7 +427,8 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
             let is_dir = repo.workdir().join(&entry.path).is_dir();
             let checked = req.select_files
                 && action != Action::Unversioned
-                && !(req.skip_missing && action == Action::Missing);
+                && !(req.skip_missing && action == Action::Missing)
+                && !(req.skip_submodules && is_dir);
             Item {
                 entry,
                 checked,
@@ -519,6 +522,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     dlg.set_whole_project(whole);
     dlg.set_whole_project_enabled(!forced_whole);
     dlg.set_show_unversioned(show_unversioned);
+    dlg.set_no_autoselect_submodules(ctx.settings.bool(keys::DO_NOT_AUTOSELECT_SUBMODULES, false));
     dlg.set_amend_enabled(has_head && !repo.cherry_pick_active());
     dlg.set_empty_text(EMPTY_LIST_TEXT.into());
     let (name, email) = repo.user_identity();
@@ -723,6 +727,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 has_head,
                 select_files,
                 skip_missing,
+                skip_submodules: d.get_no_autoselect_submodules(),
                 check_unversioned: first && !merge_active && !show_unversioned,
                 first,
             };
@@ -1029,6 +1034,10 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         settings.set_bool(&whole_project_key(ctx), dlg.get_whole_project());
     }
     settings.set_bool("AddBeforeCommit", dlg.get_show_unversioned());
+    settings.set_bool(
+        keys::DO_NOT_AUTOSELECT_SUBMODULES,
+        dlg.get_no_autoselect_submodules(),
+    );
     settings.set("CommitLastAction", dlg.get_commit_action());
     let _ = settings.save();
     Ok(decision)
@@ -1516,6 +1525,77 @@ mod tests {
         let paths: Vec<&str> = plain.items.iter().map(|i| i.entry.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "z.txt"]);
         assert!(!plain.has_unversioned);
+    }
+
+    #[test]
+    fn submodule_rows_are_not_prechecked_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let commit = |g: &koopagit_core::git_cli::Git| {
+            g.run([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "m",
+            ])
+            .unwrap();
+        };
+        let sub = koopagit_core::git_cli::Git::new(other.path());
+        sub.run(["init", "-q"]).unwrap();
+        std::fs::write(other.path().join("f.txt"), "one\n").unwrap();
+        sub.run(["add", "f.txt"]).unwrap();
+        commit(&sub);
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        commit(&git);
+        git.run([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &other.path().to_string_lossy(),
+            "sub",
+        ])
+        .unwrap();
+        commit(&git);
+        // The submodule moves to a new commit; a.txt changes too.
+        std::fs::write(dir.path().join("sub").join("f.txt"), "two\n").unwrap();
+        let inner = koopagit_core::git_cli::Git::new(dir.path().join("sub"));
+        inner.run(["add", "f.txt"]).unwrap();
+        commit(&inner);
+        std::fs::write(dir.path().join("a.txt"), "b\n").unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = LoadRequest {
+            has_head: true,
+            select_files: true,
+            ..LoadRequest::default()
+        };
+        let checks = |req: &LoadRequest| -> Vec<(String, bool, bool)> {
+            load_items(&repo, req)
+                .items
+                .iter()
+                .map(|i| (i.entry.path.clone(), i.is_dir, i.checked))
+                .collect()
+        };
+        assert_eq!(
+            checks(&req),
+            [("a.txt".into(), false, true), ("sub".into(), true, true)]
+        );
+        assert_eq!(
+            checks(&LoadRequest {
+                skip_submodules: true,
+                ..req
+            }),
+            [("a.txt".into(), false, true), ("sub".into(), true, false)]
+        );
     }
 
     #[test]

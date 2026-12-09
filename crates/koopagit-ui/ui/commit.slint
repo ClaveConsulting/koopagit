@@ -30,6 +30,8 @@ export component CommitDialog inherits KoopaWindow {
     in-out property <bool> whole-project;
     in property <bool> whole-project-enabled: true;
     in-out property <bool> message-only;
+    // DoNotAutoselectSubmodules: directory rows are not pre-checked on later loads.
+    in-out property <bool> no-autoselect-submodules;
     in property <string> stats-text;
     // Shown in the list when it is loaded and has no rows.
     in property <string> empty-text;
@@ -250,6 +252,11 @@ export component CommitDialog inherits KoopaWindow {
                         toggled => { root.refresh(); }
                     }
                     Text { text: root.stats-text; vertical-alignment: center; horizontal-stretch: 1; }
+                    CheckBox {
+                        text: "Do not autoselect submodules";
+                        enabled: !root.loading;
+                        checked <=> root.no-autoselect-submodules;
+                    }
                     whole-check := CheckBox {
                         text: "Show Whole Project";
                         enabled: root.whole-project-enabled;
