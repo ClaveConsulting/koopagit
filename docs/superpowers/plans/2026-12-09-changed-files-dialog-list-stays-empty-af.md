@@ -18,6 +18,13 @@ frees its state when it closes.
 - The spec names no home for the Export loop. It goes in `koopagit-core` as
   `listops::export_files`, beside `revert_batch`, so both are tested on a real repository and both
   dialogs share it.
+- The patch pane passes the selected paths on the git command line, which the spec's Part 2 does
+  not bound. A large selection would pass Windows' limit, so the patch worker runs one `git diff`
+  per `path_chunks` chunk until the cap.
+- Sorting paths into the checkout and unstage lists lives in `koopagit-core` as
+  `listops::split_by_presence`, so it is tested on a real repository.
+- The live Revert test also passes on the old synchronous code: it guards the result of the move
+  to a background thread, not the move itself.
 
 ## Global constraints
 

@@ -228,6 +228,18 @@ pub fn revert_batch(git: &Git, rev: &str, checkout: &[String], unstage: &[String
     report
 }
 
+/// Sorts `paths` for [`revert_batch`]: those in `rev`'s tree are checked
+/// out, the rest are dropped from the index. When the tree can't be read,
+/// every path is checked out, so git names the problem.
+pub fn split_by_presence(repo: &Repo, rev: &str, paths: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let Ok(tree) = repo.rev_tree(rev) else {
+        return (paths, Vec::new());
+    };
+    paths
+        .into_iter()
+        .partition(|p| !matches!(tree.blob(p), Ok(TreeBlob::Missing)))
+}
+
 /// "Export selection to...": writes each path as of `rev` (the working tree
 /// when empty) below `dir`, under its repository path. Submodules and
 /// folders are skipped and not counted.
@@ -447,6 +459,17 @@ mod tests {
         let ls = git.run(["ls-files", "new.txt"]).unwrap();
         assert!(ls.trim().is_empty(), "{ls}");
         assert!(dir.path().join("new.txt").exists());
+    }
+
+    #[test]
+    fn split_by_presence_reads_the_tree() {
+        let (_dir, repo, rev) = three_files();
+        let (checkout, unstage) =
+            split_by_presence(&repo, &rev, strings(&["a.txt", "new.txt", "c.txt"]));
+        assert_eq!(checkout, ["a.txt", "c.txt"]);
+        assert_eq!(unstage, ["new.txt"]);
+        let (checkout, unstage) = split_by_presence(&repo, "no-such-rev", strings(&["x"]));
+        assert_eq!((checkout.len(), unstage.len()), (1, 0));
     }
 
     #[test]

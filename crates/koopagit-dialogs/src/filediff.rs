@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use koopagit_core::Repo;
@@ -14,6 +14,7 @@ use koopagit_core::diffload::{FileDiff, file_diff};
 use koopagit_core::extras::{ChangedFile, DiffOptions, is_working_tree};
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
+use koopagit_core::listops::{self, BatchReport};
 use koopagit_core::settings::Settings;
 use koopagit_core::status::Action;
 use koopagit_core::trace::Trace;
@@ -21,7 +22,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffcmd::{rev_title, start_diff, wt_title};
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
-use crate::filelist_actions::FileListHandler;
+use crate::filelist_actions::{FileListHandler, export_failures, revert_failures, tell};
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
@@ -245,14 +246,41 @@ fn list_options(d: &FileDiffDialog) -> DiffOptions {
     }
 }
 
-/// Runs a patch request on the patch worker: the text, capped, with the
-/// cut note, or git's error.
-fn load_patch(git: &Git, args: Vec<String>, emit: &Emit<String>) {
-    let text = match git.run_capped(&args, PATCH_CAP, || emit.is_stale()) {
-        Ok(c) if c.cut => c.text + PATCH_CUT_NOTE,
-        Ok(c) => c.text,
-        Err(e) => e.to_string(),
+/// One request of the patch pane.
+struct PatchReq {
+    rev1: String,
+    rev2: String,
+    opts: DiffOptions,
+    /// The selected files' paths; empty for the whole comparison.
+    paths: Vec<String>,
+}
+
+/// Runs a patch request on the patch worker: the text, capped, with the cut
+/// note, or git's error. A long path list runs as one `git diff` per chunk
+/// of paths, until the cap.
+fn load_patch(git: &Git, req: PatchReq, emit: &Emit<String>) {
+    let chunks = if req.paths.is_empty() {
+        vec![&req.paths[..]]
+    } else {
+        listops::path_chunks(&req.paths, listops::PATH_BUDGET)
     };
+    let mut text = String::new();
+    for chunk in chunks {
+        let args = patch_args(&req.rev1, &req.rev2, &req.opts, chunk);
+        match git.run_capped(&args, PATCH_CAP - text.len(), || emit.is_stale()) {
+            Ok(c) => {
+                text += &c.text;
+                if c.cut {
+                    text += PATCH_CUT_NOTE;
+                    break;
+                }
+            }
+            Err(e) => {
+                text = e.to_string();
+                break;
+            }
+        }
+    }
     emit.send(text);
 }
 
@@ -403,7 +431,7 @@ fn build(
             let weak = dlg.as_weak();
             Rc::new(LatestWorker::spawn(
                 move || git,
-                |git: &mut Git, args: Vec<String>, emit: &Emit<String>| load_patch(git, args, emit),
+                |git: &mut Git, req: PatchReq, emit: &Emit<String>| load_patch(git, req, emit),
                 move |text: String| {
                     if let Some(d) = weak.upgrade() {
                         d.set_patch_text(text.into());
@@ -428,7 +456,12 @@ fn build(
                     d.set_patch_text(SharedString::new());
                     return;
                 }
-                patch_worker.submit(patch_args(&st.rev1, &st.rev2, &list_options(&d), &paths));
+                patch_worker.submit(PatchReq {
+                    rev1: st.rev1.clone(),
+                    rev2: st.rev2.clone(),
+                    opts: list_options(&d),
+                    paths,
+                });
             }
         };
         let submit = Rc::new(submit);
@@ -793,6 +826,8 @@ pub(crate) struct ChangedFilesMenu {
     /// Called when the set of selected rows changes (the patch pane).
     on_selection: RefCell<Option<Rc<dyn Fn()>>>,
     last_selected: RefCell<Vec<usize>>,
+    /// This menu, for background jobs that reload the list when they end.
+    me: Weak<ChangedFilesMenu>,
 }
 
 impl ChangedFilesMenu {
@@ -803,7 +838,7 @@ impl ChangedFilesMenu {
         repo: Rc<Repo>,
         settings: Settings,
     ) -> Rc<Self> {
-        Rc::new(ChangedFilesMenu {
+        Rc::new_cyclic(|me| ChangedFilesMenu {
             state,
             rows,
             sel: RefCell::new(Selection::default()),
@@ -815,6 +850,7 @@ impl ChangedFilesMenu {
             last_current: std::cell::Cell::new(None),
             on_selection: RefCell::new(None),
             last_selected: RefCell::new(Vec::new()),
+            me: me.clone(),
         })
     }
 
@@ -1026,33 +1062,32 @@ impl ChangedFilesMenu {
                 }
             }
             A::Revert1 | A::Revert2 => {
-                let rev = if action == A::Revert1 { &rev1 } else { &rev2 };
-                let git = self.repo.git();
-                let mut errors = Vec::new();
-                for f in &files {
-                    // Revert to rev1 restores the file under its old name.
-                    let path = match (&f.old_path, action) {
-                        (Some(old), A::Revert1) => old.clone(),
-                        _ => f.path.clone(),
-                    };
-                    let exists = git
-                        .output(["cat-file", "-e", &format!("{rev}:{path}")])
-                        .is_ok_and(|o| o.success());
-                    let args: Vec<String> = if exists {
-                        revert_args(rev, &path)
-                    } else {
-                        ["rm", "--cached", "--ignore-unmatch", "--", &path]
-                            .map(str::to_owned)
-                            .to_vec()
-                    };
-                    if let Err(e) = git.run(&args) {
-                        errors.push(e.to_string());
-                    }
-                }
-                if !errors.is_empty() {
-                    msgbox::ask_async("KoopaGit", &errors.join("\n"), &["OK"], |_| {});
-                }
-                self.after_change();
+                let rev = if action == A::Revert1 { rev1 } else { rev2 };
+                let paths = revert_paths(&files, action == A::Revert1);
+                let workdir = self.repo.workdir().to_owned();
+                let job_rev = rev.clone();
+                let me = self.me.clone();
+                crate::worker::background(
+                    move || {
+                        let repo = match Repo::discover(&workdir) {
+                            Ok(r) => r,
+                            Err(e) => return failed_all(paths, &e.to_string()),
+                        };
+                        // Paths missing at the revision leave the index;
+                        // the working-tree file stays.
+                        let (checkout, unstage) =
+                            listops::split_by_presence(&repo, &job_rev, paths);
+                        listops::revert_batch(&repo.git(), &job_rev, &checkout, &unstage)
+                    },
+                    move |report: BatchReport| {
+                        if let Some(text) = revert_failures(&rev, &report) {
+                            tell(&text);
+                        }
+                        if let Some(m) = me.upgrade() {
+                            m.after_change();
+                        }
+                    },
+                );
             }
             A::Log => {
                 let mut inv = Invocation::new("log").with_paths([self.full(&first.path)]);
@@ -1078,9 +1113,23 @@ impl ChangedFilesMenu {
                 else {
                     return;
                 };
-                for f in files.iter().filter(|f| !f.is_submodule) {
-                    report(self.export_one(f, &rev2, &dir));
-                }
+                let paths: Vec<String> = files
+                    .iter()
+                    .filter(|f| !f.is_submodule)
+                    .map(|f| f.path.clone())
+                    .collect();
+                let workdir = self.repo.workdir().to_owned();
+                crate::worker::background(
+                    move || match Repo::discover(&workdir) {
+                        Ok(repo) => listops::export_files(&repo, &rev2, &paths, &dir),
+                        Err(e) => failed_all(paths, &e.to_string()),
+                    },
+                    |report: BatchReport| {
+                        if let Some(text) = export_failures(&report) {
+                            tell(&text);
+                        }
+                    },
+                );
             }
             A::LogSubmodule => {
                 spawn_launcher(&Invocation::new("log").with_paths([self.full(&first.path)]));
@@ -1108,33 +1157,26 @@ impl ChangedFilesMenu {
             }
         }
     }
-
-    /// Writes one file as of `rev` (working tree when empty) below `dir`.
-    fn export_one(&self, f: &ChangedFile, rev: &str, dir: &Path) -> DialogResult {
-        let target = dir.join(&f.path);
-        if let Some(p) = target.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        if rev.is_empty() {
-            std::fs::copy(self.full(&f.path), &target)?;
-        } else {
-            let out = self
-                .repo
-                .git()
-                .command(["show", &format!("{rev}:{}", f.path)])
-                .output()?;
-            if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
-            }
-            std::fs::write(&target, out.stdout)?;
-        }
-        Ok(())
-    }
 }
 
-/// `git checkout <rev> -- <path>` (the old path for renames at rev1).
-fn revert_args(rev: &str, path: &str) -> Vec<String> {
-    ["checkout", rev, "--", path].map(str::to_owned).to_vec()
+/// The paths "Revert to revision" restores: a rename or a copy reverted to
+/// version 1 comes back under its old name.
+fn revert_paths(files: &[ChangedFile], to_rev1: bool) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| match &f.old_path {
+            Some(old) if to_rev1 => old.clone(),
+            _ => f.path.clone(),
+        })
+        .collect()
+}
+
+/// A report where every path failed with `error`.
+fn failed_all(paths: Vec<String>, error: &str) -> BatchReport {
+    BatchReport {
+        done: 0,
+        failed: paths.into_iter().map(|p| (p, error.to_owned())).collect(),
+    }
 }
 
 /// `/command:showcompare /unified` for one file; the working tree as rev1 is
@@ -1352,6 +1394,11 @@ mod tests {
         let inv = unified_invocation(Path::new("/r/a"), "", "B");
         assert_eq!(inv.get("revision1"), Some("B"));
         assert!(inv.has("unified"));
-        assert_eq!(revert_args("HEAD", "x").join(" "), "checkout HEAD -- x");
+        let files = [
+            cf("new.rs", Some("old.rs"), Action::Renamed),
+            cf("m.rs", None, Action::Modified),
+        ];
+        assert_eq!(revert_paths(&files, true), ["old.rs", "m.rs"]);
+        assert_eq!(revert_paths(&files, false), ["new.rs", "m.rs"]);
     }
 }
