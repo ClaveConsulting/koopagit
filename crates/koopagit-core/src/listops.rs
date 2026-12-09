@@ -1,8 +1,11 @@
 //! Git command lines behind the file-list context menu
 //! (`CGitStatusListCtrl` actions, spec-menus §1.6).
 
-use crate::Result;
+use std::path::Path;
+
+use crate::compare::TreeBlob;
 use crate::git_cli::Git;
+use crate::{Error, Repo, Result};
 
 fn s(v: &str) -> String {
     v.to_owned()
@@ -109,6 +112,173 @@ pub fn blob_at(git: &Git, rev: &str, path: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// The most characters of paths one batched command line carries. Windows
+/// refuses a command line over 32,767 characters; the rest of the line stays
+/// well under the remainder.
+pub const PATH_BUDGET: usize = 24_000;
+
+/// Splits `paths` into runs whose lengths (in UTF-16 units, plus one
+/// separator each) add up to at most `budget`. A path over the budget gets a
+/// run of its own.
+pub fn path_chunks(paths: &[String], budget: usize) -> Vec<&[String]> {
+    let mut chunks = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (i, p) in paths.iter().enumerate() {
+        let len = p.encode_utf16().count() + 1;
+        if i > start && used + len > budget {
+            chunks.push(&paths[start..i]);
+            (start, used) = (i, 0);
+        }
+        used += len;
+    }
+    if start < paths.len() {
+        chunks.push(&paths[start..]);
+    }
+    chunks
+}
+
+/// What a batched revert or export did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchReport {
+    /// Paths done.
+    pub done: usize,
+    /// Each failed path with the first line of its error.
+    pub failed: Vec<(String, String)>,
+}
+
+/// At most this many failed paths are listed in a message.
+const MAX_FAILURE_LINES: usize = 20;
+
+impl BatchReport {
+    /// Paths tried: done and failed.
+    pub fn total(&self) -> usize {
+        self.done + self.failed.len()
+    }
+
+    /// `<path>: <error>` for the first 20 failures, then `…and {k} more.`
+    pub fn failure_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .failed
+            .iter()
+            .take(MAX_FAILURE_LINES)
+            .map(|(path, error)| format!("{path}: {error}"))
+            .collect();
+        if self.failed.len() > MAX_FAILURE_LINES {
+            lines.push(format!(
+                "…and {} more.",
+                self.failed.len() - MAX_FAILURE_LINES
+            ));
+        }
+        lines
+    }
+
+    fn fail(&mut self, path: &str, error: &Error) {
+        self.fail_with(path, error_line(error));
+    }
+
+    fn fail_with(&mut self, path: &str, error: String) {
+        self.failed.push((path.to_owned(), error));
+    }
+}
+
+/// The line that says why: git's first error line, or the error's own text.
+fn error_line(e: &Error) -> String {
+    let text = match e {
+        Error::GitFailed { stderr, .. } if !stderr.trim().is_empty() => stderr.as_str(),
+        _ => &e.to_string(),
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Runs `command` on each chunk of `paths`; a failed chunk of more than one
+/// path runs again one path at a time.
+fn run_chunked(
+    git: &Git,
+    paths: &[String],
+    command: impl Fn(&[String]) -> Vec<String>,
+    report: &mut BatchReport,
+) {
+    for chunk in path_chunks(paths, PATH_BUDGET) {
+        match git.run(command(chunk)) {
+            Ok(_) => report.done += chunk.len(),
+            Err(e) if chunk.len() == 1 => report.fail(&chunk[0], &e),
+            Err(_) => {
+                for path in chunk {
+                    match git.run(command(std::slice::from_ref(path))) {
+                        Ok(_) => report.done += 1,
+                        Err(e) => report.fail(path, &e),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// "Revert to revision": `git checkout <rev> -- <checkout…>` and
+/// `git rm --cached --ignore-unmatch -q -- <unstage…>` (paths not in `rev`),
+/// one command per chunk of paths.
+pub fn revert_batch(git: &Git, rev: &str, checkout: &[String], unstage: &[String]) -> BatchReport {
+    let mut report = BatchReport::default();
+    run_chunked(git, checkout, |p| checkout_from(rev, p), &mut report);
+    run_chunked(git, unstage, unstage_if_present, &mut report);
+    report
+}
+
+/// "Export selection to...": writes each path as of `rev` (the working tree
+/// when empty) below `dir`, under its repository path. Submodules and
+/// folders are skipped and not counted.
+pub fn export_files(repo: &Repo, rev: &str, paths: &[String], dir: &Path) -> BatchReport {
+    let mut report = BatchReport::default();
+    let write = |path: &str, bytes: &[u8]| -> std::io::Result<()> {
+        let target = dir.join(path);
+        if let Some(p) = target.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(target, bytes)?;
+        Ok(())
+    };
+    if rev.is_empty() {
+        for path in paths {
+            let source = repo.workdir().join(path);
+            if source.is_dir() {
+                continue;
+            }
+            match std::fs::read(&source).and_then(|bytes| write(path, &bytes)) {
+                Ok(()) => report.done += 1,
+                Err(e) => report.fail_with(path, e.to_string()),
+            }
+        }
+        return report;
+    }
+    let tree = match repo.rev_tree(rev) {
+        Ok(t) => t,
+        Err(e) => {
+            for path in paths {
+                report.fail(path, &e);
+            }
+            return report;
+        }
+    };
+    for path in paths {
+        match tree.blob(path) {
+            Ok(TreeBlob::Bytes(bytes)) => match write(path, &bytes) {
+                Ok(()) => report.done += 1,
+                Err(e) => report.fail_with(path, e.to_string()),
+            },
+            Ok(TreeBlob::Submodule) => {}
+            Ok(TreeBlob::Missing) => {
+                report.fail_with(path, format!("the file does not exist in {rev}"))
+            }
+            Err(e) => report.fail(path, &e),
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +350,154 @@ mod tests {
             "theirs\n"
         );
         assert_eq!(lfs_lock(true, &[s("x")])[0].join(" "), "lfs lock x");
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|p| s(p)).collect()
+    }
+
+    #[test]
+    fn path_chunks_split_by_length() {
+        assert!(path_chunks(&[], 10).is_empty());
+        // Each path counts its length plus one separator.
+        let fit = strings(&["abcd", "efgh"]);
+        assert_eq!(path_chunks(&fit, 10), [&fit[..]]);
+        assert_eq!(path_chunks(&fit, 9), [&fit[..1], &fit[1..]]);
+        let long = strings(&["a", "much-too-long-path", "b"]);
+        assert_eq!(
+            path_chunks(&long, 5),
+            [&long[..1], &long[1..2], &long[2..]],
+            "a path over the budget gets a chunk of its own"
+        );
+        // UTF-16 length, as Windows counts its command line.
+        let wide = strings(&["åäö", "x"]);
+        assert_eq!(path_chunks(&wide, 6), [&wide[..]]);
+    }
+
+    #[test]
+    fn failure_lines_are_limited() {
+        let report = BatchReport {
+            done: 1,
+            failed: (0..23).map(|i| (format!("f{i}"), s("bad"))).collect(),
+        };
+        assert_eq!(report.total(), 24);
+        let lines = report.failure_lines();
+        assert_eq!(lines.len(), 21);
+        assert_eq!(lines[0], "f0: bad");
+        assert_eq!(lines[19], "f19: bad");
+        assert_eq!(lines[20], "…and 3 more.");
+        let few = BatchReport {
+            done: 0,
+            failed: vec![(s("a"), s("x"))],
+        };
+        assert_eq!(few.failure_lines(), ["a: x"]);
+    }
+
+    fn three_files() -> (tempfile::TempDir, crate::Repo, String) {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(f), format!("{f} one\n")).unwrap();
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        let rev = git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(f), format!("{f} two\n")).unwrap();
+        }
+        git.run(["commit", "-qam", "two"]).unwrap();
+        (dir, repo, rev)
+    }
+
+    #[test]
+    fn revert_batch_reverts_all_paths() {
+        let (dir, repo, rev) = three_files();
+        let paths = strings(&["a.txt", "b.txt", "c.txt"]);
+        let report = revert_batch(&repo.git(), &rev, &paths, &[]);
+        assert_eq!(report.done, 3);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            let text = std::fs::read_to_string(dir.path().join(f)).unwrap();
+            assert_eq!(text, format!("{f} one\n"));
+        }
+    }
+
+    #[test]
+    fn revert_batch_names_the_bad_path_and_reverts_the_rest() {
+        let (dir, repo, rev) = three_files();
+        let git = repo.git();
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        git.run(["add", "new.txt"]).unwrap();
+        let paths = strings(&["a.txt", "nope.txt", "c.txt"]);
+        let report = revert_batch(&git, &rev, &paths, &strings(&["new.txt"]));
+        assert_eq!(report.done, 3);
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert_eq!(report.failed[0].0, "nope.txt");
+        assert!(
+            report.failed[0].1.contains("nope.txt"),
+            "{:?}",
+            report.failed
+        );
+        assert!(!report.failed[0].1.contains('\n'));
+        for f in ["a.txt", "c.txt"] {
+            let text = std::fs::read_to_string(dir.path().join(f)).unwrap();
+            assert_eq!(text, format!("{f} one\n"));
+        }
+        // Unstaged, but the working-tree file stays.
+        let ls = git.run(["ls-files", "new.txt"]).unwrap();
+        assert!(ls.trim().is_empty(), "{ls}");
+        assert!(dir.path().join("new.txt").exists());
+    }
+
+    #[test]
+    fn export_files_at_a_revision_and_from_the_working_tree() {
+        let (dir, repo, rev) = three_files();
+        let git = repo.git();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/d.txt"), "d\n").unwrap();
+        git.run(["add", "-A"]).unwrap();
+        let head = git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        git.run([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},mod"),
+        ])
+        .unwrap();
+        git.run(["commit", "-qm", "three"]).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let paths = strings(&["a.txt", "sub/d.txt", "mod", "gone.txt"]);
+        let report = export_files(&repo, "HEAD", &paths, out.path());
+        assert_eq!(report.done, 2);
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert_eq!(report.failed[0].0, "gone.txt");
+        assert_eq!(report.failed[0].1, "the file does not exist in HEAD");
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("a.txt")).unwrap(),
+            "a.txt two\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("sub/d.txt")).unwrap(),
+            "d\n"
+        );
+        assert!(!out.path().join("mod").exists(), "submodules are skipped");
+
+        let old = tempfile::tempdir().unwrap();
+        let report = export_files(&repo, &rev, &strings(&["b.txt"]), old.path());
+        assert_eq!((report.done, report.failed.len()), (1, 0));
+        assert_eq!(
+            std::fs::read_to_string(old.path().join("b.txt")).unwrap(),
+            "b.txt one\n"
+        );
+
+        std::fs::write(dir.path().join("c.txt"), "edited\n").unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let report = export_files(&repo, "", &strings(&["c.txt", "sub"]), wt.path());
+        assert_eq!((report.done, report.failed.len()), (1, 0));
+        assert_eq!(
+            std::fs::read_to_string(wt.path().join("c.txt")).unwrap(),
+            "edited\n"
+        );
+        assert!(!wt.path().join("sub").exists(), "folders are skipped");
     }
 }
