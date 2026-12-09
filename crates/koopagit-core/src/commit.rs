@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use crate::git_cli::chunk_args;
 use crate::status::{Action, StatusEntry};
 use crate::{Repo, Result};
 
@@ -30,14 +31,10 @@ fn s(v: &str) -> String {
     v.to_owned()
 }
 
-fn task(prefix: &[&str], paths: &[String]) -> Option<Vec<String>> {
-    if paths.is_empty() {
-        return None;
-    }
-    let mut v: Vec<String> = prefix.iter().map(|a| s(a)).collect();
-    v.push(s("--"));
-    v.extend(paths.iter().cloned());
-    Some(v)
+fn task(prefix: &[&str], paths: &[String]) -> Vec<Vec<String>> {
+    let mut prefix: Vec<String> = prefix.iter().map(|a| s(a)).collect();
+    prefix.push(s("--"));
+    chunk_args(&prefix, paths)
 }
 
 /// Builds the index preparation for the checked rows. `has_head` is false in a
@@ -371,9 +368,7 @@ mod tests {
             .collect();
         let plan = plan_index(&rows, true, false);
         let git = repo.git();
-        for c in &plan.before {
-            git.run(c).unwrap();
-        }
+        git.run_all(plan.before.iter().cloned()).unwrap();
         let msg = dir.path().join("msg");
         std::fs::write(&msg, "second\n").unwrap();
         git.run(commit_args(
@@ -388,5 +383,76 @@ mod tests {
         let left = repo.status(StatusOptions::with_unversioned(), &[]).unwrap();
         assert_eq!(left.len(), 2, "{left:?}"); // c.txt and the msg file stay unversioned
         assert_eq!(repo.numstat("HEAD~1").get("a.txt"), Some(&(1, 1)));
+    }
+
+    /// A path list far above every platform's command-line budget: the index steps, the
+    /// commit and a revert all run as several command lines and still cover every file.
+    #[test]
+    fn commit_and_revert_thousands_of_files() {
+        use crate::git_cli::ARGS_BUDGET;
+        let (dir, repo) = fixture();
+        let mut names: Vec<String> = (0..2500)
+            .map(|i| format!("{i:05}-{}.txt", "long-file-name-".repeat(6)))
+            .collect();
+        names.extend(["a b.txt", "-dash.txt", "it's.txt"].map(String::from));
+        if !cfg!(windows) {
+            names.push("q\"uote.txt".to_owned());
+        }
+        assert!(names.iter().map(|n| n.len()).sum::<usize>() > ARGS_BUDGET);
+        for n in &names {
+            std::fs::write(dir.path().join(n), "one\n").unwrap();
+        }
+        let git = repo.git();
+        let rows: Vec<CommitRow> = repo
+            .status(StatusOptions::with_unversioned(), &[])
+            .unwrap()
+            .into_iter()
+            .map(|e| CommitRow {
+                entry: e,
+                checked: true,
+                is_dir: false,
+            })
+            .collect();
+        assert_eq!(rows.len(), names.len());
+        let plan = plan_index(&rows, true, false);
+        assert!(plan.before.len() > 1, "{}", plan.before.len());
+        assert!(plan.before.iter().all(|c| c[..3] == ["add", "-f", "--"]));
+        for c in &plan.before {
+            git.run(c).unwrap();
+        }
+        let msg = dir.path().join("msg");
+        std::fs::write(&msg, "many\n").unwrap();
+        git.run(commit_args(
+            &CommitOptions::default(),
+            &msg.to_string_lossy(),
+        ))
+        .unwrap();
+        for c in &plan.after {
+            git.run(c).unwrap();
+        }
+        let listed = git.run(["ls-files", "-z"]).unwrap();
+        let mut listed: Vec<&str> = listed.split('\0').filter(|p| !p.is_empty()).collect();
+        listed.sort_unstable();
+        let mut expected: Vec<&str> = names.iter().map(String::as_str).collect();
+        expected.push("a.txt");
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+
+        // Revert: every modified file gets its committed content back.
+        for n in &names {
+            std::fs::write(dir.path().join(n), "two\n").unwrap();
+        }
+        let modified = repo.status(StatusOptions::default(), &[]).unwrap();
+        assert_eq!(modified.len(), names.len());
+        let cmds = crate::fileops::revert(&modified);
+        assert!(cmds.len() > 1);
+        git.run_all(cmds).unwrap();
+        for n in &names {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(n)).unwrap(),
+                "one\n",
+                "{n}"
+            );
+        }
     }
 }

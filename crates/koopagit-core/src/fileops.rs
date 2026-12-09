@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use crate::git_cli::chunk_args;
 use crate::status::{Action, StatusEntry};
 use crate::{Repo, Result};
 
@@ -10,15 +11,15 @@ fn s(v: &str) -> String {
     v.to_owned()
 }
 
-fn with_paths(prefix: &[&str], paths: &[String]) -> Vec<String> {
-    let mut v: Vec<String> = prefix.iter().map(|a| s(a)).collect();
-    v.push(s("--"));
-    v.extend(paths.iter().cloned());
-    v
+/// `<prefix> -- <paths>`, split into command lines that fit the platform's limit.
+fn with_paths(prefix: &[&str], paths: &[String]) -> Vec<Vec<String>> {
+    let mut prefix: Vec<String> = prefix.iter().map(|a| s(a)).collect();
+    prefix.push(s("--"));
+    chunk_args(&prefix, paths)
 }
 
 /// Add (`AddProgressCommand`, CLI path): `git add -f -- <paths>`.
-pub fn add(paths: &[String]) -> Vec<String> {
+pub fn add(paths: &[String]) -> Vec<Vec<String>> {
     with_paths(&["add", "-f"], paths)
 }
 
@@ -33,17 +34,22 @@ pub fn remove(path: &str, keep_local: bool) -> Vec<String> {
 }
 
 /// Resolve (mark as resolved): `git add -f -- <paths>`.
-pub fn resolve(paths: &[String]) -> Vec<String> {
+pub fn resolve(paths: &[String]) -> Vec<Vec<String>> {
     with_paths(&["add", "-f"], paths)
 }
 
 /// Resolve a conflict using one side: `git checkout-index -f --stage=2|3`.
 pub fn resolve_using(path: &str, theirs: bool) -> Vec<Vec<String>> {
     let stage = if theirs { "--stage=3" } else { "--stage=2" };
-    vec![
-        vec![s("checkout-index"), s("-f"), s(stage), s("--"), s(path)],
-        add(&[s(path)]),
-    ]
+    let mut cmds = vec![vec![
+        s("checkout-index"),
+        s("-f"),
+        s(stage),
+        s("--"),
+        s(path),
+    ]];
+    cmds.extend(add(&[s(path)]));
+    cmds
 }
 
 /// Rename: `git mv -- <old> <new>`.
@@ -86,21 +92,13 @@ pub fn revert(entries: &[StatusEntry]) -> Vec<Vec<String>> {
         }
     }
     let mut cmds = Vec::new();
-    if !unstage.is_empty() {
-        cmds.push(with_paths(&["rm", "-f", "--cached"], &unstage));
-    }
-    if !delete.is_empty() {
-        cmds.push(with_paths(&["rm", "-f", "--ignore-unmatch"], &delete));
-    }
-    if !checkout.is_empty() {
-        cmds.push(with_paths(
-            &["checkout", "-f", "--end-of-options", "HEAD"],
-            &checkout,
-        ));
-    }
-    if !readd.is_empty() {
-        cmds.push(with_paths(&["add", "-f"], &readd));
-    }
+    cmds.extend(with_paths(&["rm", "-f", "--cached"], &unstage));
+    cmds.extend(with_paths(&["rm", "-f", "--ignore-unmatch"], &delete));
+    cmds.extend(with_paths(
+        &["checkout", "-f", "--end-of-options", "HEAD"],
+        &checkout,
+    ));
+    cmds.extend(with_paths(&["add", "-f"], &readd));
     cmds
 }
 
@@ -383,7 +381,7 @@ mod tests {
     #[test]
     fn simple_builders() {
         assert_eq!(remove("a b", true).join(" "), "rm -r -f --cached -- a b");
-        assert_eq!(add(&[s("x")]).join(" "), "add -f -- x");
+        assert_eq!(add(&[s("x")]), [["add", "-f", "--", "x"]]);
         assert_eq!(rename("a", "b").join(" "), "mv -- a b");
         assert_eq!(init("/x.git", true).join(" "), "init --bare -- /x.git");
         let c = CleanOptions {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::git_cli::Git;
+use koopagit_core::git_cli::{Git, chunk_args};
 use koopagit_core::history::WORKING_TREE_REV;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::log::LogEntry;
@@ -197,9 +197,19 @@ impl LogActions {
                 self.git_job(&format!("Bisect {verb}"), vec![cmd], vec![]);
             }
             LogAction::BisectSkip => {
-                let mut cmd = vec!["bisect".to_owned(), "skip".to_owned()];
-                cmd.extend(sel.iter().filter(|e| !is_wc(e)).map(|e| e.id.clone()));
-                self.git_job("Bisect skip", vec![cmd], vec![]);
+                let prefix = ["bisect".to_owned(), "skip".to_owned()];
+                let ids: Vec<String> = sel
+                    .iter()
+                    .filter(|e| !is_wc(e))
+                    .map(|e| e.id.clone())
+                    .collect();
+                // Without commits `git bisect skip` skips HEAD, as before.
+                let cmds = if ids.is_empty() {
+                    vec![prefix.to_vec()]
+                } else {
+                    chunk_args(&prefix, &ids)
+                };
+                self.git_job("Bisect skip", cmds, vec![]);
             }
             LogAction::BisectReset => self.git_job(
                 "Bisect reset",

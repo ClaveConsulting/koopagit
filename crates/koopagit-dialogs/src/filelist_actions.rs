@@ -724,7 +724,7 @@ impl FileListMenu {
                         let cmds = match action {
                             A::ResolveTheirs => listops::resolve_side(true, &rels),
                             A::ResolveMine => listops::resolve_side(false, &rels),
-                            _ => vec![fileops::resolve(&rels)],
+                            _ => fileops::resolve(&rels),
                         };
                         m.progress("Resolve", cmds, vec![]);
                     },
@@ -732,9 +732,9 @@ impl FileListMenu {
             }
             A::Add | A::AddExe | A::AddLink => {
                 let cmds = match action {
-                    A::AddExe => vec![listops::add_executable(&rels)],
+                    A::AddExe => listops::add_executable(&rels),
                     A::AddLink => listops::add_as_symlink(&self.git(), &rels)?,
-                    _ => vec![fileops::add(&rels)],
+                    _ => fileops::add(&rels),
                 };
                 let mut post = Vec::new();
                 if env.mask.has(PopMask::COMMIT) {
@@ -847,10 +847,10 @@ impl FileListMenu {
                         let other: Vec<String> = other.iter().map(|e| e.path.clone()).collect();
                         let mut c = Vec::new();
                         if !added.is_empty() {
-                            c.push(listops::unstage_if_present(&added));
+                            c.extend(listops::unstage_if_present(&added));
                         }
                         if !other.is_empty() {
-                            c.push(listops::checkout_from(base, &other));
+                            c.extend(listops::checkout_from(base, &other));
                         }
                         c
                     };
@@ -884,16 +884,12 @@ impl FileListMenu {
                 // GitStatusListCtrl.cpp:2865: MB_DEFBUTTON2.
                 self.confirm_with(text, &["Yes", "No"], 1, move |m| {
                     let cmds = match action {
-                        A::SkipWorktree => vec![listops::set_index_flag(
-                            IndexFlag::SkipWorktree,
-                            true,
-                            &rels,
-                        )],
-                        A::AssumeValid => vec![listops::set_index_flag(
-                            IndexFlag::AssumeUnchanged,
-                            true,
-                            &rels,
-                        )],
+                        A::SkipWorktree => {
+                            listops::set_index_flag(IndexFlag::SkipWorktree, true, &rels)
+                        }
+                        A::AssumeValid => {
+                            listops::set_index_flag(IndexFlag::AssumeUnchanged, true, &rels)
+                        }
                         _ => listops::clear_index_flags(&rels),
                     };
                     let git = m.git();
@@ -1151,7 +1147,7 @@ impl FileListMenu {
             .map(|i| i.entry.path.clone())
             .collect();
         if !missing.is_empty() {
-            self.git().run(listops::unstage_if_present(&missing))?;
+            self.git().run_all(listops::unstage_if_present(&missing))?;
         }
         let on_disk: Vec<PathBuf> = items
             .iter()

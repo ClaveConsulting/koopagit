@@ -301,7 +301,7 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
         post.push(PostAction::git(
             "Add as Executable (+x)",
             When::Success,
-            vec![koopagit_core::misccmds::add_executable_args(&files)],
+            koopagit_core::misccmds::add_executable_args(&files),
         ));
         let symlinks: Vec<Vec<String>> = files
             .iter()
@@ -315,7 +315,7 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
             post.push(PostAction::git("Add as Symlink", When::Success, symlinks));
         }
     }
-    let ok = run_job(ctx, "Add", vec![fileops::add(&paths)], post)?;
+    let ok = run_job(ctx, "Add", fileops::add(&paths), post)?;
     Ok(if ok { 0 } else { 1 })
 }
 
@@ -466,14 +466,21 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     }
     if ctx.invocation.has("silent") {
-        let out = ctx.repo.git().output(fileops::resolve(&paths))?;
+        let git = ctx.repo.git();
+        let mut success = true;
+        for cmd in fileops::resolve(&paths) {
+            if !git.output(cmd)?.success() {
+                success = false;
+                break;
+            }
+        }
         remove_merge_temp_files(ctx.repo.workdir(), &paths);
-        return Ok(if out.success() { 0 } else { 1 });
+        return Ok(if success { 0 } else { 1 });
     }
     let ok = run_job(
         ctx,
         "Resolve",
-        vec![fileops::resolve(&paths)],
+        fileops::resolve(&paths),
         vec![PostAction::on_success("Commit...", ctx.launch("commit"))],
     )?;
     if ok {

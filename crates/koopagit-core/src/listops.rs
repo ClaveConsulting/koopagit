@@ -4,18 +4,18 @@
 use std::path::{Path, PathBuf};
 
 use crate::compare::TreeBlob;
-use crate::git_cli::Git;
+use crate::git_cli::{Git, chunk_args};
 use crate::{Error, Repo, Result};
 
 fn s(v: &str) -> String {
     v.to_owned()
 }
 
-fn with_paths(prefix: &[&str], paths: &[String]) -> Vec<String> {
-    let mut v: Vec<String> = prefix.iter().map(|a| s(a)).collect();
-    v.push(s("--"));
-    v.extend(paths.iter().cloned());
-    v
+/// `<prefix> -- <paths>`, split into command lines that fit the platform's limit.
+fn with_paths(prefix: &[&str], paths: &[String]) -> Vec<Vec<String>> {
+    let mut prefix: Vec<String> = prefix.iter().map(|a| s(a)).collect();
+    prefix.push(s("--"));
+    chunk_args(&prefix, paths)
 }
 
 /// Index flags toggled by "Skip worktree" / "Assume Unchanged" / "Unflag ...".
@@ -26,7 +26,7 @@ pub enum IndexFlag {
 }
 
 /// `git update-index --[no-]skip-worktree|--[no-]assume-unchanged -- <paths>`.
-pub fn set_index_flag(flag: IndexFlag, on: bool, paths: &[String]) -> Vec<String> {
+pub fn set_index_flag(flag: IndexFlag, on: bool, paths: &[String]) -> Vec<Vec<String>> {
     let opt = match (flag, on) {
         (IndexFlag::SkipWorktree, true) => "--skip-worktree",
         (IndexFlag::SkipWorktree, false) => "--no-skip-worktree",
@@ -38,14 +38,13 @@ pub fn set_index_flag(flag: IndexFlag, on: bool, paths: &[String]) -> Vec<String
 
 /// "Unflag as skip-worktree and assume-unchanged": both flags cleared.
 pub fn clear_index_flags(paths: &[String]) -> Vec<Vec<String>> {
-    vec![
-        set_index_flag(IndexFlag::SkipWorktree, false, paths),
-        set_index_flag(IndexFlag::AssumeUnchanged, false, paths),
-    ]
+    let mut cmds = set_index_flag(IndexFlag::SkipWorktree, false, paths);
+    cmds.extend(set_index_flag(IndexFlag::AssumeUnchanged, false, paths));
+    cmds
 }
 
 /// "Add as Executable (+x)": `git add -f --chmod=+x -- <paths>`.
-pub fn add_executable(paths: &[String]) -> Vec<String> {
+pub fn add_executable(paths: &[String]) -> Vec<Vec<String>> {
     with_paths(&["add", "-f", "--chmod=+x"], paths)
 }
 
@@ -66,15 +65,12 @@ pub fn add_as_symlink(git: &Git, paths: &[String]) -> Result<Vec<Vec<String>>> {
 }
 
 /// "Revert to this revision": `git checkout <rev> -- <paths>`.
-pub fn checkout_from(rev: &str, paths: &[String]) -> Vec<String> {
-    let mut v = vec![s("checkout"), s(rev)];
-    v.push(s("--"));
-    v.extend(paths.iter().cloned());
-    v
+pub fn checkout_from(rev: &str, paths: &[String]) -> Vec<Vec<String>> {
+    chunk_args(&[s("checkout"), s(rev), s("--")], paths)
 }
 
 /// Drops paths from the index if present (an added file reverted to its parent).
-pub fn unstage_if_present(paths: &[String]) -> Vec<String> {
+pub fn unstage_if_present(paths: &[String]) -> Vec<Vec<String>> {
     with_paths(&["rm", "--cached", "--ignore-unmatch", "-q"], paths)
 }
 
@@ -89,13 +85,12 @@ pub fn lfs_lock(lock: bool, paths: &[String]) -> Vec<Vec<String>> {
 /// Resolve a conflict with one side: `git checkout --theirs|--ours -- <p>`,
 /// then `git add -- <p>` (ResolveProgressCommand).
 pub fn resolve_side(theirs: bool, paths: &[String]) -> Vec<Vec<String>> {
-    vec![
-        with_paths(
-            &["checkout", if theirs { "--theirs" } else { "--ours" }],
-            paths,
-        ),
-        with_paths(&["add"], paths),
-    ]
+    let mut cmds = with_paths(
+        &["checkout", if theirs { "--theirs" } else { "--ours" }],
+        paths,
+    );
+    cmds.extend(with_paths(&["add"], paths));
+    cmds
 }
 
 /// Saves `path` at `rev` to `dest` ("Save revision to"): streams `git show
@@ -214,16 +209,16 @@ fn error_line(e: &Error) -> String {
 fn run_chunked(
     git: &Git,
     paths: &[String],
-    command: impl Fn(&[String]) -> Vec<String>,
+    command: impl Fn(&[String]) -> Vec<Vec<String>>,
     report: &mut BatchReport,
 ) {
     for chunk in path_chunks(paths, PATH_BUDGET) {
-        match git.run(command(chunk)) {
+        match git.run_all(command(chunk)) {
             Ok(_) => report.done += chunk.len(),
             Err(e) if chunk.len() == 1 => report.fail(&chunk[0], &e),
             Err(_) => {
                 for path in chunk {
-                    match git.run(command(std::slice::from_ref(path))) {
+                    match git.run_all(command(std::slice::from_ref(path))) {
                         Ok(_) => report.done += 1,
                         Err(e) => report.fail(path, &e),
                     }
@@ -316,9 +311,9 @@ mod tests {
         let (_dir, repo) = fixture();
         let git = repo.git();
         let p = vec![s("a.txt")];
-        git.run(set_index_flag(IndexFlag::SkipWorktree, true, &p))
+        git.run_all(set_index_flag(IndexFlag::SkipWorktree, true, &p))
             .unwrap();
-        git.run(set_index_flag(IndexFlag::AssumeUnchanged, true, &p))
+        git.run_all(set_index_flag(IndexFlag::AssumeUnchanged, true, &p))
             .unwrap();
         let file = repo.workdir().join("a.txt");
         let fresh = crate::Repo::discover(repo.workdir()).unwrap();
@@ -336,7 +331,7 @@ mod tests {
         let git = repo.git();
         std::fs::write(dir.path().join("run.sh"), "echo\n").unwrap();
         std::fs::write(dir.path().join("link"), "a.txt").unwrap();
-        git.run(add_executable(&[s("run.sh")])).unwrap();
+        git.run_all(add_executable(&[s("run.sh")])).unwrap();
         for c in add_as_symlink(&git, &[s("link")]).unwrap() {
             git.run(c).unwrap();
         }
@@ -353,7 +348,7 @@ mod tests {
         );
 
         std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
-        git.run(checkout_from("HEAD", &[s("a.txt")])).unwrap();
+        git.run_all(checkout_from("HEAD", &[s("a.txt")])).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "a\n"
@@ -361,7 +356,7 @@ mod tests {
         let out = dir.path().join("saved.txt");
         save_blob(&git, "HEAD", "a.txt", &out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"a\n");
-        git.run(unstage_if_present(&[s("nope.txt")])).unwrap();
+        git.run_all(unstage_if_present(&[s("nope.txt")])).unwrap();
 
         // A conflict resolved with "theirs".
         git.run(["checkout", "-qb", "o"]).unwrap();
