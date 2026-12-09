@@ -154,6 +154,38 @@ impl Git {
         })
     }
 
+    /// Like [`Git::output`], with `input` written to git's standard input. The
+    /// input is written from a separate thread, so a git process that fills
+    /// its output pipe first cannot block on it.
+    pub fn output_with_input<I, S>(&self, args: I, input: &[u8]) -> Result<GitOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        let out = std::thread::scope(|scope| {
+            if let Some(mut stdin) = stdin {
+                scope.spawn(move || {
+                    use std::io::Write;
+                    // Git may exit before reading everything; its exit code tells.
+                    let _ = stdin.write_all(input);
+                });
+            }
+            child.wait_with_output()
+        })?;
+        Ok(GitOutput {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
     /// Runs `git <args>` and returns stdout, failing on a non-zero exit.
     pub fn run<I, S>(&self, args: I) -> Result<String>
     where

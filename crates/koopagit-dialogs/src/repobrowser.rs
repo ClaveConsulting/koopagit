@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::extras::{EntryKind, TreeEntry, format_size};
+use koopagit_core::extras::{EntryKind, TreeEntry, format_size, revert_args, revert_input};
 use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -501,50 +501,35 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 RepoBrowserAction::SaveAs => {
                     let Some(e) = first else { return };
                     if let Some(dest) = crate::pick::save_file("Save revision to", None, &e.name) {
-                        let res = repo
-                            .git()
-                            .command(["show", &format!("{rev}:{}", e.path)])
-                            .output()
-                            .map_err(|e| e.to_string())
-                            .and_then(|o| {
-                                if o.status.success() {
-                                    std::fs::write(&dest, o.stdout).map_err(|e| e.to_string())
-                                } else {
-                                    Err(format!(
-                                        "Failed to checkout file \"{}\" of revision {rev} to \"{}\".\n{}",
-                                        e.path,
-                                        dest.display(),
-                                        String::from_utf8_lossy(&o.stderr)
-                                    ))
-                                }
-                            });
-                        if let Err(err) = res {
-                            notice(&d, &err, &[], true);
+                        match repo.save_blob(&rev, &e.path, &dest) {
+                            Ok(()) => {}
+                            Err(koopagit_core::Error::GitFailed { stderr, .. }) => notice(
+                                &d,
+                                &format!(
+                                    "Failed to checkout file \"{}\" of revision {rev} to \"{}\".\n{stderr}",
+                                    e.path,
+                                    dest.display(),
+                                ),
+                                &[],
+                                true,
+                            ),
+                            Err(err) => notice(&d, &err.to_string(), &[], true),
                         }
                     }
                 }
                 RepoBrowserAction::Revert => {
-                    let mut count = 0;
-                    for e in &targets {
-                        match repo.git().output([
-                            "checkout",
-                            "--end-of-options",
-                            &rev,
-                            "--",
-                            &e.path,
-                        ]) {
-                            Ok(o) if o.success() => count += 1,
-                            Ok(o) => {
-                                notice(&d, &o.stderr, &[], true);
-                                return;
-                            }
-                            Err(err) => {
-                                notice(&d, &err.to_string(), &[], true);
-                                return;
-                            }
-                        }
+                    // One call for every selected item, paths on standard input.
+                    let input = revert_input(targets.iter().map(|e| e.path.as_str()));
+                    match repo.git().output_with_input(revert_args(&rev), &input) {
+                        Ok(o) if o.success() => notice(
+                            &d,
+                            &format!("{} files reverted to {rev}.", targets.len()),
+                            &[],
+                            false,
+                        ),
+                        Ok(o) => notice(&d, &o.stderr, &[], true),
+                        Err(err) => notice(&d, &err.to_string(), &[], true),
                     }
-                    notice(&d, &format!("{count} files reverted to {rev}."), &[], false);
                 }
                 RepoBrowserAction::MarkForComparison => {
                     let Some(e) = first else { return };

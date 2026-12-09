@@ -3,6 +3,7 @@
 //! the Repository Browser (see `docs/spec/spec-dialogs-2.md`).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::status::Action;
 use crate::{Error, Repo, Result};
@@ -670,6 +671,68 @@ impl Repo {
     }
 }
 
+/// "Revert to this revision" for many items in one call: the paths go to
+/// standard input ([`revert_input`]), so no command line grows with them.
+pub fn revert_args(rev: &str) -> Vec<String> {
+    [
+        "checkout",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+        "--end-of-options",
+        rev,
+        "--",
+    ]
+    .map(s)
+    .to_vec()
+}
+
+/// The standard input for [`revert_args`]: each path ended by a NUL byte.
+pub fn revert_input<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
+    }
+    input
+}
+
+impl Repo {
+    /// Writes `path` at `rev` to `dest` (`git show <rev>:<path>`), streaming
+    /// git's output into a temporary file beside `dest` that replaces it only
+    /// when git succeeds. On failure `dest` is untouched and the temporary
+    /// file is removed; a failed `git show` is [`Error::GitFailed`].
+    pub fn save_blob(&self, rev: &str, path: &str, dest: &Path) -> Result<()> {
+        let name = dest
+            .file_name()
+            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        let tmp = dest.with_file_name(format!(".{name}.koopagit-{}.tmp", std::process::id()));
+        let spec = format!("{rev}:{path}");
+        let run = || -> Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let out = self
+                .git()
+                .command(["show", spec.as_str()])
+                .stdout(file)
+                .stderr(std::process::Stdio::piped())
+                .output()?;
+            if !out.status.success() {
+                return Err(Error::GitFailed {
+                    args: format!("show {spec}"),
+                    code: out.status.code(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                });
+            }
+            std::fs::rename(&tmp, dest)?;
+            Ok(())
+        };
+        let res = run();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+}
+
 /// `StrFormatByteSize64`-like size text (`12 bytes`, `1.5 KB`, ...).
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
@@ -920,6 +983,57 @@ mod tests {
         assert!(repo.tree_level(&tree, "nope").is_err());
         assert!(repo.tree_level(&tree, "a.txt").is_err());
         assert!(repo.tree_id("no-such-rev").is_err());
+    }
+
+    #[test]
+    fn save_blob_replaces_only_on_success() {
+        let (dir, repo) = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let dest = out.path().join("saved.txt");
+        repo.save_blob("HEAD", "a.txt", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "a\n");
+
+        std::fs::write(&dest, "keep me").unwrap();
+        let err = repo.save_blob("HEAD", "missing.txt", &dest).unwrap_err();
+        assert!(matches!(err, crate::Error::GitFailed { ref stderr, .. } if !stderr.is_empty()));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep me");
+        let names: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["saved.txt"]);
+        drop(dir);
+    }
+
+    #[test]
+    fn revert_many_paths_in_one_call() {
+        let (dir, repo) = fixture();
+        let root = dir.path();
+        for f in ["b.txt", "c d.txt"] {
+            std::fs::write(root.join(f), "orig\n").unwrap();
+        }
+        let git = repo.git();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "three"]).unwrap();
+        for f in ["a.txt", "b.txt", "c d.txt"] {
+            std::fs::write(root.join(f), "changed\n").unwrap();
+        }
+        let out = git
+            .output_with_input(revert_args("HEAD"), &revert_input(["a.txt", "c d.txt"]))
+            .unwrap();
+        assert!(out.success(), "{}", out.stderr);
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+        assert_eq!(read("a.txt"), "a\n");
+        assert_eq!(read("c d.txt"), "orig\n");
+        assert_eq!(read("b.txt"), "changed\n");
+
+        // A path missing from the revision fails before any file is written.
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let out = git
+            .output_with_input(revert_args("HEAD"), &revert_input(["a.txt", "nope.txt"]))
+            .unwrap();
+        assert!(!out.success());
+        assert_eq!(read("a.txt"), "changed\n");
     }
 
     #[test]
