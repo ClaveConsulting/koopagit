@@ -259,6 +259,8 @@ struct Loaded {
 /// `VecModel` implements it; tests record the calls.
 trait RowSink {
     fn set_row(&self, pos: usize, row: GraphNode);
+    fn insert(&self, pos: usize, row: GraphNode);
+    fn remove(&self, pos: usize);
     fn replace_all(&self, rows: Vec<GraphNode>);
 }
 
@@ -266,9 +268,80 @@ impl RowSink for VecModel<GraphNode> {
     fn set_row(&self, pos: usize, row: GraphNode) {
         self.set_row_data(pos, row);
     }
+    fn insert(&self, pos: usize, row: GraphNode) {
+        VecModel::insert(self, pos, row);
+    }
+    fn remove(&self, pos: usize) {
+        VecModel::remove(self, pos);
+    }
     fn replace_all(&self, rows: Vec<GraphNode>) {
         self.set_vec(rows);
     }
+}
+
+/// The node indices that should exist as elements, given the visible area
+/// (`top` to `bottom`, graph coordinates at zoom 1) of a graph of `count`
+/// nodes and the `current` shown range. Node `i` sits in row `i`. `None`
+/// while the rows needed are all inside `current`; otherwise the needed rows
+/// widened by their own length above and below, so the model changes about
+/// once per viewport height scrolled.
+fn window_for(top: f32, bottom: f32, count: usize, current: &Range<usize>) -> Option<Range<usize>> {
+    let pitch = NODE_H + ROW_GAP;
+    let start = ((top / pitch).floor().max(0.0) as usize).min(count);
+    let end = ((bottom / pitch).ceil().max(0.0) as usize + 1)
+        .min(count)
+        .max(start);
+    if start >= current.start && end <= current.end {
+        return None;
+    }
+    let margin = end - start;
+    Some(start.saturating_sub(margin)..(end + margin).min(count))
+}
+
+/// Moves the model from showing `old` to showing `new`, both ranges of node
+/// indices into `rows`. Overlapping rows stay: the ends are edited. Ranges
+/// that do not overlap replace the model's contents.
+fn change_window(rows: &[GraphNode], sink: &impl RowSink, old: &Range<usize>, new: &Range<usize>) {
+    if old == new {
+        return;
+    }
+    if old.is_empty() || new.is_empty() || new.end <= old.start || new.start >= old.end {
+        sink.replace_all(rows[new.clone()].to_vec());
+        return;
+    }
+    // Rows that left the range: the tail first, so positions stay valid.
+    for i in (new.end.min(old.end)..old.end).rev() {
+        sink.remove(i - old.start);
+    }
+    for _ in old.start..new.start.max(old.start) {
+        sink.remove(0);
+    }
+    // Rows that entered it.
+    let mut len = old.end.min(new.end) - old.start.max(new.start);
+    for (pos, i) in (new.start..old.start).enumerate() {
+        sink.insert(pos, rows[i].clone());
+        len += 1;
+    }
+    if new.end > old.end {
+        for row in &rows[old.end..new.end] {
+            sink.insert(len, row.clone());
+            len += 1;
+        }
+    }
+}
+
+/// Brings the shown range in line with the dialog's visible area.
+fn sync_window(d: &RevisionGraphDialog, st: &mut State, sink: &impl RowSink) {
+    let Some(new) = window_for(
+        d.get_view_top(),
+        d.get_view_bottom(),
+        st.rows.len(),
+        &st.shown,
+    ) else {
+        return;
+    };
+    change_window(&st.rows, sink, &st.shown, &new);
+    st.shown = new;
 }
 
 /// The selection after a click on node `i` (Ctrl or Cmd adds; at most two, the
@@ -419,9 +492,10 @@ fn build(workdir: PathBuf) -> DialogResult<RevisionGraphDialog> {
                     height,
                 } = loaded.view;
                 st.nodes = loaded.nodes;
-                st.shown = 0..rows.len();
-                model.replace_all(rows.clone());
                 st.rows = rows;
+                // Only the nodes near the viewport become elements.
+                st.shown = 0..0;
+                sync_window(&d, &mut st, &*model);
                 d.set_edges(edges.into());
                 d.set_graph_width(width);
                 d.set_graph_height(height);
@@ -479,6 +553,15 @@ fn build(workdir: PathBuf) -> DialogResult<RevisionGraphDialog> {
             st.selected = new;
             st.menu.invalidate();
             show_selection(&d, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        let model = model.clone();
+        let weak = dlg.as_weak();
+        dlg.on_viewport_changed(move || {
+            let Some(d) = weak.upgrade() else { return };
+            sync_window(&d, &mut state.borrow_mut(), &*model);
         });
     }
     {
@@ -894,6 +977,14 @@ mod tests {
             self.calls.borrow_mut().push(format!("set {pos}"));
             self.rows.borrow_mut()[pos] = row;
         }
+        fn insert(&self, pos: usize, row: GraphNode) {
+            self.calls.borrow_mut().push(format!("insert {pos}"));
+            self.rows.borrow_mut().insert(pos, row);
+        }
+        fn remove(&self, pos: usize) {
+            self.calls.borrow_mut().push(format!("remove {pos}"));
+            self.rows.borrow_mut().remove(pos);
+        }
         fn replace_all(&self, rows: Vec<GraphNode>) {
             self.calls.borrow_mut().push("reset".into());
             *self.rows.borrow_mut() = rows;
@@ -952,5 +1043,85 @@ mod tests {
         apply_selection(&mut rows, &sink, &(4..8), &[9], &[5]);
         assert_eq!(*sink.calls.borrow(), ["set 1"]);
         assert!(!rows[9].selected && sink.rows.borrow()[1].selected);
+    }
+
+    #[test]
+    fn window_for_follows_the_viewport_with_a_margin() {
+        let pitch = NODE_H + ROW_GAP;
+        // From nothing: the needed rows (0..10) plus one viewport below.
+        assert_eq!(window_for(0.0, 640.0, 1000, &(0..0)), Some(0..20));
+        // Inside the current range: nothing changes.
+        assert_eq!(window_for(300.0, 940.0, 1000, &(0..20)), None);
+        // Scrolled past it: needed rows 13..24 plus 11 on each side.
+        assert_eq!(window_for(1000.0, 1640.0, 1000, &(0..20)), Some(2..35));
+        // Both ends clamp to the graph.
+        assert_eq!(window_for(0.0, 640.0, 12, &(0..0)), Some(0..12));
+        assert_eq!(
+            window_for(pitch * 995.0, pitch * 1005.0, 1000, &(0..20)),
+            Some(990..1000)
+        );
+        // A view above the graph (negative top) starts at row 0.
+        assert_eq!(window_for(-20.0, 600.0, 1000, &(0..0)), Some(0..20));
+        // An empty graph shows nothing, and stays as it is when it already does.
+        assert_eq!(window_for(0.0, 640.0, 0, &(3..9)), Some(0..0));
+        assert_eq!(window_for(0.0, 640.0, 0, &(0..0)), None);
+    }
+
+    #[test]
+    fn range_change_edits_the_ends_in_place() {
+        let rows = chain(200);
+        let sink = Recorder::default();
+        sink.replace_all(rows[10..30].to_vec());
+        let indexes =
+            |s: &Recorder| -> Vec<i32> { s.rows.borrow().iter().map(|r| r.index).collect() };
+
+        // Down by four rows: four leave at the top, four enter at the bottom.
+        sink.calls.borrow_mut().clear();
+        change_window(&rows, &sink, &(10..30), &(14..34));
+        assert_eq!(indexes(&sink), (14..34).collect::<Vec<_>>());
+        assert_eq!(
+            *sink.calls.borrow(),
+            [
+                "remove 0",
+                "remove 0",
+                "remove 0",
+                "remove 0",
+                "insert 16",
+                "insert 17",
+                "insert 18",
+                "insert 19"
+            ]
+        );
+
+        // Up by six rows: six leave at the bottom, six enter at the top.
+        sink.calls.borrow_mut().clear();
+        change_window(&rows, &sink, &(14..34), &(8..28));
+        assert_eq!(indexes(&sink), (8..28).collect::<Vec<_>>());
+        assert_eq!(sink.calls.borrow().len(), 12);
+        assert!(!sink.calls.borrow().contains(&"reset".to_owned()));
+
+        // A wider range keeps the old rows and adds both ends.
+        sink.calls.borrow_mut().clear();
+        change_window(&rows, &sink, &(8..28), &(5..40));
+        assert_eq!(indexes(&sink), (5..40).collect::<Vec<_>>());
+        assert_eq!(sink.calls.borrow().len(), 3 + 12);
+
+        // A narrower range removes both ends only.
+        sink.calls.borrow_mut().clear();
+        change_window(&rows, &sink, &(5..40), &(10..20));
+        assert_eq!(indexes(&sink), (10..20).collect::<Vec<_>>());
+        assert_eq!(sink.calls.borrow().len(), 5 + 20);
+
+        // No overlap: the contents are replaced.
+        sink.calls.borrow_mut().clear();
+        change_window(&rows, &sink, &(10..20), &(100..120));
+        assert_eq!(indexes(&sink), (100..120).collect::<Vec<_>>());
+        assert_eq!(*sink.calls.borrow(), ["reset"]);
+
+        // From and to an empty range.
+        change_window(&rows, &sink, &(100..120), &(0..0));
+        assert!(sink.rows.borrow().is_empty());
+        change_window(&rows, &sink, &(0..0), &(0..3));
+        assert_eq!(indexes(&sink), [0, 1, 2]);
     }
 }

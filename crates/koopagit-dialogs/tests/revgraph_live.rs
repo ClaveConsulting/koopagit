@@ -36,6 +36,12 @@ fn revision_graph_loads_in_the_background() {
     git.run(["tag", "v1"]).unwrap();
     commit(&git, "a.txt", "two");
     git.run(["branch", "side", "HEAD~1"]).unwrap();
+    // A tall graph: every commit has a tag, so each one is a node.
+    for i in 0..60 {
+        commit(&git, "a.txt", &format!("c{i}"));
+        git.run(["tag", &format!("t{i}")]).unwrap();
+    }
+    const TOTAL: usize = 61;
 
     let dlg = revgraph::open_for_test(dir.path().to_owned()).unwrap();
     // Right after opening, nothing is loaded yet.
@@ -56,8 +62,12 @@ fn revision_graph_loads_in_the_background() {
         "the graph loads"
     );
     assert!(!dlg.get_loading());
+    assert_eq!(dlg.get_status_text(), format!("{TOTAL} node(s)"));
+    // Only the nodes near the viewport exist as elements.
     let n = dlg.get_nodes().row_count();
-    assert_eq!(dlg.get_status_text(), format!("{n} node(s)"));
+    assert!(n > 0 && n < TOTAL, "{n} of {TOTAL} nodes shown");
+    let first_index = |d: &RevisionGraphDialog| d.get_nodes().row_data(0).unwrap().index;
+    assert_eq!(first_index(&dlg), 0);
 
     // A click keeps the model and changes only the clicked row.
     let model = model_addr(&dlg);
@@ -66,8 +76,31 @@ fn revision_graph_loads_in_the_background() {
     assert_eq!(dlg.get_nodes().row_count(), n);
     assert!(dlg.get_nodes().row_data(1).unwrap().selected);
     assert!(!dlg.get_nodes().row_data(0).unwrap().selected);
-    assert_eq!(dlg.get_status_text(), format!("{n} node(s), 1 selected"));
+    assert_eq!(
+        dlg.get_status_text(),
+        format!("{TOTAL} node(s), 1 selected")
+    );
     assert!(dlg.get_one_selected());
+
+    // Scrolling down moves the shown range; the model still holds fewer nodes than the graph.
+    let w = dlg.window();
+    for _ in 0..40 {
+        press(w, K::PageDown);
+    }
+    assert!(
+        spin_until({
+            let weak = weak.clone();
+            move || weak.upgrade().is_some_and(|d| first_index(&d) > 0)
+        }),
+        "scrolling shows later nodes"
+    );
+    assert!(dlg.get_nodes().row_count() < TOTAL);
+    assert_eq!(model_addr(&dlg), model);
+    // The selected node left the range, and the selection did not change.
+    assert_eq!(
+        dlg.get_status_text(),
+        format!("{TOTAL} node(s), 1 selected")
+    );
 
     // A toggle shows its new check mark at once and loads again.
     assert!(dlg.get_all_tags());
