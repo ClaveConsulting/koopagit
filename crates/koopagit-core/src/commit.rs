@@ -239,7 +239,7 @@ impl Repo {
     pub fn head_message(&self) -> Result<String> {
         Ok(self
             .git()
-            .run(["log", "-1", "--format=%B", "HEAD"])?
+            .run(["log", "-1", "--format=%B", "HEAD", "--"])?
             .trim_end()
             .to_owned()
             + "\n")
@@ -454,5 +454,12 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[test]
+    fn head_message_with_a_file_named_head() {
+        let (dir, repo) = fixture();
+        std::fs::write(dir.path().join("HEAD"), "x\n").unwrap();
+        assert_eq!(repo.head_message().unwrap(), "initial\n");
     }
 }

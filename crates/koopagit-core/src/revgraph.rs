@@ -66,6 +66,8 @@ pub fn log_args(o: &RgOptions) -> Vec<String> {
         RgScope::LocalBranches => a.push("--branches".to_owned()),
         RgScope::CurrentBranch => a.push("HEAD".to_owned()),
     }
+    // Without `--`, a work tree entry named `HEAD` makes the revision ambiguous.
+    a.push("--".to_owned());
     a
 }
 
@@ -237,6 +239,32 @@ mod tests {
         assert_eq!(l.cells.len(), 4);
         assert!(l.edges.contains(&(0, 2)) && l.edges.contains(&(1, 2)));
         assert_eq!(l.columns, 2);
+    }
+
+    #[test]
+    fn log_args_end_with_a_separator() {
+        for scope in [
+            RgScope::AllBranches,
+            RgScope::LocalBranches,
+            RgScope::CurrentBranch,
+        ] {
+            let a = log_args(&RgOptions {
+                scope,
+                ..Default::default()
+            });
+            assert_eq!(a.last().map(String::as_str), Some("--"), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn current_branch_with_a_file_named_head() {
+        let (dir, repo) = crate::repo::tests::fixture();
+        std::fs::write(dir.path().join("HEAD"), "x\n").unwrap();
+        let o = RgOptions {
+            scope: RgScope::CurrentBranch,
+            ..Default::default()
+        };
+        assert_eq!(repo.revision_graph(&o).unwrap().len(), 1);
     }
 
     #[test]
