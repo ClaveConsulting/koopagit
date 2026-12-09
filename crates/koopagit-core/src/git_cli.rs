@@ -11,6 +11,10 @@ use crate::{Error, Result};
 /// Environment variable that overrides the git executable (TortoiseGit's "Git.exe Path" setting).
 pub const GIT_EXE_ENV: &str = "KOOPAGIT_GIT";
 
+/// Environment variable naming the askpass program git and ssh run to ask for credentials
+/// (TortoiseGit's `SshAskPass.exe`). The launcher sets it; unset or empty means none.
+pub const ASKPASS_ENV: &str = "KOOPAGIT_ASKPASS";
+
 /// Captured result of a git invocation.
 #[derive(Debug, Clone)]
 pub struct GitOutput {
@@ -93,6 +97,7 @@ fn chunk_args_within(prefix: &[String], items: &[String], budget: usize) -> Vec<
 pub struct Git {
     exe: PathBuf,
     workdir: PathBuf,
+    askpass: Option<PathBuf>,
 }
 
 impl Git {
@@ -100,9 +105,13 @@ impl Git {
         let exe = std::env::var_os(GIT_EXE_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("git"));
+        let askpass = std::env::var_os(ASKPASS_ENV)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
         Git {
             exe,
             workdir: workdir.into(),
+            askpass,
         }
     }
 
@@ -111,8 +120,14 @@ impl Git {
     pub fn with_exe(exe: impl Into<PathBuf>, workdir: impl Into<PathBuf>) -> Self {
         Git {
             exe: exe.into(),
-            workdir: workdir.into(),
+            ..Git::new(workdir)
         }
+    }
+
+    /// Replaces the askpass program read from [`ASKPASS_ENV`].
+    pub fn with_askpass(mut self, askpass: Option<PathBuf>) -> Self {
+        self.askpass = askpass;
+        self
     }
 
     pub fn workdir(&self) -> &Path {
@@ -163,6 +178,15 @@ impl Git {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .args(args);
+        // Git and ssh ask the askpass program before they would try the terminal
+        // (CGit::CheckMsysGitDir). `force` makes ssh use it without DISPLAY or with a
+        // terminal; DISPLAY is left alone (docs/divergences.md).
+        if let Some(askpass) = &self.askpass {
+            cmd.env("GIT_ASKPASS", askpass)
+                .env("SSH_ASKPASS", askpass)
+                .env("GIT_ASK_YESNO", askpass)
+                .env("SSH_ASKPASS_REQUIRE", "force");
+        }
         Ok(cmd)
     }
 
@@ -748,6 +772,93 @@ mod tests {
             .map(OsString::from)
             .to_vec();
         compat_args(args, || panic!("git --version should not run"));
+    }
+
+    fn env_of(cmd: &Command, key: &str) -> Option<Option<OsString>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(OsString::from))
+    }
+
+    #[test]
+    fn askpass_sets_the_prompt_variables() {
+        let p = PathBuf::from("/opt/koopagit/koopagit-askpass");
+        let cmd = Git::new(".")
+            .with_askpass(Some(p.clone()))
+            .command(["fetch"])
+            .unwrap();
+        for key in ["GIT_ASKPASS", "SSH_ASKPASS", "GIT_ASK_YESNO"] {
+            assert_eq!(env_of(&cmd, key), Some(Some(p.clone().into())), "{key}");
+        }
+        assert_eq!(
+            env_of(&cmd, "SSH_ASKPASS_REQUIRE"),
+            Some(Some("force".into()))
+        );
+        assert_eq!(env_of(&cmd, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
+    }
+
+    #[test]
+    fn no_askpass_leaves_the_command_as_before() {
+        let cmd = Git::new(".").with_askpass(None).command(["fetch"]).unwrap();
+        for key in [
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_ASK_YESNO",
+            "SSH_ASKPASS_REQUIRE",
+        ] {
+            assert_eq!(env_of(&cmd, key), None, "{key}");
+        }
+        assert_eq!(env_of(&cmd, "GIT_TERMINAL_PROMPT"), Some(Some("0".into())));
+    }
+
+    /// Runs `git credential fill` for https://example.com with `script` as the askpass
+    /// program, and no credential helper of the machine.
+    #[cfg(unix)]
+    fn credential_fill(script: &str) -> std::process::Output {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let askpass = dir.path().join("askpass.sh");
+        std::fs::write(&askpass, script).unwrap();
+        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = Git::new(dir.path())
+            .with_askpass(Some(askpass))
+            .command(["-c", "credential.helper=", "credential", "fill"])
+            .unwrap();
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=example.com\n\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_reads_credentials_from_the_askpass_program() {
+        let out = credential_fill(
+            "#!/bin/sh\ncase \"$1\" in *Username*) echo user ;; *) echo s3cret ;; esac\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stdout.contains("username=user"), "{stdout}");
+        assert!(stdout.contains("password=s3cret"), "{stdout}");
+        assert!(!stderr.contains("s3cret"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_askpass_fails_with_gits_error() {
+        let out = credential_fill("#!/bin/sh\nexit 1\n");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("could not read Username"), "{stderr}");
     }
 
     /// Runs the real `git`: both commands must work whatever version is installed.
