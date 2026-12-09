@@ -10,4 +10,4 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 No releases yet. KoopaGit is in early development and is installed by
 building from source; see the [README](README.md).
 
-[Unreleased]: https://github.com/jonassaa/koopagit/commits/main
+[Unreleased]: https://github.com/ClaveConsulting/koopagit/commits/main
