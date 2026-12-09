@@ -118,12 +118,15 @@ static OVERLAY_SETTINGS: Mutex<Expiring<(), OverlaySettings>> =
 /// The overlay settings, read from disk at most once per [`SETTINGS_TTL`].
 /// No lock is held while the file is read.
 fn overlay_settings() -> OverlaySettings {
-    let hit = lock(&OVERLAY_SETTINGS).get(&(), Instant::now()).cloned();
+    // The lookup's time is the one stored, so the settings are never more
+    // than SETTINGS_TTL older than the read that missed.
+    let now = Instant::now();
+    let hit = lock(&OVERLAY_SETTINGS).get(&(), now).cloned();
     if let Some(settings) = hit {
         return settings;
     }
     let settings = OverlaySettings::from_settings(&Settings::load_default());
-    lock(&OVERLAY_SETTINGS).put((), settings.clone(), Instant::now());
+    lock(&OVERLAY_SETTINGS).put((), settings.clone(), now);
     settings
 }
 
