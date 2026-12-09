@@ -13,6 +13,7 @@ use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
 use koopagit_core::settings::Settings;
+use koopagit_core::textfile::TextFile;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
@@ -60,11 +61,9 @@ where
     );
 }
 
-/// Reads a text file, tolerating invalid UTF-8 and a missing file.
-fn read_text(p: &Path) -> String {
-    std::fs::read(p)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default()
+/// Reads a file for KoopaGitMerge; a missing file loads as an empty one.
+fn read_file(p: &Path) -> TextFile {
+    TextFile::load(&std::fs::read(p).unwrap_or_default())
 }
 
 /// Expands tabs to 4 columns for display.
@@ -157,6 +156,73 @@ pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff
     }
 }
 
+/// Which sides of the two-way window can be edited: a side must be writable,
+/// and neither file may be read-only for its encoding (a block taken from such
+/// a file could carry text that is not exact).
+fn editable_sides(writable: (bool, bool), left: &TextFile, right: &TextFile) -> (bool, bool) {
+    let exact = left.read_only.is_none() && right.read_only.is_none();
+    (writable.0 && exact, writable.1 && exact)
+}
+
+/// The status-line note for files that are read-only for their encoding;
+/// empty when there are none.
+fn read_only_note(left: &TextFile, right: &TextFile) -> String {
+    let notes: Vec<String> = [("Left", left), ("Right", right)]
+        .iter()
+        .filter_map(|(side, f)| {
+            f.read_only
+                .map(|r| format!("{side} file is read-only: {}.", r.reason()))
+        })
+        .collect();
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("{} Block commands are off.", notes.join(" "))
+    }
+}
+
+/// Saves the modified sides among `save_left` / `save_right`. Every side is
+/// built first; when one cannot be encoded, no file is written. The error is
+/// the status-line message.
+fn save_sides(
+    doc: &mut DiffDoc,
+    left: &Path,
+    right: &Path,
+    save_left: bool,
+    save_right: bool,
+) -> Result<(), String> {
+    let mut built = Vec::new();
+    let mut errors = Vec::new();
+    if save_right && doc.right_modified {
+        match doc.right_bytes() {
+            Ok(b) => built.push((false, b)),
+            Err(e) => errors.push(format!("{}: {e}", right.display())),
+        }
+    }
+    if save_left && doc.left_modified {
+        match doc.left_bytes() {
+            Ok(b) => built.push((true, b)),
+            Err(e) => errors.push(format!("{}: {e}", left.display())),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("{}. Nothing was saved.", errors.join("; ")));
+    }
+    for (is_left, bytes) in built {
+        let path = if is_left { left } else { right };
+        match std::fs::write(path, bytes) {
+            Ok(()) if is_left => doc.left_modified = false,
+            Ok(()) => doc.right_modified = false,
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// Shows two files side by side. `line` scrolls to that (1-based) right-hand line.
 pub fn run_diff(
     left: &Path,
@@ -167,11 +233,14 @@ pub fn run_diff(
 ) -> DialogResult {
     let dlg = DiffViewer::new()?;
     crate::diffpane::apply_font(&dlg, &koopagit_core::settings::Settings::load_default());
-    let left_raw = read_text(left);
-    let right_raw = read_text(right);
-    let doc = Rc::new(RefCell::new(DiffDoc::new(&left_raw, &right_raw)));
-    let eol = |t: &str| if t.contains("\r\n") { "\r\n" } else { "\n" };
-    let (left_eol, right_eol) = (eol(&left_raw), eol(&right_raw));
+    let doc = Rc::new(RefCell::new(DiffDoc::new(
+        read_file(left),
+        read_file(right),
+    )));
+    let note = {
+        let doc = doc.borrow();
+        read_only_note(&doc.left, &doc.right)
+    };
     dlg.set_dialog_title(format!("{left_title} - {right_title} - KoopaGitMerge").into());
     dlg.set_left_title(left_title.into());
     dlg.set_right_title(right_title.into());
@@ -206,26 +275,28 @@ pub fn run_diff(
             let doc = doc.borrow();
             menu_cache.invalidate();
             d.set_can_save(doc.left_modified || doc.right_modified);
-            let a: Vec<&str> = doc.left.iter().map(String::as_str).collect();
-            let b: Vec<&str> = doc.right.iter().map(String::as_str).collect();
+            let a = doc.left_texts();
+            let b = doc.right_texts();
             let fd = lines_diff(&a, &b, &opts);
             let differences = fd.blocks.len();
             let job = HighlightJob::of(&highlight_path, &fd);
             pane.replace(Rc::new(fd));
             highlighter.submit(job);
-            d.set_status_text(
-                if differences == 0 {
-                    "The files are identical".to_owned()
-                } else {
-                    format!(
-                        "{} difference(s)  -  Left: {} lines  Right: {} lines",
-                        differences,
-                        a.len(),
-                        b.len()
-                    )
-                }
-                .into(),
-            );
+            let mut status = if differences == 0 {
+                "The files are identical".to_owned()
+            } else {
+                format!(
+                    "{} difference(s)  -  Left: {} lines  Right: {} lines",
+                    differences,
+                    a.len(),
+                    b.len()
+                )
+            };
+            if !note.is_empty() {
+                status.push_str("  -  ");
+                status.push_str(&note);
+            }
+            d.set_status_text(status.into());
         }
     };
     recompute();
@@ -238,7 +309,10 @@ pub fn run_diff(
     }
     // Block menus and editing (spec-menus.md §8.3/§8.4, two-pane).
     let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
-    let (left_writable, right_writable) = (writable(left), writable(right));
+    let (left_writable, right_writable) = {
+        let doc = doc.borrow();
+        editable_sides((writable(left), writable(right)), &doc.left, &doc.right)
+    };
     // The menus get list rows; the hunk is found from the diff row shown there.
     let hunk_at_row = {
         let pane = pane.clone();
@@ -325,9 +399,9 @@ pub fn run_diff(
                     ViewAction::Copy => {
                         if let Some(h) = hunk {
                             let lines = if pane == 0 {
-                                &doc.left[h.left..h.left + h.left_len]
+                                &doc.left_texts()[h.left..h.left + h.left_len]
                             } else {
-                                &doc.right[h.right..h.right + h.right_len]
+                                &doc.right_texts()[h.right..h.right + h.right_len]
                             };
                             let _ = crate::clipboard::copy(&lines.join("\n"));
                         }
@@ -366,29 +440,11 @@ pub fn run_diff(
                 return false;
             };
             let mut doc = doc.borrow_mut();
-            let mut errors = Vec::new();
-            if save_right && doc.right_modified {
-                match std::fs::write(&right, doc.right_text(right_eol)) {
-                    Ok(()) => doc.right_modified = false,
-                    Err(e) => errors.push(format!("{}: {e}", right.display())),
-                }
-            }
-            if save_left && doc.left_modified {
-                match std::fs::write(&left, doc.left_text(left_eol)) {
-                    Ok(()) => doc.left_modified = false,
-                    Err(e) => errors.push(format!("{}: {e}", left.display())),
-                }
-            }
+            let result = save_sides(&mut doc, &left, &right, save_left, save_right);
             d.set_can_save(doc.left_modified || doc.right_modified);
-            d.set_status_text(
-                if errors.is_empty() {
-                    "Saved.".to_owned()
-                } else {
-                    errors.join("; ")
-                }
-                .into(),
-            );
-            errors.is_empty()
+            let ok = result.is_ok();
+            d.set_status_text(result.err().unwrap_or_else(|| "Saved.".to_owned()).into());
+            ok
         })
     };
     {
@@ -590,7 +646,8 @@ pub struct ConflictArgs {
 /// Three-way conflict editor on a file with conflict markers. After saving it
 /// offers to mark the file resolved (`/command:resolve /noquestion /silent`).
 pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
-    let text = read_text(&args.merged);
+    let text =
+        String::from_utf8_lossy(&std::fs::read(&args.merged).unwrap_or_default()).into_owned();
     let segments = Rc::new(conflict::parse(&text));
     let count = segments
         .iter()
@@ -1271,6 +1328,49 @@ mod tests {
             (r[2].lno.as_str(), r[2].rno.as_str(), r[2].kind),
             ("", "3", 2)
         );
+    }
+
+    #[test]
+    fn save_writes_both_sides_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let (l, r) = (dir.path().join("l.txt"), dir.path().join("r.txt"));
+        let (left, right) = ("a\n→\nm\nL\n".as_bytes(), b"a\n\xE9\nm\nR\n");
+        std::fs::write(&l, left).unwrap();
+        std::fs::write(&r, right).unwrap();
+        let mut doc = DiffDoc::from_bytes(left, right);
+        let o = DiffOptions::default();
+        doc.apply(doc.hunks(&o)[1], BlockOp::ReplaceLeftByRight);
+        // "→" has no Windows-1252 form.
+        doc.apply(doc.hunks(&o)[0], BlockOp::UseLeftBlock);
+        assert_eq!(
+            save_sides(&mut doc, &l, &r, true, true),
+            Err(format!(
+                "{}: line 2 cannot be written in Windows-1252. Nothing was saved.",
+                r.display()
+            ))
+        );
+        assert_eq!(std::fs::read(&l).unwrap(), left);
+        assert_eq!(std::fs::read(&r).unwrap(), right);
+        assert!(doc.left_modified && doc.right_modified);
+        // The left side alone can be saved.
+        assert_eq!(save_sides(&mut doc, &l, &r, true, false), Ok(()));
+        assert_eq!(std::fs::read(&l).unwrap(), "a\n→\nm\nR\n".as_bytes());
+        assert!(!doc.left_modified && doc.right_modified);
+    }
+
+    #[test]
+    fn read_only_file_turns_off_editing_on_both_sides() {
+        let utf16 = TextFile::load(b"\xFF\xFEa\x00\n\x00");
+        let plain = TextFile::load(b"a\n");
+        assert_eq!(editable_sides((true, true), &utf16, &plain), (false, false));
+        assert_eq!(editable_sides((true, true), &plain, &utf16), (false, false));
+        assert_eq!(editable_sides((true, true), &plain, &plain), (true, true));
+        assert_eq!(editable_sides((false, true), &plain, &plain), (false, true));
+        assert_eq!(
+            read_only_note(&plain, &utf16),
+            "Right file is read-only: it is encoded as UTF-16. Block commands are off."
+        );
+        assert_eq!(read_only_note(&plain, &plain), "");
     }
 
     #[test]

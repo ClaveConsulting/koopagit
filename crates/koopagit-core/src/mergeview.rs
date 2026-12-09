@@ -4,10 +4,14 @@
 //! The left pane is the base/original, the right pane is the modified file
 //! ("mine"), which is the default target of every "use" command. A *hunk* is
 //! one contiguous block of differences, as in the viewer.
+//!
+//! Each side is a [`TextFile`]: block commands move whole lines with their
+//! bytes, so a save writes untouched lines back exactly as they were loaded.
 
 use std::collections::BTreeSet;
 
 use crate::diff::{self, DiffOptions, Edit};
+use crate::textfile::{Eol, Line, SaveError, TextFile};
 
 /// A block of differences: `left[l..l+ll]` versus `right[r..r+rl]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,35 +42,55 @@ pub enum BlockOp {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffDoc {
-    pub left: Vec<String>,
-    pub right: Vec<String>,
+    pub left: TextFile,
+    pub right: TextFile,
     /// Marked right-pane lines ("Mark this block").
     pub marks: BTreeSet<usize>,
     pub left_modified: bool,
     pub right_modified: bool,
 }
 
-/// Splits file text into lines without terminators.
-pub fn lines_of(text: &str) -> Vec<String> {
-    diff::split_lines(text)
-        .into_iter()
-        .map(|l| l.trim_end_matches('\r').to_owned())
-        .collect()
+/// Which side a block command writes to.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
 }
 
 impl DiffDoc {
-    pub fn new(left: &str, right: &str) -> Self {
+    /// An empty side takes the other side's final-newline state.
+    pub fn new(mut left: TextFile, mut right: TextFile) -> Self {
+        let (lf, rf) = (left.final_newline, right.final_newline);
+        if left.lines.is_empty() {
+            left.final_newline = rf;
+        }
+        if right.lines.is_empty() {
+            right.final_newline = lf;
+        }
         DiffDoc {
-            left: lines_of(left),
-            right: lines_of(right),
+            left,
+            right,
             ..Default::default()
         }
     }
 
+    pub fn from_bytes(left: &[u8], right: &[u8]) -> Self {
+        Self::new(TextFile::load(left), TextFile::load(right))
+    }
+
+    /// The decoded left lines, for diff and display.
+    pub fn left_texts(&self) -> Vec<&str> {
+        self.left.texts()
+    }
+
+    pub fn right_texts(&self) -> Vec<&str> {
+        self.right.texts()
+    }
+
     /// The hunks for the current text.
     pub fn hunks(&self, opts: &DiffOptions) -> Vec<Hunk> {
-        let a: Vec<&str> = self.left.iter().map(String::as_str).collect();
-        let b: Vec<&str> = self.right.iter().map(String::as_str).collect();
+        let a = self.left_texts();
+        let b = self.right_texts();
         hunks_of(&diff::diff_lines(&a, &b, opts), a.len(), b.len())
     }
 
@@ -85,28 +109,33 @@ impl DiffDoc {
     }
 
     pub fn apply(&mut self, hunk: Hunk, op: BlockOp) {
-        let l: Vec<String> = self.left[hunk.left..hunk.left + hunk.left_len].to_vec();
-        let r: Vec<String> = self.right[hunk.right..hunk.right + hunk.right_len].to_vec();
+        let l = &self.left.lines[hunk.left..hunk.left + hunk.left_len];
+        let r = &self.right.lines[hunk.right..hunk.right + hunk.right_len];
+        // Lines moved to the other side take that side's line ending.
+        let (l_to_right, r_to_left) = (self.copied(l, Side::Right), self.copied(r, Side::Left));
+        let (l, r) = (l.to_vec(), r.to_vec());
         match op {
-            BlockOp::UseLeftBlock => self.replace_right(hunk, l),
-            BlockOp::UseBothLeftFirst => self.replace_right(hunk, [l, r].concat()),
-            BlockOp::UseBothRightFirst => self.replace_right(hunk, [r, l].concat()),
-            BlockOp::PrependRightToLeft => self.replace_left(hunk, [r, l].concat()),
-            BlockOp::ReplaceLeftByRight => self.replace_left(hunk, r),
-            BlockOp::AppendRightToLeft => self.replace_left(hunk, [l, r].concat()),
+            BlockOp::UseLeftBlock => self.replace_right(hunk, l_to_right),
+            BlockOp::UseBothLeftFirst => self.replace_right(hunk, [l_to_right, r].concat()),
+            BlockOp::UseBothRightFirst => self.replace_right(hunk, [r, l_to_right].concat()),
+            BlockOp::PrependRightToLeft => self.replace_left(hunk, [r_to_left, l].concat()),
+            BlockOp::ReplaceLeftByRight => self.replace_left(hunk, r_to_left),
+            BlockOp::AppendRightToLeft => self.replace_left(hunk, [l, r_to_left].concat()),
         }
     }
 
     /// "Use this whole file" from the left: right := left.
     pub fn use_left_file(&mut self) {
-        self.right = self.left.clone();
+        self.right.lines = self.copied(&self.left.lines, Side::Right);
+        self.fix_endings(Side::Right);
         self.marks.clear();
         self.right_modified = true;
     }
 
     /// "Use whole other file" from the right onto the left: left := right.
     pub fn use_right_file(&mut self) {
-        self.left = self.right.clone();
+        self.left.lines = self.copied(&self.right.lines, Side::Left);
+        self.fix_endings(Side::Left);
         self.left_modified = true;
     }
 
@@ -139,17 +168,57 @@ impl DiffDoc {
         }
     }
 
-    pub fn right_text(&self, eol: &str) -> String {
-        join(&self.right, eol)
+    /// The right file's bytes for saving, or why it cannot be saved.
+    pub fn right_bytes(&self) -> Result<Vec<u8>, SaveError> {
+        self.right.to_bytes()
     }
 
-    pub fn left_text(&self, eol: &str) -> String {
-        join(&self.left, eol)
+    pub fn left_bytes(&self) -> Result<Vec<u8>, SaveError> {
+        self.left.to_bytes()
     }
 
-    fn replace_right(&mut self, h: Hunk, new: Vec<String>) {
+    fn file(&self, side: Side) -> (&TextFile, &TextFile) {
+        match side {
+            Side::Left => (&self.left, &self.right),
+            Side::Right => (&self.right, &self.left),
+        }
+    }
+
+    /// The line ending of lines that land on `side`: its usual one, else the
+    /// other side's, else LF (`UseViewBlock` in TortoiseGitMerge).
+    fn eol_for(&self, side: Side) -> Eol {
+        let (dst, src) = self.file(side);
+        dst.usual_eol.or(src.usual_eol).unwrap_or(Eol::Lf)
+    }
+
+    fn copied(&self, lines: &[Line], to: Side) -> Vec<Line> {
+        let eol = self.eol_for(to);
+        lines.iter().map(|l| Line { eol, ..l.clone() }).collect()
+    }
+
+    /// Every line but the last ends with a terminator; the last has one only
+    /// when the file ended with one as loaded.
+    fn fix_endings(&mut self, side: Side) {
+        let eol = self.eol_for(side);
+        let file = match side {
+            Side::Left => &mut self.left,
+            Side::Right => &mut self.right,
+        };
+        let final_newline = file.final_newline;
+        let n = file.lines.len();
+        for (i, l) in file.lines.iter_mut().enumerate() {
+            if i + 1 == n && !final_newline {
+                l.eol = Eol::None;
+            } else if l.eol == Eol::None {
+                l.eol = eol;
+            }
+        }
+    }
+
+    fn replace_right(&mut self, h: Hunk, new: Vec<Line>) {
         let n = new.len();
-        self.right.splice(h.right..h.right + h.right_len, new);
+        self.right.lines.splice(h.right..h.right + h.right_len, new);
+        self.fix_endings(Side::Right);
         // Drop marks in the replaced range and shift the ones below it.
         let end = h.right + h.right_len;
         self.marks = self
@@ -161,19 +230,11 @@ impl DiffDoc {
         self.right_modified = true;
     }
 
-    fn replace_left(&mut self, h: Hunk, new: Vec<String>) {
-        self.left.splice(h.left..h.left + h.left_len, new);
+    fn replace_left(&mut self, h: Hunk, new: Vec<Line>) {
+        self.left.lines.splice(h.left..h.left + h.left_len, new);
+        self.fix_endings(Side::Left);
         self.left_modified = true;
     }
-}
-
-fn join(lines: &[String], eol: &str) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut s = lines.join(eol);
-    s.push_str(eol);
-    s
 }
 
 /// Groups an edit script into hunks.
@@ -222,9 +283,14 @@ pub fn hunks_of(edits: &[Edit], left_len: usize, right_len: usize) -> Vec<Hunk> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::textfile::{Encoding, SaveError};
 
     fn doc() -> DiffDoc {
-        DiffDoc::new("a\nb\nc\nd\ne\n", "a\nB\nc\nd\nx\ny\ne\n")
+        DiffDoc::from_bytes(b"a\nb\nc\nd\ne\n", b"a\nB\nc\nd\nx\ny\ne\n")
+    }
+
+    fn hunk(d: &DiffDoc, i: usize) -> Hunk {
+        d.hunks(&DiffOptions::default())[i]
     }
 
     #[test]
@@ -251,23 +317,23 @@ mod tests {
         );
         let mut x = d.clone();
         x.apply(h[0], BlockOp::UseLeftBlock);
-        assert_eq!(x.right_text("\n"), "a\nb\nc\nd\nx\ny\ne\n");
+        assert_eq!(x.right_bytes().unwrap(), b"a\nb\nc\nd\nx\ny\ne\n");
         let mut x = d.clone();
         x.apply(h[0], BlockOp::UseBothLeftFirst);
-        assert_eq!(x.right[1..3], ["b", "B"]);
+        assert_eq!(x.right_texts()[1..3], ["b", "B"]);
         let mut x = d.clone();
         x.apply(h[0], BlockOp::UseBothRightFirst);
-        assert_eq!(x.right[1..3], ["B", "b"]);
+        assert_eq!(x.right_texts()[1..3], ["B", "b"]);
         let mut x = d.clone();
         x.apply(h[1], BlockOp::ReplaceLeftByRight);
-        assert_eq!(x.left_text("\n"), "a\nb\nc\nd\nx\ny\ne\n");
+        assert_eq!(x.left_bytes().unwrap(), b"a\nb\nc\nd\nx\ny\ne\n");
         assert!(x.left_modified && !x.right_modified);
         let mut x = d.clone();
         x.apply(h[0], BlockOp::PrependRightToLeft);
-        assert_eq!(x.left[1..3], ["B", "b"]);
+        assert_eq!(x.left_texts()[1..3], ["B", "b"]);
         let mut x = d.clone();
         x.apply(h[0], BlockOp::AppendRightToLeft);
-        assert_eq!(x.left[1..3], ["b", "B"]);
+        assert_eq!(x.left_texts()[1..3], ["b", "B"]);
         assert_eq!(d.hunk_at(&o, None, Some(5)), Some(h[1]));
         assert_eq!(d.hunk_at(&o, Some(0), None), None);
         let mut x = d.clone();
@@ -283,7 +349,7 @@ mod tests {
         d.mark(h[1], true);
         assert!(d.is_marked(h[1]) && !d.is_marked(h[0]));
         d.leave_only_marked(&o);
-        assert_eq!(d.right_text("\n"), "a\nb\nc\nd\nx\ny\ne\n");
+        assert_eq!(d.right_bytes().unwrap(), b"a\nb\nc\nd\nx\ny\ne\n");
         // Marks shift when an earlier block grows.
         let mut d = doc();
         let h = d.hunks(&o);
@@ -295,5 +361,98 @@ mod tests {
             d.marks
         );
         d.mark(h[1], false);
+    }
+
+    #[test]
+    fn latin1_hunk_from_the_other_side_keeps_every_other_byte() {
+        let left = b"caf\xE9\nna\xEFve \x80\nend\n";
+        let right = b"caf\xE9\nNA\xCFVE\nend\n";
+        let mut d = DiffDoc::from_bytes(left, right);
+        d.apply(hunk(&d, 0), BlockOp::UseLeftBlock);
+        let out = d.right_bytes().unwrap();
+        assert_eq!(out, left);
+        assert!(!out.windows(3).any(|w| w == b"\xEF\xBF\xBD"));
+        // The other direction leaves the right file untouched.
+        let mut d = DiffDoc::from_bytes(left, right);
+        d.apply(hunk(&d, 0), BlockOp::ReplaceLeftByRight);
+        assert_eq!(d.left_bytes().unwrap(), right);
+        assert_eq!(d.right_bytes().unwrap(), right);
+    }
+
+    #[test]
+    fn copied_lines_take_the_destination_line_ending() {
+        // CRLF is the right file's usual terminator; one line ends in LF.
+        let left = b"a\nb\nc\nd\n";
+        let right = b"a\r\nB\r\nc\nd\r\n";
+        let mut d = DiffDoc::from_bytes(left, right);
+        d.apply(hunk(&d, 0), BlockOp::UseLeftBlock);
+        assert_eq!(d.right_bytes().unwrap(), b"a\r\nb\r\nc\nd\r\n");
+        // A destination without a terminator of its own takes the other side's.
+        let mut d = DiffDoc::from_bytes(b"x\r\ny\r\n", b"z");
+        d.use_left_file();
+        assert_eq!(d.right_bytes().unwrap(), b"x\r\ny");
+        // Neither side has one: LF.
+        let mut d = DiffDoc::from_bytes(b"x", b"y");
+        d.apply(hunk(&d, 0), BlockOp::UseBothLeftFirst);
+        assert_eq!(d.right_bytes().unwrap(), b"x\ny");
+    }
+
+    #[test]
+    fn a_file_without_a_final_newline_does_not_gain_one() {
+        let right = b"a\nB\nc\nD";
+        // A block in the middle.
+        let mut d = DiffDoc::from_bytes(b"a\nb\nc\nD\n", right);
+        d.apply(hunk(&d, 0), BlockOp::UseLeftBlock);
+        assert_eq!(d.right_bytes().unwrap(), b"a\nb\nc\nD");
+        // A block that replaces the last line.
+        let mut d = DiffDoc::from_bytes(b"a\nB\nc\nd\n", right);
+        d.apply(hunk(&d, 0), BlockOp::UseLeftBlock);
+        assert_eq!(d.right_bytes().unwrap(), b"a\nB\nc\nd");
+        // A block appended after the last line.
+        let mut d = DiffDoc::from_bytes(b"a\nB\nc\nD\ne\n", right);
+        d.apply(hunk(&d, 0), BlockOp::UseLeftBlock);
+        assert_eq!(d.right_bytes().unwrap(), b"a\nB\nc\nD\ne");
+        let mut d = DiffDoc::from_bytes(b"a\nB\nc\nD\ne\n", right);
+        d.use_left_file();
+        assert_eq!(d.right_bytes().unwrap(), b"a\nB\nc\nD\ne");
+    }
+
+    #[test]
+    fn a_file_with_a_final_newline_keeps_it() {
+        let mut d = DiffDoc::from_bytes(b"a\nB", b"a\nb\n");
+        d.apply(hunk(&d, 0), BlockOp::UseLeftBlock);
+        assert_eq!(d.right_bytes().unwrap(), b"a\nB\n");
+        // An empty file takes the other side's final-newline state.
+        let mut d = DiffDoc::from_bytes(b"a\nb", b"");
+        d.use_left_file();
+        assert_eq!(d.right_bytes().unwrap(), b"a\nb");
+        let mut d = DiffDoc::from_bytes(b"", b"a\r\nb\r\n");
+        d.use_right_file();
+        assert_eq!(d.left_bytes().unwrap(), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn lines_from_another_encoding_are_converted_or_refused() {
+        let left = "x\né and €\n→\n".as_bytes();
+        let right = b"x\nold\nold2\n";
+        let mut right1252 = right.to_vec();
+        right1252.extend_from_slice(b"\xFF\n");
+        let mut d = DiffDoc::from_bytes(left, &right1252);
+        assert_eq!(d.right.encoding, Encoding::Windows1252);
+        let h = hunk(&d, 0);
+        assert_eq!((h.left, h.left_len, h.right, h.right_len), (1, 2, 1, 3));
+        // Only the first copied line: "é and €".
+        let one = Hunk { left_len: 1, ..h };
+        let mut x = d.clone();
+        x.apply(one, BlockOp::UseLeftBlock);
+        assert_eq!(x.right_bytes().unwrap(), b"x\n\xE9 and \x80\n");
+        d.apply(h, BlockOp::UseLeftBlock);
+        assert_eq!(
+            d.right_bytes(),
+            Err(SaveError::Unencodable {
+                line: 3,
+                encoding: Encoding::Windows1252
+            })
+        );
     }
 }
