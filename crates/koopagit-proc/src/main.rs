@@ -95,6 +95,11 @@ const COMMANDS: &[(&str, Needs)] = &[
 
 fn main() -> ExitCode {
     koopagit_dialogs::platform::init();
+    // `DeleteOldTempFiles`, in the background so the command never waits for it.
+    std::thread::spawn(|| {
+        let root = koopagit_core::tools::temp_dir();
+        let _ = koopagit_core::tempfiles::purge(&root, std::time::SystemTime::now());
+    });
     let args: Vec<String> = std::env::args().skip(1).collect();
     let invocation = if cli::is_upstream_syntax(&args) {
         match Invocation::parse(&args) {

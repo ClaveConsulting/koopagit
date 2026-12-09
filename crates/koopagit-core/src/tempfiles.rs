@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Name of the lock file inside a session directory.
 pub const LOCK_FILE: &str = ".lock";
@@ -103,6 +103,82 @@ pub fn rev_for_name(rev: &str) -> String {
         .collect()
 }
 
+/// How old an entry must be before the launcher purges it (`DeleteOldTempFiles`).
+pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether `dir` is a session directory: its name starts with `s` and it holds `.lock`.
+fn is_session(dir: &Path) -> bool {
+    dir.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('s'))
+        && dir.join(LOCK_FILE).is_file()
+}
+
+/// Whether a process holds a lock on the session directory `dir`: an exclusive
+/// `try_lock` on its `.lock` would block. The probe's lock is released on return.
+pub fn in_use(dir: &Path) -> bool {
+    File::open(dir.join(LOCK_FILE))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// The entries directly inside `root` that a cleaner may remove: every entry but
+/// the sessions in use, and with `older_than` only those last modified before it.
+fn removable(root: &Path, older_than: Option<SystemTime>) -> Vec<(PathBuf, bool)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if let Some(limit) = older_than
+                && meta.modified().map_or(true, |m| m >= limit)
+            {
+                return None;
+            }
+            let dir = meta.is_dir();
+            if dir && is_session(&path) && in_use(&path) {
+                return None;
+            }
+            Some((path, dir))
+        })
+        .collect()
+}
+
+fn remove_all(entries: Vec<(PathBuf, bool)>) -> usize {
+    entries
+        .into_iter()
+        .filter(|(path, dir)| {
+            if *dir {
+                std::fs::remove_dir_all(path).is_ok()
+            } else {
+                std::fs::remove_file(path).is_ok()
+            }
+        })
+        .count()
+}
+
+/// The launcher's purge (`DeleteOldTempFiles`): removes each entry of `root`
+/// last modified more than [`MAX_AGE`] before `now`, except sessions in use.
+/// Directories go with their contents.
+pub fn purge(root: &Path, now: SystemTime) -> io::Result<()> {
+    std::fs::metadata(root)?;
+    let limit = now.checked_sub(MAX_AGE).unwrap_or(UNIX_EPOCH);
+    remove_all(removable(root, Some(limit)));
+    Ok(())
+}
+
+/// Settings > Saved Data > "Temp files" > Clear: removes every entry of `root`
+/// except the sessions in use, and returns how many went.
+pub fn clear(root: &Path) -> usize {
+    remove_all(removable(root, None))
+}
+
+/// The number of entries [`clear`] would remove.
+pub fn clear_count(root: &Path) -> usize {
+    removable(root, None).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +217,57 @@ mod tests {
             probe.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
+    }
+
+    /// A test root with a loose file, an old `restore-<pid>` directory, a session
+    /// nobody uses and a session the test holds. The held lock is returned.
+    fn sample_root() -> (tempfile::TempDir, File) {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        std::fs::write(r.join("a-HEAD.txt"), "old").unwrap();
+        std::fs::create_dir_all(r.join("restore-123/src")).unwrap();
+        std::fs::write(r.join("restore-123/src/x.rs"), "copy").unwrap();
+        for s in ["s1-1", "s2-2"] {
+            std::fs::create_dir(r.join(s)).unwrap();
+            std::fs::write(r.join(s).join(LOCK_FILE), "").unwrap();
+            std::fs::write(r.join(s).join("f.000.txt"), "x").unwrap();
+        }
+        let held = File::open(r.join("s2-2").join(LOCK_FILE)).unwrap();
+        held.lock_shared().unwrap();
+        (root, held)
+    }
+
+    fn names(root: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn purge_removes_old_entries_and_keeps_sessions_in_use() {
+        let (root, _held) = sample_root();
+        let all = names(root.path());
+        purge(root.path(), SystemTime::now()).unwrap();
+        assert_eq!(names(root.path()), all, "recent entries are kept");
+
+        let later = SystemTime::now() + std::time::Duration::from_secs(2 * 24 * 3600);
+        purge(root.path(), later).unwrap();
+        assert_eq!(names(root.path()), ["s2-2"]);
+        assert!(root.path().join("s2-2/f.000.txt").exists());
+        assert!(in_use(&root.path().join("s2-2")));
+    }
+
+    #[test]
+    fn clear_removes_everything_but_sessions_in_use() {
+        let (root, _held) = sample_root();
+        assert_eq!(clear_count(root.path()), 3);
+        assert_eq!(clear(root.path()), 3);
+        assert_eq!(names(root.path()), ["s2-2"]);
+        assert_eq!(clear_count(root.path()), 0);
+        assert!(!in_use(&root.path().join("s1-1")));
     }
 }

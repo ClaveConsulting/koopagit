@@ -32,6 +32,7 @@ platform forces a change.
 | PuTTY / Pageant | "Autoload Putty Key" options and TortoiseGitPlink. | Not offered; git uses the platform's SSH agent/config. | PuTTY/Pageant are Windows-specific. |
 | Recycle bin | Revert and Clean up move files to the recycle bin by default (`RevertWithRecycleBin`). | The platform trash via the `trash` crate (Windows Recycle Bin, macOS Trash, freedesktop Trash). Files that cannot be trashed are listed; Revert then restores them anyway. | The recycle bin is a Windows shell feature; each platform has its own trash API. |
 | Separators on old git | Always passes `--end-of-options` before revisions and `--` before remote names (it relies on a current Git for Windows). | Same command lines, except on older git: `checkout` and `reset` run without `--end-of-options` before 2.44, `remote rename` without `--` before 2.36, and `remote rm`/`remove` without `--` before 2.38 (the progress log shows the line actually run). The separator is kept when the next argument starts with `-`, so such input still fails. | Linux and WSL use the distribution's git (Ubuntu 22.04: 2.34, 24.04: 2.43), where these commands treat the separator as an argument ("only one reference expected, 2 given", "usage: git remote rename ..."). |
+| Temp file purge | `DeleteOldTempFiles` runs after the command and deletes temp files whose creation time is more than one day ago; it removes only empty directories. | `koopagit-proc` purges when it starts, on a background thread. It removes entries of the KoopaGit temp directory last modified more than one day ago, directories with their contents, and never a session directory that a running KoopaGit process holds. | A launcher that opens a long-lived dialog would otherwise purge only when the dialog closes. Linux does not always report creation times. A dialog left open for days must keep its restore copies. |
 ## Remote operations (Push, Pull, Fetch, Sync, Clone)
 
 - **PuTTY key / Pageant** ("Autoload Putty Key", "Load Putty Key", `remote.<name>.puttykeyfile`): omitted. PuTTY and Pageant are Windows-only; on every platform KoopaGit relies on git's own SSH configuration (ssh-agent, `core.sshCommand`).
@@ -56,6 +57,7 @@ platform forces a change.
 | Diff Viewer | Per-extension "Advanced..." dialog. | Not offered in the UI (the `DiffTools\.<ext>` / `MergeTools\.<ext>` settings are honoured). | Not implemented yet. |
 | Stub pages | Credential, Issue Tracker Integration (COM providers), Icon Set. | Show "Not available in KoopaGit yet." | Credential helpers are set by the First Start Wizard; providers and icon sets are Windows-specific. |
 | Small UI differences | Tri-state "Select/deselect all"; hierarchical-config hint box. | Plain button; no hint box. Switching config level discards unsaved edits on that page. | Slint widget set. |
+| Saved Data: Temp files "Clear" | Deletes every temp file it can. | Skips the files of running KoopaGit processes (session directories with a held lock); the count beside the button leaves them out. | The issue asks for it, and Linux and macOS do not stop the deletion of an open file the way Windows does. |
 
 ## Diff, merge and blame viewers
 

@@ -12,7 +12,7 @@ use koopagit_core::Repo;
 use koopagit_core::gitconfig::{self, ConfigScope, GitConfig};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::{Settings, keys};
-use koopagit_core::tools;
+use koopagit_core::{tempfiles, tools};
 use koopagit_shell::menu::{bits, settings_entries};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -324,9 +324,7 @@ impl State {
                 .iter()
                 .filter(|k| self.settings.get(k).is_some())
                 .count(),
-            ClearTarget::TempFiles => std::fs::read_dir(tools::temp_dir())
-                .map(|d| d.count())
-                .unwrap_or(0),
+            ClearTarget::TempFiles => tempfiles::clear_count(&tools::temp_dir()),
             ClearTarget::LogCache | ClearTarget::Authentication => 0,
         }
     }
@@ -356,7 +354,7 @@ impl State {
                 }
             }
             ClearTarget::TempFiles => {
-                let _ = std::fs::remove_dir_all(tools::temp_dir());
+                tempfiles::clear(&tools::temp_dir());
             }
             ClearTarget::LogCache | ClearTarget::Authentication => {}
         }
