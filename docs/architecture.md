@@ -19,7 +19,7 @@ docs/spec                  behaviour specs extracted from upstream TortoiseGit
 1. A file manager asks for a menu or a status:
    - Windows: the in-process DLL calls `koopagit-shell` logic directly.
    - macOS/Linux: the extension runs `koopagit-shell menu ...` (JSON) or
-     `koopagit-shell status ...` (`overlay<TAB>path` lines).
+     `koopagit-shell status ...` (NUL-terminated `overlay<TAB>path` records).
 2. Clicking a menu item runs its `invoke` array (`koopagit-shell invoke ...`),
    which starts `koopagit-proc` detached with TortoiseGitProc-compatible
    arguments (multiple paths via `/pathfile:`).

@@ -139,7 +139,7 @@ class FinderSync: FIFinderSync {
         let paths = names.filter { $0 != ".git" }.map { (dir as NSString).appendingPathComponent($0) }
         var result: [String: String] = [:]
         if !paths.isEmpty, let out = runHelper(["status"] + paths) {
-            for line in out.split(separator: "\n") {
+            for line in out.split(separator: "\0") {
                 let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
                 if parts.count == 2 { result[parts[1]] = parts[0] }
             }
