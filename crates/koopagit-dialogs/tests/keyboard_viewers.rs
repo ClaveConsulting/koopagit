@@ -208,6 +208,12 @@ fn conflict_editor_save_and_exit() {
     dlg.set_can_save(true);
     ctrl(w, "s");
     assert_eq!(saved.get(), 1);
+    // A file KoopaGitMerge cannot write back: Save stays off, but Ctrl+S
+    // reaches the controller so it can say why.
+    dlg.set_can_save(false);
+    dlg.set_read_only(true);
+    ctrl(w, "s");
+    assert_eq!(saved.get(), 2);
     press(w, K::Escape);
     ctrl(w, "q");
     ctrl(w, "w");

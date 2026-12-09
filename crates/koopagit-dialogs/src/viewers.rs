@@ -7,12 +7,13 @@ use std::rc::Rc;
 
 use koopagit_core::Repo;
 use koopagit_core::blame::{Blame, BlameOptions};
-use koopagit_core::conflict::{self, Choice, Segment};
+use koopagit_core::conflict::{self, Choice, ConflictFile, Segment};
 use koopagit_core::diff::{self, DiffOptions, RowKind, Whitespace};
 use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
 use koopagit_core::settings::Settings;
+use koopagit_core::textfile::{Line, TextFile};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
@@ -60,11 +61,9 @@ where
     );
 }
 
-/// Reads a text file, tolerating invalid UTF-8 and a missing file.
-fn read_text(p: &Path) -> String {
-    std::fs::read(p)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default()
+/// Reads a file for KoopaGitMerge; a missing file loads as an empty one.
+fn read_file(p: &Path) -> TextFile {
+    TextFile::load(&std::fs::read(p).unwrap_or_default())
 }
 
 /// Expands tabs to 4 columns for display.
@@ -157,6 +156,73 @@ pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff
     }
 }
 
+/// Which sides of the two-way window can be edited: a side must be writable,
+/// and neither file may be read-only for its encoding (a block taken from such
+/// a file could carry text that is not exact).
+fn editable_sides(writable: (bool, bool), left: &TextFile, right: &TextFile) -> (bool, bool) {
+    let exact = left.read_only.is_none() && right.read_only.is_none();
+    (writable.0 && exact, writable.1 && exact)
+}
+
+/// The status-line note for files that are read-only for their encoding;
+/// empty when there are none.
+fn read_only_note(left: &TextFile, right: &TextFile) -> String {
+    let notes: Vec<String> = [("Left", left), ("Right", right)]
+        .iter()
+        .filter_map(|(side, f)| {
+            f.read_only
+                .map(|r| format!("{side} file is read-only: {}.", r.reason()))
+        })
+        .collect();
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("{} Block commands are off.", notes.join(" "))
+    }
+}
+
+/// Saves the modified sides among `save_left` / `save_right`. Every side is
+/// built first; when one cannot be encoded, no file is written. The error is
+/// the status-line message.
+fn save_sides(
+    doc: &mut DiffDoc,
+    left: &Path,
+    right: &Path,
+    save_left: bool,
+    save_right: bool,
+) -> Result<(), String> {
+    let mut built = Vec::new();
+    let mut errors = Vec::new();
+    if save_right && doc.right_modified {
+        match doc.right_bytes() {
+            Ok(b) => built.push((false, b)),
+            Err(e) => errors.push(format!("{}: {e}", right.display())),
+        }
+    }
+    if save_left && doc.left_modified {
+        match doc.left_bytes() {
+            Ok(b) => built.push((true, b)),
+            Err(e) => errors.push(format!("{}: {e}", left.display())),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("{}. Nothing was saved.", errors.join("; ")));
+    }
+    for (is_left, bytes) in built {
+        let path = if is_left { left } else { right };
+        match std::fs::write(path, bytes) {
+            Ok(()) if is_left => doc.left_modified = false,
+            Ok(()) => doc.right_modified = false,
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// Shows two files side by side. `line` scrolls to that (1-based) right-hand line.
 pub fn run_diff(
     left: &Path,
@@ -167,11 +233,14 @@ pub fn run_diff(
 ) -> DialogResult {
     let dlg = DiffViewer::new()?;
     crate::diffpane::apply_font(&dlg, &koopagit_core::settings::Settings::load_default());
-    let left_raw = read_text(left);
-    let right_raw = read_text(right);
-    let doc = Rc::new(RefCell::new(DiffDoc::new(&left_raw, &right_raw)));
-    let eol = |t: &str| if t.contains("\r\n") { "\r\n" } else { "\n" };
-    let (left_eol, right_eol) = (eol(&left_raw), eol(&right_raw));
+    let doc = Rc::new(RefCell::new(DiffDoc::new(
+        read_file(left),
+        read_file(right),
+    )));
+    let note = {
+        let doc = doc.borrow();
+        read_only_note(&doc.left, &doc.right)
+    };
     dlg.set_dialog_title(format!("{left_title} - {right_title} - KoopaGitMerge").into());
     dlg.set_left_title(left_title.into());
     dlg.set_right_title(right_title.into());
@@ -206,26 +275,28 @@ pub fn run_diff(
             let doc = doc.borrow();
             menu_cache.invalidate();
             d.set_can_save(doc.left_modified || doc.right_modified);
-            let a: Vec<&str> = doc.left.iter().map(String::as_str).collect();
-            let b: Vec<&str> = doc.right.iter().map(String::as_str).collect();
+            let a = doc.left_texts();
+            let b = doc.right_texts();
             let fd = lines_diff(&a, &b, &opts);
             let differences = fd.blocks.len();
             let job = HighlightJob::of(&highlight_path, &fd);
             pane.replace(Rc::new(fd));
             highlighter.submit(job);
-            d.set_status_text(
-                if differences == 0 {
-                    "The files are identical".to_owned()
-                } else {
-                    format!(
-                        "{} difference(s)  -  Left: {} lines  Right: {} lines",
-                        differences,
-                        a.len(),
-                        b.len()
-                    )
-                }
-                .into(),
-            );
+            let mut status = if differences == 0 {
+                "The files are identical".to_owned()
+            } else {
+                format!(
+                    "{} difference(s)  -  Left: {} lines  Right: {} lines",
+                    differences,
+                    a.len(),
+                    b.len()
+                )
+            };
+            if !note.is_empty() {
+                status.push_str("  -  ");
+                status.push_str(&note);
+            }
+            d.set_status_text(status.into());
         }
     };
     recompute();
@@ -238,7 +309,10 @@ pub fn run_diff(
     }
     // Block menus and editing (spec-menus.md §8.3/§8.4, two-pane).
     let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
-    let (left_writable, right_writable) = (writable(left), writable(right));
+    let (left_writable, right_writable) = {
+        let doc = doc.borrow();
+        editable_sides((writable(left), writable(right)), &doc.left, &doc.right)
+    };
     // The menus get list rows; the hunk is found from the diff row shown there.
     let hunk_at_row = {
         let pane = pane.clone();
@@ -325,9 +399,9 @@ pub fn run_diff(
                     ViewAction::Copy => {
                         if let Some(h) = hunk {
                             let lines = if pane == 0 {
-                                &doc.left[h.left..h.left + h.left_len]
+                                &doc.left_texts()[h.left..h.left + h.left_len]
                             } else {
-                                &doc.right[h.right..h.right + h.right_len]
+                                &doc.right_texts()[h.right..h.right + h.right_len]
                             };
                             let _ = crate::clipboard::copy(&lines.join("\n"));
                         }
@@ -366,29 +440,11 @@ pub fn run_diff(
                 return false;
             };
             let mut doc = doc.borrow_mut();
-            let mut errors = Vec::new();
-            if save_right && doc.right_modified {
-                match std::fs::write(&right, doc.right_text(right_eol)) {
-                    Ok(()) => doc.right_modified = false,
-                    Err(e) => errors.push(format!("{}: {e}", right.display())),
-                }
-            }
-            if save_left && doc.left_modified {
-                match std::fs::write(&left, doc.left_text(left_eol)) {
-                    Ok(()) => doc.left_modified = false,
-                    Err(e) => errors.push(format!("{}: {e}", left.display())),
-                }
-            }
+            let result = save_sides(&mut doc, &left, &right, save_left, save_right);
             d.set_can_save(doc.left_modified || doc.right_modified);
-            d.set_status_text(
-                if errors.is_empty() {
-                    "Saved.".to_owned()
-                } else {
-                    errors.join("; ")
-                }
-                .into(),
-            );
-            errors.is_empty()
+            let ok = result.is_ok();
+            d.set_status_text(result.err().unwrap_or_else(|| "Saved.".to_owned()).into());
+            ok
         })
     };
     {
@@ -499,8 +555,8 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
     for s in segments {
         match s {
             Segment::Common(lines) => rows.extend(lines.iter().map(|l| ConflictRow {
-                ltext: display(l.trim_end_matches('\n')).into(),
-                rtext: display(l.trim_end_matches('\n')).into(),
+                ltext: display(&l.text).into(),
+                rtext: display(&l.text).into(),
                 kind: 0,
                 block: -1,
                 resolved: false,
@@ -530,11 +586,7 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
                     .into(),
                 });
                 for i in 0..c.ours.len().max(c.theirs.len()) {
-                    let t = |v: &Vec<String>| {
-                        v.get(i)
-                            .map(|l| display(l.trim_end_matches('\n')))
-                            .unwrap_or_default()
-                    };
+                    let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
                     rows.push(ConflictRow {
                         ltext: t(&c.theirs).into(),
                         rtext: t(&c.ours).into(),
@@ -551,30 +603,63 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
     rows
 }
 
-/// Merged preview: resolved blocks rendered, unresolved ones kept with markers.
-fn merged_preview(segments: &[Segment], choices: &[Choice]) -> String {
-    let mut out = String::new();
+/// Merged preview: resolved blocks rendered, unresolved ones kept with
+/// markers. Marker lines use the file's usual line ending.
+fn merged_preview(file: &ConflictFile, choices: &[Choice]) -> String {
+    let marker = |text: String| Line {
+        text,
+        eol: file.usual_eol,
+        ..Default::default()
+    };
+    let mut lines: Vec<Line> = Vec::new();
     let mut k = 0;
-    for s in segments {
+    for s in &file.segments {
         match s {
-            Segment::Common(lines) => lines.iter().for_each(|l| out.push_str(l)),
+            Segment::Common(common) => lines.extend(common.iter().cloned()),
             Segment::Conflict(c) => {
                 let choice = choices.get(k).copied().unwrap_or_default();
-                if choice == Choice::Unresolved {
-                    out.push_str(&format!("<<<<<<< {}\n", c.ours_label));
-                    c.ours.iter().for_each(|l| out.push_str(l));
-                    out.push_str("=======\n");
-                    c.theirs.iter().for_each(|l| out.push_str(l));
-                    out.push_str(&format!(">>>>>>> {}\n", c.theirs_label));
-                } else {
-                    let one = vec![Segment::Conflict(c.clone())];
-                    out.push_str(&conflict::render(&one, &[choice]).unwrap_or_default());
+                match conflict::chosen(c, choice) {
+                    Some(kept) => lines.extend(kept.into_iter().cloned()),
+                    None => {
+                        lines.push(marker(format!("<<<<<<< {}", c.ours_label)));
+                        lines.extend(c.ours.iter().cloned());
+                        lines.push(marker("=======".to_owned()));
+                        lines.extend(c.theirs.iter().cloned());
+                        lines.push(marker(format!(">>>>>>> {}", c.theirs_label)));
+                    }
                 }
                 k += 1;
             }
         }
     }
-    out
+    let refs: Vec<&Line> = lines.iter().collect();
+    conflict::terminated(&refs, file.usual_eol)
+        .into_iter()
+        .map(|(l, eol)| format!("{}{}", l.text, eol.as_str()))
+        .collect()
+}
+
+/// The conflict editor's status line.
+fn conflict_status(count: usize, open: usize, file: &ConflictFile) -> String {
+    let mut status = if count == 0 {
+        "No conflict markers found in this file.".to_owned()
+    } else {
+        format!("{count} conflict(s), {open} unresolved")
+    };
+    if let Some(note) = cannot_save(file) {
+        if count > 0 {
+            status.push('.');
+        }
+        status.push(' ');
+        status.push_str(&note);
+    }
+    status
+}
+
+/// Why the conflict editor cannot save `file`, if it cannot.
+fn cannot_save(file: &ConflictFile) -> Option<String> {
+    file.read_only
+        .map(|r| format!("KoopaGitMerge cannot save this file: {}.", r.reason()))
 }
 
 /// Titles and options for the conflict editor.
@@ -590,9 +675,12 @@ pub struct ConflictArgs {
 /// Three-way conflict editor on a file with conflict markers. After saving it
 /// offers to mark the file resolved (`/command:resolve /noquestion /silent`).
 pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
-    let text = read_text(&args.merged);
-    let segments = Rc::new(conflict::parse(&text));
-    let count = segments
+    let file = Rc::new(conflict::parse(
+        &std::fs::read(&args.merged).unwrap_or_default(),
+    ));
+    let read_only = file.read_only.is_some();
+    let count = file
+        .segments
         .iter()
         .filter(|s| matches!(s, Segment::Conflict(_)))
         .count();
@@ -608,40 +696,36 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
     dlg.set_left_title(args.theirs_title.clone().into());
     dlg.set_right_title(args.mine_title.clone().into());
     dlg.set_merged_title(args.merged_title.clone().into());
+    dlg.set_read_only(read_only);
     let choices = Rc::new(RefCell::new(vec![Choice::Unresolved; count]));
     let model = Rc::new(VecModel::<ConflictRow>::default());
     dlg.set_rows(ModelRc::from(model.clone()));
 
     let refresh = {
         let weak = dlg.as_weak();
-        let segments = segments.clone();
+        let file = file.clone();
         let choices = choices.clone();
         let model = model.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
             let ch = choices.borrow();
-            model.set_vec(conflict_rows(&segments, &ch));
-            d.set_merged_text(merged_preview(&segments, &ch).into());
+            model.set_vec(conflict_rows(&file.segments, &ch));
+            d.set_merged_text(merged_preview(&file, &ch).into());
             let open = ch.iter().filter(|c| **c == Choice::Unresolved).count();
-            d.set_status_text(
-                if count == 0 {
-                    "No conflict markers found in this file.".to_owned()
-                } else {
-                    format!("{count} conflict(s), {open} unresolved")
-                }
-                .into(),
-            );
-            d.set_can_save(count > 0 && open == 0);
-            d.set_modified(open < count);
+            d.set_status_text(conflict_status(count, open, &file).into());
+            // A file that cannot be written back never counts as modified,
+            // so closing asks nothing.
+            d.set_can_save(!read_only && count > 0 && open == 0);
+            d.set_modified(!read_only && open < count);
         }
     };
     refresh();
 
     let header_row = {
-        let segments = segments.clone();
+        let file = file.clone();
         let choices = choices.clone();
         move |block: usize| {
-            conflict_rows(&segments, &choices.borrow())
+            conflict_rows(&file.segments, &choices.borrow())
                 .iter()
                 .position(|r| r.kind == 2 && r.block == block as i32)
         }
@@ -742,7 +826,7 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
     }
     {
         let weak = dlg.as_weak();
-        let segments = segments.clone();
+        let file = file.clone();
         dlg.on_pane_menu_action(move |row, pane, id| {
             let Some(d) = weak.upgrade() else { return };
             let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
@@ -770,7 +854,8 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
                     }
                 }
                 ViewAction::Copy => {
-                    let conflict = segments
+                    let conflict = file
+                        .segments
                         .iter()
                         .filter_map(|s| match s {
                             Segment::Conflict(c) => Some(c),
@@ -779,7 +864,11 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
                         .nth(block.unwrap_or(usize::MAX));
                     if let Some(c) = conflict {
                         let lines = if pane == 0 { &c.theirs } else { &c.ours };
-                        let _ = crate::clipboard::copy(&lines.concat());
+                        let text: String = lines
+                            .iter()
+                            .map(|l| format!("{}{}", l.text, l.eol.as_str()))
+                            .collect();
+                        let _ = crate::clipboard::copy(&text);
                     }
                 }
                 _ => {}
@@ -793,7 +882,7 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
     let closing = Rc::new(std::cell::Cell::new(false));
     {
         let weak = dlg.as_weak();
-        let segments = segments.clone();
+        let file = file.clone();
         let choices = choices.clone();
         let merged = args.merged.clone();
         let saved = saved.clone();
@@ -801,7 +890,15 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
         let closing = closing.clone();
         dlg.on_save(move || {
             let Some(d) = weak.upgrade() else { return };
-            let Some(text) = conflict::render(&segments, &choices.borrow()) else {
+            if let Some(why) = cannot_save(&file) {
+                closing.set(false);
+                ask.set(ConflictAsk::None);
+                d.set_notice_error(true);
+                d.set_notice_text(why.into());
+                d.set_notice_buttons(ModelRc::default());
+                return;
+            }
+            let Some(text) = conflict::render(&file, &choices.borrow()) else {
                 return;
             };
             match std::fs::write(&merged, text) {
@@ -1274,16 +1371,81 @@ mod tests {
     }
 
     #[test]
+    fn save_writes_both_sides_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let (l, r) = (dir.path().join("l.txt"), dir.path().join("r.txt"));
+        let (left, right) = ("a\n→\nm\nL\n".as_bytes(), b"a\n\xE9\nm\nR\n");
+        std::fs::write(&l, left).unwrap();
+        std::fs::write(&r, right).unwrap();
+        let mut doc = DiffDoc::from_bytes(left, right);
+        let o = DiffOptions::default();
+        doc.apply(doc.hunks(&o)[1], BlockOp::ReplaceLeftByRight);
+        // "→" has no Windows-1252 form.
+        doc.apply(doc.hunks(&o)[0], BlockOp::UseLeftBlock);
+        assert_eq!(
+            save_sides(&mut doc, &l, &r, true, true),
+            Err(format!(
+                "{}: line 2 cannot be written in Windows-1252. Nothing was saved.",
+                r.display()
+            ))
+        );
+        assert_eq!(std::fs::read(&l).unwrap(), left);
+        assert_eq!(std::fs::read(&r).unwrap(), right);
+        assert!(doc.left_modified && doc.right_modified);
+        // The left side alone can be saved.
+        assert_eq!(save_sides(&mut doc, &l, &r, true, false), Ok(()));
+        assert_eq!(std::fs::read(&l).unwrap(), "a\n→\nm\nR\n".as_bytes());
+        assert!(!doc.left_modified && doc.right_modified);
+    }
+
+    #[test]
+    fn read_only_file_turns_off_editing_on_both_sides() {
+        let utf16 = TextFile::load(b"\xFF\xFEa\x00\n\x00");
+        let plain = TextFile::load(b"a\n");
+        assert_eq!(editable_sides((true, true), &utf16, &plain), (false, false));
+        assert_eq!(editable_sides((true, true), &plain, &utf16), (false, false));
+        assert_eq!(editable_sides((true, true), &plain, &plain), (true, true));
+        assert_eq!(editable_sides((false, true), &plain, &plain), (false, true));
+        assert_eq!(
+            read_only_note(&plain, &utf16),
+            "Right file is read-only: it is encoded as UTF-16. Block commands are off."
+        );
+        assert_eq!(read_only_note(&plain, &plain), "");
+    }
+
+    #[test]
     fn conflict_rows_and_preview() {
-        let segs = conflict::parse("a\n<<<<<<< HEAD\nm1\nm2\n=======\nt\n>>>>>>> b\nz\n");
-        let rows = conflict_rows(&segs, &[Choice::Unresolved]);
+        let f = conflict::parse(b"a\n<<<<<<< HEAD\nm1\nm2\n=======\nt\n>>>>>>> b\nz\n");
+        let rows = conflict_rows(&f.segments, &[Choice::Unresolved]);
         assert_eq!(
             rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
             [0, 2, 1, 1, 0]
         );
         assert_eq!((rows[3].ltext.as_str(), rows[3].rtext.as_str()), ("", "m2"));
-        assert!(merged_preview(&segs, &[Choice::Unresolved]).contains("<<<<<<< HEAD"));
-        assert_eq!(merged_preview(&segs, &[Choice::Theirs]), "a\nt\nz\n");
+        assert!(merged_preview(&f, &[Choice::Unresolved]).contains("<<<<<<< HEAD"));
+        assert_eq!(merged_preview(&f, &[Choice::Theirs]), "a\nt\nz\n");
+        assert_eq!(conflict_status(1, 1, &f), "1 conflict(s), 1 unresolved");
+        // Marker lines in the preview use the file's own line ending.
+        let f = conflict::parse(b"a\r\n<<<<<<< x\r\nm\r\n=======\r\nt\r\n>>>>>>> y\r\n");
+        assert_eq!(
+            merged_preview(&f, &[Choice::Unresolved]),
+            "a\r\n<<<<<<< x\r\nm\r\n=======\r\nt\r\n>>>>>>> y\r\n"
+        );
+    }
+
+    #[test]
+    fn read_only_conflict_file_says_why() {
+        let f = conflict::parse(
+            b"a\x00\n<<<<<<< x\nm\n=======\nt\n>>>>>>> y\n<<<<<<< x\nm\n=======\nt\n>>>>>>> y\n",
+        );
+        assert_eq!(
+            conflict_status(2, 2, &f),
+            "2 conflict(s), 2 unresolved. KoopaGitMerge cannot save this file: it contains NUL bytes."
+        );
+        assert_eq!(
+            cannot_save(&f).as_deref(),
+            Some("KoopaGitMerge cannot save this file: it contains NUL bytes.")
+        );
     }
 
     #[test]
