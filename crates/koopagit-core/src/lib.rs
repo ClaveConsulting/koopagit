@@ -33,6 +33,7 @@ pub mod repo;
 pub mod settings;
 pub mod state;
 pub mod status;
+pub mod subdiff;
 pub mod tempfiles;
 pub mod textfile;
 pub mod tools;
