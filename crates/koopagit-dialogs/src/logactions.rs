@@ -640,18 +640,24 @@ impl LogActions {
             Vec::new()
         };
         let workdir = self.workdir.clone();
-        let entries = sel.to_vec();
+        // The commits' own fields now; `done` adds what git fetched. The
+        // selected entries themselves are not cloned again.
+        let mut commits: Vec<CopyCommit> = sel.iter().map(|e| self.copy_commit(e, None)).collect();
         let this = self.clone();
         crate::worker::background(
             move || fetch_copy_extra(&workdir, &ids, &tagged, needs),
-            move |extra| {
+            move |mut extra| {
                 if this.copy_generation.get() != generation {
                     return;
                 }
-                let commits: Vec<CopyCommit> = entries
-                    .iter()
-                    .map(|e| this.copy_commit(e, extra.get(&e.id)))
-                    .collect();
+                for c in &mut commits {
+                    // The working-tree row has no id and so no extra.
+                    if let Some(x) = extra.remove(&c.id).filter(|_| !c.id.is_empty()) {
+                        c.notes = x.notes;
+                        c.tag_info = x.tag_info;
+                        c.paths = x.paths;
+                    }
+                }
                 this.put_on_clipboard(action, &commits);
             },
         );
