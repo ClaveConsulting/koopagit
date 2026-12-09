@@ -22,6 +22,18 @@ export struct FileRow {
     lfs-owner: string,
 }
 
+// One column of a FileList (`filelist_actions::file_columns`). `id` is the
+// upstream column number; `sort` is 0 none, 1 ascending, 2 descending;
+// `right` right-aligns the cells.
+export struct FileColumn {
+    id: int,
+    title: string,
+    width: length,
+    visible: bool,
+    right: bool,
+    sort: int,
+}
+
 // Status colours used across dialogs; values come from the active theme.
 export global Colors {
     out property <color> added: Theme.added;
@@ -59,6 +71,13 @@ export global FileListBridge {
     // (it steps through the changes of its diff pane); otherwise the list
     // moves as for a plain arrow key.
     callback change-step(int, int) -> bool;
+    // Header: a left click on column `id` sorts by it.
+    callback header-clicked(int, int);
+    // Header: the user dragged column `id` to a width in logical pixels.
+    callback column-resized(int, int, int);
+    // Column chooser: show or hide column `id`, or go back to the defaults.
+    callback column-toggled(int, int);
+    callback columns-reset(int);
 }
 
 component Cell inherits Text {
@@ -173,14 +192,21 @@ export component LinkLabel {
 export component FileList inherits Rectangle {
     in-out property <[FileRow]> rows;
     in property <bool> checkable: true;
-    in property <bool> show-numstat: true;
     in property <bool> enabled: true;
     // Identifies this list in FileListBridge; enables the context menu when set up.
     in property <int> list-id: 0;
     in property <bool> menu-enabled: false;
-    // Column captions (FileDiffDlg uses "File" / "Action").
-    in property <string> path-header: "Path";
-    in property <string> status-header: "Status";
+    // The allowed columns in upstream order, Path first; hidden ones have
+    // `visible: false`. Path fills the width the others leave.
+    in-out property <[FileColumn]> columns: [
+        { id: 0, title: "Path", visible: true },
+        { id: 2, title: "Extension", width: 70px, visible: true },
+        { id: 3, title: "Status", width: 90px, visible: true },
+    ];
+    // The column chooser's entries (every allowed column but Path); a
+    // right-click on the header opens it when `column-menu` is set.
+    in property <[FileColumn]> chooser;
+    in property <bool> column-menu: false;
     // While the status loads (IDS_STATUSLIST_BUSYMSG): the rows are hidden and
     // keep their selection; clicks, Enter, Space and the context menu do nothing.
     in property <bool> busy: false;
@@ -191,6 +217,20 @@ export component FileList inherits Rectangle {
     callback toggled(int, bool);
     callback activated(int);
     callback context(int);
+
+    pure function cell-text(row: FileRow, id: int) -> string {
+        return id == 0 ? row.path : id == 1 ? row.filename : id == 2 ? row.extension
+            : id == 3 ? row.status : id == 4 ? row.added : id == 5 ? row.removed
+            : id == 6 ? row.modified : id == 7 ? row.size : row.lfs-owner;
+    }
+    pure function cell-color(row: FileRow, id: int) -> brush {
+        return id == 0
+            ? (row.kind == 1 ? Colors.added : row.kind == 2 ? Colors.deleted
+                : row.kind == 3 ? Colors.modified : row.kind == 4 ? Colors.conflict
+                : row.kind == 5 ? Colors.renamed : row.kind == 6 ? Colors.muted : Palette.foreground)
+            : id == 2 ? (Theme.modern ? Theme.muted : Palette.foreground)
+            : id == 4 ? Theme.plus : id == 5 ? Theme.minus : Palette.foreground;
+    }
 
     forward-focus: keys;
     // Previous (-1) or next file, as plain Up/Down do.
@@ -204,15 +244,54 @@ export component FileList inherits Rectangle {
     clip: Theme.modern;
     VerticalLayout {
         ListHeader {
+            clip: true;
+            header-touch := TouchArea {
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && root.column-menu) {
+                        header-menu.show({ x: self.mouse-x, y: self.mouse-y });
+                    }
+                }
+            }
             HorizontalLayout {
                 padding-left: (root.checkable ? 30px : 6px) + Theme.row-inset;
                 padding-right: Theme.row-inset;
-                spacing: 6px;
-                HeaderText { text: root.path-header; horizontal-stretch: 6; }
-                HeaderText { text: "Extension"; width: 70px; }
-                HeaderText { text: root.status-header; width: 90px; }
-                if root.show-numstat: HeaderText { text: "Lines added"; width: 80px; horizontal-alignment: Theme.modern ? right : left; }
-                if root.show-numstat: HeaderText { text: "Lines removed"; width: 90px; horizontal-alignment: Theme.modern ? right : left; }
+                for col in root.columns: Rectangle {
+                    horizontal-stretch: col.id == 0 ? 1 : 0;
+                    min-width: col.id == 0 ? 120px : col.visible ? col.width : 0px;
+                    max-width: col.id == 0 ? 100000px : col.visible ? col.width : 0px;
+                    visible: col.visible;
+                    TouchArea {
+                        clicked => {
+                            if (!root.busy) { FileListBridge.header-clicked(root.list-id, col.id); }
+                        }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && root.column-menu) {
+                                header-menu.show({ x: self.absolute-position.x - header-touch.absolute-position.x + self.mouse-x, y: self.mouse-y });
+                            }
+                        }
+                    }
+                    HeaderText {
+                        x: 0px;
+                        width: parent.width - 6px;
+                        text: col.title + (col.sort == 1 ? " ▲" : col.sort == 2 ? " ▼" : "");
+                        horizontal-alignment: col.right && Theme.modern ? right : left;
+                    }
+                    if col.id != 0: TouchArea {
+                        x: parent.width - 6px;
+                        width: 6px;
+                        mouse-cursor: col-resize;
+                        moved => {
+                            if (self.pressed) {
+                                col.width = clamp(col.width + self.mouse-x - self.pressed-x, 30px, 1000px);
+                            }
+                        }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                FileListBridge.column-resized(root.list-id, col.id, col.width / 1px);
+                            }
+                        }
+                    }
+                }
             }
         }
         // GitStatusListCtrl keys (spec-keyboard §1.1). Escape and Tab bubble to the dialog.
@@ -294,24 +373,28 @@ export component FileList inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 6px + Theme.row-inset;
                         padding-right: Theme.row-inset;
-                        spacing: 6px;
                         if root.checkable: CheckBox {
                             width: 20px;
                             enabled: root.enabled;
                             checked <=> row.checked;
                             toggled => { root.toggled(i, self.checked); }
                         }
-                        Cell {
-                            text: row.path;
-                            horizontal-stretch: 6;
-                            color: row.kind == 1 ? Colors.added : row.kind == 2 ? Colors.deleted
-                                : row.kind == 3 ? Colors.modified : row.kind == 4 ? Colors.conflict
-                                : row.kind == 5 ? Colors.renamed : row.kind == 6 ? Colors.muted : Palette.foreground;
+                        if root.checkable: Rectangle { width: 4px; }
+                        // The same widths as the header cells above.
+                        for col in root.columns: Rectangle {
+                            horizontal-stretch: col.id == 0 ? 1 : 0;
+                            min-width: col.id == 0 ? 120px : col.visible ? col.width : 0px;
+                            max-width: col.id == 0 ? 100000px : col.visible ? col.width : 0px;
+                            visible: col.visible;
+                            Cell {
+                                x: 0px;
+                                width: parent.width - 6px;
+                                height: parent.height;
+                                text: root.cell-text(row, col.id);
+                                horizontal-alignment: col.right ? right : left;
+                                color: root.cell-color(row, col.id);
+                            }
                         }
-                        Cell { text: row.extension; width: 70px; color: Theme.modern ? Theme.muted : Palette.foreground; }
-                        Cell { text: row.status; width: 90px; }
-                        if root.show-numstat: Cell { text: row.added; width: 80px; horizontal-alignment: right; color: Theme.plus; }
-                        if root.show-numstat: Cell { text: row.removed; width: 90px; horizontal-alignment: right; color: Theme.minus; }
                     }
                 }
             }
@@ -325,6 +408,27 @@ export component FileList inherits Rectangle {
         vertical-alignment: center;
         wrap: word-wrap;
         color: Theme.faint;
+    }
+    // The column chooser, opened by a right-click on the header.
+    header-menu := ContextMenuArea {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        enabled: false;
+        Menu {
+            for c in root.chooser: MenuItem {
+                title: c.title;
+                checkable: true;
+                checked: c.visible;
+                activated => { FileListBridge.column-toggled(root.list-id, c.id); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Reset columns";
+                activated => { FileListBridge.columns-reset(root.list-id); }
+            }
+        }
     }
     if root.busy: Text {
         text: root.busy-text;

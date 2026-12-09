@@ -568,6 +568,17 @@ Dialog masks:
 - ChangedDlg: everything except Save-as, Restore and Prepare-diff (`ChangedDlg.cpp:101`).
 - Log: everything except Restore and Changelists (`LogDlg.cpp:314`).
 
+### 3.6 Header: sorting and column chooser (upstream `master`)
+- **Header click** (`CGitStatusListCtrl::OnHdnItemclick`): the same column flips the direction, a new column starts ascending. `Show()` sorts with `std::stable_sort`, so a reload keeps the sort. The sort lives on the control and is not saved. The sorted column shows an up arrow (ascending) or a down arrow (descending).
+- **Column chooser** (`ColumnManager::OnContextMenuHeader`, `AddMenuItem`): a right-click on the header lists columns 1 to 8, checked when visible. Path (0) is never listed. LFS Lock Owner is listed only when the repository uses LFS. After a separator: `IDS_STATUSLIST_RESETCOLUMNORDER`, which asks `IDS_CONFIRMRESETCOLUMNORDER` (Yes/No) first. Neither id is defined in `src/Resources/TortoiseProcENG.rc`.
+- **Saved layout** (`ColumnManager::WriteSettings`), under `Software\TortoiseGit\StatusColumns\`: `<Container>` is the visible-column mask (bit *i* = column *i*), `<Container>_Width` is `%08X` per column (`7FFFFFFF` = not set), `<Container>_Order` the order, `<Container>Version` is 7.
+- **`Init` per dialog** (container, default columns besides Path, allowed columns): Commit `CommitDlg` (Extension, Status, Lines added, Lines removed; all), Add `AddDlg` (Extension; Extension, Last Modified, Size), Revert `RevertDlg` (as Commit), Resolve `ResolveDlg` (Extension; all), Working Tree `ChangedDlg` (Commit's four and Last Modified; all), Log `LogDlg`, Sync `InSyncDlg` / `OutSyncDlg` (Commit's four; the same four). "All" includes LFS Lock Owner only when the repository uses LFS.
+- **Cells**: Last Modified is `FormatDateAndTime(DATE_SHORTDATE)` with `RelativeTimes`, empty for `DELETED` entries. Size is `StrFormatByteSize64`, empty for folders. LFS Lock Owner reads `git lfs locks --json` (`path`, `owner.name`) only when the column is visible; showing it reloads the list. A failure shows "Failed to get LFS locks file list" and git's error output.
+- **Changed Files** (`CFileDiffDlg::OnHdnItemclickFilelist`, `SortCompare`): File, Extension, Action (by `m_Action` flags), lines added and removed (`CSorter::A2L`: "-" is -1, empty -2). Ties on any column but File compare the path.
+- **Repository Browser** (`OnLvnColumnclickRepoList`, `CRepoListCompareFunc`): Filename logically (`StrCmpLogicalW`), Extension without case, Size by bytes; folders stay above files in both directions; the sort stays when another folder opens.
+- **Worktree List** (`OnLvnColumnclickWorktreeList`): the clicked column, then the others in the order Path, SHA-1, Branch, Locked, Reason. `Refresh()` clears the sort.
+- The status list's own sorter (`CSorter::operator()`) could not be read. KoopaGit compares text logically without case, numbers and times by value, empty cells lowest, and ties by path.
+
 ### 3.5 Upstream quirks a faithful clone should replicate or record
 - Unversioned rows show `Unknown` in the Status column (3.2).
 - The Ignore dialog's default file radio comes from `m_IgnoreType` (2.9).

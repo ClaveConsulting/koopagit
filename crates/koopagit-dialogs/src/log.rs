@@ -24,8 +24,11 @@ use koopagit_core::trace::Trace;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
-use crate::filelist::{self, Item};
-use crate::filelist_actions::{FileListEnv, FileListHandler, FileListHost, FileListMenu};
+use crate::filelist::Item;
+use crate::filelist_actions::{
+    FileListEnv, FileListHandler, FileListHost, FileListMenu, LateRefresh,
+};
+use crate::filelist_columns::{ColumnConfig, apply_order};
 use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
@@ -605,6 +608,18 @@ impl LogFilesRoute {
 }
 
 impl FileListHandler for LogFilesRoute {
+    fn header_clicked(&self, column: i32) {
+        self.files.header_clicked(column);
+    }
+    fn column_resized(&self, column: i32, width: i32) {
+        self.files.column_resized(column, width);
+    }
+    fn column_toggled(&self, column: i32) {
+        self.files.column_toggled(column);
+    }
+    fn columns_reset(&self) {
+        self.files.columns_reset();
+    }
     fn pressed(&self, row: usize, toggle: bool, range: bool) {
         self.files.pressed(row, toggle, range);
     }
@@ -1035,6 +1050,8 @@ struct State {
     visible: Vec<usize>,
     head: Option<String>,
     files: Vec<StatusEntry>,
+    /// The line counts of `files` (for the header sort).
+    files_numstat: HashMap<String, (u32, u32)>,
     /// What the file list compares, and its files when they came from a
     /// revision pair (not from the working-tree status).
     pair: Option<RevPair>,
@@ -1083,6 +1100,19 @@ type WeakRefresh = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
 
 /// Saves the Log's settings once its window has closed.
 type Finish = Box<dyn FnOnce(&LogDialog)>;
+
+/// The Log's files as file-list items.
+fn log_file_items(files: &[StatusEntry]) -> Vec<Item> {
+    files
+        .iter()
+        .map(|f| Item {
+            meta: Default::default(),
+            entry: f.clone(),
+            checked: false,
+            is_dir: false,
+        })
+        .collect()
+}
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     let (dlg, finish) = build(ctx)?;
@@ -1366,6 +1396,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         visible: Vec::new(),
         head: repo.head_id()?,
         files: Vec::new(),
+        files_numstat: HashMap::new(),
         pair: None,
         changes: None,
         sel: Selection::default(),
@@ -1397,6 +1428,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     dlg.set_rows(ModelRc::from(rows_model.clone()));
     let files_model = Rc::new(VecModel::<crate::FileRow>::default());
     dlg.set_files(ModelRc::from(files_model.clone()));
+    let files_columns = Rc::new(VecModel::<crate::FileColumn>::default());
+    dlg.set_files_columns(ModelRc::from(files_columns.clone()));
+    // Re-sorts the files on a header click (bound below).
+    let files_resort: LateRefresh = Rc::default();
 
     // Changed-files pane: file-list context menu with the LogDlg mask. Its
     // refresh re-reads the files of the selected commit (bound below, once
@@ -1437,9 +1472,22 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         f();
                     }
                 }),
+                columns: files_columns.clone(),
+                resort: {
+                    let resort = files_resort.clone();
+                    Box::new(move || {
+                        let f = resort.borrow().clone();
+                        if let Some(f) = f {
+                            f();
+                        }
+                    })
+                },
             },
         )
     };
+    // LogDlg allows only Extension, Status and the line counts.
+    files_menu.set_columns(ColumnConfig::LOG, false);
+    dlg.set_files_chooser(files_menu.chooser_model());
     // A range or two commits get the two-revision Changed Files menu
     // (`menus/filediff.rs`) on the same rows; everything else keeps the
     // single-version menu.
@@ -1465,6 +1513,37 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         }));
     }
     let multi = Rc::new(std::cell::Cell::new(false));
+    {
+        let state = state.clone();
+        let files_model = files_model.clone();
+        let changes_state = changes_state.clone();
+        let multi = multi.clone();
+        let menu = Rc::downgrade(&files_menu);
+        *files_resort.borrow_mut() = Some(Rc::new(move || {
+            let Some(menu) = menu.upgrade() else { return };
+            let st = &mut *state.borrow_mut();
+            let items = log_file_items(&st.files);
+            if let Some(order) = menu.sort_order(&items, &st.files_numstat) {
+                apply_order(&mut st.files, &order);
+                if let Some(c) = st.changes.as_mut() {
+                    apply_order(c, &order);
+                }
+            }
+            files_model.set_vec(
+                log_file_items(&st.files)
+                    .iter()
+                    .map(|i| menu.row(i, &st.files_numstat))
+                    .collect::<Vec<_>>(),
+            );
+            if multi.get()
+                && let Some(list) = &st.changes
+            {
+                let mut cs = changes_state.borrow_mut();
+                cs.files = list.clone();
+                cs.filtered = (0..list.len()).collect();
+            }
+        }));
+    }
     crate::filelist_actions::install_routed(
         &dlg.global::<FileListBridge>(),
         Rc::new(LogFilesRoute {
@@ -1514,7 +1593,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         let mut st = state.borrow_mut();
                         let current = st.sel.current().and_then(|c| st.entry(c).cloned());
                         let single = st.sel.len() == 1;
-                        let (entries, numstat, changes) = match files {
+                        let (mut entries, numstat, mut changes) = match files {
                             LogFiles::Status(list, numstat) => (list, numstat, None),
                             LogFiles::Changes(list) => {
                                 let numstat = list
@@ -1528,22 +1607,24 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                                 )
                             }
                         };
-                        let rows: Vec<crate::FileRow> = entries
+                        // The header sort survives a new selection.
+                        let mut keep = keep;
+                        if let Some(order) =
+                            files_menu.sort_order(&log_file_items(&entries), &numstat)
+                        {
+                            apply_order(&mut entries, &order);
+                            if let Some(c) = changes.as_mut() {
+                                apply_order(c, &order);
+                            }
+                            keep = keep.map(|r| order.iter().position(|&o| o == r).unwrap_or(r));
+                        }
+                        let rows: Vec<crate::FileRow> = log_file_items(&entries)
                             .iter()
-                            .map(|f| {
-                                filelist::to_row(
-                                    &Item {
-                                        meta: Default::default(),
-                                        entry: f.clone(),
-                                        checked: false,
-                                        is_dir: false,
-                                    },
-                                    &numstat,
-                                )
-                            })
+                            .map(|i| files_menu.row(i, &numstat))
                             .collect();
                         files_model.set_vec(rows);
                         st.files = entries;
+                        st.files_numstat = numstat;
                         st.changes = changes;
                         d.set_files_note(
                             pair.as_ref()
@@ -3312,6 +3393,7 @@ mod tests {
             after: After::SelectFirst,
             head: Some(head.clone()),
             files: Vec::new(),
+            files_numstat: HashMap::new(),
             pair: None,
             changes: None,
             sel: Selection::default(),

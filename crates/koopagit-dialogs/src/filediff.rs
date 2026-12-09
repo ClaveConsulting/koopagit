@@ -332,6 +332,19 @@ fn build(
     let repo = Rc::new(repo);
     let rows_model = Rc::new(VecModel::<FileRow>::default());
     dlg.set_rows(ModelRc::from(rows_model.clone()));
+    // File, Extension, Action and the line counts; no chooser, nothing saved.
+    let columns = Rc::new(VecModel::from(
+        crate::filelist_actions::file_columns(
+            &crate::filelist_columns::ColumnLayout::new(
+                crate::filelist_columns::ColumnConfig::FILE_DIFF,
+                false,
+            ),
+            None,
+            ("File", "Action"),
+        )
+        .0,
+    ));
+    dlg.set_columns(ModelRc::from(columns.clone()));
     let menu = ChangedFilesMenu::new(
         state.clone(),
         rows_model.clone(),

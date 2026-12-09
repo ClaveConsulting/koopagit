@@ -15,7 +15,8 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::commit::set_checked;
 use crate::filelist::{self, Item};
-use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu};
+use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh};
+use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
 use crate::progress::{PostAction, Prepare, When};
 use crate::refs::run_job;
@@ -36,7 +37,8 @@ fn under(path: &str, filters: &[String]) -> bool {
 struct ListSpec {
     title: &'static str,
     empty: &'static str,
-    show_numstat: bool,
+    /// The container, default and allowed columns (`Init`).
+    columns: ColumnConfig,
     extra_check: &'static str,
     /// Context-menu entries this dialog allows (spec-menus §1.2).
     menu: PopMask,
@@ -48,7 +50,7 @@ struct ListSpec {
 const ADD_LIST: ListSpec = ListSpec {
     title: "Add",
     empty: "There is nothing to add.\nAll the files and folders are either under version control,\nhave been ignored or the global ignore configuration setting.",
-    show_numstat: false,
+    columns: ColumnConfig::ADD,
     extra_check: "Include ignored files",
     menu: PopMask::ADD_DLG,
     help_topic: "HIDD_ADD",
@@ -58,7 +60,7 @@ const ADD_LIST: ListSpec = ListSpec {
 const REVERT_LIST: ListSpec = ListSpec {
     title: "Revert",
     empty: "No files or folders were modified. There is nothing for KoopaGit to revert!",
-    show_numstat: true,
+    columns: ColumnConfig::REVERT,
     extra_check: "",
     menu: PopMask::REVERT_DLG,
     help_topic: "HIDD_REVERT",
@@ -68,7 +70,7 @@ const REVERT_LIST: ListSpec = ListSpec {
 const RESOLVE_LIST: ListSpec = ListSpec {
     title: "Resolve",
     empty: "No conflicted files.",
-    show_numstat: false,
+    columns: ColumnConfig::RESOLVE,
     extra_check: "",
     menu: PopMask::RESOLVE_DLG,
     help_topic: "HIDD_RESOLVE",
@@ -84,17 +86,14 @@ fn pick_files(
     dlg.set_dialog_title(ctx.window_title(spec.title).into());
     dlg.set_help_topic(spec.help_topic.into());
     dlg.set_empty_text(spec.empty.into());
-    dlg.set_show_numstat(spec.show_numstat);
     dlg.set_extra_check_text(spec.extra_check.into());
-    let items = Rc::new(RefCell::new(load(false)));
-    let numstat: HashMap<String, (u32, u32)> = if spec.show_numstat {
-        // No HEAD yet (or any git failure) leaves the line-count columns empty.
-        ctx.repo.numstat("HEAD").unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let items: Rc<RefCell<Vec<Item>>> = Rc::default();
+    let numstat: Rc<RefCell<HashMap<String, (u32, u32)>>> = Rc::default();
     let model = Rc::new(VecModel::<crate::FileRow>::default());
     dlg.set_rows(ModelRc::from(model.clone()));
+    let columns = Rc::new(VecModel::<crate::FileColumn>::default());
+    dlg.set_columns(ModelRc::from(columns.clone()));
+    let resort: LateRefresh = Rc::default();
     let list_menu = {
         let items = items.clone();
         let weak = dlg.as_weak();
@@ -113,9 +112,21 @@ fn pick_files(
                         d.invoke_refresh();
                     }
                 }),
+                columns: columns.clone(),
+                resort: {
+                    let resort = resort.clone();
+                    Box::new(move || {
+                        let f = resort.borrow().clone();
+                        if let Some(f) = f {
+                            f();
+                        }
+                    })
+                },
             },
         )
     };
+    list_menu.set_columns(spec.columns, ctx.repo.state().uses_lfs);
+    dlg.set_chooser(list_menu.chooser_model());
     FileListMenu::install(
         &dlg.global::<FileListBridge>(),
         std::slice::from_ref(&list_menu),
@@ -129,16 +140,48 @@ fn pick_files(
             }
         });
     }
+    // A load: the rows, the data of the shown columns, the current sort.
+    let load = {
+        let numstat = numstat.clone();
+        let menu = Rc::downgrade(&list_menu);
+        let workdir = ctx.repo.workdir().to_owned();
+        Rc::new(move |extra: bool| -> Vec<Item> {
+            let mut items = load(extra);
+            let Some(menu) = menu.upgrade() else {
+                return items;
+            };
+            let repo = Repo::discover(&workdir).ok();
+            let mut ns = numstat.borrow_mut();
+            // No HEAD yet (or any git failure) leaves the line-count columns empty.
+            *ns = match &repo {
+                Some(r) if menu.wants_numstat() => r.numstat("HEAD").unwrap_or_default(),
+                _ => HashMap::new(),
+            };
+            if let Some(r) = &repo {
+                filelist::show_lfs_error(filelist::read_meta(
+                    r,
+                    &mut items,
+                    menu.wants_time_size(),
+                    menu.wants_lfs(),
+                ));
+            }
+            menu.sort(&mut items, &ns);
+            items
+        })
+    };
+    *items.borrow_mut() = load(false);
     let sync = {
         let items = items.clone();
         let model = model.clone();
         let weak = dlg.as_weak();
         let list_menu = list_menu.clone();
+        let numstat = numstat.clone();
         Rc::new(move || {
             let it = items.borrow();
+            let numstat = numstat.borrow();
             model.set_vec(
                 it.iter()
-                    .map(|i| filelist::to_row(i, &numstat))
+                    .map(|i| list_menu.row(i, &numstat))
                     .collect::<Vec<_>>(),
             );
             list_menu.after_rebuild();
@@ -148,6 +191,18 @@ fn pick_files(
         })
     };
     sync();
+    {
+        let items = items.clone();
+        let numstat = numstat.clone();
+        let sync = sync.clone();
+        let menu = Rc::downgrade(&list_menu);
+        *resort.borrow_mut() = Some(Rc::new(move || {
+            if let Some(menu) = menu.upgrade() {
+                menu.sort(&mut items.borrow_mut(), &numstat.borrow());
+            }
+            sync();
+        }));
+    }
     // A checkbox click and Space (all selected rows at once) both end here;
     // the stats text is updated once per batch.
     let toggle_rows = {

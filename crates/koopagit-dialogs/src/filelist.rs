@@ -26,6 +26,36 @@ pub struct FileMeta {
     pub lfs_owner: Option<String>,
 }
 
+/// The load step for the optional columns: times and sizes when
+/// `time_size`, and `git lfs locks` when `lfs`. Returns the message to show
+/// when `git lfs locks` failed; the column then stays empty.
+pub fn read_meta(
+    repo: &koopagit_core::Repo,
+    items: &mut [Item],
+    time_size: bool,
+    lfs: bool,
+) -> Option<String> {
+    let (locks, error) = if lfs {
+        match repo.lfs_lock_owners() {
+            Ok(m) => (Some(m), None),
+            Err(e) => (None, Some(koopagit_core::lfs::lfs_locks_failure(&e))),
+        }
+    } else {
+        (None, None)
+    };
+    if time_size || locks.is_some() {
+        fill_meta(repo.workdir(), items, time_size, locks.as_ref());
+    }
+    error
+}
+
+/// Shows a failed `git lfs locks` without blocking the dialog.
+pub fn show_lfs_error(error: Option<String>) {
+    if let Some(text) = error {
+        crate::msgbox::ask_async("KoopaGit", &text, &["OK"], |_| {});
+    }
+}
+
 /// Fills [`FileMeta`]: with `want_time_size` the time (not for a deleted or
 /// missing row) and the size (not for a folder) of each working-tree file;
 /// with `lfs` the lock owner of each listed path.

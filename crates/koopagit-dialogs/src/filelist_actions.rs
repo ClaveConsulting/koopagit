@@ -27,11 +27,12 @@ use koopagit_core::status::Action as StatusAction;
 use slint::{Model, ModelRc, VecModel};
 
 use crate::filelist::Item;
+use crate::filelist_columns::{self as fc, Column, ColumnConfig, ColumnLayout, SortKey};
 use crate::filelist_menu::{self as fm, FileAction as A, ListInfo, PopMask, RowInfo, st};
 use crate::menus::{ActionId, MenuCache};
 use crate::progress::{PostAction, ProgressJob};
 use crate::selection::{Mods, Selection};
-use crate::{FileListBridge, FileRow, MenuBlock, keep_alive, msgbox, spawn_launcher};
+use crate::{FileColumn, FileListBridge, FileRow, MenuBlock, keep_alive, msgbox, spawn_launcher};
 
 /// Whether opening `count` diff viewers needs a question first
 /// (`CheckMultipleDiffs`: more than `max(3, NumDiffWarning)`).
@@ -76,6 +77,49 @@ pub struct FileListHost {
     pub model: Rc<VecModel<FileRow>>,
     /// Reloads the list (the dialog's F5 path); must end with `after_rebuild()`.
     pub refresh: Box<dyn Fn()>,
+    /// The `FileList.columns` model.
+    pub columns: Rc<VecModel<FileColumn>>,
+    /// Sorts the dialog's rows with [`FileListMenu::sort`] and rebuilds the
+    /// model, without reloading.
+    pub resort: Box<dyn Fn()>,
+}
+
+/// The `FileList.columns` and `FileList.chooser` rows of `layout`: every
+/// allowed column (Path first), and the chooser's entries without Path.
+/// `captions` renames Path and Status (Changed Files: "File", "Action").
+pub fn file_columns(
+    layout: &ColumnLayout,
+    sort: Option<SortKey>,
+    captions: (&str, &str),
+) -> (Vec<FileColumn>, Vec<FileColumn>) {
+    let cols: Vec<FileColumn> = Column::ALL
+        .iter()
+        .filter(|&&c| c == Column::Path || layout.is_allowed(c))
+        .map(|&c| FileColumn {
+            id: c.id(),
+            title: match c {
+                Column::Path => captions.0,
+                Column::Status => captions.1,
+                _ => c.title(),
+            }
+            .into(),
+            width: layout.width(c) as f32,
+            visible: layout.is_visible(c),
+            right: c.right(),
+            sort: match sort {
+                Some(k) if k.column == c => {
+                    if k.ascending {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ => 0,
+            },
+        })
+        .collect();
+    let chooser = cols.iter().filter(|c| c.id != 0).cloned().collect();
+    (cols, chooser)
 }
 
 /// Dialog-level settings of one list.
@@ -138,6 +182,10 @@ pub trait FileListHandler {
     fn space(&self) {}
     fn copy(&self, with_status: bool);
     fn delete(&self, _permanent: bool) {}
+    fn header_clicked(&self, _column: i32) {}
+    fn column_resized(&self, _column: i32, _width: i32) {}
+    fn column_toggled(&self, _column: i32) {}
+    fn columns_reset(&self) {}
 }
 
 /// Finds the handler of a list by `list-id`.
@@ -200,9 +248,41 @@ pub fn install_routed(bridge: &FileListBridge<'_>, route: Route) {
             }
         });
     }
-    bridge.on_delete(move |list, permanent| {
+    {
+        let route = route.clone();
+        bridge.on_delete(move |list, permanent| {
+            if let Some(h) = route(list) {
+                h.delete(permanent);
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_header_clicked(move |list, column| {
+            if let Some(h) = route(list) {
+                h.header_clicked(column);
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_column_resized(move |list, column, width| {
+            if let Some(h) = route(list) {
+                h.column_resized(column, width);
+            }
+        });
+    }
+    {
+        let route = route.clone();
+        bridge.on_column_toggled(move |list, column| {
+            if let Some(h) = route(list) {
+                h.column_toggled(column);
+            }
+        });
+    }
+    bridge.on_columns_reset(move |list| {
         if let Some(h) = route(list) {
-            h.delete(permanent);
+            h.columns_reset();
         }
     });
 }
@@ -236,6 +316,18 @@ impl FileListHandler for FileListMenu {
     fn delete(&self, permanent: bool) {
         self.delete_key(permanent);
     }
+    fn header_clicked(&self, column: i32) {
+        FileListMenu::header_clicked(self, column);
+    }
+    fn column_resized(&self, column: i32, width: i32) {
+        FileListMenu::column_resized(self, column, width);
+    }
+    fn column_toggled(&self, column: i32) {
+        FileListMenu::column_toggled(self, column);
+    }
+    fn columns_reset(&self) {
+        FileListMenu::columns_reset(self);
+    }
 }
 
 pub struct FileListMenu {
@@ -253,6 +345,14 @@ pub struct FileListMenu {
     on_current: RefCell<Option<CurrentHook>>,
     last_current: Cell<Option<usize>>,
     me: RefCell<Weak<FileListMenu>>,
+    /// The visible columns and widths (`ColumnManager`).
+    layout: RefCell<ColumnLayout>,
+    /// The header-click sort; lives for the window, never saved.
+    sort_key: Cell<Option<SortKey>>,
+    /// `FileList.chooser`: the column chooser's entries.
+    chooser: Rc<VecModel<FileColumn>>,
+    /// `RelativeTimes`: Last Modified as "3 days ago".
+    relative_times: Cell<bool>,
 }
 
 impl FileListMenu {
@@ -270,6 +370,10 @@ impl FileListMenu {
             on_current: RefCell::new(None),
             last_current: Cell::new(None),
             me: RefCell::new(Weak::new()),
+            layout: RefCell::new(ColumnLayout::new(ColumnConfig::FILE_DIFF, false)),
+            sort_key: Cell::new(None),
+            chooser: Rc::new(VecModel::default()),
+            relative_times: Cell::new(false),
         });
         *menu.me.borrow_mut() = Rc::downgrade(&menu);
         menu
@@ -288,6 +392,175 @@ impl FileListMenu {
                     .map(|l| l as Rc<dyn FileListHandler>)
             }),
         );
+    }
+
+    /// Loads this dialog's saved columns (`ColumnManager::ReadSettings`) and
+    /// fills the columns and chooser models. Call once after [`Self::new`].
+    pub fn set_columns(&self, config: ColumnConfig, uses_lfs: bool) {
+        let settings = Settings::load_default();
+        self.relative_times
+            .set(settings.bool("RelativeTimes", false));
+        *self.layout.borrow_mut() = ColumnLayout::load(&settings, config, uses_lfs);
+        self.update_columns();
+    }
+
+    /// The `FileList.chooser` model.
+    pub fn chooser_model(&self) -> ModelRc<FileColumn> {
+        ModelRc::from(self.chooser.clone())
+    }
+
+    fn update_columns(&self) {
+        let (cols, chooser) = file_columns(
+            &self.layout.borrow(),
+            self.sort_key.get(),
+            ("Path", "Status"),
+        );
+        self.host.columns.set_vec(cols);
+        self.chooser.set_vec(chooser);
+    }
+
+    /// Whether Last Modified or Size is shown (a load reads times and sizes).
+    pub fn wants_time_size(&self) -> bool {
+        let l = self.layout.borrow();
+        l.is_visible(Column::LastModified) || l.is_visible(Column::Size)
+    }
+
+    /// Whether LFS Lock Owner is shown (a load runs `git lfs locks`).
+    pub fn wants_lfs(&self) -> bool {
+        self.layout.borrow().is_visible(Column::LfsLockOwner)
+    }
+
+    /// Whether a line-count column is shown (a load reads the numstat).
+    pub fn wants_numstat(&self) -> bool {
+        let l = self.layout.borrow();
+        l.is_visible(Column::LinesAdded) || l.is_visible(Column::LinesRemoved)
+    }
+
+    /// A model row for `item`, with Last Modified as `RelativeTimes` says.
+    pub fn row(&self, item: &Item, numstat: &HashMap<String, (u32, u32)>) -> FileRow {
+        let now = self.relative_times.get().then(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64)
+        });
+        crate::filelist::to_row_styled(item, numstat, now)
+    }
+
+    /// Applies the current sort to `items`; nothing without a sort.
+    pub fn sort(&self, items: &mut Vec<Item>, numstat: &HashMap<String, (u32, u32)>) {
+        if let Some(order) = self.sort_order(items, numstat) {
+            fc::apply_order(items, &order);
+        }
+    }
+
+    /// The current sort as old indexes, for dialogs with parallel lists.
+    pub fn sort_order(
+        &self,
+        items: &[Item],
+        numstat: &HashMap<String, (u32, u32)>,
+    ) -> Option<Vec<usize>> {
+        self.sort_key
+            .get()
+            .map(|k| fc::sort_order(items, numstat, k))
+    }
+
+    /// A header click: sorts by the column (again: reversed), keeping the
+    /// selected files and the current file.
+    pub fn header_clicked(&self, column: i32) {
+        let Some(c) = Column::from_id(column) else {
+            return;
+        };
+        self.sort_key.set(Some(fc::click(self.sort_key.get(), c)));
+        let before = (self.host.items)();
+        let (paths, current) = {
+            let sel = self.selection.borrow();
+            let path = |i: usize| before.get(i).map(|it| it.entry.path.clone());
+            (
+                sel.rows().filter_map(path).collect::<Vec<_>>(),
+                sel.current().and_then(path),
+            )
+        };
+        (self.host.resort)();
+        let after = (self.host.items)();
+        let index: HashMap<&str, usize> = after
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.entry.path.as_str(), i))
+            .collect();
+        let rows: Vec<usize> = paths
+            .iter()
+            .filter_map(|p| index.get(p.as_str()).copied())
+            .collect();
+        let current = current.and_then(|p| index.get(p.as_str()).copied());
+        self.selection.borrow_mut().set(rows, current);
+        self.after_rebuild();
+        self.update_columns();
+    }
+
+    /// The chooser shows or hides a column. Showing a column whose data a
+    /// load reads only when shown reloads the list.
+    pub fn column_toggled(&self, column: i32) {
+        let Some(c) = Column::from_id(column) else {
+            return;
+        };
+        let needs_data = |l: &ColumnLayout| {
+            [
+                Column::LastModified,
+                Column::Size,
+                Column::LfsLockOwner,
+                Column::LinesAdded,
+                Column::LinesRemoved,
+            ]
+            .iter()
+            .filter(|&&c| l.is_visible(c))
+            .count()
+        };
+        let reload = {
+            let mut l = self.layout.borrow_mut();
+            let before = needs_data(&l);
+            l.toggle(c);
+            needs_data(&l) > before
+        };
+        self.layout_changed(reload);
+    }
+
+    /// "Reset columns", after a Yes/No question.
+    pub fn columns_reset(&self) {
+        self.confirm(
+            "Do you really want to reset the columns to their default settings?",
+            |m| {
+                let reload = {
+                    let mut l = m.layout.borrow_mut();
+                    let before = l.visible_mask();
+                    l.reset();
+                    l.visible_mask() & !before != 0
+                };
+                m.layout_changed(reload);
+            },
+        );
+    }
+
+    /// The user dragged a column to `width` logical pixels.
+    pub fn column_resized(&self, column: i32, width: i32) {
+        let Some(c) = Column::from_id(column) else {
+            return;
+        };
+        self.layout.borrow_mut().set_width(c, width.max(0) as u32);
+        self.save_layout();
+    }
+
+    fn layout_changed(&self, reload: bool) {
+        self.save_layout();
+        self.update_columns();
+        if reload {
+            (self.host.refresh)();
+        }
+    }
+
+    fn save_layout(&self) {
+        let mut settings = Settings::load_default();
+        self.layout.borrow().save(&mut settings);
+        let _ = settings.save();
     }
 
     /// The selection (for a handler that shares this list's rows).
@@ -608,7 +881,9 @@ impl FileListMenu {
             flags,
             is_dir: item.is_dir,
             has_backup: self.backups.borrow().contains_key(&item.entry.path),
-            lfs_locked: None,
+            lfs_locked: self
+                .wants_lfs()
+                .then(|| item.meta.lfs_owner.as_ref().is_some_and(|o| !o.is_empty())),
         }
     }
 
@@ -1497,6 +1772,95 @@ mod tests {
     }
 
     #[test]
+    fn header_click_sorts_and_keeps_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let items = Rc::new(RefCell::new(vec![
+            item("b.txt", StatusAction::Modified),
+            item("c.txt", StatusAction::Added),
+            item("a.txt", StatusAction::Modified),
+        ]));
+        let model = Rc::new(VecModel::<FileRow>::default());
+        let columns = Rc::new(VecModel::<FileColumn>::default());
+        let late: LateRefresh = Rc::default();
+        let menu = {
+            let it = items.clone();
+            let late = late.clone();
+            FileListMenu::new(
+                FileListEnv::working_tree(0, dir.path(), PopMask::CHANGED_DLG, "Working Tree"),
+                FileListHost {
+                    items: Box::new(move || it.borrow().clone()),
+                    model: model.clone(),
+                    refresh: Box::new(|| {}),
+                    columns: columns.clone(),
+                    resort: Box::new(move || {
+                        if let Some(f) = late.borrow().clone() {
+                            f();
+                        }
+                    }),
+                },
+            )
+        };
+        // The dialog's load path: sort, then rebuild the rows.
+        let rebuild = {
+            let (items, model, weak) = (items.clone(), model.clone(), Rc::downgrade(&menu));
+            Rc::new(move || {
+                let Some(m) = weak.upgrade() else { return };
+                m.sort(&mut items.borrow_mut(), &HashMap::new());
+                model.set_vec(
+                    items
+                        .borrow()
+                        .iter()
+                        .map(|i| m.row(i, &HashMap::new()))
+                        .collect::<Vec<_>>(),
+                );
+                m.after_rebuild();
+            })
+        };
+        *late.borrow_mut() = Some(rebuild.clone());
+        *menu.layout.borrow_mut() = ColumnLayout::new(ColumnConfig::CHANGED, false);
+        menu.update_columns();
+        rebuild();
+        let paths = || {
+            items
+                .borrow()
+                .iter()
+                .map(|i| i.entry.path.clone())
+                .collect::<Vec<_>>()
+        };
+        // Select b.txt and a.txt, with a.txt current.
+        menu.click(0, Mods::default());
+        menu.click(
+            2,
+            Mods {
+                toggle: true,
+                range: false,
+            },
+        );
+        menu.header_clicked(Column::Path.id());
+        assert_eq!(paths(), ["a.txt", "b.txt", "c.txt"]);
+        assert_eq!(menu.selected_rows(), [0, 1]);
+        assert_eq!(menu.current_row(), Some(0));
+        assert!(model.row_data(0).unwrap().selected);
+        assert!(!model.row_data(2).unwrap().selected);
+        assert_eq!(columns.row_data(0).unwrap().sort, 1);
+        menu.header_clicked(Column::Path.id());
+        assert_eq!(paths(), ["c.txt", "b.txt", "a.txt"]);
+        assert_eq!(menu.selected_rows(), [1, 2]);
+        assert_eq!(menu.current_row(), Some(2));
+        assert_eq!(columns.row_data(0).unwrap().sort, 2);
+        // A reload in load order keeps the sort.
+        *items.borrow_mut() = vec![
+            item("a.txt", StatusAction::Modified),
+            item("d.txt", StatusAction::Modified),
+        ];
+        rebuild();
+        assert_eq!(paths(), ["d.txt", "a.txt"]);
+        // The chooser lists every allowed column but Path.
+        assert_eq!(menu.chooser.row_count(), 7);
+        assert!(menu.wants_time_size() && !menu.wants_lfs() && menu.wants_numstat());
+    }
+
+    #[test]
     fn selection_drives_menu_and_model() {
         let dir = tempfile::tempdir().unwrap();
         let items = vec![
@@ -1519,6 +1883,8 @@ mod tests {
                 items: Box::new(move || it2.clone()),
                 model: model.clone(),
                 refresh: Box::new(move || r2.set(r2.get() + 1)),
+                columns: Rc::new(VecModel::default()),
+                resort: Box::new(|| {}),
             },
         );
         menu.click(0, Mods::default());
@@ -1573,6 +1939,8 @@ mod tests {
                 items: Box::new(move || it2.clone()),
                 model: model.clone(),
                 refresh: Box::new(move || r2.set(r2.get() + 1)),
+                columns: Rc::new(VecModel::default()),
+                resort: Box::new(|| {}),
             },
         );
         // Without hooks the dialog's own handling applies.
@@ -1659,6 +2027,8 @@ mod tests {
                 items: Box::new(move || it2.clone()),
                 model: model.clone(),
                 refresh: Box::new(|| {}),
+                columns: Rc::new(VecModel::default()),
+                resort: Box::new(|| {}),
             },
         );
         let calls = Rc::new(RefCell::new(Vec::new()));

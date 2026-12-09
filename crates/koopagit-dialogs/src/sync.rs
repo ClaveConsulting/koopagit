@@ -8,6 +8,7 @@
 //! docs/divergences.md).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -23,8 +24,9 @@ use koopagit_core::state::RepoState;
 use koopagit_core::status::StatusEntry;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::filelist::{self, Item};
+use crate::filelist::Item;
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh};
+use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
 use crate::gitrun::{RunResult, Runner};
 use crate::log_menu::{self, LogMask};
@@ -152,16 +154,27 @@ fn commits_in(repo: &Repo, exclude: &str, include: &str) -> Vec<LogEntry> {
 /// One In/Out ChangeList tab: its rows and file-list menu.
 struct ChangeList {
     items: Rc<RefCell<Vec<Item>>>,
+    /// The line counts of `items` (for the header sort).
+    stats: Rc<RefCell<HashMap<String, (u32, u32)>>>,
     model: Rc<VecModel<crate::FileRow>>,
+    columns: Rc<VecModel<crate::FileColumn>>,
     menu: Rc<FileListMenu>,
     /// `m_Rev1` / `m_Rev2` of the list.
     revs: RefCell<Option<(String, String)>>,
 }
 
 impl ChangeList {
-    fn new(list_id: i32, workdir: &std::path::Path, refresh: LateRefresh) -> Self {
+    fn new(
+        list_id: i32,
+        workdir: &std::path::Path,
+        refresh: LateRefresh,
+        config: ColumnConfig,
+    ) -> Self {
         let items: Rc<RefCell<Vec<Item>>> = Rc::default();
+        let stats: Rc<RefCell<HashMap<String, (u32, u32)>>> = Rc::default();
         let model = Rc::new(VecModel::<crate::FileRow>::default());
+        let columns = Rc::new(VecModel::<crate::FileColumn>::default());
+        let resort: LateRefresh = Rc::default();
         let mut env = FileListEnv::working_tree(
             list_id,
             workdir,
@@ -183,12 +196,41 @@ impl ChangeList {
                             f();
                         }
                     }),
+                    columns: columns.clone(),
+                    resort: {
+                        let resort = resort.clone();
+                        Box::new(move || {
+                            let f = resort.borrow().clone();
+                            if let Some(f) = f {
+                                f();
+                            }
+                        })
+                    },
                 },
             )
         };
+        menu.set_columns(config, false);
+        {
+            let (items, stats, model) = (items.clone(), stats.clone(), model.clone());
+            let weak = Rc::downgrade(&menu);
+            *resort.borrow_mut() = Some(Rc::new(move || {
+                let Some(menu) = weak.upgrade() else { return };
+                let stats = stats.borrow();
+                menu.sort(&mut items.borrow_mut(), &stats);
+                model.set_vec(
+                    items
+                        .borrow()
+                        .iter()
+                        .map(|i| menu.row(i, &stats))
+                        .collect::<Vec<_>>(),
+                );
+            }));
+        }
         ChangeList {
             items,
+            stats,
             model,
+            columns,
             menu,
             revs: RefCell::new(None),
         }
@@ -197,7 +239,7 @@ impl ChangeList {
     /// Shows the rows of [`changed_between`]'s result; the menu's "Compare
     /// revisions" uses the same pair.
     fn show(&self, items: Vec<ChangedFile>, revs: Option<(String, String)>) {
-        let stats: std::collections::HashMap<String, (u32, u32)> = items
+        let stats: HashMap<String, (u32, u32)> = items
             .iter()
             .filter(|f| f.has_stat)
             .map(|f| {
@@ -207,7 +249,7 @@ impl ChangeList {
                 )
             })
             .collect();
-        let list: Vec<Item> = items
+        let mut list: Vec<Item> = items
             .into_iter()
             .map(|f| Item {
                 meta: Default::default(),
@@ -221,12 +263,14 @@ impl ChangeList {
                 is_dir: f.is_submodule,
             })
             .collect();
+        self.menu.sort(&mut list, &stats);
         self.model.set_vec(
             list.iter()
-                .map(|i| filelist::to_row(i, &stats))
+                .map(|i| self.menu.row(i, &stats))
                 .collect::<Vec<_>>(),
         );
         *self.items.borrow_mut() = list;
+        *self.stats.borrow_mut() = stats;
         *self.revs.borrow_mut() = revs.clone();
         self.menu.set_revisions(revs);
         self.menu.after_rebuild();
@@ -443,11 +487,15 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     // In/Out ChangeList tabs with the file-list menu (SyncDlg mask).
     let changes_refresh: LateRefresh = Rc::default();
     let changes = Rc::new([
-        ChangeList::new(1, &workdir, changes_refresh.clone()),
-        ChangeList::new(2, &workdir, changes_refresh.clone()),
+        ChangeList::new(1, &workdir, changes_refresh.clone(), ColumnConfig::IN_SYNC),
+        ChangeList::new(2, &workdir, changes_refresh.clone(), ColumnConfig::OUT_SYNC),
     ]);
     dlg.set_in_files(ModelRc::from(changes[0].model.clone()));
     dlg.set_out_files(ModelRc::from(changes[1].model.clone()));
+    dlg.set_in_columns(ModelRc::from(changes[0].columns.clone()));
+    dlg.set_out_columns(ModelRc::from(changes[1].columns.clone()));
+    dlg.set_in_chooser(changes[0].menu.chooser_model());
+    dlg.set_out_chooser(changes[1].menu.chooser_model());
     FileListMenu::install(
         &dlg.global::<FileListBridge>(),
         &[changes[0].menu.clone(), changes[1].menu.clone()],
@@ -1030,7 +1078,7 @@ mod tests {
         let repo = Repo::discover(dir.path()).unwrap();
 
         let refresh: LateRefresh = Rc::default();
-        let list = ChangeList::new(2, repo.workdir(), refresh);
+        let list = ChangeList::new(2, repo.workdir(), refresh, ColumnConfig::OUT_SYNC);
         let base = merge_base(&repo, "main", "remote-side").unwrap();
         let (files, revs) = changed_between(&repo, Some("main"), Some(&base));
         list.show(files, revs);

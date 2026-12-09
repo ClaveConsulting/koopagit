@@ -60,6 +60,8 @@ fn file_list_keys_drive_selection_checks_and_activation() {
             items: Box::new(move || items.clone()),
             model: model.clone(),
             refresh: Box::new(|| {}),
+            columns: Rc::new(VecModel::default()),
+            resort: Box::new(|| {}),
         },
     );
     FileListMenu::install(&dlg.global::<FileListBridge>(), std::slice::from_ref(&menu));
