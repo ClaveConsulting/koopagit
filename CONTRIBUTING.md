@@ -55,6 +55,18 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+CI runs more checks when a pull request changes scripts or the integrations.
+You can run them yourself:
+
+- **Shell scripts** (any `*.sh`): `git ls-files -z '*.sh' | xargs -0 shellcheck`
+- **Nautilus extension** (`integrations/nautilus/`): `ruff check integrations/nautilus`
+  and `python3 -m unittest discover -s integrations/nautilus -p 'test_*.py'`
+- **Windows installer** (`install.ps1`):
+  `Invoke-ScriptAnalyzer -Path install.ps1 -Settings PSScriptAnalyzerSettings.psd1`
+- **macOS code** (`integrations/macos/` or `target_os = "macos"` in Rust, on a Mac):
+  `integrations/macos/build.sh`. CI runs the macOS clippy and test job for
+  these pull requests.
+
 Keep `main`'s history linear: rebase your branch onto the current `main` before
 you open the pull request (or when asked to), and don't merge `main` into it.
 

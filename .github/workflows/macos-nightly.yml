@@ -1,8 +1,10 @@
 name: macOS nightly
 
 # macOS is left out of the per-PR CI (ci.yml) because the hosted macOS
-# runners are slow. This runs the same clippy + test job once a day, but
-# only when main has code changes since the last nightly run.
+# runners are slow. ci.yml runs the macOS job only for pull requests that
+# change macOS code. This runs the same clippy + test job, and builds the
+# Finder extension, once a day, but only when main has code changes since
+# the last nightly run.
 
 on:
   schedule:
@@ -68,7 +70,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # The same key as the macOS job in ci.yml: the nightly saves the cache
+      # from main, and pull requests start from it.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Configure git identity
         run: |
           git config --global user.name "CI"
@@ -76,3 +83,9 @@ jobs:
           git config --global core.autocrlf false
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+      - name: Build KoopaGit.app
+        run: |
+          integrations/macos/build.sh
+          codesign --verify --deep --strict target/macos/KoopaGit.app
+      - name: Installer check
+        run: ./install.sh --check
