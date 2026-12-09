@@ -204,10 +204,11 @@ fn has_tracked_under(index: &gix::index::State, rel: &str) -> bool {
         || (rel.contains('\u{FFFD}') && lossy_index_has(index, rel, true))
 }
 
-/// Whether the index has an entry at `rel` (a file, or a submodule's folder)
-/// or under `rel/`.
+/// Whether the index has an entry at `rel` (a file, or a submodule's folder),
+/// at any stage, or under `rel/`.
 fn index_knows(index: &gix::index::State, rel: &str) -> bool {
-    index.entry_by_path(rel.into()).is_some()
+    // `entry_range` finds every stage; a conflict can hold only stages 1 and 3.
+    index.entry_range(rel.into()).is_some()
         || has_tracked_under(index, rel)
         || (rel.contains('\u{FFFD}') && lossy_index_has(index, rel, false))
 }
@@ -594,7 +595,7 @@ mod tests {
                 .iter()
                 .any(|e| e.path(&index).to_str_lossy().starts_with(&prefix));
         let is_dir = crate::repo::is_tree_dir(path);
-        let in_index = index.entry_by_path(rel.as_str().into()).is_some();
+        let in_index = index.entry_range(rel.as_str().into()).is_some();
         let uam = uam && is_dir && tracked;
         let folded = entries
             .iter()
@@ -701,6 +702,48 @@ mod tests {
         std::fs::remove_file(dir.path().join("a.txt")).unwrap();
         let entries = repo.status(StatusOptions::default(), &[]).unwrap();
         assert_eq!(find(&entries, "a.txt").action(), Action::Deleted);
+    }
+
+    #[test]
+    fn a_missing_conflicted_path_stays_conflicted() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        let p = |s: &str| dir.path().join(s);
+        std::fs::write(p("b.txt"), "b\n").unwrap();
+        git.run(["add", "b.txt"]).unwrap();
+        git.run(["commit", "-qm", "b"]).unwrap();
+        // Deleted by us: stages 1 and 3 only, and the file is then removed.
+        git.run(["checkout", "-q", "-b", "other"]).unwrap();
+        std::fs::write(p("a.txt"), "other\n").unwrap();
+        git.run(["commit", "-qam", "other"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        git.run(["rm", "-q", "a.txt"]).unwrap();
+        git.run(["commit", "-qm", "main"]).unwrap();
+        assert!(!git.output(["merge", "other"]).unwrap().success());
+        let _ = std::fs::remove_file(p("a.txt"));
+        // Both deleted: only a stage 1 entry, and nothing on disk.
+        let sha = git.run(["rev-parse", "HEAD:b.txt"]).unwrap();
+        let info = format!(
+            "0 {} 0\tb.txt\n100644 {} 1\tb.txt\n",
+            "0".repeat(40),
+            sha.trim()
+        );
+        assert!(
+            git.output_with_input(["update-index", "--index-info"], info.as_bytes())
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_file(p("b.txt")).unwrap();
+        for rel in ["a.txt", "b.txt"] {
+            for uam in [false, true] {
+                assert_eq!(
+                    repo.path_status_with(p(rel), uam).unwrap(),
+                    WcStatus::Conflicted,
+                    "{rel} uam={uam}"
+                );
+            }
+        }
+        assert_matches_reference(&repo, dir.path(), &["a.txt", "b.txt"]);
     }
 
     #[test]
