@@ -23,6 +23,14 @@ impl Repo {
             .filter(|v| !v.is_empty())
     }
 
+    /// The effective configuration in one `git config --list -z`.
+    pub fn config_list(&self) -> crate::gitconfig::ConfigMap {
+        self.git()
+            .run(["config", "--list", "-z"])
+            .map(|out| crate::gitconfig::ConfigMap::parse(&out))
+            .unwrap_or_default()
+    }
+
     /// Writes `key` to the local `.git/config`; an empty value unsets it.
     pub fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
         if value.is_empty() {
