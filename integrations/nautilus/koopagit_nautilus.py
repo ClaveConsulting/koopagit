@@ -175,11 +175,8 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
             return Nautilus.OperationResult.COMPLETE
         waiters = self._pending.get(directory)
         if waiters is None:
-            try:
-                self._executor.submit(self._fetch_in_background, directory)
-            except RuntimeError:  # the executor is shut down
-                return Nautilus.OperationResult.COMPLETE
             waiters = self._pending[directory] = []
+            self._executor.submit(self._fetch_in_background, directory)
         waiters.append((provider, handle, closure, file, path))
         return Nautilus.OperationResult.IN_PROGRESS
 
