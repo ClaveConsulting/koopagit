@@ -24,12 +24,19 @@ pub enum Content {
     Submodule,
 }
 
-/// Git's binary check: a NUL byte in the first 8000 bytes.
+/// How many leading bytes git looks at to decide that a file is binary.
+pub const BINARY_HEAD_BYTES: usize = 8000;
+
+/// Git's binary check: a NUL byte in the first 8000 bytes of `head`.
+pub fn is_binary(head: &[u8]) -> bool {
+    head[..head.len().min(BINARY_HEAD_BYTES)].contains(&0)
+}
+
 fn classify(bytes: Vec<u8>) -> Content {
     if bytes.len() > MAX_DIFF_BYTES {
         return Content::TooLarge;
     }
-    if bytes[..bytes.len().min(8000)].contains(&0) {
+    if is_binary(&bytes) {
         return Content::Binary;
     }
     Content::Text(match String::from_utf8(bytes) {
@@ -369,6 +376,25 @@ mod tests {
     use super::*;
     use crate::repo::tests::fixture;
     use crate::status::Action;
+
+    #[test]
+    fn binary_is_a_nul_in_the_first_8000_bytes() {
+        assert!(!is_binary(b""));
+        assert!(!is_binary(b"plain text\n"));
+        assert!(is_binary(b"\0"));
+        let mut head = vec![b'a'; 8000];
+        head[7999] = 0;
+        assert!(is_binary(&head));
+        // Only the head counts: a NUL at byte 8000 is not looked at.
+        head[7999] = b'a';
+        head.push(0);
+        assert!(!is_binary(&head));
+        assert_eq!(
+            classify(head),
+            Content::Text(format!("{}\0", "a".repeat(8000)))
+        );
+        assert_eq!(classify(b"a\0b".to_vec()), Content::Binary);
+    }
 
     fn head(git: &crate::git_cli::Git) -> String {
         git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned()

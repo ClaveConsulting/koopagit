@@ -4,21 +4,23 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use koopagit_core::Repo;
 use koopagit_core::blame::{Blame, BlameOptions};
-use koopagit_core::conflict::{self, Choice, ConflictFile, Segment};
-use koopagit_core::diff::{self, DiffOptions, RowKind, Whitespace};
+use koopagit_core::compare::BINARY_HEAD_BYTES;
+use koopagit_core::conflict::{self, Choice, Conflict, ConflictFile, Segment};
+use koopagit_core::diff::{self, DiffOptions, Whitespace};
 use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
-use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
+use koopagit_core::mergeview::{self, BlockOp, DiffDoc, FileCheck, Hunk, check_file};
 use koopagit_core::settings::Settings;
 use koopagit_core::textfile::{Line, TextFile};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::menus::viewers::{self as vmenu, DiffMenuInput, Pane, ViewAction};
-use crate::worker::LatestWorker;
+use crate::worker::{Emit, LatestWorker};
 
 use crate::{
     BlameRow, BlameViewer, ConflictRow, ConflictViewer, DialogResult, DiffPane, DiffViewer,
@@ -139,15 +141,28 @@ fn notice_buttons(choices: &[(&'static str, SaveChoice)]) -> ModelRc<SharedStrin
 // ---------------------------------------------------------------------------
 // Two-way diff
 
-/// The pane content for two sides' lines (as KoopaGitMerge edits them).
-pub fn lines_diff(left: &[&str], right: &[&str], opts: &DiffOptions) -> FileDiff {
-    let rows = diff::align(&diff::diff_lines(left, right, opts), left, right);
-    let dl: Vec<String> = left.iter().map(|l| display(l)).collect();
-    let dr: Vec<String> = right.iter().map(|l| display(l)).collect();
+/// The pane content for two sides' lines (as KoopaGitMerge edits them). The
+/// lines become the diff's raw lines, so the diff holds no other copy.
+pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> FileDiff {
+    let (rows, dl, dr) = {
+        let a: Vec<&str> = left.iter().map(String::as_str).collect();
+        let b: Vec<&str> = right.iter().map(String::as_str).collect();
+        let rows = diff::align(&diff::diff_lines(&a, &b, opts), &a, &b);
+        let dl: Vec<String> = a.iter().map(|l| display(l)).collect();
+        let dr: Vec<String> = b.iter().map(|l| display(l)).collect();
+        (rows, dl, dr)
+    };
+    // `diff::raw_line`, in place.
+    let raw = |mut v: Vec<String>| {
+        for l in &mut v {
+            l.retain(|c| c != '\r');
+        }
+        v
+    };
     FileDiff {
         segments: diff::row_segments(&rows, &dl, &dr),
-        raw_left: left.iter().map(|l| diff::raw_line(l)).collect(),
-        raw_right: right.iter().map(|l| diff::raw_line(l)).collect(),
+        raw_left: raw(left),
+        raw_right: raw(right),
         left: dl,
         right: dr,
         blocks: diff::difference_blocks(&rows),
@@ -223,7 +238,183 @@ fn save_sides(
     }
 }
 
-/// Shows two files side by side. `line` scrolls to that (1-based) right-hand line.
+/// "The file is too big" (IDS_ERR_FILE_TOOBIG).
+pub const TOO_BIG_TEXT: &str = "The file is too big";
+
+/// What the two-way window's worker found for a load request.
+#[derive(Debug)]
+pub enum LoadResult {
+    /// Not loaded: the text for the panes and the status line.
+    Refused(String),
+    /// A file is over [`LARGE_FILE_BYTES`]: ask before loading. `right` and
+    /// `len` are the larger file's side and size.
+    Ask { right: bool, len: u64 },
+    /// The document, its diff and the diff's hunks.
+    Loaded {
+        doc: Box<DiffDoc>,
+        diff: Box<FileDiff>,
+        hunks: Vec<Hunk>,
+    },
+}
+
+/// The notice-bar question before a large file is loaded (1 MB = 1,048,576
+/// bytes).
+pub fn large_file_question(right: bool, len: u64) -> String {
+    format!(
+        "The {} file is {:.1} MB. Loading it can take a long time and use a lot of memory. Load it anyway?",
+        if right { "right" } else { "left" },
+        len as f64 / 1_048_576.0
+    )
+}
+
+/// A file's size and first 8000 bytes; a missing or unreadable file is empty.
+fn file_head(p: &Path) -> (u64, Vec<u8>) {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(p) else {
+        return (0, Vec::new());
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut head = Vec::new();
+    if f.take(BINARY_HEAD_BYTES as u64)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return (0, Vec::new());
+    }
+    (len, head)
+}
+
+/// The decoded lines of `f`, owned (for a diff on the worker).
+fn owned_texts(f: &TextFile) -> Vec<String> {
+    f.texts().into_iter().map(str::to_owned).collect()
+}
+
+/// Loads both files of the two-way window and diffs them (worker thread):
+/// files that are too big or binary are refused, and a large one is loaded
+/// only when `allow_large`.
+pub fn load_two_way(
+    left: &Path,
+    right: &Path,
+    opts: &DiffOptions,
+    allow_large: bool,
+) -> LoadResult {
+    let (l, r) = (file_head(left), file_head(right));
+    let checks = [check_file(l.0, &l.1), check_file(r.0, &r.1)];
+    if checks.contains(&FileCheck::TooBig) {
+        return LoadResult::Refused(TOO_BIG_TEXT.to_owned());
+    }
+    if let Some(i) = checks.iter().position(|c| *c == FileCheck::Binary) {
+        let path = if i == 0 { left } else { right };
+        return LoadResult::Refused(format!(
+            "The file {} is not a valid text file!",
+            path.display()
+        ));
+    }
+    if !allow_large && checks.contains(&FileCheck::Large) {
+        return LoadResult::Ask {
+            right: r.0 > l.0,
+            len: l.0.max(r.0),
+        };
+    }
+    let doc = DiffDoc::new(read_file(left), read_file(right));
+    let diff = lines_diff(owned_texts(&doc.left), owned_texts(&doc.right), opts);
+    let hunks = mergeview::hunks_of_rows(&diff.rows);
+    LoadResult::Loaded {
+        doc: Box::new(doc),
+        diff: Box::new(diff),
+        hunks,
+    }
+}
+
+/// Which diff the two-way window shows, against the document's version.
+/// Every change of the document or of the diff options starts a version;
+/// block commands use the shown diff's rows, so they are on only while it is
+/// the current version's.
+#[derive(Debug, Default)]
+struct DiffState {
+    version: u64,
+    shown: Option<u64>,
+    /// The shown diff's hunks.
+    hunks: Vec<Hunk>,
+}
+
+impl DiffState {
+    /// The document or the options changed; returns the new version.
+    fn change(&mut self) -> u64 {
+        self.version += 1;
+        self.version
+    }
+
+    /// A diff for `version` arrived: `true` when it is the current version's
+    /// and is to be shown. An older one is dropped.
+    fn accept(&mut self, version: u64, hunks: Vec<Hunk>) -> bool {
+        if version != self.version {
+            return false;
+        }
+        self.shown = Some(version);
+        self.hunks = hunks;
+        true
+    }
+
+    fn blocks_on(&self) -> bool {
+        self.shown == Some(self.version)
+    }
+
+    /// The shown diff's hunks; none while it is out of date.
+    fn hunks(&self) -> &[Hunk] {
+        if self.blocks_on() { &self.hunks } else { &[] }
+    }
+}
+
+/// The question in the two-way window's notice bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeAsk {
+    None,
+    /// "Load it anyway?" before a large file.
+    Large,
+    /// The exit question.
+    Exit,
+}
+
+/// The two-way window's worker requests.
+enum TwoWayReq {
+    Load {
+        opts: DiffOptions,
+        allow_large: bool,
+    },
+    /// Both sides' text at document version `version`.
+    Diff {
+        version: u64,
+        left: Vec<String>,
+        right: Vec<String>,
+        opts: DiffOptions,
+    },
+}
+
+enum TwoWayMsg {
+    Load(LoadResult),
+    Diff {
+        version: u64,
+        diff: Box<FileDiff>,
+        hunks: Vec<Hunk>,
+    },
+}
+
+/// The two-way window's document and what is known about it.
+#[derive(Default)]
+struct TwoWay {
+    /// `None` until a load succeeds.
+    doc: Option<DiffDoc>,
+    state: DiffState,
+    /// Which sides block commands may change.
+    editable: (bool, bool),
+    /// The status line's read-only note.
+    note: String,
+    allow_large: bool,
+}
+
+/// Shows two files side by side. `line` scrolls to that (1-based) right-hand
+/// line. The window shows at once; the files are read and diffed on a worker.
 pub fn run_diff(
     left: &Path,
     right: &Path,
@@ -233,22 +424,18 @@ pub fn run_diff(
 ) -> DialogResult {
     let dlg = DiffViewer::new()?;
     crate::diffpane::apply_font(&dlg, &koopagit_core::settings::Settings::load_default());
-    let doc = Rc::new(RefCell::new(DiffDoc::new(
-        read_file(left),
-        read_file(right),
-    )));
-    let note = {
-        let doc = doc.borrow();
-        read_only_note(&doc.left, &doc.right)
-    };
     dlg.set_dialog_title(format!("{left_title} - {right_title} - KoopaGitMerge").into());
     dlg.set_left_title(left_title.into());
     dlg.set_right_title(right_title.into());
+    dlg.set_status_text("Loading...".into());
+    dlg.set_can_save(false);
 
+    let tw: Rc<RefCell<TwoWay>> = Rc::default();
     let pane = DiffPaneModel::attach(&dlg);
     let menu_cache = Rc::new(crate::menus::MenuCache::default());
+    let ask = Rc::new(std::cell::Cell::new(MergeAsk::None));
 
-    // Syntax colouring runs on a worker after each (re)diff; a newer diff makes
+    // Syntax colouring runs on a worker after each diff; a newer diff makes
     // an older colouring stale, so it is dropped.
     let highlighter = {
         let pane = pane.clone();
@@ -263,85 +450,203 @@ pub fn run_diff(
         )
     };
     let highlight_path = right.to_string_lossy().into_owned();
-    let recompute = {
+    // Shows a diff of the current document, with its status line.
+    let show = {
         let weak = dlg.as_weak();
         let pane = pane.clone();
-        let highlighter = Rc::new(highlighter);
-        let doc = doc.clone();
-        let menu_cache = menu_cache.clone();
-        move || {
+        let tw = tw.clone();
+        move |fd: Box<FileDiff>| {
             let Some(d) = weak.upgrade() else { return };
-            let opts = diff_options(&d);
-            let doc = doc.borrow();
-            menu_cache.invalidate();
-            d.set_can_save(doc.left_modified || doc.right_modified);
-            let a = doc.left_texts();
-            let b = doc.right_texts();
-            let fd = lines_diff(&a, &b, &opts);
-            let differences = fd.blocks.len();
-            let job = HighlightJob::of(&highlight_path, &fd);
-            pane.replace(Rc::new(fd));
-            highlighter.submit(job);
+            let fd = Arc::new(*fd);
+            let (differences, a, b) = (fd.blocks.len(), fd.left.len(), fd.right.len());
+            highlighter.submit(HighlightJob::of(&highlight_path, fd.clone()));
+            pane.replace(fd);
             let mut status = if differences == 0 {
                 "The files are identical".to_owned()
             } else {
-                format!(
-                    "{} difference(s)  -  Left: {} lines  Right: {} lines",
-                    differences,
-                    a.len(),
-                    b.len()
-                )
+                format!("{differences} difference(s)  -  Left: {a} lines  Right: {b} lines")
             };
+            let note = &tw.borrow().note;
             if !note.is_empty() {
                 status.push_str("  -  ");
-                status.push_str(&note);
+                status.push_str(note);
             }
             d.set_status_text(status.into());
         }
     };
-    recompute();
+    let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
+    let sides_writable = (writable(left), writable(right));
+    let apply = {
+        let weak = dlg.as_weak();
+        let pane = pane.clone();
+        let tw = tw.clone();
+        let menu_cache = menu_cache.clone();
+        let ask = ask.clone();
+        move |msg: TwoWayMsg| {
+            let Some(d) = weak.upgrade() else { return };
+            match msg {
+                TwoWayMsg::Load(result) => match result {
+                    LoadResult::Refused(text) => {
+                        d.global::<DiffPane>().set_placeholder(text.clone().into());
+                        d.set_status_text(text.into());
+                    }
+                    LoadResult::Ask { right, len } => {
+                        d.set_status_text(SharedString::new());
+                        d.set_notice_text(large_file_question(right, len).into());
+                        d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
+                            SharedString::from("Load"),
+                            SharedString::from("Close"),
+                        ])));
+                        ask.set(MergeAsk::Large);
+                    }
+                    LoadResult::Loaded { doc, diff, hunks } => {
+                        {
+                            let mut w = tw.borrow_mut();
+                            w.note = read_only_note(&doc.left, &doc.right);
+                            w.editable = editable_sides(sides_writable, &doc.left, &doc.right);
+                            w.doc = Some(*doc);
+                            w.state = DiffState::default();
+                            w.state.accept(0, hunks);
+                        }
+                        menu_cache.invalidate();
+                        show(diff);
+                        // Initial position: the requested line, else the
+                        // first difference.
+                        let fd = pane.current_diff();
+                        let start = match line {
+                            Some(l) => fd
+                                .rows
+                                .iter()
+                                .position(|r| r.right == Some(l.saturating_sub(1))),
+                            None => fd.blocks.first().copied(),
+                        };
+                        if let Some(r) = start {
+                            pane.jump(r);
+                            pane.set_caret_row(1, r);
+                        }
+                    }
+                },
+                TwoWayMsg::Diff {
+                    version,
+                    diff,
+                    hunks,
+                } => {
+                    if !tw.borrow_mut().state.accept(version, hunks) {
+                        return;
+                    }
+                    menu_cache.invalidate();
+                    show(diff);
+                }
+            }
+        }
+    };
+    let worker = {
+        let (left, right) = (left.to_owned(), right.to_owned());
+        Rc::new(LatestWorker::spawn(
+            || (),
+            move |_: &mut (), req: TwoWayReq, emit: &Emit<TwoWayMsg>| match req {
+                TwoWayReq::Load { opts, allow_large } => {
+                    let result = load_two_way(&left, &right, &opts, allow_large);
+                    emit.send(TwoWayMsg::Load(result));
+                }
+                TwoWayReq::Diff {
+                    version,
+                    left,
+                    right,
+                    opts,
+                } => {
+                    let diff = Box::new(lines_diff(left, right, &opts));
+                    let hunks = mergeview::hunks_of_rows(&diff.rows);
+                    emit.send(TwoWayMsg::Diff {
+                        version,
+                        diff,
+                        hunks,
+                    });
+                }
+            },
+            apply,
+        ))
+    };
+    // After a change of the document or the options: a new version, and its
+    // diff on the worker. Before the document is loaded, the load starts
+    // again with the new options.
+    let changed: Rc<dyn Fn()> = {
+        let weak = dlg.as_weak();
+        let tw = tw.clone();
+        let menu_cache = menu_cache.clone();
+        let worker = worker.clone();
+        Rc::new(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let opts = diff_options(&d);
+            menu_cache.invalidate();
+            let mut w = tw.borrow_mut();
+            let allow_large = w.allow_large;
+            let Some(doc) = &w.doc else {
+                worker.submit(TwoWayReq::Load { opts, allow_large });
+                return;
+            };
+            d.set_can_save(doc.left_modified || doc.right_modified);
+            let (left, right) = (owned_texts(&doc.left), owned_texts(&doc.right));
+            let version = w.state.change();
+            worker.submit(TwoWayReq::Diff {
+                version,
+                left,
+                right,
+                opts,
+            });
+        })
+    };
+    worker.submit(TwoWayReq::Load {
+        opts: diff_options(&dlg),
+        allow_large: false,
+    });
     // The pane toolbar's options and the window's own callback (Slint has
     // no callback aliases to globals) recompute alike.
     {
-        let recompute = recompute.clone();
-        dlg.on_options_changed(recompute.clone());
-        dlg.global::<DiffPane>().on_options_changed(recompute);
+        let changed = changed.clone();
+        dlg.on_options_changed(move || changed());
     }
-    // Block menus and editing (spec-menus.md §8.3/§8.4, two-pane).
-    let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
-    let (left_writable, right_writable) = {
-        let doc = doc.borrow();
-        editable_sides((writable(left), writable(right)), &doc.left, &doc.right)
-    };
-    // The menus get list rows; the hunk is found from the diff row shown there.
+    {
+        let changed = changed.clone();
+        dlg.global::<DiffPane>()
+            .on_options_changed(move || changed());
+    }
+    // Block menus and editing (spec-menus.md §8.3/§8.4, two-pane). The menus
+    // get list rows; the hunk is found from the diff row shown there, in the
+    // shown diff's hunks. None while that diff is older than the document.
     let hunk_at_row = {
         let pane = pane.clone();
-        let doc = doc.clone();
-        let weak = dlg.as_weak();
+        let tw = tw.clone();
         move |row: i32| -> Option<Hunk> {
-            let d = weak.upgrade()?;
             let fd = pane.current_diff();
-            let r = fd.rows.get(pane.file_row(usize::try_from(row).ok()?)?)?;
-            if r.kind == RowKind::Equal {
-                return None;
-            }
-            doc.borrow().hunk_at(&diff_options(&d), r.left, r.right)
+            let row = pane.file_row(usize::try_from(row).ok()?)?;
+            mergeview::hunk_at_row(&fd.rows, &fd.blocks, tw.borrow().state.hunks(), row)
         }
     };
     {
         let hunk_at_row = hunk_at_row.clone();
-        let doc = doc.clone();
+        let tw = tw.clone();
         let menu_cache = menu_cache.clone();
         let model = pane.clone();
         dlg.global::<DiffPane>().on_pane_menu(move |row, side| {
-            let hunk = hunk_at_row(row);
-            let marked = hunk.is_some_and(|h| doc.borrow().is_marked(h));
             // Keyed by diff row: opening a fold moves the list rows.
             let key = usize::try_from(row)
                 .ok()
                 .and_then(|i| model.file_row(i))
                 .map_or(-1, |k| k as i32);
+            // Slint asks once per menu block: the hunk is found only when
+            // the cache has no menu for this row.
             menu_cache.get(key * 2 + side, || {
+                let hunk = hunk_at_row(row);
+                let w = tw.borrow();
+                let marked = hunk.is_some_and(|h| w.doc.as_ref().is_some_and(|d| d.is_marked(h)));
+                // No block commands until the document is loaded and the
+                // shown diff is current.
+                let (left_writable, right_writable) = if w.doc.is_some() && w.state.blocks_on() {
+                    w.editable
+                } else {
+                    (false, false)
+                };
                 vmenu::two_pane(
                     if side == 0 { Pane::Left } else { Pane::Right },
                     &DiffMenuInput {
@@ -355,47 +660,46 @@ pub fn run_diff(
         });
     }
     {
-        let doc = doc.clone();
-        let recompute = recompute.clone();
-        let weak = dlg.as_weak();
+        let tw = tw.clone();
+        let changed = changed.clone();
+        let menu_cache = menu_cache.clone();
         dlg.global::<DiffPane>()
             .on_pane_menu_action(move |row, pane, id| {
-                let Some(d) = weak.upgrade() else { return };
                 let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
                     return;
                 };
                 let hunk = hunk_at_row(row);
-                let opts = diff_options(&d);
-                let mut doc = doc.borrow_mut();
+                let mut w = tw.borrow_mut();
+                // Block commands use the shown diff's rows: off until it is
+                // the current document's (F12 included).
+                if !w.state.blocks_on() {
+                    return;
+                }
+                let TwoWay { doc, state, .. } = &mut *w;
+                let Some(doc) = doc.as_mut() else { return };
                 let op = |h: Option<Hunk>, op: BlockOp, doc: &mut DiffDoc| {
                     if let Some(h) = h {
                         doc.apply(h, op);
                     }
                 };
                 match action {
-                    ViewAction::UseLeftBlock => op(hunk, BlockOp::UseLeftBlock, &mut doc),
-                    ViewAction::UseBothLeftFirst => op(hunk, BlockOp::UseBothLeftFirst, &mut doc),
-                    ViewAction::UseBothRightFirst => op(hunk, BlockOp::UseBothRightFirst, &mut doc),
-                    ViewAction::PrependRightToLeft => {
-                        op(hunk, BlockOp::PrependRightToLeft, &mut doc)
-                    }
-                    ViewAction::ReplaceLeftByRight => {
-                        op(hunk, BlockOp::ReplaceLeftByRight, &mut doc)
-                    }
-                    ViewAction::AppendRightToLeft => op(hunk, BlockOp::AppendRightToLeft, &mut doc),
+                    ViewAction::UseLeftBlock => op(hunk, BlockOp::UseLeftBlock, doc),
+                    ViewAction::UseBothLeftFirst => op(hunk, BlockOp::UseBothLeftFirst, doc),
+                    ViewAction::UseBothRightFirst => op(hunk, BlockOp::UseBothRightFirst, doc),
+                    ViewAction::PrependRightToLeft => op(hunk, BlockOp::PrependRightToLeft, doc),
+                    ViewAction::ReplaceLeftByRight => op(hunk, BlockOp::ReplaceLeftByRight, doc),
+                    ViewAction::AppendRightToLeft => op(hunk, BlockOp::AppendRightToLeft, doc),
                     ViewAction::UseLeftFile => doc.use_left_file(),
                     ViewAction::UseRightFile => doc.use_right_file(),
-                    ViewAction::MarkBlock => {
+                    ViewAction::LeaveOnlyMarked => doc.leave_only_marked(state.hunks()),
+                    // Marks change no text, and Copy changes nothing: no diff.
+                    ViewAction::MarkBlock | ViewAction::UnmarkBlock => {
                         if let Some(h) = hunk {
-                            doc.mark(h, true);
+                            doc.mark(h, action == ViewAction::MarkBlock);
+                            menu_cache.invalidate();
                         }
+                        return;
                     }
-                    ViewAction::UnmarkBlock => {
-                        if let Some(h) = hunk {
-                            doc.mark(h, false);
-                        }
-                    }
-                    ViewAction::LeaveOnlyMarked => doc.leave_only_marked(&opts),
                     ViewAction::Copy => {
                         if let Some(h) = hunk {
                             let lines = if pane == 0 {
@@ -405,11 +709,12 @@ pub fn run_diff(
                             };
                             let _ = crate::clipboard::copy(&lines.join("\n"));
                         }
+                        return;
                     }
-                    _ => {}
+                    _ => return,
                 }
-                drop(doc);
-                recompute();
+                drop(w);
+                changed();
             });
     }
     // F12 / Alt+Right (ID_EDIT_USELEFTBLOCK): enabled only when the right view
@@ -417,12 +722,14 @@ pub fn run_diff(
     {
         let weak = dlg.as_weak();
         let pane = pane.clone();
+        let tw = tw.clone();
         dlg.on_use_left_block(move || {
             let Some(d) = weak.upgrade() else { return };
             // `current` is a diff row; the menu action takes a list row.
             let row = usize::try_from(d.get_current())
                 .ok()
                 .and_then(|c| pane.view_row_of(c));
+            let right_writable = tw.borrow().editable.1;
             if let (true, Some(row)) = (right_writable, row) {
                 let id = crate::menus::ActionId::id(ViewAction::UseLeftBlock);
                 d.global::<DiffPane>()
@@ -432,15 +739,18 @@ pub fn run_diff(
     }
     // Saves the modified sides among `left` / `right`; `false` if a write failed.
     let save: Rc<dyn Fn(bool, bool) -> bool> = {
-        let doc = doc.clone();
+        let tw = tw.clone();
         let weak = dlg.as_weak();
         let (left, right) = (left.to_owned(), right.to_owned());
         Rc::new(move |save_left, save_right| {
             let Some(d) = weak.upgrade() else {
                 return false;
             };
-            let mut doc = doc.borrow_mut();
-            let result = save_sides(&mut doc, &left, &right, save_left, save_right);
+            let mut w = tw.borrow_mut();
+            let Some(doc) = w.doc.as_mut() else {
+                return false;
+            };
+            let result = save_sides(doc, &left, &right, save_left, save_right);
             d.set_can_save(doc.left_modified || doc.right_modified);
             let ok = result.is_ok();
             d.set_status_text(result.err().unwrap_or_else(|| "Saved.".to_owned()).into());
@@ -463,21 +773,25 @@ pub fn run_diff(
     // unsaved modifications (`CMainFrame::OnClose` → `CheckForSave`).
     let prompt: Rc<RefCell<Vec<(&'static str, SaveChoice)>>> = Rc::default();
     let request_close: Rc<dyn Fn() -> bool> = {
-        let doc = doc.clone();
+        let tw = tw.clone();
         let weak = dlg.as_weak();
         let prompt = prompt.clone();
+        let ask = ask.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else {
                 return true;
             };
-            let choices = {
-                let doc = doc.borrow();
-                save_prompt(doc.left_modified, doc.right_modified)
-            };
+            let choices = tw
+                .borrow()
+                .doc
+                .as_ref()
+                .map(|doc| save_prompt(doc.left_modified, doc.right_modified))
+                .unwrap_or_default();
             if choices.is_empty() {
                 let _ = d.hide();
                 return true;
             }
+            ask.set(MergeAsk::Exit);
             d.set_notice_text(SAVE_PROMPT.into());
             d.set_notice_buttons(notice_buttons(&choices));
             *prompt.borrow_mut() = choices;
@@ -499,16 +813,29 @@ pub fn run_diff(
     });
     {
         let weak = dlg.as_weak();
+        let tw = tw.clone();
         dlg.on_notice_clicked(move |i| {
             let Some(d) = weak.upgrade() else { return };
             d.set_notice_text(SharedString::new());
-            let choice = prompt.borrow().get(i as usize).map(|(_, c)| *c);
-            let close = match choice {
-                Some(SaveChoice::SaveLeft) => save(true, false),
-                Some(SaveChoice::SaveRight | SaveChoice::Save) => save(false, true),
-                Some(SaveChoice::SaveAll) => save(true, true),
-                Some(SaveChoice::Quit) => true,
-                Some(SaveChoice::Cancel) | None => false,
+            let close = match ask.replace(MergeAsk::None) {
+                MergeAsk::Large if i == 0 => {
+                    tw.borrow_mut().allow_large = true;
+                    d.set_status_text("Loading...".into());
+                    worker.submit(TwoWayReq::Load {
+                        opts: diff_options(&d),
+                        allow_large: true,
+                    });
+                    false
+                }
+                MergeAsk::Large => true,
+                MergeAsk::Exit => match prompt.borrow().get(i as usize).map(|(_, c)| *c) {
+                    Some(SaveChoice::SaveLeft) => save(true, false),
+                    Some(SaveChoice::SaveRight | SaveChoice::Save) => save(false, true),
+                    Some(SaveChoice::SaveAll) => save(true, true),
+                    Some(SaveChoice::Quit) => true,
+                    Some(SaveChoice::Cancel) | None => false,
+                },
+                MergeAsk::None => false,
             };
             if close {
                 let _ = d.hide();
@@ -526,19 +853,6 @@ pub fn run_diff(
         dlg.on_previous_difference(move || {
             pane.key_previous_change();
         });
-    }
-    // Initial position: the requested line, else the first difference.
-    let fd = pane.current_diff();
-    let start = match line {
-        Some(l) => fd
-            .rows
-            .iter()
-            .position(|r| r.right == Some(l.saturating_sub(1))),
-        None => fd.blocks.first().copied(),
-    };
-    if let Some(r) = start {
-        pane.jump(r);
-        pane.set_caret_row(1, r);
     }
     crate::window::run(&dlg, crate::window::names::MERGE_DIFF)?;
     Ok(())
@@ -563,44 +877,96 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
                 header: SharedString::new(),
             })),
             Segment::Conflict(c) => {
-                let choice = choices.get(k).copied().unwrap_or_default();
-                let state = match choice {
-                    Choice::Unresolved => "unresolved",
-                    Choice::Mine => "using 'mine'",
-                    Choice::Theirs => "using 'theirs'",
-                    Choice::MineThenTheirs => "using 'mine' before 'theirs'",
-                    Choice::TheirsThenMine => "using 'theirs' before 'mine'",
-                };
-                rows.push(ConflictRow {
-                    ltext: SharedString::new(),
-                    rtext: SharedString::new(),
-                    kind: 2,
-                    block: k as i32,
-                    resolved: choice != Choice::Unresolved,
-                    header: format!(
-                        "Conflict {} ({state}) - theirs: {} / mine: {}",
-                        k + 1,
-                        c.theirs_label,
-                        c.ours_label
-                    )
-                    .into(),
-                });
-                for i in 0..c.ours.len().max(c.theirs.len()) {
-                    let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
-                    rows.push(ConflictRow {
-                        ltext: t(&c.theirs).into(),
-                        rtext: t(&c.ours).into(),
-                        kind: 1,
-                        block: k as i32,
-                        resolved: choice != Choice::Unresolved,
-                        header: SharedString::new(),
-                    });
-                }
+                rows.extend(block_rows(
+                    k,
+                    c,
+                    choices.get(k).copied().unwrap_or_default(),
+                ));
                 k += 1;
             }
         }
     }
     rows
+}
+
+/// Block `k`'s rows: its header, then as many rows as its longer side.
+fn block_rows(k: usize, c: &Conflict, choice: Choice) -> Vec<ConflictRow> {
+    let state = match choice {
+        Choice::Unresolved => "unresolved",
+        Choice::Mine => "using 'mine'",
+        Choice::Theirs => "using 'theirs'",
+        Choice::MineThenTheirs => "using 'mine' before 'theirs'",
+        Choice::TheirsThenMine => "using 'theirs' before 'mine'",
+    };
+    let resolved = choice != Choice::Unresolved;
+    let mut rows = vec![ConflictRow {
+        ltext: SharedString::new(),
+        rtext: SharedString::new(),
+        kind: 2,
+        block: k as i32,
+        resolved,
+        header: format!(
+            "Conflict {} ({state}) - theirs: {} / mine: {}",
+            k + 1,
+            c.theirs_label,
+            c.ours_label
+        )
+        .into(),
+    }];
+    for i in 0..c.ours.len().max(c.theirs.len()) {
+        let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
+        rows.push(ConflictRow {
+            ltext: t(&c.theirs).into(),
+            rtext: t(&c.ours).into(),
+            kind: 1,
+            block: k as i32,
+            resolved,
+            header: SharedString::new(),
+        });
+    }
+    rows
+}
+
+/// Each block's header row in [`conflict_rows`]. The rows do not depend on
+/// the choices, so this holds for the file's whole session.
+pub fn conflict_header_rows(segments: &[Segment]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut row = 0;
+    for s in segments {
+        match s {
+            Segment::Common(lines) => row += lines.len(),
+            Segment::Conflict(c) => {
+                out.push(row);
+                row += 1 + c.ours.len().max(c.theirs.len());
+            }
+        }
+    }
+    out
+}
+
+/// Replaces only block `block`'s rows in `model`, for its choice in `choices`.
+fn set_block_rows(
+    model: &VecModel<ConflictRow>,
+    segments: &[Segment],
+    headers: &[usize],
+    choices: &[Choice],
+    block: usize,
+) {
+    use slint::Model;
+    let conflict = segments
+        .iter()
+        .filter_map(|s| match s {
+            Segment::Conflict(c) => Some(c),
+            Segment::Common(_) => None,
+        })
+        .nth(block);
+    let (Some(c), Some(&start)) = (conflict, headers.get(block)) else {
+        return;
+    };
+    let choice = choices.get(block).copied().unwrap_or_default();
+    for (i, row) in block_rows(block, c, choice).into_iter().enumerate() {
+        model.set_row_data(start + i, row);
+    }
 }
 
 /// Merged preview: resolved blocks rendered, unresolved ones kept with
@@ -709,18 +1075,22 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     dlg.set_merged_title(args.merged_title.clone().into());
     dlg.set_read_only(read_only);
     let choices = Rc::new(RefCell::new(vec![Choice::Unresolved; count]));
-    let model = Rc::new(VecModel::<ConflictRow>::default());
+    let model = Rc::new(VecModel::from(conflict_rows(
+        &file.segments,
+        &choices.borrow(),
+    )));
     dlg.set_rows(ModelRc::from(model.clone()));
+    let headers = Rc::new(conflict_header_rows(&file.segments));
 
+    // The merged preview and the status line, after the choices changed (the
+    // caller updates the rows).
     let refresh = {
         let weak = dlg.as_weak();
         let file = file.clone();
         let choices = choices.clone();
-        let model = model.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
             let ch = choices.borrow();
-            model.set_vec(conflict_rows(&file.segments, &ch));
             d.set_merged_text(merged_preview(&file, &ch).into());
             let open = ch.iter().filter(|c| **c == Choice::Unresolved).count();
             d.set_status_text(conflict_status(count, open, &file).into());
@@ -733,13 +1103,8 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     refresh();
 
     let header_row = {
-        let file = file.clone();
-        let choices = choices.clone();
-        move |block: usize| {
-            conflict_rows(&file.segments, &choices.borrow())
-                .iter()
-                .position(|r| r.kind == 2 && r.block == block as i32)
-        }
+        let headers = headers.clone();
+        move |block: usize| headers.get(block).copied()
     };
     let go = {
         let weak = dlg.as_weak();
@@ -780,6 +1145,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         let choices = choices.clone();
         let refresh = refresh.clone();
         let go = go.clone();
+        let (file, model, headers) = (file.clone(), model.clone(), headers.clone());
         dlg.on_choose(move |block, which| {
             let Ok(b) = usize::try_from(block) else {
                 return;
@@ -795,6 +1161,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
                     _ => Choice::Unresolved,
                 };
             }
+            set_block_rows(&model, &file.segments, &headers, &choices.borrow(), b);
             refresh();
             // Move on to the next unresolved block.
             let next = choices
@@ -838,6 +1205,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     {
         let weak = dlg.as_weak();
         let file = file.clone();
+        let (choices, model, refresh) = (choices.clone(), model.clone(), refresh.clone());
         dlg.on_pane_menu_action(move |row, pane, id| {
             let Some(d) = weak.upgrade() else { return };
             let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
@@ -854,15 +1222,17 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
                 ViewAction::UseMyBlock => choose(1),
                 ViewAction::UseMineBeforeTheirs => choose(3),
                 ViewAction::UseTheirsBeforeMine => choose(4),
+                // Every block at once, then one refresh; there is no
+                // unresolved block left to move to.
                 ViewAction::UseTheirFile | ViewAction::UseMyFile => {
                     let which = if action == ViewAction::UseTheirFile {
-                        2
+                        Choice::Theirs
                     } else {
-                        1
+                        Choice::Mine
                     };
-                    for b in 0..count {
-                        d.invoke_choose(b as i32, which);
-                    }
+                    choices.borrow_mut().fill(which);
+                    model.set_vec(conflict_rows(&file.segments, &choices.borrow()));
+                    refresh();
                 }
                 ViewAction::Copy => {
                     let conflict = file
@@ -1320,12 +1690,108 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koopagit_core::mergeview::LARGE_FILE_BYTES;
 
     #[test]
     fn lines_diff_keeps_raw_lines() {
-        let d = lines_diff(&["\tx\r"], &["\tx"], &Default::default());
-        assert_eq!(d.raw_left, ["\tx"]);
+        let owned = |v: &[&str]| v.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        let d = lines_diff(
+            owned(&["\tx\r", "a\rb"]),
+            owned(&["\tx"]),
+            &Default::default(),
+        );
+        assert_eq!(d.raw_left, ["\tx", "ab"]);
         assert_eq!(d.raw_right, ["\tx"]);
+        assert_eq!(d.left, ["    x", "ab"]);
+    }
+
+    #[test]
+    fn load_refuses_binary_files_and_asks_for_large_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        std::fs::write(p("bin1"), b"a\0b").unwrap();
+        std::fs::write(p("bin2"), b"\0").unwrap();
+        std::fs::write(p("text"), b"a\nb\n").unwrap();
+        let o = DiffOptions::default();
+        let refused = |l: &str, r: &str| match load_two_way(&p(l), &p(r), &o, false) {
+            LoadResult::Refused(text) => text,
+            other => panic!("{other:?}"),
+        };
+        let not_text = |n: &str| format!("The file {} is not a valid text file!", p(n).display());
+        assert_eq!(refused("bin1", "text"), not_text("bin1"));
+        assert_eq!(refused("text", "bin2"), not_text("bin2"));
+        // Both binary: the left side is named.
+        assert_eq!(refused("bin1", "bin2"), not_text("bin1"));
+        // A missing file loads as an empty one.
+        match load_two_way(&p("missing"), &p("text"), &o, false) {
+            LoadResult::Loaded { doc, diff, hunks } => {
+                assert!(doc.left.lines.is_empty());
+                assert_eq!(doc.right_texts(), ["a", "b"]);
+                assert_eq!(diff.right, ["a", "b"]);
+                assert_eq!(hunks.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Over the limit: a question, unless large files are allowed.
+        let line = format!("{}\n", "x".repeat(1023));
+        let mut big = line.repeat((LARGE_FILE_BYTES / 1024) as usize).into_bytes();
+        big.push(b'y');
+        assert_eq!(big.len() as u64, LARGE_FILE_BYTES + 1);
+        std::fs::write(p("big"), &big).unwrap();
+        assert!(matches!(
+            load_two_way(&p("text"), &p("big"), &o, false),
+            LoadResult::Ask { right: true, len } if len == LARGE_FILE_BYTES + 1
+        ));
+        assert!(matches!(
+            load_two_way(&p("big"), &p("text"), &o, false),
+            LoadResult::Ask { right: false, .. }
+        ));
+        assert!(matches!(
+            load_two_way(&p("text"), &p("big"), &o, true),
+            LoadResult::Loaded { .. }
+        ));
+        // A binary file is refused before any question.
+        assert!(matches!(
+            load_two_way(&p("big"), &p("bin1"), &o, false),
+            LoadResult::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn large_file_question_names_the_side_and_size() {
+        assert_eq!(
+            large_file_question(true, 35_861_299),
+            "The right file is 34.2 MB. Loading it can take a long time and use a lot of memory. Load it anyway?"
+        );
+        assert_eq!(
+            large_file_question(false, LARGE_FILE_BYTES + 1),
+            "The left file is 20.0 MB. Loading it can take a long time and use a lot of memory. Load it anyway?"
+        );
+    }
+
+    #[test]
+    fn block_commands_wait_for_the_current_diff() {
+        let h = |left| Hunk {
+            left,
+            left_len: 1,
+            right: left,
+            right_len: 1,
+        };
+        let mut s = DiffState::default();
+        assert!(!s.blocks_on(), "nothing shown yet");
+        assert!(s.accept(0, vec![h(0)]));
+        assert!(s.blocks_on());
+        assert_eq!(s.hunks(), [h(0)]);
+        // Two changes: block commands are off until the second one's diff.
+        let first = s.change();
+        let second = s.change();
+        assert!(!s.blocks_on());
+        assert!(s.hunks().is_empty(), "no hunks while the diff is old");
+        assert!(!s.accept(first, vec![h(1)]), "an older diff is dropped");
+        assert!(!s.blocks_on());
+        assert!(s.accept(second, vec![h(2)]));
+        assert!(s.blocks_on());
+        assert_eq!(s.hunks(), [h(2)]);
     }
 
     #[test]
@@ -1354,7 +1820,9 @@ mod tests {
     fn diff_row_texts() {
         let a = diff::split_lines("x\n\ty = 1\n");
         let b = diff::split_lines("x\nz = 1\nw\n");
-        let r = crate::diffpane::diff_rows(&lines_diff(&a, &b, &DiffOptions::default()));
+        let owned = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect();
+        let r =
+            crate::diffpane::diff_rows(&lines_diff(owned(a), owned(b), &DiffOptions::default()));
         assert_eq!(r.len(), 3);
         use crate::diffpane::side_text;
         use slint::Model;
@@ -1438,6 +1906,38 @@ mod tests {
         assert_eq!(
             merged_preview(&f, &[Choice::Unresolved]),
             "a\r\n<<<<<<< x\r\nm\r\n=======\r\nt\r\n>>>>>>> y\r\n"
+        );
+    }
+
+    #[test]
+    fn conflict_blocks_update_in_place() {
+        use slint::Model;
+        let f = conflict::parse(
+            b"a\n<<<<<<< HEAD\nm\n=======\nt1\nt2\nt3\n>>>>>>> b\nc\nd\n<<<<<<< HEAD\nm1\nm2\n=======\n>>>>>>> b\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\nz\n",
+        );
+        let unresolved = vec![Choice::Unresolved; 3];
+        let rows = conflict_rows(&f.segments, &unresolved);
+        let headers = conflict_header_rows(&f.segments);
+        let kind2: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].kind == 2).collect();
+        assert_eq!(headers, kind2);
+        assert_eq!(headers, [1, 7, 10]);
+        // Choosing the blocks one by one, each replacing only its rows, gives
+        // the rows of choosing them all at once.
+        let all = [Choice::Theirs, Choice::Mine, Choice::MineThenTheirs];
+        let model = VecModel::from(rows);
+        let mut choices = unresolved.clone();
+        for (b, c) in all.iter().enumerate() {
+            choices[b] = *c;
+            set_block_rows(&model, &f.segments, &headers, &choices, b);
+        }
+        assert_eq!(
+            model.iter().collect::<Vec<_>>(),
+            conflict_rows(&f.segments, &all)
+        );
+        assert_eq!(merged_preview(&f, &choices), merged_preview(&f, &all));
+        assert_eq!(
+            merged_preview(&f, &all),
+            "a\nt1\nt2\nt3\nc\nd\nm1\nm2\nx\ny\nz\n"
         );
     }
 

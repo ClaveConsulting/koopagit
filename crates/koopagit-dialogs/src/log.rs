@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use koopagit_core::Repo;
 use koopagit_core::compare::{Picked, RevPair, Side, revision_pair};
@@ -411,7 +412,7 @@ enum LogMsg {
     },
     Diff {
         index: usize,
-        diff: FileDiff,
+        diff: Arc<FileDiff>,
         pair: RevPair,
         path: String,
         titles: (String, String),
@@ -547,7 +548,7 @@ impl LogWorker {
         let (index, trace, path) = (req.index, req.trace.clone(), req.path.clone());
         let msg = load_log_file(repo, req);
         let job = match &msg {
-            LogMsg::Diff { diff, .. } => Some(HighlightJob::of(&path, diff)),
+            LogMsg::Diff { diff, .. } => Some(HighlightJob::of(&path, diff.clone())),
             _ => None,
         };
         emit.send(msg);
@@ -600,7 +601,7 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
     let titles = crate::diffpane::side_labels(repo, &req.pair, &req.old_path, &req.path);
     LogMsg::Diff {
         index: req.index,
-        diff,
+        diff: Arc::new(diff),
         pair: req.pair,
         path: req.path,
         titles,
@@ -1157,7 +1158,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         trace,
                     } => {
                         if files_menu.current_row() == Some(index) {
-                            pane.show_file(&pair, &path, Rc::new(diff), &titles.0, &titles.1);
+                            pane.show_file(&pair, &path, diff, &titles.0, &titles.1);
                             trace.stage("model set");
                         }
                     }
