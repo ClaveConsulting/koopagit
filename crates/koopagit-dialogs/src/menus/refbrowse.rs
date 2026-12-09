@@ -1,6 +1,8 @@
 //! Browse References tree and list menus (`CBrowseRefsDlg::ShowContextMenu`,
 //! spec-menus.md §4.2).
 
+use koopagit_core::git_cli::chunk_args;
+
 use super::{ActionId, Entry, Menu};
 
 menu_actions! {
@@ -268,7 +270,7 @@ pub fn confirm_delete_text(leaves: &[RefLeaf], unmerged: bool) -> String {
 }
 
 /// Command lines deleting the leaves: `git branch -D -- <b>`, `git tag -d -- <t>`,
-/// or one `git push -- <remote> :refs/heads/<b>...` per remote.
+/// or `git push -- <remote> :refs/heads/<b>...` per remote (several lines when the list is long).
 pub fn delete_commands(leaves: &[RefLeaf], remotes: &[String]) -> Vec<Vec<String>> {
     let mut cmds = Vec::new();
     let mut by_remote: Vec<(String, Vec<String>)> = Vec::new();
@@ -286,9 +288,8 @@ pub fn delete_commands(leaves: &[RefLeaf], remotes: &[String]) -> Vec<Vec<String
         }
     }
     for (r, specs) in by_remote {
-        let mut c = vec!["push".to_owned(), "--".to_owned(), r];
-        c.extend(specs);
-        cmds.push(c);
+        let prefix = ["push".to_owned(), "--".to_owned(), r];
+        cmds.extend(chunk_args(&prefix, &specs));
     }
     cmds
 }
@@ -466,5 +467,26 @@ mod tests {
         );
         assert_eq!(strip_ref_name("refs/heads/x"), "x");
         assert_eq!(strip_ref_name("refs/tags/v"), "tags/v");
+    }
+
+    #[test]
+    fn deleting_many_remote_branches_splits_the_push() {
+        let remotes = vec!["origin".to_owned()];
+        let leaves: Vec<RefLeaf> = (0..3000)
+            .map(|i| {
+                leaf(&format!(
+                    "refs/remotes/origin/feature/{i:05}-{}",
+                    "x".repeat(60)
+                ))
+            })
+            .collect();
+        let cmds = delete_commands(&leaves, &remotes);
+        assert!(cmds.len() > 1);
+        for c in &cmds {
+            assert_eq!(c[..3], ["push", "--", "origin"]);
+            assert!(c.len() > 3);
+        }
+        let specs: usize = cmds.iter().map(|c| c.len() - 3).sum();
+        assert_eq!(specs, 3000);
     }
 }

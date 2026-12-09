@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::git_cli::Git;
+use koopagit_core::git_cli::{Git, chunk_args};
 use koopagit_core::history::{RefInfo, RefType};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -1025,21 +1025,21 @@ fn delete_remote_tags(workdir: PathBuf, remote: &str) {
         let weak = dlg.as_weak();
         let remote = remote.to_owned();
         dlg.on_ok(move || {
-            let mut cmd = vec!["push".to_owned(), "--".to_owned(), remote.clone()];
-            cmd.extend(
-                (0..model.row_count())
-                    .filter_map(|i| model.row_data(i))
-                    .filter(|r| r.checked)
-                    .map(|r| format!(":refs/tags/{}", r.text)),
-            );
+            let prefix = ["push".to_owned(), "--".to_owned(), remote.clone()];
+            let specs: Vec<String> = (0..model.row_count())
+                .filter_map(|i| model.row_data(i))
+                .filter(|r| r.checked)
+                .map(|r| format!(":refs/tags/{}", r.text))
+                .collect();
+            let cmds = chunk_args(&prefix, &specs);
             if let Some(d) = weak.upgrade() {
                 let _ = d.hide();
             }
-            if cmd.len() > 3 {
+            if !cmds.is_empty() {
                 let job = ProgressJob {
                     title: crate::window_title(&workdir, "Delete remote tags"),
                     git: Git::new(&workdir),
-                    commands: vec![cmd],
+                    commands: cmds,
                     post_actions: Vec::new(),
                     close_on_end: CloseOnEnd::Manual,
                 };
