@@ -28,7 +28,7 @@ use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogMask};
 use crate::logactions::LogActions;
 use crate::menus::MenuCache;
-use crate::progress::OutputBuffer;
+use crate::output::{OutputBuffer, output_limit, spawn_reader};
 use crate::remote_util::{merged, remote_branches_of, save, strings, wd_key};
 use crate::selection::{Mods, Selection};
 use crate::{Context, DialogResult, FileListBridge, SyncCommit, SyncDialog, spawn_launcher};
@@ -45,6 +45,8 @@ thread_local! {
 struct State {
     settings: Settings,
     output: Arc<Mutex<OutputBuffer>>,
+    /// Shows new output in the Log tab every 100 ms for the window's lifetime.
+    _output_timer: slint::Timer,
     pending: Option<Answer>,
 }
 
@@ -254,9 +256,26 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     );
     dlg.set_push_choice((ctx.settings.dword(&format!(r"{sync_key}\Push"), 0) as i32).min(1));
 
+    let output = Arc::new(Mutex::new(OutputBuffer::new(output_limit(&ctx.settings))));
+    let output_timer = slint::Timer::default();
+    {
+        let weak = dlg.as_weak();
+        let output = output.clone();
+        output_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(100),
+            move || {
+                let text = output.lock().unwrap().take_changed();
+                if let (Some(text), Some(d)) = (text, weak.upgrade()) {
+                    d.set_output(text.into());
+                }
+            },
+        );
+    }
     let state = Rc::new(RefCell::new(State {
         settings: ctx.settings.clone(),
-        output: Arc::new(Mutex::new(OutputBuffer::default())),
+        output,
+        _output_timer: output_timer,
         pending: None,
     }));
     let workdir = repo.workdir().to_owned();
@@ -503,9 +522,15 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         };
         let ctl = Rc::new(ctl);
         let c = ctl.clone();
-        dlg.on_pull(move || c.pull(false));
+        dlg.on_pull(move || {
+            c.clear_log();
+            c.pull(false)
+        });
         let c = ctl.clone();
-        dlg.on_push(move || c.push(false));
+        dlg.on_push(move || {
+            c.clear_log();
+            c.push(false)
+        });
     }
 
     crate::window::run(&dlg, crate::window::names::SYNC)?;
@@ -552,6 +577,11 @@ struct Controller {
 }
 
 impl Controller {
+    /// CSyncDlg empties the log when Pull/Fetch or Push is pressed.
+    fn clear_log(&self) {
+        self.state.borrow().output.lock().unwrap().clear();
+    }
+
     fn ask(self: &Rc<Self>, text: &str, buttons: &[&str], answer: Answer) {
         let Some(d) = self.weak.upgrade() else { return };
         self.state.borrow_mut().pending = Some(answer);
@@ -724,7 +754,6 @@ impl Controller {
             let mut ok = true;
             for args in &commands {
                 output.lock().unwrap().push_line(&git.command_line(args));
-                push_text(&weak, &output);
                 let mut cmd = git.command(args);
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 let mut child = match cmd.spawn() {
@@ -747,22 +776,9 @@ impl Controller {
                 ]
                 .into_iter()
                 .flatten()
-                .map(|mut r| {
+                .map(|r| {
                     let output = output.clone();
-                    let weak = weak.clone();
-                    std::thread::spawn(move || {
-                        let mut buf = [0u8; 4096];
-                        while let Ok(n) = r.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            output
-                                .lock()
-                                .unwrap()
-                                .push_str(&String::from_utf8_lossy(&buf[..n]));
-                            push_text(&weak, &output);
-                        }
-                    })
+                    spawn_reader(r, move |text| output.lock().unwrap().push_str(text))
                 })
                 .collect();
                 for r in readers {
@@ -778,13 +794,14 @@ impl Controller {
                     )
                 };
                 output.lock().unwrap().push_line(&line);
-                push_text(&weak, &output);
                 if code != Some(0) {
                     ok = false;
                     break;
                 }
             }
+            let text = output.lock().unwrap().text();
             let _ = weak.upgrade_in_event_loop(move |d| {
+                d.set_output(text.into());
                 d.set_running(false);
                 if let Some((done, refresh)) = ON_DONE.with(|slot| slot.borrow_mut().take()) {
                     refresh();
@@ -793,11 +810,6 @@ impl Controller {
             });
         });
     }
-}
-
-fn push_text(weak: &slint::Weak<SyncDialog>, output: &Arc<Mutex<OutputBuffer>>) {
-    let text = output.lock().unwrap().text();
-    let _ = weak.upgrade_in_event_loop(move |d| d.set_output(text.into()));
 }
 
 #[cfg(test)]
