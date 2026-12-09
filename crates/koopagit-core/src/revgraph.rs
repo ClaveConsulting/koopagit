@@ -163,25 +163,27 @@ pub struct RgLayout {
 }
 
 pub fn layout(nodes: &[RgNode]) -> RgLayout {
-    let rows = crate::history::graph(nodes.iter().map(|n| (n.id.as_str(), n.parents.as_slice())));
+    let lanes = crate::history::lanes(nodes.iter().map(|n| (n.id.as_str(), n.parents.as_slice())));
     let index: HashMap<&str, usize> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.id.as_str(), i))
         .collect();
-    let cells: Vec<(usize, usize)> = rows.iter().enumerate().map(|(r, g)| (r, g.node)).collect();
-    let edges = nodes
+    let cells: Vec<(usize, usize)> = lanes
         .iter()
         .enumerate()
-        .flat_map(|(i, n)| {
+        .map(|(r, &(lane, _))| (r, lane))
+        .collect();
+    let mut edges = Vec::with_capacity(nodes.len());
+    for (i, n) in nodes.iter().enumerate() {
+        edges.extend(
             n.parents
                 .iter()
-                .filter_map(|p| index.get(p.as_str()).map(|&pi| (i, pi)))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+                .filter_map(|p| index.get(p.as_str()).map(|&pi| (i, pi))),
+        );
+    }
     RgLayout {
-        columns: rows.iter().map(|r| r.width).max().unwrap_or(1).max(1),
+        columns: lanes.iter().map(|&(_, w)| w).max().unwrap_or(1).max(1),
         cells,
         edges,
     }
