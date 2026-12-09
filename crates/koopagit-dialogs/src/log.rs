@@ -1926,6 +1926,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             })
         },
         reflog: false,
+        copy_generation: Rc::default(),
     });
 
     {

@@ -5,12 +5,14 @@
 //! Everything here runs inside another dialog's event loop, so confirmations,
 //! progress windows and the notes editor are non-blocking windows.
 
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::git_cli::{Git, chunk_args};
-use koopagit_core::history::WORKING_TREE_REV;
+use koopagit_core::git_cli::{Git, chunk_args, decode};
+use koopagit_core::history::{WORKING_TREE_REV, parse_name_status_z};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::log::LogEntry;
 use slint::ComponentHandle;
@@ -78,6 +80,231 @@ pub struct LogActions {
     pub show_text: Rc<dyn Fn(String)>,
     /// The list is the reflog (clipboard formats differ).
     pub reflog: bool,
+    /// Counts the copies started; only the newest one reaches the clipboard.
+    pub copy_generation: Rc<Cell<u64>>,
+}
+
+/// Commits per batched `git` run of a copy.
+const COPY_CHUNK: usize = 1000;
+
+/// What a copy format prints beyond the loaded entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyNeeds {
+    notes: bool,
+    tags: bool,
+    paths: bool,
+}
+
+impl CopyNeeds {
+    /// The fields `copy_text` reads for `action`.
+    fn of(action: LogAction, reflog: bool) -> Self {
+        let full = !reflog && matches!(action, LogAction::CopyFull | LogAction::CopyNoPaths);
+        CopyNeeds {
+            notes: full,
+            tags: full,
+            paths: full && action == LogAction::CopyFull,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.notes || self.tags || self.paths
+    }
+}
+
+/// One commit's notes, tag info and changed-path lines for a copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CopyExtra {
+    notes: String,
+    tag_info: String,
+    paths: Vec<String>,
+}
+
+/// Fetches what `needs` asks for, for `ids` (tag info only for `tagged`),
+/// with a fixed number of `git` runs per [`COPY_CHUNK`] commits. A commit
+/// missing from the result has empty fields.
+fn fetch_copy_extra(
+    workdir: &Path,
+    ids: &[String],
+    tagged: &[String],
+    needs: CopyNeeds,
+) -> HashMap<String, CopyExtra> {
+    fetch_copy_extra_in(workdir, ids, tagged, needs, COPY_CHUNK)
+}
+
+fn fetch_copy_extra_in(
+    workdir: &Path,
+    ids: &[String],
+    tagged: &[String],
+    needs: CopyNeeds,
+    chunk: usize,
+) -> HashMap<String, CopyExtra> {
+    let git = Git::new(workdir);
+    let chunk = chunk.max(1);
+    let mut out: HashMap<String, CopyExtra> = HashMap::new();
+    if needs.notes {
+        // `<note blob> <commit>` for every note of the default notes ref, as
+        // `git notes show` resolves it.
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let blobs: Vec<(String, String)> = match git.output(["notes", "list"]) {
+            Ok(o) if o.success() => o
+                .stdout
+                .lines()
+                .filter_map(|l| l.split_once(' '))
+                .filter(|(_, c)| wanted.contains(c))
+                .map(|(b, c)| (b.to_owned(), c.to_owned()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for part in blobs.chunks(chunk) {
+            let input: String = part.iter().map(|(b, _)| format!("{b}\n")).collect();
+            let Ok(o) = git.output_bytes_with_input(["cat-file", "--batch"], input.as_bytes())
+            else {
+                continue;
+            };
+            for ((_, commit), blob) in part.iter().zip(parse_cat_file_batch(&o.stdout)) {
+                if let Some(bytes) = blob {
+                    out.entry(commit.clone()).or_default().notes =
+                        decode(bytes).trim_end().to_owned();
+                }
+            }
+        }
+    }
+    if needs.tags {
+        let prefix: Vec<String> = [
+            "for-each-ref",
+            "--format=%(objectname)%00%(*objectname)%00%(refname:short)%0a%(contents)%00",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        for part in tagged.chunks(chunk) {
+            let points: Vec<String> = part.iter().map(|id| format!("--points-at={id}")).collect();
+            let set: HashSet<&str> = part.iter().map(String::as_str).collect();
+            for mut args in chunk_args(&prefix, &points) {
+                args.push("refs/tags".to_owned());
+                let Ok(o) = git.output(&args) else { continue };
+                if !o.success() {
+                    continue;
+                }
+                // Records: objectname, peeled objectname, then the text
+                // today's per-commit call prints for one ref.
+                let fields: Vec<&str> = o.stdout.split('\0').collect();
+                for [object, peeled, text] in fields.as_chunks::<3>().0 {
+                    let object = object.trim_start_matches('\n');
+                    let mut owners = vec![object];
+                    if *peeled != object {
+                        owners.push(peeled);
+                    }
+                    for id in owners.into_iter().filter(|id| set.contains(id)) {
+                        let info = &mut out.entry(id.to_owned()).or_default().tag_info;
+                        info.push_str(text);
+                        info.push('\n');
+                    }
+                }
+            }
+        }
+        for x in out.values_mut() {
+            x.tag_info.truncate(x.tag_info.trim_end().len());
+        }
+    }
+    if needs.paths {
+        for part in ids.chunks(chunk) {
+            let input: String = part.iter().map(|id| format!("{id}\n")).collect();
+            let Ok(o) = git.output_with_input(
+                [
+                    "diff-tree",
+                    "--stdin",
+                    "-r",
+                    "--root",
+                    "--name-status",
+                    "-M",
+                    "-z",
+                    "-m",
+                    "--first-parent",
+                ],
+                input.as_bytes(),
+            ) else {
+                continue;
+            };
+            if !o.success() {
+                continue;
+            }
+            for (id, segment) in split_diff_tree(&o.stdout) {
+                out.entry(id).or_default().paths = parse_name_status_z(&segment)
+                    .iter()
+                    .map(|f| match &f.old_path {
+                        Some(old) => format!("{}: {} (from {old})", f.action().name(), f.path),
+                        None => format!("{}: {}", f.action().name(), f.path),
+                    })
+                    .collect();
+            }
+        }
+    }
+    out
+}
+
+/// The objects of `git cat-file --batch` output, in input order; `None`
+/// for a missing one. Each object is read by the size in its header.
+fn parse_cat_file_batch(mut out: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let mut objects = Vec::new();
+    while let Some(nl) = out.iter().position(|&b| b == b'\n') {
+        let header = String::from_utf8_lossy(&out[..nl]).into_owned();
+        out = &out[nl + 1..];
+        let size = header
+            .split(' ')
+            .nth(2)
+            .and_then(|n| n.parse::<usize>().ok());
+        match size {
+            Some(n) if n <= out.len() => {
+                objects.push(Some(out[..n].to_vec()));
+                // The content is followed by a newline.
+                out = out.get(n + 1..).unwrap_or_default();
+            }
+            Some(_) => break,
+            None => objects.push(None),
+        }
+    }
+    objects
+}
+
+/// A full object id at the start of a `diff-tree --stdin` header token,
+/// ignoring a trailing newline or ` (from <parent>)`.
+fn header_id(token: &str) -> Option<&str> {
+    let word = token.split([' ', '\n']).next()?;
+    (matches!(word.len(), 40 | 64) && word.bytes().all(|b| b.is_ascii_hexdigit())).then_some(word)
+}
+
+/// Splits `git diff-tree --stdin -z --name-status` output into each
+/// commit's records, NUL-separated as `parse_name_status_z` reads them. A
+/// merge's header repeats per parent; its records join the same commit.
+fn split_diff_tree(out: &str) -> Vec<(String, String)> {
+    let mut commits: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut current: Option<usize> = None;
+    let mut tokens = out.split('\0').filter(|t| !t.is_empty());
+    while let Some(token) = tokens.next() {
+        if let Some(id) = header_id(token) {
+            let next = commits.len();
+            let i = *index.entry(id).or_insert(next);
+            if i == next {
+                commits.push((id.to_owned(), Vec::new()));
+            }
+            current = Some(i);
+            continue;
+        }
+        let Some(c) = current else { continue };
+        let paths = if token.starts_with(['R', 'C']) { 2 } else { 1 };
+        commits[c].1.push(token);
+        for _ in 0..paths {
+            if let Some(p) = tokens.next() {
+                commits[c].1.push(p);
+            }
+        }
+    }
+    commits
+        .into_iter()
+        .map(|(id, fields)| (id, fields.join("\0")))
+        .collect()
 }
 
 impl LogActions {
@@ -376,61 +603,77 @@ impl LogActions {
             | LogAction::CopySubjects
             | LogAction::CopyMessages
             | LogAction::CopyRefNames => {
-                let commits: Vec<CopyCommit> = sel
-                    .iter()
-                    .map(|e| self.copy_commit(e, action == LogAction::CopyFull))
-                    .collect();
-                let text = copy_text(action, &commits, self.reflog);
-                if !crate::clipboard::copy(&text) {
-                    (self.show_text)(text);
-                }
+                self.copy(action, sel);
             }
             _ => {}
         }
     }
 
-    fn copy_commit(&self, e: &LogEntry, with_paths: bool) -> CopyCommit {
-        let repo = Repo::discover_including_bare(&self.workdir).ok();
+    /// Copies `sel` in `action`'s format. Formats that print notes, tag
+    /// info or paths fetch them in a background job; only the newest copy
+    /// reaches the clipboard.
+    fn copy(&self, action: LogAction, sel: &[LogEntry]) {
+        let generation = self.copy_generation.get() + 1;
+        self.copy_generation.set(generation);
+        let needs = CopyNeeds::of(action, self.reflog);
+        if !needs.any() {
+            let commits: Vec<CopyCommit> = sel.iter().map(|e| self.copy_commit(e, None)).collect();
+            self.put_on_clipboard(action, &commits);
+            return;
+        }
+        let ids: Vec<String> = sel
+            .iter()
+            .filter(|e| !is_wc(e))
+            .map(|e| e.id.clone())
+            .collect();
+        let tagged: Vec<String> = if needs.tags {
+            sel.iter()
+                .filter(|e| {
+                    !is_wc(e)
+                        && e.refs
+                            .iter()
+                            .any(|r| r.kind == koopagit_core::log::RefKind::Tag)
+                })
+                .map(|e| e.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let workdir = self.workdir.clone();
+        let entries = sel.to_vec();
+        let this = self.clone();
+        crate::worker::background(
+            move || fetch_copy_extra(&workdir, &ids, &tagged, needs),
+            move |extra| {
+                if this.copy_generation.get() != generation {
+                    return;
+                }
+                let commits: Vec<CopyCommit> = entries
+                    .iter()
+                    .map(|e| this.copy_commit(e, extra.get(&e.id)))
+                    .collect();
+                this.put_on_clipboard(action, &commits);
+            },
+        );
+    }
+
+    fn put_on_clipboard(&self, action: LogAction, commits: &[CopyCommit]) {
+        let text = copy_text(action, commits, self.reflog);
+        if !crate::clipboard::copy(&text) {
+            (self.show_text)(text);
+        }
+    }
+
+    /// One commit's clipboard fields; `extra` holds what `git` fetched.
+    fn copy_commit(&self, e: &LogEntry, extra: Option<&CopyExtra>) -> CopyCommit {
         let body = e
             .message
             .split_once('\n')
             .map(|(_, b)| b.trim_start_matches('\n').to_owned())
             .unwrap_or_default();
-        let paths = if with_paths && !is_wc(e) {
-            repo.as_ref()
-                .and_then(|r| r.commit_changes(&e.id).ok())
-                .unwrap_or_default()
-                .iter()
-                .map(|f| match &f.old_path {
-                    Some(old) => format!("{}: {} (from {old})", f.action().name(), f.path),
-                    None => format!("{}: {}", f.action().name(), f.path),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let git = self.git();
-        let notes = git
-            .run(["notes", "show", &e.id])
-            .map(|n| n.trim_end().to_owned())
-            .unwrap_or_default();
-        let tag_info = if e
-            .refs
-            .iter()
-            .any(|r| r.kind == koopagit_core::log::RefKind::Tag)
-        {
-            git.run([
-                "for-each-ref",
-                "--points-at",
-                &e.id,
-                "--format=%(refname:short)%0a%(contents)",
-                "refs/tags",
-            ])
-            .map(|t| t.trim_end().to_owned())
-            .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let extra = extra.cloned().unwrap_or_default();
+        let paths = if is_wc(e) { Vec::new() } else { extra.paths };
+        let (notes, tag_info) = (extra.notes, extra.tag_info);
         let date = if self.relative_dates {
             crate::format::relative_time(e.author.time, crate::format::now())
         } else {
@@ -708,17 +951,23 @@ pub fn show_combined_diff(workdir: &Path, id: &str, k: u32) {
     };
     let mut full: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     full.push(id.to_owned());
-    let text = Git::new(workdir).run(full).unwrap_or_default();
-    if k == EXTRA_AFTER_MERGE && text.trim().is_empty() {
-        confirm(
-            "KoopaGit",
-            "There are no changes after the merge.",
-            &["OK"],
-            |_| {},
-        );
-        return;
-    }
-    show_patch_text(id, &text);
+    let workdir = workdir.to_owned();
+    let id = id.to_owned();
+    crate::worker::background(
+        move || Git::new(&workdir).run(full).unwrap_or_default(),
+        move |text| {
+            if k == EXTRA_AFTER_MERGE && text.trim().is_empty() {
+                confirm(
+                    "KoopaGit",
+                    "There are no changes after the merge.",
+                    &["OK"],
+                    |_| {},
+                );
+                return;
+            }
+            show_patch_text(&id, &text);
+        },
+    );
 }
 
 /// Shows a patch in the unified-diff viewer (`koopagit-merge /diff:<file>`),
@@ -869,5 +1118,208 @@ mod tests {
         assert_eq!(parent(&e, 1), "p1");
         assert_eq!(parent(&e, 2), EMPTY_TREE);
         assert!(!is_wc(&e));
+    }
+
+    const COPY_ACTIONS: [LogAction; 9] = [
+        LogAction::CopyFull,
+        LogAction::CopyNoPaths,
+        LogAction::CopySha,
+        LogAction::CopyAuthorsFull,
+        LogAction::CopyAuthorNames,
+        LogAction::CopyAuthorEmails,
+        LogAction::CopySubjects,
+        LogAction::CopyMessages,
+        LogAction::CopyRefNames,
+    ];
+
+    #[test]
+    fn copy_needs_follow_the_formats() {
+        for reflog in [false, true] {
+            for action in COPY_ACTIONS {
+                let n = CopyNeeds::of(action, reflog);
+                let expected = match (action, reflog) {
+                    (LogAction::CopyFull, false) => (true, true, true),
+                    (LogAction::CopyNoPaths, false) => (true, true, false),
+                    _ => (false, false, false),
+                };
+                assert_eq!((n.notes, n.tags, n.paths), expected, "{action:?} {reflog}");
+                // An action with no need copies at once, with no background job.
+                assert_eq!(n.any(), expected.0);
+            }
+        }
+    }
+
+    fn actions(dir: &Path) -> LogActions {
+        LogActions {
+            workdir: dir.to_owned(),
+            file: None,
+            log_path: dir.to_owned(),
+            relative_dates: false,
+            reload: Rc::new(|| {}),
+            find: Rc::new(|| {}),
+            show_text: Rc::new(|_| {}),
+            reflog: false,
+            copy_generation: Rc::default(),
+        }
+    }
+
+    /// Today's per-commit `copy_commit`, the reference for the batched one.
+    fn reference_commit(a: &LogActions, e: &LogEntry, with_paths: bool) -> CopyCommit {
+        let repo = Repo::discover_including_bare(&a.workdir).ok();
+        let paths = if with_paths && !is_wc(e) {
+            repo.as_ref()
+                .and_then(|r| r.commit_changes(&e.id).ok())
+                .unwrap_or_default()
+                .iter()
+                .map(|f| match &f.old_path {
+                    Some(old) => format!("{}: {} (from {old})", f.action().name(), f.path),
+                    None => format!("{}: {}", f.action().name(), f.path),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let git = a.git();
+        let notes = git
+            .run(["notes", "show", &e.id])
+            .map(|n| n.trim_end().to_owned())
+            .unwrap_or_default();
+        let tag_info = if e.refs.iter().any(|r| r.kind == RefKind::Tag) {
+            git.run([
+                "for-each-ref",
+                "--points-at",
+                &e.id,
+                "--format=%(refname:short)%0a%(contents)",
+                "refs/tags",
+            ])
+            .map(|t| t.trim_end().to_owned())
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        CopyCommit {
+            notes,
+            tag_info,
+            paths,
+            ..a.copy_commit(e, None)
+        }
+    }
+
+    fn copy_repo() -> (tempfile::TempDir, Vec<LogEntry>) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).unwrap().trim().to_owned();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "T"]);
+        run(&["config", "user.email", "t@x"]);
+        let lines: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        write("a.txt", "one\n");
+        write("r.txt", &lines);
+        run(&["add", "."]);
+        run(&["commit", "-qm", "root"]);
+        let root = run(&["rev-parse", "HEAD"]);
+        write("b.txt", "b\n");
+        run(&["add", "."]);
+        run(&["commit", "-qm", "add\n\nbody text"]);
+        let added = run(&["rev-parse", "HEAD"]);
+        write("a.txt", "two\n");
+        run(&["commit", "-qam", "modify"]);
+        let modified = run(&["rev-parse", "HEAD"]);
+        run(&["mv", "r.txt", "s.txt"]);
+        write("s.txt", &lines.replace("line 3", "line three"));
+        run(&["add", "."]);
+        run(&["commit", "-qm", "rename"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+        run(&["checkout", "-q", "-b", "side", &modified]);
+        write("side.txt", "s\n");
+        run(&["add", "."]);
+        run(&["commit", "-qm", "side"]);
+        run(&["checkout", "-q", "main"]);
+        run(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+        run(&["notes", "add", "-m", "note one", &added]);
+        write("note.txt", "note two\n\n");
+        let blob = run(&["hash-object", "-w", "note.txt"]);
+        std::fs::remove_file(dir.path().join("note.txt")).unwrap();
+        run(&["notes", "add", "-C", &blob, &modified]);
+        run(&["tag", "light", &modified]);
+        run(&[
+            "tag",
+            "-a",
+            "-m",
+            "annotated one\n\nmore",
+            "ann1",
+            &modified,
+        ]);
+        run(&["tag", "-a", "-m", "annotated two", "ann2", &root]);
+        let repo = Repo::discover(dir.path()).unwrap();
+        let mut entries = repo
+            .log(&koopagit_core::log::LogOptions {
+                all_branches: true,
+                ..Default::default()
+            })
+            .unwrap();
+        // The working-tree row, as the Log lists it.
+        let mut wc = entries[0].clone();
+        wc.id = String::new();
+        wc.refs.clear();
+        entries.insert(0, wc);
+        (dir, entries)
+    }
+
+    #[test]
+    fn batched_copy_equals_the_per_commit_copy() {
+        let (dir, entries) = copy_repo();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.refs.iter().any(|r| r.kind == RefKind::Tag))
+        );
+        let ids: Vec<String> = entries
+            .iter()
+            .filter(|e| !is_wc(e))
+            .map(|e| e.id.clone())
+            .collect();
+        let tagged: Vec<String> = entries
+            .iter()
+            .filter(|e| !is_wc(e) && e.refs.iter().any(|r| r.kind == RefKind::Tag))
+            .map(|e| e.id.clone())
+            .collect();
+        let mut a = actions(dir.path());
+        for reflog in [false, true] {
+            a.reflog = reflog;
+            for action in COPY_ACTIONS {
+                let reference: Vec<CopyCommit> = entries
+                    .iter()
+                    .map(|e| reference_commit(&a, e, action == LogAction::CopyFull))
+                    .collect();
+                let expected = copy_text(action, &reference, reflog);
+                if action == LogAction::CopyFull && !reflog {
+                    for part in [
+                        "note one",
+                        "note two",
+                        "ann1",
+                        "annotated two",
+                        "(from r.txt)",
+                        "side.txt",
+                    ] {
+                        assert!(expected.contains(part), "{part} in {expected}");
+                    }
+                }
+                for chunk in [COPY_CHUNK, 2] {
+                    let needs = CopyNeeds::of(action, reflog);
+                    let extra = fetch_copy_extra_in(dir.path(), &ids, &tagged, needs, chunk);
+                    let commits: Vec<CopyCommit> = entries
+                        .iter()
+                        .map(|e| a.copy_commit(e, extra.get(&e.id)))
+                        .collect();
+                    assert_eq!(
+                        copy_text(action, &commits, reflog),
+                        expected,
+                        "{action:?} reflog {reflog} chunk {chunk}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -631,6 +631,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 crate::logactions::confirm("Copy", &text, &["OK"], |_| {});
             }),
             reflog: false,
+            copy_generation: Rc::default(),
         });
         dlg.on_commit_action(move |which, _row, id| {
             let Some((action, k)) = log_menu::decode(id) else {
