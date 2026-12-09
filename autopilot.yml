@@ -12,5 +12,5 @@ context:
   spec: []
   build: []
   ship: []
-needs: []
+needs: [cargo]
 guard: { deny: ["cargo publish*"] }
