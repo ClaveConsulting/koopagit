@@ -34,3 +34,19 @@ fn commit_message_editor_fills_the_message_group() {
         size.height
     );
 }
+
+/// The width marker sits at N characters of the editor's font: more
+/// characters put it further right, and none leaves it unmeasured.
+#[test]
+fn commit_width_marker_follows_its_character_count() {
+    init();
+    let dlg = CommitDialog::new().unwrap();
+    dlg.show().unwrap();
+    let x_for = |n: usize| {
+        dlg.set_width_marker_text("0".repeat(n).into());
+        dlg.get_width_marker_x()
+    };
+    let (none, short, long) = (x_for(0), x_for(10), x_for(40));
+    assert!(short > none, "{short} vs {none}");
+    assert!(long > short, "{long} vs {short}");
+}

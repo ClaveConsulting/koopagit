@@ -224,6 +224,27 @@ fn comment_char(value: &str) -> char {
     }
 }
 
+/// The caret's 1-based line and column (in characters) for a byte offset. An
+/// offset past the end, or inside a character, moves back to the nearest valid
+/// one.
+fn caret_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let mut at = byte_offset.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, col)
+}
+
+/// `tgit.logwidthmarker`: N characters wide when it is a number above 0, else
+/// none. Capped, so a typo cannot build a huge string.
+fn width_marker_text(value: &str) -> String {
+    let n = value.trim().parse::<usize>().unwrap_or(0).min(1000);
+    "0".repeat(n)
+}
+
 /// What `OnCancel` calls a changed message: not empty, and different from the
 /// template, or from HEAD's message while amending.
 fn message_changed(message: &str, template: &str, amend: bool, head_message: &str) -> bool {
@@ -525,6 +546,33 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     dlg.set_no_autoselect_submodules(ctx.settings.bool(keys::DO_NOT_AUTOSELECT_SUBMODULES, false));
     dlg.set_amend_enabled(has_head && !repo.cherry_pick_active());
     dlg.set_empty_text(EMPTY_LIST_TEXT.into());
+    {
+        // The editor's font, in pixels from points, and its width marker.
+        let (family, points) = crate::diffpane::font_setting(
+            &ctx.settings,
+            "LogFontName",
+            "LogFontSize",
+            "Cascadia Code",
+            9.0,
+        );
+        dlg.set_message_font_family(family.into());
+        dlg.set_message_font_size(points * 4.0 / 3.0);
+        dlg.set_width_marker_text(
+            width_marker_text(&git_config(repo, "tgit.logwidthmarker")).into(),
+        );
+        dlg.on_caret_moved({
+            let weak = dlg.as_weak();
+            move |offset| {
+                if let Some(d) = weak.upgrade() {
+                    let (line, col) = caret_line_col(
+                        d.get_message().as_str(),
+                        usize::try_from(offset).unwrap_or(0),
+                    );
+                    d.set_caret_text(format!("{line}/{col}").into());
+                }
+            }
+        });
+    }
     let (name, email) = repo.user_identity();
     dlg.set_author(format!("{name} <{email}>").into());
     dlg.set_date_text(crate::format::iso_datetime(crate::format::now(), 0).into());
@@ -1607,6 +1655,32 @@ mod tests {
         keep_checks(&mut fresh, &now);
         let flags: Vec<bool> = fresh.iter().map(|i| i.checked).collect();
         assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn caret_position_counts_from_one_in_characters() {
+        assert_eq!(caret_line_col("", 0), (1, 1));
+        assert_eq!(caret_line_col("abc", 0), (1, 1));
+        assert_eq!(caret_line_col("abc", 2), (1, 3));
+        assert_eq!(caret_line_col("ab\ncd", 3), (2, 1));
+        assert_eq!(caret_line_col("ab\ncd", 5), (2, 3));
+        assert_eq!(caret_line_col("ab\n", 3), (2, 1));
+        // "é" is two bytes but one character.
+        assert_eq!(caret_line_col("éa", 2), (1, 2));
+        assert_eq!(caret_line_col("a\néb", 4), (2, 2));
+        // Inside a character: back to its start. Past the end: the end.
+        assert_eq!(caret_line_col("éa", 1), (1, 1));
+        assert_eq!(caret_line_col("ab\ncd", 99), (2, 3));
+    }
+
+    #[test]
+    fn width_marker_is_a_positive_number() {
+        assert_eq!(width_marker_text("5"), "00000");
+        assert_eq!(width_marker_text(" 3 "), "000");
+        for none in ["", "0", "-4", "abc", "7x", "1.5"] {
+            assert_eq!(width_marker_text(none), "", "{none}");
+        }
+        assert_eq!(width_marker_text("99999").len(), 1000);
     }
 
     #[test]
