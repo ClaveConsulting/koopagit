@@ -54,6 +54,15 @@ struct Carry {
     backups: HashMap<String, PathBuf>,
 }
 
+/// `IDS_COMMITDLG_NOTHINGTOCOMMIT`: shown in an empty list.
+const EMPTY_LIST_TEXT: &str = "No files were changed or added since\nthe last commit.";
+
+/// `IDS_COMMIT_MERGE_HINT`.
+const MERGE_HINT_TEXT: &str = "The commit you are composing is a special commit. It is a merge commit and, thus contains your changes and the changes of the merged branch(es).\nDo not uncheck any files unless you really know what you are doing. Conflicts have to be resolved manually. See the help for more information.";
+
+/// `IDS_REALLYCANCEL` and `IDS_HINTLASTMESSAGES`.
+const CANCEL_TEXT: &str = "Are you sure you want to cancel?\n\nHint: Recently used commit messages are available using the context menu of the text field.";
+
 /// `IDS_COMMITDLG_SUBMODULEDIRTY`; `%s` is the submodule's path.
 const SUBMODULE_DIRTY_TEXT: &str = "The submodule \"%s\" is dirty.\nMerely committing the superproject cannot track or save such changes to the submodule.\nDo you want to commit the submodule now, or ignore its changes?";
 
@@ -80,6 +89,10 @@ enum Pending {
     Submodule,
     /// `IDS_PROC_COMMIT_DETACHEDWARNING`.
     Detached,
+    /// `IDS_COMMIT_MERGE_HINT`, shown when the dialog opens during a merge.
+    MergeHint,
+    /// `IDS_COMMITDLG_NOTHINGTOCOMMITUNVERSIONED`: show the unversioned files?
+    ShowUnversioned,
     Cancel,
     /// The cancel-time "Restore after commit" question.
     Restore,
@@ -91,6 +104,8 @@ struct State {
     amend_message: String,
     no_amend_message: String,
     template: String,
+    /// HEAD's message, what "Amend" loads.
+    head_message: String,
     pending: Pending,
     /// Validation steps already confirmed by the user for this OK click.
     confirmed: Vec<Pending>,
@@ -99,6 +114,8 @@ struct State {
     /// The submodule the open dirty-submodule question is about.
     asked_submodule: String,
     decision: Option<Decision>,
+    /// The messages to remember if the dialog closes through Cancel.
+    cancel_messages: Vec<String>,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -204,6 +221,51 @@ fn comment_char(value: &str) -> char {
         '#'
     } else {
         v.chars().next().unwrap_or('#')
+    }
+}
+
+/// What `OnCancel` calls a changed message: not empty, and different from the
+/// template, or from HEAD's message while amending.
+fn message_changed(message: &str, template: &str, amend: bool, head_message: &str) -> bool {
+    let m = message.trim();
+    !m.is_empty() && m != if amend { head_message } else { template }.trim()
+}
+
+/// The messages to push to the history when the dialog closes through Cancel,
+/// in push order (the last one ends at the front): the saved non-amend message
+/// while amending, then the current message. Both only when they hold
+/// something the user wrote.
+fn cancel_history(
+    message: &str,
+    template: &str,
+    amend: bool,
+    head_message: &str,
+    no_amend_message: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let saved = no_amend_message.trim();
+    if amend && !saved.is_empty() && saved != template.trim() {
+        out.push(saved.to_owned());
+    }
+    if message_changed(message, template, amend, head_message) {
+        out.push(message.trim().to_owned());
+    }
+    out
+}
+
+/// How the progress window closes (`CommitDlg.cpp:902`): a plain Commit follows
+/// `/closeonend`, else `AutoCloseGitProgress`; ReCommit and Commit & Push close
+/// when there are no errors.
+fn commit_close_on_end(
+    action: CommitAction,
+    cli: Option<CloseOnEnd>,
+    auto_close: u32,
+) -> CloseOnEnd {
+    match action {
+        CommitAction::Commit => {
+            cli.unwrap_or_else(|| CloseOnEnd::from_value(i64::from(auto_close)))
+        }
+        CommitAction::ReCommit | CommitAction::CommitPush => CloseOnEnd::IfNoErrors,
     }
 }
 
@@ -457,7 +519,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     dlg.set_whole_project(whole);
     dlg.set_whole_project_enabled(!forced_whole);
     dlg.set_show_unversioned(show_unversioned);
-    dlg.set_amend_enabled(has_head);
+    dlg.set_amend_enabled(has_head && !repo.cherry_pick_active());
+    dlg.set_empty_text(EMPTY_LIST_TEXT.into());
     let (name, email) = repo.user_identity();
     dlg.set_author(format!("{name} <{email}>").into());
     dlg.set_date_text(crate::format::iso_datetime(crate::format::now(), 0).into());
@@ -474,11 +537,13 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         amend_message: String::new(),
         no_amend_message: String::new(),
         template,
+        head_message: repo.head_message().unwrap_or_default(),
         pending: Pending::None,
         confirmed: Vec::new(),
         ignored_submodules: Vec::new(),
         asked_submodule: String::new(),
         decision: None,
+        cancel_messages: Vec::new(),
     }));
 
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -629,9 +694,9 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     notice(
                         &d,
                         &state,
-                        Pending::None,
+                        Pending::ShowUnversioned,
                         "No files were changed or added since\nthe last commit.\nDo you want to see the unversioned files?",
-                        &[],
+                        &["Yes", "No"],
                         false,
                     );
                 }
@@ -667,6 +732,16 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         })
     };
     request(true);
+    if merge_active {
+        notice(
+            &dlg,
+            &state,
+            Pending::MergeHint,
+            MERGE_HINT_TEXT,
+            &["OK"],
+            false,
+        );
+    }
 
     {
         let sync = sync.clone();
@@ -729,7 +804,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let state = state.clone();
         let weak = dlg.as_weak();
         let list_menu = list_menu.clone();
-        let head_msg = repo.head_message().unwrap_or_default();
+        let head_msg = state.borrow().head_message.clone();
         let head_author = repo
             .git()
             .run(["log", "-1", "--format=%an <%ae>%n%at", "HEAD"])
@@ -785,14 +860,19 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 clear_notice(&d, &state);
                 return;
             }
-            let changed = d.get_message().as_str().trim() != st.template.trim();
+            let changed = message_changed(
+                d.get_message().as_str(),
+                &st.template,
+                d.get_amend(),
+                &st.head_message,
+            );
             if (changed || !st.items.is_empty()) && st.pending != Pending::Cancel {
                 drop(st);
                 notice(
                     &d,
                     &state,
                     Pending::Cancel,
-                    "Are you sure you want to cancel?",
+                    CANCEL_TEXT,
                     &["Yes", "No"],
                     false,
                 );
@@ -827,6 +907,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         merge_active,
         detached: has_head && repo.current_branch()?.is_none(),
         comment_char: comment_char(&git_config(repo, "core.commentchar")),
+        cli_close_on_end: ctx.invocation.close_on_end(),
+        auto_close: ctx.settings.dword(keys::AUTO_CLOSE_GIT_PROGRESS, 0),
         checks_conflict_hint: checks_conflict_hint(
             ctx.settings.bool(keys::STRIP_COMMENTED_LINES, false),
             &git_config(repo, "core.cleanup"),
@@ -892,6 +974,10 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     try_commit(&d, &state, &ci);
                 }
                 (Pending::ConflictHint, 1) => d.invoke_message_focus(),
+                (Pending::ShowUnversioned, 0) => {
+                    d.set_show_unversioned(true);
+                    d.invoke_refresh();
+                }
                 (Pending::Submodule, 0) => {
                     // A separate Commit dialog for the submodule; this commit waits.
                     let path = state.borrow().asked_submodule.clone();
@@ -931,6 +1017,14 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     let decision = state.borrow_mut().decision.take();
     carry.backups = list_menu.take_backups();
     let mut settings = ctx.settings.clone();
+    if decision.is_none() {
+        // Closed through Cancel: keep the messages the user typed.
+        let max = settings.dword(keys::MAX_HISTORY_ITEMS, 25) as usize;
+        let key = format!(r"History\commit{}", workdir_key(repo.workdir()));
+        for m in &state.borrow().cancel_messages {
+            settings.push_history(&key, "logmsgs", m, max);
+        }
+    }
     if !forced_whole {
         settings.set_bool(&whole_project_key(ctx), dlg.get_whole_project());
     }
@@ -963,6 +1057,10 @@ struct CommitInputs {
     /// HEAD has a commit but is on no branch.
     detached: bool,
     comment_char: char,
+    /// `/closeonend` of the invocation.
+    cli_close_on_end: Option<CloseOnEnd>,
+    /// `AutoCloseGitProgress`.
+    auto_close: u32,
     /// The conflict-hint question applies to this repository's settings.
     checks_conflict_hint: bool,
     is_git_svn: bool,
@@ -995,6 +1093,16 @@ fn notice(
 /// marked "Restore after commit" (Restore / Keep / Cancel), then the dialog
 /// closes.
 fn close_cancelled(d: &CommitDialog, state: &Rc<RefCell<State>>, list_menu: &FileListMenu) {
+    {
+        let mut st = state.borrow_mut();
+        st.cancel_messages = cancel_history(
+            d.get_message().as_str(),
+            &st.template,
+            d.get_amend(),
+            &st.head_message,
+            &st.no_amend_message,
+        );
+    }
     if list_menu.backups().is_empty() {
         let _ = d.hide();
         return;
@@ -1300,11 +1408,7 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
     post.push(PostAction::on_success("Pull...", launch("pull")));
     post.push(PostAction::on_success("ReCommit", launch("commit")));
     post.push(PostAction::on_success("Create Tag...", launch("tag")));
-    let close_on_end = if action == CommitAction::Commit {
-        CloseOnEnd::Manual
-    } else {
-        CloseOnEnd::IfNoErrors
-    };
+    let close_on_end = commit_close_on_end(action, ci.cli_close_on_end, ci.auto_close);
     state.borrow_mut().decision = Some(Decision {
         action,
         job: ProgressJob {
@@ -1423,6 +1527,58 @@ mod tests {
         keep_checks(&mut fresh, &now);
         let flags: Vec<bool> = fresh.iter().map(|i| i.checked).collect();
         assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn close_on_end_per_action() {
+        use CommitAction::*;
+        assert_eq!(commit_close_on_end(Commit, None, 0), CloseOnEnd::Manual);
+        assert_eq!(
+            commit_close_on_end(Commit, None, 1),
+            CloseOnEnd::IfNoOptions
+        );
+        assert_eq!(commit_close_on_end(Commit, None, 2), CloseOnEnd::IfNoErrors);
+        assert_eq!(commit_close_on_end(Commit, None, 3), CloseOnEnd::Manual);
+        // /closeonend wins over the setting.
+        assert_eq!(
+            commit_close_on_end(Commit, Some(CloseOnEnd::IfNoOptions), 2),
+            CloseOnEnd::IfNoOptions
+        );
+        assert_eq!(
+            commit_close_on_end(Commit, Some(CloseOnEnd::Manual), 2),
+            CloseOnEnd::Manual
+        );
+        for a in [ReCommit, CommitPush] {
+            for cli in [None, Some(CloseOnEnd::Manual)] {
+                assert_eq!(commit_close_on_end(a, cli, 0), CloseOnEnd::IfNoErrors);
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_history_keeps_what_the_user_wrote() {
+        // Unchanged: nothing to keep.
+        assert!(cancel_history("tmpl\n", "tmpl", false, "head", "").is_empty());
+        assert!(cancel_history("  ", "tmpl", false, "head", "").is_empty());
+        // Changed.
+        assert_eq!(
+            cancel_history("my text\n", "tmpl", false, "head", ""),
+            ["my text"]
+        );
+        // Amending: HEAD's own message is not a change; the saved non-amend one is kept.
+        assert_eq!(
+            cancel_history("head", "tmpl", true, "head", "draft"),
+            ["draft"]
+        );
+        assert_eq!(
+            cancel_history("edited head", "tmpl", true, "head", "draft"),
+            ["draft", "edited head"]
+        );
+        // A saved message equal to the template, or empty, is not kept.
+        assert!(cancel_history("head", "tmpl", true, "head", "tmpl").is_empty());
+        assert!(cancel_history("head", "tmpl", true, "head", " ").is_empty());
+        // Not amending: the saved message is stale and ignored.
+        assert!(cancel_history("tmpl", "tmpl", false, "head", "draft").is_empty());
     }
 
     #[test]

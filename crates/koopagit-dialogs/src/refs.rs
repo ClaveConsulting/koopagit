@@ -9,7 +9,7 @@ use koopagit_core::Repo;
 use koopagit_core::commands::{
     self, MergeOptions, ResetType, StashUntracked, SwitchOptions, TriState,
 };
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::progress::{PostAction, ProgressJob, When};
@@ -941,13 +941,7 @@ pub(crate) fn run_job(
         git: ctx.repo.git(),
         commands,
         post_actions,
-        close_on_end: ctx.invocation.close_on_end().unwrap_or(
-            match ctx.settings.dword("AutoCloseGitProgress", 0) {
-                1 => CloseOnEnd::IfNoOptions,
-                2 => CloseOnEnd::IfNoErrors,
-                _ => CloseOnEnd::Manual,
-            },
-        ),
+        close_on_end: ctx.close_on_end(),
     })?)
 }
 

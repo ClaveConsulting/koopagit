@@ -180,6 +180,8 @@ export component FileList inherits Rectangle {
     // keep their selection; clicks, Enter, Space and the context menu do nothing.
     in property <bool> busy: false;
     in property <string> busy-text: "Please wait...";
+    // Shown, centred, when the list is not busy and has no rows.
+    in property <string> empty-text: "";
     in-out property <int> current: -1;
     callback toggled(int, bool);
     callback activated(int);
@@ -309,6 +311,15 @@ export component FileList inherits Rectangle {
                 }
             }
         }
+    }
+    if !root.busy && root.rows.length == 0 && root.empty-text != "": Text {
+        text: root.empty-text;
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        color: Theme.faint;
     }
     if root.busy: Text {
         text: root.busy-text;

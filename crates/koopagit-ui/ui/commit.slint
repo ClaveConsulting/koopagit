@@ -31,6 +31,8 @@ export component CommitDialog inherits KoopaWindow {
     in property <bool> whole-project-enabled: true;
     in-out property <bool> message-only;
     in property <string> stats-text;
+    // Shown in the list when it is loaded and has no rows.
+    in property <string> empty-text;
     in property <bool> ok-enabled;
     // The file list is (re)loading on a worker: "Please wait..." in the list.
     in property <bool> loading;
@@ -236,6 +238,7 @@ export component CommitDialog inherits KoopaWindow {
                     menu-enabled: true;
                     enabled: !root.message-only;
                     busy: root.loading;
+                    empty-text: root.empty-text;
                     toggled(i, c) => { root.row-toggled(i, c); }
                     activated(i) => { root.row-activated(i); }
                 }
