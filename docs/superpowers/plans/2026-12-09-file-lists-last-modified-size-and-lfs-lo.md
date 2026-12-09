@@ -10,6 +10,8 @@
 - Add, Revert and Resolve read the numstat once when the dialog opens. With the column chooser, Lines added / Lines removed can become visible later, so `pick_files` keeps the numstat in a cell and reads it on the reload that a chooser change starts.
 - Slint cannot leave Path out of a `for` over `columns`, so `FileList` gets a second model, `chooser` (every allowed column but Path), filled by `FileListMenu` and set by each dialog with `chooser_model()`. The chooser menu sits outside the list's layout as a zero-size `ContextMenuArea`; wrapping the header in it broke the Log's divider drag.
 - `IDS_STATUSLIST_RESETCOLUMNORDER` and `IDS_CONFIRMRESETCOLUMNORDER` are not in upstream's `TortoiseProcENG.rc`, so the spec's stand-in texts are used and recorded in `docs/divergences.md`.
+- Spec §4 sorts a binary file's "-" as -1. The core line counts (`parse_numstat_z`) store a binary file as 0 added, 0 removed, and the status lists show "0", so the sort reads it as 0. In the Log, a binary file of a commit has no line count and sorts as an empty cell. Telling binary files apart needs a change to the shared line-count data of every list, so it waits for a follow-up.
+- The Log sent line counts and diffs back by load-order row, which a header sort breaks. They now carry the file's path, and the counts are stored with the list so a re-sort keeps them and can sort by them.
 - `format::short_datetime(time, offset)` takes the offset in seconds. The spec's jiff offset is passed in seconds.
 
 ## Global constraints

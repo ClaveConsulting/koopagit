@@ -735,7 +735,6 @@ struct LogReq {
 /// One file of the current list.
 struct FileReqData {
     pair: RevPair,
-    index: usize,
     old_path: String,
     path: String,
     opts: diff::DiffOptions,
@@ -762,22 +761,27 @@ enum LogMsg {
         keep: Option<usize>,
         trace: Trace,
     },
+    /// The diff of the file at `path`. Matched to its row by path, as the
+    /// header sort may have moved it since the request.
     Diff {
-        index: usize,
         diff: Arc<FileDiff>,
         pair: RevPair,
         path: String,
         titles: (String, String),
         trace: Trace,
     },
-    /// Syntax colouring of the diff of file `index`, after the diff shows.
+    /// Syntax colouring of the diff of the file at `path`, after the diff shows.
     Highlight {
-        index: usize,
+        path: String,
         highlight: Highlight,
         trace: Trace,
     },
-    /// Line counts of the listed files, filled in after the diff shows.
-    Stats(Vec<Option<(u32, u32)>>),
+    /// Line counts of the listed files of `pair`, by path, filled in after
+    /// the diff shows.
+    Stats {
+        pair: RevPair,
+        stats: Vec<(String, Option<(u32, u32)>)>,
+    },
 }
 
 /// Line counts still to compute for the current list.
@@ -874,7 +878,6 @@ impl LogWorker {
                     let (old_path, path) = paths[index].clone();
                     let req = FileReqData {
                         pair: pair.clone(),
-                        index,
                         old_path,
                         path,
                         opts: r.opts,
@@ -901,7 +904,7 @@ impl LogWorker {
 
     /// Sends the file's diff, then its colouring.
     fn send_file(&self, repo: &Repo, req: FileReqData, emit: &Emit<LogMsg>) {
-        let (index, trace, path) = (req.index, req.trace.clone(), req.path.clone());
+        let (trace, path) = (req.trace.clone(), req.path.clone());
         let msg = load_log_file(repo, req);
         let job = match &msg {
             LogMsg::Diff { diff, .. } => Some(HighlightJob::of(&path, diff.clone())),
@@ -910,7 +913,7 @@ impl LogWorker {
         emit.send(msg);
         if let Some(highlight) = job.and_then(|j| j.run(|| emit.is_stale())) {
             emit.send(LogMsg::Highlight {
-                index,
+                path,
                 highlight,
                 trace,
             });
@@ -934,7 +937,15 @@ impl LogWorker {
             }
             job.next += 1;
         }
-        emit.send(LogMsg::Stats(job.done.clone()));
+        emit.send(LogMsg::Stats {
+            pair: job.pair.clone(),
+            stats: job
+                .files
+                .iter()
+                .map(|(_, p)| p.clone())
+                .zip(job.done.iter().copied())
+                .collect(),
+        });
         self.stats = None;
     }
 }
@@ -956,7 +967,6 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
     req.trace.stage("diff computed");
     let titles = crate::diffpane::side_labels(repo, &req.pair, &req.old_path, &req.path);
     LogMsg::Diff {
-        index: req.index,
         diff: Arc::new(diff),
         pair: req.pair,
         path: req.path,
@@ -1093,6 +1103,35 @@ struct State {
 }
 
 impl State {
+    /// Whether the file list's current `row` shows the file at `path`.
+    fn is_current_file(&self, row: Option<usize>, path: &str) -> bool {
+        row.and_then(|r| self.files.get(r))
+            .is_some_and(|f| f.path == path)
+    }
+
+    /// Stores line counts of `pair`'s files, so a header sort keeps and
+    /// sorts by them. Returns the rows to update, found by path, as the
+    /// rows may have been sorted since the counts were asked for. Counts of
+    /// a pair that is no longer shown are dropped.
+    fn take_stats(
+        &mut self,
+        pair: &RevPair,
+        stats: Vec<(String, Option<(u32, u32)>)>,
+    ) -> Vec<(usize, (u32, u32))> {
+        if self.pair.as_ref() != Some(pair) {
+            return Vec::new();
+        }
+        let mut rows = Vec::new();
+        for (path, counts) in stats {
+            let Some(counts) = counts else { continue };
+            if let Some(i) = self.files.iter().position(|f| f.path == path) {
+                self.files_numstat.insert(path, counts);
+                rows.push((i, counts));
+            }
+        }
+        rows
+    }
+
     fn entry(&self, row: usize) -> Option<&LogEntry> {
         self.visible.get(row).map(|&i| &self.entries[i])
     }
@@ -1703,34 +1742,37 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         trace.stage("files shown");
                     }
                     LogMsg::Diff {
-                        index,
                         diff,
                         pair,
                         path,
                         titles,
                         trace,
                     } => {
-                        if files_menu.current_row() == Some(index) {
+                        if state
+                            .borrow()
+                            .is_current_file(files_menu.current_row(), &path)
+                        {
                             pane.show_file(&pair, &path, diff, &titles.0, &titles.1);
                             trace.stage("model set");
                         }
                     }
                     LogMsg::Highlight {
-                        index,
+                        path,
                         highlight,
                         trace,
                     } => {
-                        if files_menu.current_row() == Some(index) {
+                        if state
+                            .borrow()
+                            .is_current_file(files_menu.current_row(), &path)
+                        {
                             pane.set_highlight(highlight);
                             trace.stage("highlighted");
                         }
                     }
-                    LogMsg::Stats(stats) => {
-                        if stats.len() != files_model.row_count() {
-                            return;
-                        }
-                        for (i, s) in stats.into_iter().enumerate() {
-                            if let (Some((a, r)), Some(mut row)) = (s, files_model.row_data(i)) {
+                    LogMsg::Stats { pair, stats } => {
+                        let updates = state.borrow_mut().take_stats(&pair, stats);
+                        for (i, (a, r)) in updates {
+                            if let Some(mut row) = files_model.row_data(i) {
                                 row.added = a.to_string().into();
                                 row.removed = r.to_string().into();
                                 files_model.set_row_data(i, row);
@@ -1777,7 +1819,6 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             trace.stage("selection");
             worker.submit(LogWork::File(FileReqData {
                 pair,
-                index: i,
                 old_path: f.old_path.clone().unwrap_or_else(|| f.path.clone()),
                 path: f.path.clone(),
                 opts: crate::diffpane::pane_options(&d, diff::DiffOptions::default()),
@@ -3164,6 +3205,65 @@ fn message_menu(selected: usize, real_commit: bool, has_text_selection: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_state() -> State {
+        State {
+            visible: Vec::new(),
+            graph: Vec::new(),
+            draw_graph: false,
+            labels: LabelFilter::ALL,
+            entries: Arc::default(),
+            load: 0,
+            installed: 0,
+            fetching: false,
+            pending: None,
+            after: After::SelectFirst,
+            head: None,
+            files: Vec::new(),
+            files_numstat: HashMap::new(),
+            pair: None,
+            changes: None,
+            sel: Selection::default(),
+            shown: Selection::default(),
+            history: VecDeque::new(),
+            mode: RefMode::Head,
+            repo_state: RepoState::default(),
+            highlight: None,
+            shift: false,
+        }
+    }
+
+    #[test]
+    fn stats_and_diffs_find_their_rows_by_path_after_a_sort() {
+        let pair = |c: &str| RevPair {
+            base: Side::EmptyTree,
+            target: Side::Commit(c.into()),
+            note: None,
+        };
+        let file = |p: &str| StatusEntry {
+            path: p.into(),
+            old_path: None,
+            staged: None,
+            unstaged: Some(koopagit_core::status::Action::Modified),
+        };
+        let mut st = empty_state();
+        st.pair = Some(pair("c1"));
+        // Sorted by Path descending: the load order was a.txt, b.txt.
+        st.files = vec![file("b.txt"), file("a.txt")];
+        let stats = vec![
+            ("a.txt".to_owned(), Some((1, 0))),
+            ("b.txt".to_owned(), Some((5, 2))),
+        ];
+        assert!(st.take_stats(&pair("c0"), stats.clone()).is_empty());
+        assert_eq!(
+            st.take_stats(&pair("c1"), stats),
+            [(1, (1, 0)), (0, (5, 2))]
+        );
+        assert_eq!(st.files_numstat.get("b.txt"), Some(&(5, 2)));
+        assert!(st.is_current_file(Some(1), "a.txt"));
+        assert!(!st.is_current_file(Some(0), "a.txt"));
+        assert!(!st.is_current_file(None, "a.txt"));
+    }
 
     #[test]
     fn mark_merged_keeps_added_and_deleted() {
