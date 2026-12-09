@@ -5,6 +5,7 @@
 //! `koopagit-shell` helper binary) and spawn the launcher for actions.
 
 pub mod actions;
+pub mod expiring;
 pub mod flags;
 pub mod json;
 pub mod menu;

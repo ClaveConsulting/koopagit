@@ -131,14 +131,30 @@ pub fn sibling_exe(name: &str, env_override: &str) -> PathBuf {
 /// Starts a process without waiting for it, detached from our stdio, so a
 /// file-manager extension never blocks on a dialog.
 fn spawn_detached(exe: &Path, args: &[OsString]) -> std::io::Result<()> {
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(drop)
+        .stderr(Stdio::null());
+    hide_console(&mut command);
+    command.spawn().map(drop)
 }
+
+/// On Windows, a console program started from Explorer would open a console
+/// window. `CREATE_NO_WINDOW` gives it a hidden console instead, which the
+/// `git` processes it starts inherit. `DETACHED_PROCESS` is not used: Windows
+/// ignores `CREATE_NO_WINDOW` when both are set, and every console program the
+/// child started would then open its own window.
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command) {}
 
 /// Performs `invoke` arguments. `settings` is updated (and saved) for the
 /// "Diff later" state.
