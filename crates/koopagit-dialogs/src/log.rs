@@ -259,18 +259,59 @@ const SELECTION_HISTORY_MAX: usize = 1000;
 /// Commits per paths/notes `git` run: the most output held at once.
 const EXTRA_CHUNK: usize = 1000;
 
-/// Loads changed paths and notes for `ids`, [`EXTRA_CHUNK`] commits per run.
-fn load_extra(workdir: &Path, ids: &[String]) -> HashMap<String, Extra> {
-    load_extra_in(workdir, ids, EXTRA_CHUNK)
+/// One Statistics run: the list as it was when Statistics was clicked.
+struct StatsWork {
+    entries: Arc<Vec<LogEntry>>,
+    visible: Vec<usize>,
+    workdir: PathBuf,
 }
 
-fn load_extra_in(workdir: &Path, ids: &[String], chunk: usize) -> HashMap<String, Extra> {
-    let mut out = HashMap::new();
-    for part in ids.chunks(chunk) {
-        let part: Vec<&str> = part.iter().map(String::as_str).collect();
-        out.extend(load_extra_chunk(workdir, &part));
+#[derive(Debug, PartialEq)]
+enum StatsMsg {
+    /// `done` of `total` commits have their changed paths read.
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    Done(logtools::Statistics),
+}
+
+/// Collects the changed paths of the visible commits, `chunk` per `git`
+/// run, then computes the statistics. Stops without a word when stale.
+fn stats_work(
+    req: StatsWork,
+    is_stale: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(StatsMsg),
+    chunk: usize,
+) {
+    let rows: Vec<&LogEntry> = req
+        .visible
+        .iter()
+        .filter_map(|&i| req.entries.get(i))
+        .filter(|e| !is_wc(e))
+        .collect();
+    let total = rows.len();
+    let mut files: HashSet<Box<str>> = HashSet::new();
+    let mut done = 0;
+    for part in rows.chunks(chunk.max(1)) {
+        if is_stale() {
+            return;
+        }
+        let ids: Vec<&str> = part.iter().map(|e| e.id.as_str()).collect();
+        let extra = load_extra_chunk(&req.workdir, &ids);
+        for line in extra.values().flat_map(|x| x.paths.lines()) {
+            if !files.contains(line) {
+                files.insert(line.into());
+            }
+        }
+        drop(extra);
+        done += part.len();
+        send(StatsMsg::Progress { done, total });
     }
-    out
+    if is_stale() {
+        return;
+    }
+    send(StatsMsg::Done(logtools::statistics(&rows, files.len())));
 }
 
 /// Loads changed paths and notes for `ids` with one `git log --no-walk --stdin`;
@@ -2414,29 +2455,58 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         });
     }
 
-    // Statistics.
+    // Statistics: the changed paths are read on a worker, with progress in
+    // the status line. Closing the Log drops the worker and its request.
     {
+        let stats_worker: Rc<LatestWorker<StatsWork>> = {
+            let weak = dlg.as_weak();
+            let workdir = workdir.clone();
+            Rc::new(LatestWorker::spawn(
+                || (),
+                |_: &mut (), req: StatsWork, emit: &Emit<StatsMsg>| {
+                    stats_work(req, &|| emit.is_stale(), &mut |m| emit.send(m), EXTRA_CHUNK)
+                },
+                move |msg: StatsMsg| {
+                    let Some(d) = weak.upgrade() else { return };
+                    match msg {
+                        StatsMsg::Progress { done, total } => d.set_statistics_progress(
+                            format!("Collecting statistics... {done} of {total} commits").into(),
+                        ),
+                        StatsMsg::Done(s) => {
+                            d.set_statistics_progress("".into());
+                            if let Err(e) = show_statistics(&workdir, &s) {
+                                eprintln!("koopagit: {e}");
+                            }
+                        }
+                    }
+                },
+            ))
+        };
         let state = state.clone();
         let workdir = workdir.clone();
+        let weak = dlg.as_weak();
         dlg.on_statistics(move || {
-            let (entries, ids): (Vec<LogEntry>, Vec<String>) = {
-                let st = state.borrow();
-                let entries: Vec<LogEntry> = st
-                    .visible
-                    .iter()
-                    .map(|&i| st.entries[i].clone())
-                    .filter(|e| !is_wc(e))
-                    .collect();
-                let ids = entries.iter().map(|e| e.id.clone()).collect();
-                (entries, ids)
-            };
-            let extra = load_extra(&workdir, &ids);
-            let files: HashSet<&str> = extra.values().flat_map(|x| x.paths.lines()).collect();
-            let refs: Vec<&LogEntry> = entries.iter().collect();
-            let s = logtools::statistics(&refs, files.len());
-            if let Err(e) = show_statistics(&workdir, &s) {
-                eprintln!("koopagit: {e}");
+            let Some(d) = weak.upgrade() else { return };
+            if !d.get_statistics_progress().is_empty() {
+                return;
             }
+            let req = {
+                let st = state.borrow();
+                StatsWork {
+                    entries: st.entries.clone(),
+                    visible: st.visible.clone(),
+                    workdir: workdir.clone(),
+                }
+            };
+            let total = req
+                .visible
+                .iter()
+                .filter(|&&i| req.entries.get(i).is_some_and(|e| !is_wc(e)))
+                .count();
+            d.set_statistics_progress(
+                format!("Collecting statistics... 0 of {total} commits").into(),
+            );
+            stats_worker.submit(req);
         });
     }
     {
@@ -3101,14 +3171,41 @@ mod tests {
     }
 
     #[test]
-    fn extra_loader_covers_every_chunk() {
-        let (dir, ids) = repo_with_commits(5);
-        let extra = load_extra_in(dir.path(), &ids, 2);
-        assert_eq!(extra.len(), 5);
-        for (i, id) in ids.iter().enumerate() {
-            assert_eq!(&*extra[id].paths, format!("f{}.txt", 4 - i));
+    fn statistics_worker_reports_progress_and_the_result() {
+        let (dir, ids) = repo_with_commits(3);
+        // The working-tree row first, as the Log lists it.
+        let mut entries = vec![wc_entry(&ids[0], "T", "t@x")];
+        for (k, id) in ids.iter().enumerate() {
+            let parents: Vec<&str> = ids.get(k + 1).into_iter().map(String::as_str).collect();
+            entries.push(commit(id, &parents, Vec::new()));
         }
-        assert_eq!(load_extra(dir.path(), &ids).len(), 5);
+        let entries = Arc::new(entries);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let files: HashSet<String> = load_extra_chunk(dir.path(), &refs)
+            .values()
+            .flat_map(|x| x.paths.lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        let rows: Vec<&LogEntry> = entries[1..].iter().collect();
+        let expected = logtools::statistics(&rows, files.len());
+        assert_eq!(expected.files_changed, 3);
+        let req = || StatsWork {
+            entries: entries.clone(),
+            visible: (0..entries.len()).collect(),
+            workdir: dir.path().to_owned(),
+        };
+        let mut sent = Vec::new();
+        stats_work(req(), &|| false, &mut |m| sent.push(m), 2);
+        assert_eq!(
+            sent,
+            [
+                StatsMsg::Progress { done: 2, total: 3 },
+                StatsMsg::Progress { done: 3, total: 3 },
+                StatsMsg::Done(expected),
+            ]
+        );
+        let mut sent = Vec::new();
+        stats_work(req(), &|| true, &mut |m| sent.push(m), 2);
+        assert!(sent.is_empty(), "a stale request sends nothing");
     }
 
     fn extra(paths: &str, notes: &str) -> Extra {

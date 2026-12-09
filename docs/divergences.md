@@ -151,7 +151,7 @@ platform forces a change.
 | Edit Notes | Notes dialog. | Multi-line notes window; empty text removes the note (`git notes remove`). | Same behaviour, different window. |
 | Ref label "Browse References" | Multi-select picker; with two refs it offers `A..B` / `A...B` ranges. | Single-ref picker; the chosen ref's log is shown and added to the ref history. | Two-ref range options not implemented. |
 | Date pickers | From/To date-time pickers. | `YYYY-MM-DD` text fields (Enter applies), with the From menu. | Slint has no date picker. |
-| Statistics | Statistics, graph and pie pages (`CStatGraphDlg`). | Summary values and per-author / per-week tables only. | Charts not implemented. |
+| Statistics | Statistics, graph and pie pages (`CStatGraphDlg`). | Summary values and per-author / per-week tables only. The data collection's progress shows in the Log's status line, where TortoiseGit shows a progress window. | Charts not implemented. The status line is where the Log already reports its own background work. |
 | Jump bar "(FF)" types | Follow fast-forward history. | Follow first parents. | Equivalent for linear history; approximate otherwise. |
 | Unified diff "All Parents" / "Only Merged Files" | Combined diff in TortoiseGitUDiff. | `git diff-tree -p -m` / `--cc` shown with `koopagit-merge /diff:` in its own window. | The in-process viewer blocks. |
 | Working-tree row | Shows author/date of the working tree. | No author or date. | No meaningful time zone-correct value without a tz database. |

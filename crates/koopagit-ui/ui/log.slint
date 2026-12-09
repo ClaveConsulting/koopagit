@@ -108,6 +108,9 @@ export component LogDialog inherits KoopaWindow {
     in-out property <int> jump-type;
     in property <[string]> jump-types;
     in property <bool> loading;
+    // Statistics is collecting data: the status line shows this, and
+    // Statistics is disabled.
+    in property <string> statistics-progress;
     in property <string> branch;
     in property <string> notice-text;
     in property <[string]> notice-buttons;
@@ -208,7 +211,7 @@ export component LogDialog inherits KoopaWindow {
                 root.refresh();
                 return true;
             }
-            if (k == "t" && !root.loading && root.rows.length > 0) { root.statistics(); return true; }
+            if (k == "t" && !root.loading && root.rows.length > 0 && root.statistics-progress == "") { root.statistics(); return true; }
             if (k == "h") { walk-popup.show(); return true; }
             if (k == "v") { view-popup.show(); return true; }
             if (k == "d") { filter-edit.focus(); return true; }
@@ -564,7 +567,7 @@ export component LogDialog inherits KoopaWindow {
                 clicked(i) => { root.notice-clicked(i); }
             }
             Text {
-                text: root.loading ? "Loading..." : root.info-text;
+                text: root.loading ? "Loading..." : root.statistics-progress != "" ? root.statistics-progress : root.info-text;
                 color: root.filter-error ? Colors.conflict : Colors.muted;
             }
             HorizontalBox {
@@ -582,7 +585,7 @@ export component LogDialog inherits KoopaWindow {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Refresh"; clicked => { root.refresh(); } }
-                Button { text: "Statistics"; enabled: !root.loading && root.rows.length > 0; clicked => { root.statistics(); } }
+                Button { text: "Statistics"; enabled: !root.loading && root.rows.length > 0 && root.statistics-progress == ""; clicked => { root.statistics(); } }
                 Button {
                     text: "Walk Behavior";
                     primary: root.first-parent || root.no-merges;
