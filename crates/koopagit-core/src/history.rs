@@ -483,6 +483,7 @@ impl Repo {
             "--no-commit-id",
             "-m",
             "--first-parent",
+            "--end-of-options",
             commit,
         ])?;
         Ok(parse_name_status_z(&out))
@@ -501,6 +502,7 @@ impl Repo {
                 "--no-commit-id",
                 "-m",
                 "--first-parent",
+                "--end-of-options",
                 commit,
             ])
             .map(|o| crate::commit::parse_numstat_z(&o))
@@ -828,6 +830,16 @@ mod tests {
         assert_eq!(ns[1].old_path.as_deref(), Some("old.txt"));
         assert_eq!(ns[1].action(), Action::Renamed);
         assert_eq!(ns[2].action(), Action::Added);
+    }
+
+    #[test]
+    fn a_revision_that_looks_like_an_option_is_not_one() {
+        let (dir, repo) = fixture();
+        let out = dir.path().join("x");
+        let rev = format!("--output={}", out.display());
+        assert!(repo.commit_changes(&rev).is_err());
+        assert!(repo.commit_numstat(&rev).is_empty());
+        assert!(!out.exists(), "git read the revision as --output");
     }
 
     #[test]

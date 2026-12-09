@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::git_cli::unquote_path;
-use crate::{Repo, Result};
+use crate::{Error, Repo, Result};
 
 /// Commit metadata shared by blamed lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +132,13 @@ impl Repo {
             args.push("--first-parent".to_owned());
         }
         if let Some(r) = &o.rev {
+            // `git blame` cannot take `--end-of-options <rev> -- <path>`: git 2.34 to 2.56 all
+            // reject that form. So a revision that looks like an option is refused here.
+            if r.starts_with('-') {
+                return Err(Error::InvalidCommandLine(format!(
+                    "'{r}' is not a valid revision"
+                )));
+            }
             args.push(r.clone());
         }
         args.push("--".to_owned());
@@ -184,6 +191,18 @@ mod tests {
     }
 
     #[test]
+    fn a_revision_that_looks_like_an_option_is_not_one() {
+        let (dir, repo) = fixture();
+        let out = dir.path().join("x");
+        let o = BlameOptions {
+            rev: Some(format!("--output={}", out.display())),
+            ..Default::default()
+        };
+        assert!(repo.blame("a.txt", &o).is_err());
+        assert!(!out.exists(), "git read the revision as --output");
+    }
+
+    #[test]
     fn blames_real_file() {
         let (dir, repo) = fixture();
         std::fs::write(dir.path().join("a.txt"), "a\nb\n").unwrap();
@@ -212,9 +231,14 @@ impl Repo {
     /// (`TortoiseGitBlameView` "parentHashWithFile"); empty if the file was
     /// added by `commit`.
     pub fn previous_files(&self, commit: &str, path: &str) -> Result<Vec<PreviousFile>> {
-        let parents = self
-            .git()
-            .run(["rev-list", "--parents", "-n", "1", commit])?;
+        let parents = self.git().run([
+            "rev-list",
+            "--parents",
+            "-n",
+            "1",
+            "--end-of-options",
+            commit,
+        ])?;
         let mut out = Vec::new();
         for parent in parents.split_whitespace().skip(1) {
             let diff = self.git().run([

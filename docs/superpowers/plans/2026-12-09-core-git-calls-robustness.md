@@ -10,7 +10,9 @@ Fix seven robustness defects in how `koopagit-core` calls git and reads its outp
 
 ## Drift
 
-None found. The tree matches the spec: `koopagit-core` has not changed since the issue's line numbers. One note: `pullfetch.rs` has its own inline `is_ancestor` closure that calls git directly. The spec does not list it, so it stays as it is.
+Design 4, `blame`: `git blame --end-of-options <rev> -- <path>` fails on every git release tried (2.34, 2.36, 2.40, 2.43, 2.45, 2.47, 2.49, 2.56), so it cannot go into `OLD_GIT_SEPARATORS` either. The build keeps `<rev> -- <path>` and makes `Repo::blame` return `Error::InvalidCommandLine` for a revision that starts with `-`. The intent (a revision is never read as an option) holds. The `stash apply`, `merge-base`, `log`, `rev-parse`, `ls-tree`, `diff-tree`, `rev-list`, `show` forms all pass on git 2.34.
+
+Otherwise the tree matches the spec: `koopagit-core` has not changed since the issue's line numbers. One note: `pullfetch.rs` has its own inline `is_ancestor` closure that calls git directly. The spec does not list it, so it stays as it is.
 
 ## Global constraints
 

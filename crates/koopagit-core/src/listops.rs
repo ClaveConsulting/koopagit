@@ -66,7 +66,10 @@ pub fn add_as_symlink(git: &Git, paths: &[String]) -> Result<Vec<Vec<String>>> {
 
 /// "Revert to this revision": `git checkout <rev> -- <paths>`.
 pub fn checkout_from(rev: &str, paths: &[String]) -> Vec<Vec<String>> {
-    chunk_args(&[s("checkout"), s(rev), s("--")], paths)
+    chunk_args(
+        &[s("checkout"), s("--end-of-options"), s(rev), s("--")],
+        paths,
+    )
 }
 
 /// Drops paths from the index if present (an added file reverted to its parent).
@@ -78,7 +81,14 @@ pub fn unstage_if_present(paths: &[String]) -> Vec<Vec<String>> {
 pub fn lfs_lock(lock: bool, paths: &[String]) -> Vec<Vec<String>> {
     paths
         .iter()
-        .map(|p| vec![s("lfs"), s(if lock { "lock" } else { "unlock" }), p.clone()])
+        .map(|p| {
+            vec![
+                s("lfs"),
+                s(if lock { "lock" } else { "unlock" }),
+                s("--"),
+                p.clone(),
+            ]
+        })
         .collect()
 }
 
@@ -103,7 +113,7 @@ pub fn save_blob(git: &Git, rev: &str, path: &str, dest: &Path) -> Result<()> {
     let file = std::fs::File::create(&tmp)?;
     let spec = format!("{rev}:{path}");
     let res = git
-        .command(["show", &spec])
+        .command(["show", "--end-of-options", &spec])
         .stdout(file)
         .stderr(std::process::Stdio::piped())
         .output();
@@ -373,7 +383,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "theirs\n"
         );
-        assert_eq!(lfs_lock(true, &[s("x")])[0].join(" "), "lfs lock x");
+        assert_eq!(lfs_lock(true, &[s("x")])[0].join(" "), "lfs lock -- x");
     }
 
     fn strings(v: &[&str]) -> Vec<String> {

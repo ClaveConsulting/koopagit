@@ -370,7 +370,10 @@ type Version = (u32, u32);
 /// Separators in TortoiseGit's command lines that older git rejects: the command words,
 /// the separator, and the first git release that accepts it there. Linux and WSL use the
 /// distribution's git (Ubuntu 22.04 ships 2.34, Debian 12 2.39, Ubuntu 24.04 2.43).
-/// Every other command KoopaGit passes `--` or `--end-of-options` to accepts it in 2.34.
+/// Every other command KoopaGit passes `--` or `--end-of-options` to accepts it in 2.34
+/// (checked in an `ubuntu:22.04` container). `git blame` has no form with
+/// `--end-of-options` before the revision and `--` before the path in any release, so
+/// [`Repo::blame`](crate::Repo::blame) refuses a revision that starts with `-` itself.
 const OLD_GIT_SEPARATORS: &[(&[&str], &str, Version)] = &[
     // Kept as an argument: "only one reference expected, 2 given" / "option
     // '--end-of-options' must come before non-option arguments" (2.44 release notes).

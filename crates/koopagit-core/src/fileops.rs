@@ -292,6 +292,7 @@ impl Repo {
             "--topo-order",
             "--no-merges",
             "--format=%H%x00%s",
+            "--end-of-options",
             &format!("{upstream}..{branch}"),
             "--",
         ])?;
@@ -306,7 +307,13 @@ impl Repo {
     /// Whether `ancestor` is an ancestor of `descendant`.
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
         self.git()
-            .output(["merge-base", "--is-ancestor", ancestor, descendant])
+            .output([
+                "merge-base",
+                "--is-ancestor",
+                "--end-of-options",
+                ancestor,
+                descendant,
+            ])
             .is_ok_and(|o| o.success())
     }
 

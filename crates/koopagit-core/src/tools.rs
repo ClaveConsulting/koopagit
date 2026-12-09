@@ -143,7 +143,12 @@ impl Repo {
     pub fn short_id(&self, rev: &str) -> Result<String> {
         Ok(self
             .git()
-            .run(["rev-parse", "--short", &format!("{rev}^{{}}")])?
+            .run([
+                "rev-parse",
+                "--short",
+                "--end-of-options",
+                &format!("{rev}^{{}}"),
+            ])?
             .trim()
             .to_owned())
     }
@@ -251,7 +256,7 @@ impl Repo {
     ) -> std::result::Result<(), String> {
         let res = self
             .git()
-            .command(["show", spec])
+            .command(["show", "--end-of-options", spec])
             .stdout(file)
             .stderr(std::process::Stdio::piped())
             .output();

@@ -193,7 +193,9 @@ impl Repo {
         if common_ancestor
             && !is_working_tree(rev1)
             && !is_working_tree(rev2)
-            && let Ok(mb) = self.git().run(["merge-base", rev1, rev2])
+            && let Ok(mb) = self
+                .git()
+                .run(["merge-base", "--end-of-options", rev1, rev2])
         {
             let mb = mb.trim();
             if !mb.is_empty() {
@@ -219,7 +221,14 @@ impl Repo {
         }
         let out = self
             .git()
-            .run(["log", "-1", "--format=%h%x00%s%x00%ct", rev, "--"])
+            .run([
+                "log",
+                "-1",
+                "--format=%h%x00%s%x00%ct",
+                "--end-of-options",
+                rev,
+                "--",
+            ])
             .ok()?;
         let mut p = out.trim_end().split('\0');
         Some((
@@ -261,6 +270,7 @@ impl Repo {
                 "rev-parse",
                 "--verify",
                 "--quiet",
+                "--end-of-options",
                 &format!("{rev}^{{commit}}"),
             ])
             .ok()
@@ -736,7 +746,7 @@ impl Repo {
             let file = std::fs::File::create(&tmp)?;
             let out = self
                 .git()
-                .command(["show", spec.as_str()])
+                .command(["show", "--end-of-options", spec.as_str()])
                 .stdout(file)
                 .stderr(std::process::Stdio::piped())
                 .output()?;

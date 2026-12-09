@@ -88,10 +88,14 @@ impl Repo {
     /// (`git log exclude..include`). Missing refs yield an empty list.
     pub fn commits_between(&self, exclude: &str, include: &str) -> Vec<CommitLine> {
         let range = format!("{exclude}..{include}");
-        let Ok(out) =
-            self.git()
-                .run(["log", "-z", "--format=%H%x1f%s%x1f%an%x1f%at", &range, "--"])
-        else {
+        let Ok(out) = self.git().run([
+            "log",
+            "-z",
+            "--format=%H%x1f%s%x1f%an%x1f%at",
+            "--end-of-options",
+            &range,
+            "--",
+        ]) else {
             return Vec::new();
         };
         out.split('\0')
