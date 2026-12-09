@@ -965,29 +965,30 @@ mod tests {
         assert!(w >= NODE_W && h > NODE_H);
     }
 
-    /// A sink that keeps the shown rows and records every model call.
+    /// A sink that wraps a real `VecModel` (the dialog's model type) and
+    /// records every call made to it.
     #[derive(Default)]
     struct Recorder {
         calls: RefCell<Vec<String>>,
-        rows: RefCell<Vec<GraphNode>>,
+        rows: VecModel<GraphNode>,
     }
 
     impl RowSink for Recorder {
         fn set_row(&self, pos: usize, row: GraphNode) {
             self.calls.borrow_mut().push(format!("set {pos}"));
-            self.rows.borrow_mut()[pos] = row;
+            RowSink::set_row(&self.rows, pos, row);
         }
         fn insert(&self, pos: usize, row: GraphNode) {
             self.calls.borrow_mut().push(format!("insert {pos}"));
-            self.rows.borrow_mut().insert(pos, row);
+            RowSink::insert(&self.rows, pos, row);
         }
         fn remove(&self, pos: usize) {
             self.calls.borrow_mut().push(format!("remove {pos}"));
-            self.rows.borrow_mut().remove(pos);
+            RowSink::remove(&self.rows, pos);
         }
         fn replace_all(&self, rows: Vec<GraphNode>) {
             self.calls.borrow_mut().push("reset".into());
-            *self.rows.borrow_mut() = rows;
+            RowSink::replace_all(&self.rows, rows);
         }
     }
 
@@ -1015,7 +1016,9 @@ mod tests {
         apply_selection(&mut rows, &sink, &shown, &[1], &new);
         assert_eq!(*sink.calls.borrow(), ["set 1", "set 3"]);
         assert!(rows[3].selected && !rows[1].selected);
-        assert!(sink.rows.borrow()[3].selected && !sink.rows.borrow()[1].selected);
+        assert!(
+            sink.rows.row_data(3).unwrap().selected && !sink.rows.row_data(1).unwrap().selected
+        );
 
         // Ctrl-click adds node 5; node 3 stays.
         sink.calls.borrow_mut().clear();
@@ -1042,7 +1045,7 @@ mod tests {
         // Inside the range, the model position is relative to its first row.
         apply_selection(&mut rows, &sink, &(4..8), &[9], &[5]);
         assert_eq!(*sink.calls.borrow(), ["set 1"]);
-        assert!(!rows[9].selected && sink.rows.borrow()[1].selected);
+        assert!(!rows[9].selected && sink.rows.row_data(1).unwrap().selected);
     }
 
     #[test]
@@ -1072,8 +1075,7 @@ mod tests {
         let rows = chain(200);
         let sink = Recorder::default();
         sink.replace_all(rows[10..30].to_vec());
-        let indexes =
-            |s: &Recorder| -> Vec<i32> { s.rows.borrow().iter().map(|r| r.index).collect() };
+        let indexes = |s: &Recorder| -> Vec<i32> { s.rows.iter().map(|r| r.index).collect() };
 
         // Down by four rows: four leave at the top, four enter at the bottom.
         sink.calls.borrow_mut().clear();
@@ -1120,7 +1122,7 @@ mod tests {
 
         // From and to an empty range.
         change_window(&rows, &sink, &(100..120), &(0..0));
-        assert!(sink.rows.borrow().is_empty());
+        assert!(sink.rows.row_count() == 0);
         change_window(&rows, &sink, &(0..0), &(0..3));
         assert_eq!(indexes(&sink), [0, 1, 2]);
     }

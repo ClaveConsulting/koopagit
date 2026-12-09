@@ -237,6 +237,13 @@ mod tests {
         // c folds (one parent, one child with one parent); b is a fork point.
         assert_eq!(ids, ["d", "e", "b", "a"]);
         assert_eq!(s[0].parents, ["b"]);
+        // `lanes` agrees with `graph` on the graph's own input.
+        let input = || s.iter().map(|n| (n.id.as_str(), n.parents.as_slice()));
+        let expected: Vec<(usize, usize)> = crate::history::graph(input())
+            .iter()
+            .map(|r| (r.node, r.width))
+            .collect();
+        assert_eq!(crate::history::lanes(input()), expected);
         let l = layout(&s);
         assert_eq!(l.cells.len(), 4);
         assert!(l.edges.contains(&(0, 2)) && l.edges.contains(&(1, 2)));
@@ -300,6 +307,12 @@ mod tests {
         git.run(["merge", "-q", "--no-ff", "side", "-m", "merge"])
             .unwrap();
         let g = repo.revision_graph(&RgOptions::default()).unwrap();
+        let input = || g.iter().map(|n| (n.id.as_str(), n.parents.as_slice()));
+        let expected: Vec<(usize, usize)> = crate::history::graph(input())
+            .iter()
+            .map(|r| (r.node, r.width))
+            .collect();
+        assert_eq!(crate::history::lanes(input()), expected);
         let ids: Vec<&str> = g.iter().map(|n| n.id.as_str()).collect();
         for n in &g {
             for p in &n.parents {
