@@ -15,6 +15,9 @@
   callback. Request Pull needs stdout alone for `pullrequest.txt` and stderr for the error
   message, so the runner gets a variant with one callback per stream. `run` calls it with the
   same callback twice.
+- The launcher finds Send Patch's repository from its paths. Patches written outside the work
+  tree would leave it without one, so Format Patch adds the work tree to the path file, as Apply
+  Patches already does. Send Patch lists only files, so the folder is not shown.
 - The sender (`<user.name> <<user.email>>`) is needed by both the Send Patch dialog and the
   Email page, so a small pure helper in `misccmds.rs` builds it from the two values.
 - The settings page model has no display-only text bound to a computed value. A new store kind

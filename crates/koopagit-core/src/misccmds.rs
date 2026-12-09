@@ -395,6 +395,19 @@ pub fn sender(name: Option<&str>, email: Option<&str>) -> Option<String> {
     Some(format!("{name} <{email}>"))
 }
 
+/// The files a Format Patch run created, from its progress output
+/// (`CAppUtils::SendPatchMail` reads them from the log): every trimmed line
+/// ending in `.patch`, relative ones joined to `workdir`. The echoed command
+/// line ends in `--` and the "Success" line does not end in `.patch`.
+pub fn format_patch_files(output: &str, workdir: &Path) -> Vec<PathBuf> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.ends_with(".patch"))
+        .map(|l| workdir.join(l))
+        .collect()
+}
+
 /// Splits a `;`-separated address field.
 pub fn split_addresses(v: &str) -> Vec<String> {
     v.split([';', ','])
@@ -805,6 +818,58 @@ mod tests {
                 "{a}"
             );
         }
+    }
+
+    #[test]
+    fn format_patch_output_names_the_created_files() {
+        let out = "git format-patch -o out --end-of-options HEAD~2..HEAD --\n\
+                   out/0001-one.patch\n\
+                   out/0002-two.patch\n\
+                   Success (12 ms @ 10:00:00)\n";
+        assert_eq!(
+            format_patch_files(out, Path::new("/r")),
+            [
+                PathBuf::from("/r/out/0001-one.patch"),
+                PathBuf::from("/r/out/0002-two.patch")
+            ]
+        );
+        let abs = "git format-patch -o /x/p -2 --\n/x/p/0001-a.patch\r\nSuccess (1 ms @ 1)\n";
+        assert_eq!(
+            format_patch_files(abs, Path::new("/r")),
+            [PathBuf::from("/x/p/0001-a.patch")]
+        );
+    }
+
+    #[test]
+    fn format_patch_files_match_what_git_writes() {
+        let (dir, repo) = crate::repo::tests::fixture();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        repo.git().run(["add", "b.txt"]).unwrap();
+        repo.git().run(["commit", "-q", "-m", "second"]).unwrap();
+        let args = crate::extras::format_patch_args(
+            false,
+            "out dir",
+            &crate::extras::PatchRange::Number(2),
+        );
+        let stdout = repo.git().run(args).unwrap();
+        let mut found = format_patch_files(&stdout, dir.path());
+        found.sort();
+        let mut created: Vec<PathBuf> = std::fs::read_dir(dir.path().join("out dir"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        created.sort();
+        assert_eq!(created.len(), 2);
+        assert_eq!(
+            found
+                .iter()
+                .map(|p| p.canonicalize().unwrap())
+                .collect::<Vec<_>>(),
+            created
+                .iter()
+                .map(|p| p.canonicalize().unwrap())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

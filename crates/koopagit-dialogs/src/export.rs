@@ -433,7 +433,7 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
     ctx.settings.set_bool(NO_PREFIX_KEY, dlg.get_no_prefix());
     let _ = ctx.settings.save();
 
-    let ok = crate::progress::run(ProgressJob {
+    let (ok, output) = crate::progress::run_with_output(ProgressJob {
         prepare: None,
         title: ctx.window_title("Format Patch"),
         git: ctx.repo.git(),
@@ -442,7 +442,23 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
         close_on_end: close_on_end(ctx),
     })?;
     if ok && dlg.get_send_mail() {
-        spawn_launcher(&Invocation::new("sendmail").with_paths([PathBuf::from(&dir)]));
+        // `FormatPatchCommand` hands the files git printed to Send Patch.
+        let mut files: Vec<PathBuf> =
+            koopagit_core::misccmds::format_patch_files(&output, ctx.repo.workdir())
+                .into_iter()
+                .filter(|p| p.is_file())
+                .collect();
+        // As Apply Patches does: the work tree finds the repository when the
+        // patches lie outside it. Send Patch lists only files.
+        files.push(ctx.repo.workdir().to_owned());
+        let (pathfile, mut f) = koopagit_core::tempfiles::new_file("sendmail", ".txt")?;
+        std::io::Write::write_all(&mut f, &koopagit_core::launcher::encode_pathfile(&files))?;
+        drop(f);
+        spawn_launcher(
+            &Invocation::new("sendmail")
+                .with("pathfile", pathfile.as_os_str())
+                .with_switch("deletepathfile"),
+        );
     }
     Ok(if ok { 0 } else { 1 })
 }
