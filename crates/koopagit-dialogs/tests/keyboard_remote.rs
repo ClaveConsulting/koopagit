@@ -146,15 +146,20 @@ fn sync_enter_and_escape_close_unless_running() {
     init();
     let dlg = sync_dialog();
     let (closed, on_close) = counter();
+    let (aborted, on_abort) = counter();
     dlg.on_close_dialog(on_close);
+    dlg.on_abort(on_abort);
     dlg.show().unwrap();
     press(dlg.window(), K::Return);
     press(dlg.window(), K::Escape);
     assert_eq!(closed.get(), 2);
+    assert_eq!(aborted.get(), 0);
+    // While git runs, Escape aborts (`CSyncDlg::OnCancel`); Enter does nothing.
     dlg.set_running(true);
     press(dlg.window(), K::Return);
     press(dlg.window(), K::Escape);
     assert_eq!(closed.get(), 2);
+    assert_eq!(aborted.get(), 1);
 }
 
 #[test]
@@ -352,20 +357,24 @@ fn clone_keys() {
 // ---------------------------------------------------------------- Progress
 
 #[test]
-fn progress_escape_waits_for_git_then_closes() {
+fn progress_escape_aborts_while_running_then_closes() {
     init();
     let dlg = ProgressDialog::new().unwrap();
     enable_access_keys!(dlg);
     let (closed, on_close) = counter();
+    let (aborted, on_abort) = counter();
     let (posts, on_post) = recorder::<i32>();
     dlg.on_close_dialog(on_close);
+    dlg.on_abort(on_abort);
     dlg.on_post_action(on_post);
     dlg.set_post_actions(strings(&["Pull...", "Push..."]));
     dlg.set_post_keys(strings(&["p", "h"]));
     dlg.show().unwrap();
+    // While git runs, Escape is Abort (`OnCancel`); Enter does nothing.
     press(dlg.window(), K::Escape);
     press(dlg.window(), K::Return);
     alt(dlg.window(), "h");
+    assert_eq!(aborted.get(), 1);
     assert_eq!(closed.get(), 0);
     assert!(posts.borrow().is_empty());
     dlg.set_running(false);
@@ -374,6 +383,7 @@ fn progress_escape_waits_for_git_then_closes() {
     press(dlg.window(), K::Escape);
     press(dlg.window(), K::Return);
     assert_eq!(closed.get(), 2);
+    assert_eq!(aborted.get(), 1);
 }
 
 // -------------------------------------------------------------- MessageBox

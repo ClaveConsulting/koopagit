@@ -3542,10 +3542,12 @@ dependencies = [
  "koopagit-core",
  "koopagit-shell",
  "koopagit-ui",
+ "libc",
  "rfd",
  "slint",
  "tempfile",
  "trash",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

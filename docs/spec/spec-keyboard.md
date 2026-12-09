@@ -158,7 +158,7 @@ Split-all menu button entries: "&Pick ALL", "&Squash ALL", "&Edit ALL", "S&kip u
 | Enter / Space / F4 on the menu buttons | §0 `CMenuButton`. | | |
 
 ### 3.5 Progress dialogs
-Both dialogs disable Esc while running (Cancel/Abort is the only way out). When finished, Esc is converted to Enter on the focused Close/OK button.
+In `CProgressDlg`, Esc while running is Abort; when finished, Esc is converted to Enter on the focused Close button.
 
 | Dialog | Key | Action | Source |
 |---|---|---|---|

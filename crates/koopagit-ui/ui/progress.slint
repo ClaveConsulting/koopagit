@@ -11,6 +11,8 @@ export component ProgressDialog inherits KoopaWindow {
     in property <string> status-text;
     in property <bool> running: true;
     in property <bool> failed;
+    // An abort was requested and git is being stopped.
+    in property <bool> aborting;
     in property <[string]> post-actions;
     // Lower-case `&` access letter per post-command button ("" for none).
     in property <[string]> post-keys;
@@ -39,13 +41,15 @@ export component ProgressDialog inherits KoopaWindow {
         -1
     }
 
-    // Escape and Enter do nothing while git runs (Abort is the way out); after
-    // that both press Close.
+    // Escape is Abort while git runs (`OnCancel`), and Close after. Enter does
+    // nothing while git runs, and presses Close after.
     keys := DialogKeys {
         ok-enabled: !root.running;
-        cancel-enabled: !root.running;
+        cancel-enabled: true;
         ok => { root.close-dialog(); }
-        cancel => { root.close-dialog(); }
+        cancel => {
+            if (root.running) { root.abort(); } else { root.close-dialog(); }
+        }
         access-key(k) => {
             if (root.running) { return false; }
             let i = root.post-index(k);
@@ -75,6 +79,7 @@ export component ProgressDialog inherits KoopaWindow {
                 Button {
                     text: root.running ? "Abort" : "Close";
                     primary: !root.running;
+                    enabled: !root.aborting;
                     clicked => {
                         if (root.running) { root.abort(); } else { root.close-dialog(); }
                     }

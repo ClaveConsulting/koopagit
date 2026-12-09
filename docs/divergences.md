@@ -43,6 +43,7 @@ platform forces a change.
 - **Sync In/Out ChangeList tabs**: filled when the dialog opens or the refs change, from the merge base of the local and remote branch (In: merge base → remote; Out: merge base → local). Upstream fills In ChangeList only after a pull/fetch, from the old and new remote hash. The Conflicts tab is not implemented.
 - **Pull "Merge unrelated histories" and "Reset" post-buttons**: not offered. The post-command buttons launch `/command:` invocations, and TortoiseGit has no command-line form for these two actions.
 - **Fetch/Pull "Launch Rebase After Fetch"** opens `/command:rebase /upstream:<ref>` after the fetch, instead of opening the Rebase dialog in-process.
+- **Abort in the progress and Sync dialogs**: upstream sends Ctrl+C, waits up to 10 s, then terminates the process tree. KoopaGit on Unix sends SIGTERM to git's process group, waits up to 10 s, then sends SIGKILL. On Windows it terminates git's Job Object at once. Reason: KoopaGit's dialogs have no console to send Ctrl+C through, and on Unix SIGTERM is the signal git cleans up its lock files on.
 
 ## Settings dialog
 
@@ -212,7 +213,7 @@ Spec: `docs/spec/spec-keyboard.md`. Win32 dialog behaviour (Enter = default butt
 | RefLog Ctrl+F / F3, "&Search..." | Find dialog. | Not available. | No find in KoopaGit's RefLog. |
 | Browse References F2 | In-place label edit. | Opens KoopaGit's inline rename prompt; also fires from the ref tree. | Tree and list share one focus scope; no in-place edit. |
 | Repository Browser tree | Keyboard navigable. | Only the file list takes focus. | Not implemented yet. |
-| Sync | Shift+Pull/Push/Submodule/Stash open the standalone dialogs; Escape aborts a running command. | No Shift variants; Escape does nothing while git runs. | Sync has no Shift-click handling and no abort. |
+| Sync | Shift+Pull/Push/Submodule/Stash open the standalone dialogs. | No Shift variants. | Sync has no Shift-click handling. |
 | Rebase | Shift+click Up/Down moves to top/bottom; Tab from the message or output view jumps to Continue; the split-all button runs its current entry. | Shift+U / Shift+D only from the keyboard; Tab follows the normal order; the split-all button opens its menu. | Slint Button clicks carry no modifiers; the button is a menu. |
 | Progress post-command keys | Accelerators on the menu-button entries; duplicates open the drop-down. | Alt+letter on the separate post buttons; the first match wins. | KoopaGit shows separate buttons. |
 | Message box default | Some boxes default to the second button (e.g. "&Remove"/"&Abort" → Abort). | Same for message boxes (`msgbox::ask_default`). Questions shown in a dialog's notice bar have no default button; Enter goes to the dialog. | The notice bar is not a separate window with its own Enter handling. |

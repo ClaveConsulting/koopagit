@@ -100,6 +100,8 @@ export component SyncDialog inherits KoopaWindow {
     callback file-activated(int, int);
     in property <string> out-summary;
     in property <bool> running;
+    // An abort was requested and git is being stopped.
+    in property <bool> aborting;
     in property <[string]> pull-entries;
     // Lower-case `&` access letter per entry ("" for none): the button's
     // mnemonic is the one of the entry it currently shows.
@@ -124,6 +126,8 @@ export component SyncDialog inherits KoopaWindow {
     callback show-log();
     callback commit();
     callback close-dialog();
+    // Escape or the title-bar close while git runs (`CSyncDlg::OnCancel`).
+    callback abort();
 
     title: root.dialog-title;
     preferred-width: 760px;
@@ -132,13 +136,15 @@ export component SyncDialog inherits KoopaWindow {
     min-height: 420px;
     forward-focus: keys;
 
-    // Close is IDOK: Enter and Escape close, but not while git runs (Sync has
-    // no abort).
+    // Close is IDOK: Enter closes, but not while git runs. Escape closes, and
+    // while git runs it aborts the command and then closes the dialog.
     keys := DialogKeys {
         ok-enabled: !root.running;
-        cancel-enabled: !root.running;
+        cancel-enabled: true;
         ok => { root.close-dialog(); }
-        cancel => { root.close-dialog(); }
+        cancel => {
+            if (root.running) { root.abort(); } else { root.close-dialog(); }
+        }
         // IDD_SYNC captions. Shared letters move the focus between their controls
         // (Win32 duplicate mnemonics): "&Local Branch:" / "Show &log", and
         // "Fetc&h" / "Pus&h".

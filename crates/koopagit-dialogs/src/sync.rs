@@ -7,11 +7,10 @@
 //! Ref List, Submodule/Stash split buttons, Apply/Email Patch (see
 //! docs/divergences.md).
 
-use std::cell::RefCell;
-use std::io::Read;
-use std::process::Stdio;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use koopagit_core::Repo;
 use koopagit_core::extras::DiffOptions;
@@ -25,16 +24,18 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use crate::filelist::{self, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh};
 use crate::filelist_menu::PopMask;
+use crate::gitrun::{RunResult, Runner};
 use crate::log_menu::{self, LogMask};
 use crate::logactions::LogActions;
 use crate::menus::MenuCache;
-use crate::output::{OutputBuffer, output_limit, spawn_reader};
+use crate::output::{OutputBuffer, output_limit};
 use crate::remote_util::{merged, remote_branches_of, save, strings, wd_key};
 use crate::selection::{Mods, Selection};
 use crate::{Context, DialogResult, FileListBridge, SyncCommit, SyncDialog, spawn_launcher};
 
 type Answer = Box<dyn Fn(i32)>;
-type OnDone = (Box<dyn Fn(bool)>, Rc<dyn Fn()>);
+/// `done`, `refresh`, and the dialog state whose `job` the end clears.
+type OnDone = (Box<dyn Fn(bool)>, Rc<dyn Fn()>, Rc<RefCell<State>>);
 
 thread_local! {
     /// Completion handler of the running command (one at a time; the buttons
@@ -48,6 +49,40 @@ struct State {
     /// Shows new output in the Log tab every 100 ms for the window's lifetime.
     _output_timer: slint::Timer,
     pending: Option<Answer>,
+    /// The running Pull/Fetch/Push: its runner and thread, until its end
+    /// has been handled on the UI thread.
+    job: Option<(Runner, JoinHandle<()>)>,
+    /// The `ConfirmKillProcess` question is open.
+    asking: Rc<Cell<bool>>,
+}
+
+/// Escape or the title-bar close while git runs (`CSyncDlg::OnCancel`): stop
+/// git; the window closes once it is reaped.
+fn request_abort(weak: &slint::Weak<SyncDialog>, state: &Rc<RefCell<State>>) {
+    let Some(d) = weak.upgrade() else { return };
+    if !d.get_running() {
+        let _ = d.hide();
+        return;
+    }
+    let asking = state.borrow().asking.clone();
+    if d.get_aborting() || asking.get() {
+        return;
+    }
+    let (weak, state) = (weak.clone(), state.clone());
+    crate::progress::confirm_abort(asking, move || {
+        let Some(d) = weak.upgrade() else { return };
+        let runner = state.borrow().job.as_ref().map(|(r, _)| r.clone());
+        match runner {
+            Some(runner) if d.get_running() => {
+                d.set_aborting(true);
+                runner.abort();
+            }
+            // Git finished while the question was open.
+            _ => {
+                let _ = d.hide();
+            }
+        }
+    });
 }
 
 /// Push menu-button entries (IDS_PROC_SYNC_PUSH, IDS_PROC_SYNC_PUSH_TAGS).
@@ -277,6 +312,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         output,
         _output_timer: output_timer,
         pending: None,
+        job: None,
+        asking: Rc::new(Cell::new(false)),
     }));
     let workdir = repo.workdir().to_owned();
     let lists: Rc<[RefCell<CommitListState>; 2]> = Rc::new(Default::default());
@@ -500,6 +537,21 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         });
     }
     {
+        let (weak, state) = (dlg.as_weak(), state.clone());
+        dlg.on_abort(move || request_abort(&weak, &state));
+    }
+    {
+        let (weak, state) = (dlg.as_weak(), state.clone());
+        dlg.window()
+            .on_close_requested(move || match weak.upgrade() {
+                Some(d) if d.get_running() => {
+                    request_abort(&weak, &state);
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+                _ => slint::CloseRequestResponse::HideWindow,
+            });
+    }
+    {
         let state = state.clone();
         let weak = dlg.as_weak();
         dlg.on_notice_clicked(move |i| {
@@ -533,7 +585,15 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         });
     }
 
-    crate::window::run(&dlg, crate::window::names::SYNC)?;
+    let shown = crate::window::run(&dlg, crate::window::names::SYNC);
+    // The event loop can end for reasons outside this dialog: never leave git running.
+    let job = state.borrow_mut().job.take();
+    if let Some((runner, thread)) = job {
+        runner.abort();
+        let _ = thread.join();
+    }
+    ON_DONE.with(|slot| slot.borrow_mut().take());
+    shown?;
 
     let mut st = state.borrow_mut();
     st.settings
@@ -738,53 +798,45 @@ impl Controller {
         self.run_git(vec![sync_push(&o, tags)], Box::new(|_| {}));
     }
 
-    /// Runs git commands, streaming into the Log tab; `done` runs on the UI thread.
+    /// Runs git commands, streaming into the Log tab; `done` runs on the UI
+    /// thread, unless the run was aborted: then the dialog closes.
     fn run_git(self: &Rc<Self>, commands: Vec<Vec<String>>, done: Box<dyn Fn(bool)>) {
         let Some(d) = self.weak.upgrade() else { return };
         d.set_running(true);
+        d.set_aborting(false);
         d.set_current_tab(0);
         let output = self.state.borrow().output.clone();
         let weak = self.weak.clone();
         let workdir = self.workdir.clone();
         let refresh = self.refresh.clone();
         // `done`/`refresh` are not Send: park them on the UI thread until the command exits.
-        ON_DONE.with(|slot| *slot.borrow_mut() = Some((done, refresh)));
-        std::thread::spawn(move || {
+        ON_DONE.with(|slot| *slot.borrow_mut() = Some((done, refresh, self.state.clone())));
+        let runner = Runner::new();
+        let thread_runner = runner.clone();
+        let thread = std::thread::spawn(move || {
             let git = koopagit_core::git_cli::Git::new(&workdir);
             let mut ok = true;
             for args in &commands {
+                if thread_runner.is_aborted() {
+                    ok = false;
+                    break;
+                }
                 output.lock().unwrap().push_line(&git.command_line(args));
-                let mut cmd = git.command(args);
-                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                let mut child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
+                let out = output.clone();
+                let code = match thread_runner.run(git.command(args), move |text| {
+                    out.lock().unwrap().push_str(text)
+                }) {
+                    RunResult::Exited(code) => code,
+                    RunResult::NotStarted => {
+                        ok = false;
+                        break;
+                    }
+                    RunResult::SpawnFailed(e) => {
                         output.lock().unwrap().push_line(&format!("error: {e}"));
                         ok = false;
                         break;
                     }
                 };
-                let readers: Vec<_> = [
-                    child
-                        .stdout
-                        .take()
-                        .map(|s| Box::new(s) as Box<dyn Read + Send>),
-                    child
-                        .stderr
-                        .take()
-                        .map(|s| Box::new(s) as Box<dyn Read + Send>),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|r| {
-                    let output = output.clone();
-                    spawn_reader(r, move |text| output.lock().unwrap().push_str(text))
-                })
-                .collect();
-                for r in readers {
-                    let _ = r.join();
-                }
-                let code = child.wait().ok().and_then(|s| s.code());
                 let line = if code == Some(0) {
                     "Success".to_owned()
                 } else {
@@ -801,14 +853,28 @@ impl Controller {
             }
             let text = output.lock().unwrap().text();
             let _ = weak.upgrade_in_event_loop(move |d| {
+                // Read here, on the thread that requests aborts, so an abort
+                // requested after git exited still drops the follow-up.
+                let aborted = thread_runner.is_aborted();
                 d.set_output(text.into());
                 d.set_running(false);
-                if let Some((done, refresh)) = ON_DONE.with(|slot| slot.borrow_mut().take()) {
+                let parked = ON_DONE.with(|slot| slot.borrow_mut().take());
+                if let Some((_, _, state)) = &parked {
+                    state.borrow_mut().job = None;
+                }
+                if aborted {
+                    // Upstream closes the dialog once git is stopped; no
+                    // follow-up question or command starts.
+                    let _ = d.hide();
+                    return;
+                }
+                if let Some((done, refresh, _)) = parked {
                     refresh();
                     done(ok);
                 }
             });
         });
+        self.state.borrow_mut().job = Some((runner, thread));
     }
 }
 
