@@ -385,9 +385,18 @@ fn start_inner(
         let output = output.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, REFRESH, move || {
-            let text = output.lock().unwrap().take_changed();
+            let (text, line) = {
+                let mut out = output.lock().unwrap();
+                (out.take_changed(), out.progress())
+            };
             if let (Some(text), Some(d)) = (text, weak.upgrade()) {
                 d.set_output(text.into());
+                if let Some((label, percent)) = line {
+                    d.set_current_line(label.into());
+                    if let Some(p) = percent {
+                        d.set_percent(p as i32);
+                    }
+                }
             }
         });
         TIMERS.with(|m| m.borrow_mut().insert(id, timer));
@@ -425,7 +434,7 @@ fn start_inner(
     let thread_success = success.clone();
     let thread_runner = runner.clone();
     let thread = std::thread::spawn(move || {
-        let ok = run_commands(&job, &thread_output, &thread_runner);
+        let (ok, failure) = run_commands(&job, &thread_output, &thread_runner);
         let ok = ok && !thread_runner.is_aborted();
         *thread_success.lock().unwrap() = ok;
         let text = thread_output.lock().unwrap().text();
@@ -467,7 +476,8 @@ fn start_inner(
             }
             d.set_output(text.into());
             d.set_failed(!ok);
-            d.set_status_text(if ok { "Success" } else { "Failed" }.into());
+            d.set_percent(100);
+            d.set_current_line(if ok { "Success".to_owned() } else { failure }.into());
             let (labels, keys): (Vec<SharedString>, Vec<SharedString>) = actions
                 .iter()
                 .map(|a| {
@@ -546,17 +556,27 @@ fn run_local(action: &LocalAction, workdir: &std::path::Path) {
     }
 }
 
-fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &Runner) -> bool {
+/// What the label says when git never ran or never finished.
+const FAILED: &str = "Failed";
+
+/// Runs the job's commands. Returns whether all succeeded, and the label's
+/// failure text: the failing command's exit, or `Failed` when git never ran.
+fn run_commands(
+    job: &ProgressJob,
+    output: &Arc<Mutex<OutputBuffer>>,
+    runner: &Runner,
+) -> (bool, String) {
+    let fail = || (false, FAILED.to_owned());
     let commands = match job.all_commands() {
         Ok(c) => c,
         Err(e) => {
             output.lock().unwrap().push_line(&e);
-            return false;
+            return fail();
         }
     };
     for args in &commands {
         if runner.is_aborted() {
-            return false;
+            return fail();
         }
         output
             .lock()
@@ -567,38 +587,43 @@ fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &R
             Ok(cmd) => cmd,
             Err(e) => {
                 output.lock().unwrap().push_line(&format!("error: {e}"));
-                return false;
+                return fail();
             }
         };
         let out = output.clone();
         let code = match runner.run(cmd, move |text| out.lock().unwrap().push_str(text)) {
             RunResult::Exited(code) => code,
-            RunResult::NotStarted => return false,
+            RunResult::NotStarted => return fail(),
             RunResult::SpawnFailed(e) => {
                 output.lock().unwrap().push_line(&format!("error: {e}"));
-                return false;
+                return fail();
             }
         };
         let ok = code == Some(0);
+        let result = if ok {
+            "Success".to_owned()
+        } else {
+            exit_text(code)
+        };
         // "Show git.exe execution timings and timestamp" (ShowGitexeTimings, default on).
         output.lock().unwrap().push_line(&format!(
-            "{} ({} ms @ {})",
-            if ok {
-                "Success".to_owned()
-            } else {
-                format!(
-                    "git did not exit cleanly (exit code {})",
-                    code.map_or_else(|| "?".to_owned(), |c| c.to_string())
-                )
-            },
+            "{result} ({} ms @ {})",
             started.elapsed().as_millis(),
             crate::format::now_hms(),
         ));
         if !ok {
-            return false;
+            return (false, result);
         }
     }
-    true
+    (true, String::new())
+}
+
+/// `git did not exit cleanly (exit code N)`; `?` when git has no exit code.
+pub(crate) fn exit_text(code: Option<i32>) -> String {
+    format!(
+        "git did not exit cleanly (exit code {})",
+        code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+    )
 }
 
 #[cfg(test)]

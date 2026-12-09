@@ -1,14 +1,18 @@
 // CProgressDlg: runs one or more git commands, streams their output and offers
 // post-command buttons (TortoiseProc/ProgressDlg.cpp).
-import { Button, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { DialogKeys } from "keys.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
+import { Colors } from "common.slint";
 
 export component ProgressDialog inherits KoopaWindow {
     in property <string> dialog-title: "Git command progress";
     in property <string> output;
-    in property <string> status-text;
+    // The text before the last `:` of git's last progress line, then the result.
+    in property <string> current-line;
+    // The bar's position, 0 to 100.
+    in property <int> percent;
     in property <bool> running: true;
     in property <bool> failed;
     // An abort was requested and git is being stopped.
@@ -59,16 +63,28 @@ export component ProgressDialog inherits KoopaWindow {
             false
         }
         VerticalBox {
+            Text {
+                text: root.current-line;
+                overflow: elide;
+                color: root.failed ? Theme.failure : Palette.foreground;
+            }
+            Rectangle {
+                height: 6px;
+                background: Theme.modern ? Theme.border : Colors.header-bg;
+                border-radius: 3px;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(root.percent, 0, 100) / 100;
+                    background: root.failed ? Theme.failure : Theme.progress;
+                    border-radius: 3px;
+                }
+            }
             TextEdit {
                 text: root.output;
                 read-only: true;
                 wrap: no-wrap;
                 font-size: 12px;
                 vertical-stretch: 1;
-            }
-            Text {
-                text: root.status-text;
-                color: root.failed ? Theme.failure : Theme.success;
             }
             HorizontalBox {
                 padding: 0;

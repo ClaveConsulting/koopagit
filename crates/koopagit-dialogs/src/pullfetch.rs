@@ -10,7 +10,7 @@ use koopagit_core::afterfetch::{
 };
 use koopagit_core::commands::{self, PullFetchOptions, ResetType};
 use koopagit_core::gitconfig::ConfigMap;
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::remote::{ALL_REMOTES, remote_choices};
 use koopagit_core::settings::Settings;
 use slint::ComponentHandle;
