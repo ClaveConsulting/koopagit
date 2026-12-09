@@ -15,6 +15,8 @@ export struct GraphNode {
     // 0 plain commit, 1 current branch, 2 local branch, 3 remote branch, 4 tag, 5 merge/fork
     kind: int,
     selected: bool,
+    // The node's index in the whole graph (the model holds only the nodes near the viewport).
+    index: int,
 }
 
 export component RevisionGraphDialog inherits KoopaWindow {
@@ -33,6 +35,8 @@ export component RevisionGraphDialog inherits KoopaWindow {
     in property <bool> two-selected;
     in property <bool> one-selected;
     in property <string> status-text;
+    // True from starting a load until its graph is shown.
+    in property <bool> loading;
     pure callback menu-for(int) -> [MenuBlock];
     callback menu-chosen(int, int);
     callback node-clicked(int, bool);
@@ -135,7 +139,7 @@ export component RevisionGraphDialog inherits KoopaWindow {
                     stroke: Palette.foreground.with-alpha(0.55);
                     stroke-width: 1.5px;
                 }
-                for n[i] in root.nodes: Rectangle {
+                for n in root.nodes: Rectangle {
                     x: 20px + n.x * root.zoom;
                     y: 20px + n.y * root.zoom;
                     width: root.node-width * root.zoom;
@@ -146,21 +150,21 @@ export component RevisionGraphDialog inherits KoopaWindow {
                     background: Theme.node-bg(n.kind);
                     clip: true;
                     DynMenuArea {
-                        blocks() => { return root.menu-for(i); }
-                        chosen(id) => { root.menu-chosen(i, id); }
+                        blocks() => { return root.menu-for(n.index); }
+                        chosen(id) => { root.menu-chosen(n.index, id); }
                         TouchArea {
                             pointer-event(e) => {
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                    root.node-clicked(i, e.modifiers.control || e.modifiers.meta);
+                                    root.node-clicked(n.index, e.modifiers.control || e.modifiers.meta);
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !n.selected) {
-                                    root.node-clicked(i, false);
+                                    root.node-clicked(n.index, false);
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
                                     parent.show({ x: self.mouse-x, y: self.mouse-y });
                                 }
                             }
-                            double-clicked => { root.node-double-clicked(i); }
+                            double-clicked => { root.node-double-clicked(n.index); }
                         }
                     }
                     VerticalLayout {

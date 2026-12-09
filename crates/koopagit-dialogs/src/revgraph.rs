@@ -1,6 +1,7 @@
 //! `/command:revisiongraph` — the Revision Graph window (`CRevisionGraphDlg`).
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -8,11 +9,12 @@ use koopagit_core::Repo;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::log::{RefKind, RefLabel};
 use koopagit_core::revgraph::{self, RgNode, RgOptions};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::menu_actions;
 use crate::menus::{Entry, Menu, MenuCache};
 use crate::progress::ProgressJob;
+use crate::worker::{Emit, LatestWorker};
 use crate::{
     Context, DialogResult, GraphNode, MessageBox, RevisionGraphDialog, keep_alive, spawn_launcher,
 };
@@ -166,8 +168,27 @@ fn node_kind(n: &RgNode, child_count: usize) -> i32 {
     }
 }
 
-/// Graph model for Slint: nodes, edge path commands, size.
-pub fn graph_model(nodes: &[RgNode], selected: &[usize]) -> (Vec<GraphNode>, String, f32, f32) {
+/// The view data of one loaded graph, built on the worker thread: one row per
+/// node (none selected), the edge path commands and the size, at zoom 1.
+pub struct GraphView {
+    pub rows: Vec<GraphNode>,
+    pub edges: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// An empty graph's view: no rows, no edges, one node's size.
+fn empty_view() -> GraphView {
+    GraphView {
+        rows: Vec::new(),
+        edges: "M 0 0".to_owned(),
+        width: NODE_W,
+        height: NODE_H,
+    }
+}
+
+/// Lays out `nodes` and builds the view data for Slint.
+pub fn build_view(nodes: &[RgNode]) -> GraphView {
     let layout = revgraph::layout(nodes);
     let mut children = vec![0usize; nodes.len()];
     for &(_, p) in &layout.edges {
@@ -180,7 +201,7 @@ pub fn graph_model(nodes: &[RgNode], selected: &[usize]) -> (Vec<GraphNode>, Str
             row as f32 * (NODE_H + ROW_GAP),
         )
     };
-    let g: Vec<GraphNode> = nodes
+    let rows: Vec<GraphNode> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| {
@@ -198,7 +219,8 @@ pub fn graph_model(nodes: &[RgNode], selected: &[usize]) -> (Vec<GraphNode>, Str
                     .into(),
                 subject: n.subject.as_str().into(),
                 kind: node_kind(n, children[i]),
-                selected: selected.contains(&i),
+                selected: false,
+                index: i as i32,
             }
         })
         .collect();
@@ -219,7 +241,72 @@ pub fn graph_model(nodes: &[RgNode], selected: &[usize]) -> (Vec<GraphNode>, Str
     }
     let width = layout.columns as f32 * (NODE_W + COL_GAP) - COL_GAP;
     let height = (nodes.len().max(1)) as f32 * (NODE_H + ROW_GAP) - ROW_GAP;
-    (g, edges, width.max(NODE_W), height.max(NODE_H))
+    GraphView {
+        rows,
+        edges,
+        width: width.max(NODE_W),
+        height: height.max(NODE_H),
+    }
+}
+
+/// What the worker sends: the loaded nodes and the view data built from them.
+struct Loaded {
+    nodes: Vec<RgNode>,
+    view: GraphView,
+}
+
+/// The edits the dialog makes to the model of shown nodes. The dialog's
+/// `VecModel` implements it; tests record the calls.
+trait RowSink {
+    fn set_row(&self, pos: usize, row: GraphNode);
+    fn replace_all(&self, rows: Vec<GraphNode>);
+}
+
+impl RowSink for VecModel<GraphNode> {
+    fn set_row(&self, pos: usize, row: GraphNode) {
+        self.set_row_data(pos, row);
+    }
+    fn replace_all(&self, rows: Vec<GraphNode>) {
+        self.set_vec(rows);
+    }
+}
+
+/// The selection after a click on node `i` (Ctrl or Cmd adds; at most two, the
+/// oldest is dropped).
+fn next_selection(selected: &[usize], i: usize, add: bool) -> Vec<usize> {
+    if add && !selected.contains(&i) {
+        let mut s = selected.to_vec();
+        if s.len() >= 2 {
+            s.remove(0);
+        }
+        s.push(i);
+        s
+    } else {
+        vec![i]
+    }
+}
+
+/// Moves the selection from `old` to `new`: sets `selected` on exactly the
+/// rows that changed, and updates the model for those that are shown. `shown`
+/// is the range of node indices the model holds, starting at its first row.
+fn apply_selection(
+    rows: &mut [GraphNode],
+    sink: &impl RowSink,
+    shown: &Range<usize>,
+    old: &[usize],
+    new: &[usize],
+) {
+    let changed = old
+        .iter()
+        .filter(|i| !new.contains(i))
+        .map(|&i| (i, false))
+        .chain(new.iter().filter(|i| !old.contains(i)).map(|&i| (i, true)));
+    for (i, selected) in changed {
+        rows[i].selected = selected;
+        if shown.contains(&i) {
+            sink.set_row(i - shown.start, rows[i].clone());
+        }
+    }
 }
 
 fn delete_args(l: &RefLabel) -> Vec<String> {
@@ -244,17 +331,13 @@ struct State {
     nodes: Vec<RgNode>,
     selected: Vec<usize>,
     menu: MenuCache,
+    /// The loaded graph's rows, kept until the next load.
+    rows: Vec<GraphNode>,
+    /// The node indices the dialog's model holds.
+    shown: Range<usize>,
 }
 
 impl State {
-    fn load(&mut self) {
-        self.nodes = Repo::discover(&self.workdir)
-            .and_then(|r| r.revision_graph(&self.options))
-            .unwrap_or_default();
-        self.selected.clear();
-        self.menu.invalidate();
-    }
-
     fn rev(&self, i: usize) -> String {
         self.nodes[i].id.clone()
     }
@@ -264,67 +347,138 @@ impl State {
     }
 }
 
+/// Sets the Git menu's enabled state and the status text from the selection.
+fn show_selection(d: &RevisionGraphDialog, st: &State) {
+    d.set_one_selected(st.selected.len() == 1);
+    d.set_two_selected(st.selected.len() == 2);
+    d.set_status_text(
+        format!(
+            "{} node(s){}",
+            st.nodes.len(),
+            match st.selected.as_slice() {
+                [] => String::new(),
+                s => format!(", {} selected", s.len()),
+            }
+        )
+        .into(),
+    );
+}
+
 /// `/command:revisiongraph`.
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
-    let dlg = RevisionGraphDialog::new()?;
+    let dlg = build(ctx.repo.workdir().to_owned())?;
     dlg.set_dialog_title(ctx.window_title("Revision Graph").into());
+    crate::window::run(&dlg, crate::window::names::REV_GRAPH)?;
+    Ok(0)
+}
+
+/// The Revision Graph for `workdir`, ready to show, for tests that drive it
+/// without `run`.
+#[doc(hidden)]
+pub fn open_for_test(workdir: PathBuf) -> DialogResult<RevisionGraphDialog> {
+    build(workdir)
+}
+
+fn build(workdir: PathBuf) -> DialogResult<RevisionGraphDialog> {
+    let dlg = RevisionGraphDialog::new()?;
     let state = Rc::new(RefCell::new(State {
-        workdir: ctx.repo.workdir().to_owned(),
+        workdir: workdir.clone(),
         options: RgOptions::default(),
         nodes: Vec::new(),
         selected: Vec::new(),
         menu: MenuCache::default(),
+        rows: Vec::new(),
+        shown: 0..0,
     }));
-    state.borrow_mut().load();
+    // The one model of shown nodes; loads and selections edit it in place.
+    let model: Rc<VecModel<GraphNode>> = Rc::new(VecModel::default());
+    dlg.set_nodes(ModelRc::from(model.clone()));
 
-    let refresh: Rc<dyn Fn()> = {
+    let worker: Rc<LatestWorker<RgOptions>> = {
         let state = state.clone();
+        let model = model.clone();
+        let weak = dlg.as_weak();
+        let workdir = workdir.clone();
+        Rc::new(LatestWorker::spawn(
+            move || Repo::discover(&workdir).ok(),
+            |repo: &mut Option<Repo>, options: RgOptions, emit: &Emit<Loaded>| {
+                let nodes = repo
+                    .as_ref()
+                    .and_then(|r| r.revision_graph(&options).ok())
+                    .unwrap_or_default();
+                let view = build_view(&nodes);
+                emit.send(Loaded { nodes, view });
+            },
+            move |loaded: Loaded| {
+                let Some(d) = weak.upgrade() else { return };
+                let mut st = state.borrow_mut();
+                let GraphView {
+                    rows,
+                    edges,
+                    width,
+                    height,
+                } = loaded.view;
+                st.nodes = loaded.nodes;
+                st.shown = 0..rows.len();
+                model.replace_all(rows.clone());
+                st.rows = rows;
+                d.set_edges(edges.into());
+                d.set_graph_width(width);
+                d.set_graph_height(height);
+                d.set_loading(false);
+                show_selection(&d, &st);
+            },
+        ))
+    };
+
+    // Every load starts here: dialog open, F5, a View toggle, after a Delete
+    // or Switch. The graph is empty and `Loading...` shows until it lands.
+    let start_load: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let model = model.clone();
         let weak = dlg.as_weak();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
-            let st = state.borrow();
-            let (nodes, edges, w, h) = graph_model(&st.nodes, &st.selected);
-            d.set_nodes(ModelRc::new(VecModel::from(nodes)));
-            d.set_edges(edges.into());
-            d.set_graph_width(w);
-            d.set_graph_height(h);
+            let mut st = state.borrow_mut();
+            worker.submit(st.options);
+            st.nodes.clear();
+            st.selected.clear();
+            st.rows.clear();
+            st.shown = 0..0;
+            st.menu.invalidate();
+            model.replace_all(Vec::new());
+            let empty = empty_view();
+            d.set_edges(empty.edges.into());
+            d.set_graph_width(empty.width);
+            d.set_graph_height(empty.height);
             d.set_branchings_and_merges(st.options.branchings_and_merges);
             d.set_all_tags(st.options.all_tags);
-            d.set_one_selected(st.selected.len() == 1);
-            d.set_two_selected(st.selected.len() == 2);
-            d.set_status_text(
-                format!(
-                    "{} node(s){}",
-                    st.nodes.len(),
-                    match st.selected.as_slice() {
-                        [] => String::new(),
-                        s => format!(", {} selected", s.len()),
-                    }
-                )
-                .into(),
-            );
+            d.set_one_selected(false);
+            d.set_two_selected(false);
+            d.set_loading(true);
+            d.set_status_text("Loading...".into());
         })
     };
-    refresh();
+    start_load();
 
     {
         let state = state.clone();
-        let refresh = refresh.clone();
+        let model = model.clone();
+        let weak = dlg.as_weak();
         dlg.on_node_clicked(move |i, add| {
-            {
-                let mut st = state.borrow_mut();
-                let i = i as usize;
-                if add && !st.selected.contains(&i) {
-                    if st.selected.len() >= 2 {
-                        st.selected.remove(0);
-                    }
-                    st.selected.push(i);
-                } else {
-                    st.selected = vec![i];
-                }
-                st.menu.invalidate();
+            let Some(d) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let i = i as usize;
+            if i >= st.rows.len() {
+                return;
             }
-            refresh();
+            let old = std::mem::take(&mut st.selected);
+            let new = next_selection(&old, i, add);
+            let State { rows, shown, .. } = &mut *st;
+            apply_selection(rows, &*model, shown, &old, &new);
+            st.selected = new;
+            st.menu.invalidate();
+            show_selection(&d, &st);
         });
     }
     {
@@ -346,16 +500,16 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
     {
         let state = state.clone();
-        let refresh = refresh.clone();
+        let start_load = start_load.clone();
         let weak = dlg.as_weak();
         dlg.on_menu_chosen(move |_, id| {
             let Some(d) = weak.upgrade() else { return };
-            handle(&state, &refresh, &d, id);
+            handle(&state, &start_load, &d, id);
         });
     }
     {
         let state = state.clone();
-        let refresh = refresh.clone();
+        let start_load = start_load.clone();
         let weak = dlg.as_weak();
         dlg.on_git_action(move |a| {
             let Some(d) = weak.upgrade() else { return };
@@ -365,12 +519,12 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 3 => RgAction::UnidiffRevs,
                 _ => RgAction::UnidiffHeads,
             };
-            handle(&state, &refresh, &d, id as i32);
+            handle(&state, &start_load, &d, id as i32);
         });
     }
     for (toggle, which) in [(0, "b"), (1, "t")] {
         let state = state.clone();
-        let refresh = refresh.clone();
+        let start_load = start_load.clone();
         let f = move || {
             {
                 let mut st = state.borrow_mut();
@@ -379,9 +533,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 } else {
                     st.options.all_tags = !st.options.all_tags;
                 }
-                st.load();
             }
-            refresh();
+            start_load();
         };
         if toggle == 0 {
             dlg.on_toggle_branchings(f);
@@ -390,12 +543,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         }
     }
     {
-        let state = state.clone();
-        let refresh = refresh.clone();
-        dlg.on_reload(move || {
-            state.borrow_mut().load();
-            refresh();
-        });
+        let start_load = start_load.clone();
+        dlg.on_reload(move || start_load());
     }
     {
         let weak = dlg.as_weak();
@@ -422,7 +571,6 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
     {
         let weak = dlg.as_weak();
-        let workdir = ctx.repo.workdir().to_owned();
         dlg.on_save_graph(move || {
             let Some(d) = weak.upgrade() else { return };
             let Some(path) =
@@ -450,8 +598,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             }
         });
     }
-    crate::window::run(&dlg, crate::window::names::REV_GRAPH)?;
-    Ok(0)
+    Ok(dlg)
 }
 
 fn compare(st: &State, a: &str, b: &str, unified: bool) {
@@ -467,7 +614,7 @@ fn compare(st: &State, a: &str, b: &str, unified: bool) {
 
 fn run_git_then_reload(
     state: &Rc<RefCell<State>>,
-    refresh: &Rc<dyn Fn()>,
+    start_load: &Rc<dyn Fn()>,
     title: &str,
     cmds: Vec<Vec<String>>,
 ) {
@@ -480,19 +627,15 @@ fn run_git_then_reload(
         post_actions: Vec::new(),
         close_on_end: CloseOnEnd::IfNoErrors,
     };
-    let state = state.clone();
-    let refresh = refresh.clone();
-    match crate::progress::start(job, move |_| {
-        state.borrow_mut().load();
-        refresh();
-    }) {
+    let start_load = start_load.clone();
+    match crate::progress::start(job, move |_| start_load()) {
         Ok(p) => keep_alive(p),
         Err(e) => eprintln!("revision graph: {e}"),
     }
 }
 
 /// Asks before deleting refs (`CAppUtils::DeleteRef`), without a nested loop.
-fn confirm_delete(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, refs: Vec<RefLabel>) {
+fn confirm_delete(state: &Rc<RefCell<State>>, start_load: &Rc<dyn Fn()>, refs: Vec<RefLabel>) {
     let Ok(mb) = MessageBox::new() else { return };
     crate::window::apply_theme(&mb);
     let names: Vec<&str> = refs.iter().map(|r| r.name.as_str()).collect();
@@ -502,14 +645,14 @@ fn confirm_delete(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, refs: Vec<
     mb.set_buttons(ModelRc::new(VecModel::from(buttons)));
     let weak = mb.as_weak();
     let state = state.clone();
-    let refresh = refresh.clone();
+    let start_load = start_load.clone();
     mb.on_clicked(move |i| {
         if let Some(m) = weak.upgrade() {
             let _ = m.hide();
         }
         if i == 0 {
             let cmds = refs.iter().map(delete_args).collect();
-            run_git_then_reload(&state, &refresh, "Delete", cmds);
+            run_git_then_reload(&state, &start_load, "Delete", cmds);
         }
     });
     if mb.show().is_ok() {
@@ -517,33 +660,35 @@ fn confirm_delete(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, refs: Vec<
     }
 }
 
-fn handle(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, d: &RevisionGraphDialog, id: i32) {
-    let (sel, nodes) = {
+fn handle(state: &Rc<RefCell<State>>, start_load: &Rc<dyn Fn()>, d: &RevisionGraphDialog, id: i32) {
+    let (sel, labels) = {
         let st = state.borrow();
-        (st.selected.clone(), st.nodes.clone())
+        let Some(&first) = st.selected.first() else {
+            return;
+        };
+        (st.selected.clone(), st.nodes[first].labels.clone())
     };
-    let Some(&first) = sel.first() else { return };
-    let labels = nodes[first].labels.clone();
+    let first = sel[0];
     let st = state.borrow();
     match id {
         SWITCH_BASE..DELETE_BASE => {
             if let Some(b) = switch_names(&labels).get((id - SWITCH_BASE) as usize) {
                 let b = b.clone();
                 drop(st);
-                switch_to(state, refresh, &b);
+                switch_to(state, start_load, &b);
             }
             return;
         }
         DELETE_BASE..DELETE_ALL => {
             if let Some(r) = deletable(&labels).get((id - DELETE_BASE) as usize).cloned() {
                 drop(st);
-                confirm_delete(state, refresh, vec![r]);
+                confirm_delete(state, start_load, vec![r]);
             }
             return;
         }
         DELETE_ALL => {
             drop(st);
-            confirm_delete(state, refresh, deletable(&labels));
+            confirm_delete(state, start_load, deletable(&labels));
             return;
         }
         _ => {}
@@ -576,7 +721,7 @@ fn handle(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, d: &RevisionGraphD
         RgAction::Switch => {
             if let Some(b) = switch_names(&labels).first().cloned() {
                 drop(st);
-                switch_to(state, refresh, &b);
+                switch_to(state, start_load, &b);
             }
         }
         RgAction::SwitchToRev => {
@@ -601,7 +746,7 @@ fn handle(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, d: &RevisionGraphD
         RgAction::Delete => {
             let refs = deletable(&labels);
             drop(st);
-            confirm_delete(state, refresh, refs);
+            confirm_delete(state, start_load, refs);
         }
         RgAction::CompareHeads | RgAction::UnidiffHeads => compare(
             &st,
@@ -623,10 +768,10 @@ fn handle(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, d: &RevisionGraphD
     }
 }
 
-fn switch_to(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, branch: &str) {
+fn switch_to(state: &Rc<RefCell<State>>, start_load: &Rc<dyn Fn()>, branch: &str) {
     run_git_then_reload(
         state,
-        refresh,
+        start_load,
         "Switch/Checkout",
         vec![vec![
             "checkout".to_owned(),
@@ -722,12 +867,90 @@ mod tests {
         let mut a = node("a", &[(RefKind::CurrentBranch, "main")]);
         a.parents = vec!["b".into()];
         let b = node("b", &[]);
-        let (g, edges, w, h) = graph_model(&[a, b], &[1]);
+        let GraphView {
+            rows: g,
+            edges,
+            width: w,
+            height: h,
+        } = build_view(&[a, b]);
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].kind, 1);
-        assert!(g[1].selected && !g[0].selected);
+        assert!(!g[1].selected && !g[0].selected);
+        assert_eq!((g[0].index, g[1].index), (0, 1));
         assert!(g[1].y > g[0].y);
         assert!(edges.starts_with("M 85 46 L 85 72"));
         assert!(w >= NODE_W && h > NODE_H);
+    }
+
+    /// A sink that keeps the shown rows and records every model call.
+    #[derive(Default)]
+    struct Recorder {
+        calls: RefCell<Vec<String>>,
+        rows: RefCell<Vec<GraphNode>>,
+    }
+
+    impl RowSink for Recorder {
+        fn set_row(&self, pos: usize, row: GraphNode) {
+            self.calls.borrow_mut().push(format!("set {pos}"));
+            self.rows.borrow_mut()[pos] = row;
+        }
+        fn replace_all(&self, rows: Vec<GraphNode>) {
+            self.calls.borrow_mut().push("reset".into());
+            *self.rows.borrow_mut() = rows;
+        }
+    }
+
+    fn chain(n: usize) -> Vec<GraphNode> {
+        (0..n)
+            .map(|i| GraphNode {
+                index: i as i32,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selection_changes_only_the_affected_rows() {
+        let mut rows = chain(10);
+        let sink = Recorder::default();
+        sink.replace_all(rows.clone());
+        sink.calls.borrow_mut().clear();
+        let shown = 0..10;
+
+        apply_selection(&mut rows, &sink, &shown, &[], &[1]);
+        sink.calls.borrow_mut().clear();
+        // Node 1 to node 3.
+        let new = next_selection(&[1], 3, false);
+        apply_selection(&mut rows, &sink, &shown, &[1], &new);
+        assert_eq!(*sink.calls.borrow(), ["set 1", "set 3"]);
+        assert!(rows[3].selected && !rows[1].selected);
+        assert!(sink.rows.borrow()[3].selected && !sink.rows.borrow()[1].selected);
+
+        // Ctrl-click adds node 5; node 3 stays.
+        sink.calls.borrow_mut().clear();
+        let new2 = next_selection(&new, 5, true);
+        assert_eq!(new2, [3, 5]);
+        apply_selection(&mut rows, &sink, &shown, &new, &new2);
+        assert_eq!(*sink.calls.borrow(), ["set 5"]);
+
+        // A third node drops the oldest.
+        assert_eq!(next_selection(&new2, 7, true), [5, 7]);
+        // Clicking a selected node with Ctrl keeps both and collapses without it.
+        assert_eq!(next_selection(&new2, 5, true), [5]);
+    }
+
+    #[test]
+    fn selection_outside_the_shown_range_records_no_model_call() {
+        let mut rows = chain(10);
+        let sink = Recorder::default();
+        sink.replace_all(rows[4..8].to_vec());
+        sink.calls.borrow_mut().clear();
+        apply_selection(&mut rows, &sink, &(4..8), &[], &[9]);
+        assert!(rows[9].selected);
+        assert!(sink.calls.borrow().is_empty());
+        // Inside the range, the model position is relative to its first row.
+        apply_selection(&mut rows, &sink, &(4..8), &[9], &[5]);
+        assert_eq!(*sink.calls.borrow(), ["set 1"]);
+        assert!(!rows[9].selected && sink.rows.borrow()[1].selected);
     }
 }
