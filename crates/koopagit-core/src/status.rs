@@ -193,7 +193,53 @@ fn has_tracked_under(index: &gix::index::State, rel: &str) -> bool {
             .is_some()
 }
 
+/// Whether the index has an entry at `rel` or under `rel/`.
+fn index_knows(index: &gix::index::State, rel: &str) -> bool {
+    index.entry_by_path(rel.into()).is_some()
+        || index
+            .prefixed_entries(format!("{rel}/").as_str().into())
+            .is_some()
+}
+
 impl Repo {
+    /// Whether the ignore rules match the folder `rel` or a folder above it
+    /// inside the work tree (the root itself is never ignored). The exclude
+    /// stack is built on the first call and kept in `stack`.
+    fn folder_is_ignored<'a>(
+        &'a self,
+        index: &gix::index::State,
+        stack: &mut Option<gix::AttributeStack<'a>>,
+        rel: &str,
+    ) -> Result<bool> {
+        if rel.is_empty() {
+            return Ok(false);
+        }
+        if stack.is_none() {
+            *stack = Some(
+                self.gix()
+                    .excludes(
+                        index,
+                        None,
+                        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+                    )
+                    .map_err(Error::gix)?,
+            );
+        }
+        let stack = stack.as_mut().expect("built above");
+        let mut end = 0;
+        while end < rel.len() {
+            end = rel[end..].find('/').map_or(rel.len(), |i| end + i);
+            let platform = stack
+                .at_path(&rel[..end], Some(gix::index::entry::Mode::DIR))
+                .map_err(Error::gix)?;
+            if platform.is_excluded() {
+                return Ok(true);
+            }
+            end += 1;
+        }
+        Ok(false)
+    }
+
     /// Computes the status of every changed path in the working tree, sorted by path.
     ///
     /// `pathspecs` limits the result to the given repository-relative paths
@@ -330,7 +376,12 @@ impl Repo {
     /// The overlay state of each of `paths`, in input order, from one status
     /// run and one index load. Folders fold the statuses under them (highest
     /// [`WcStatus`] wins); a clean tracked path is [`WcStatus::Normal`]; a path
-    /// outside this work tree, or inside `.git`, is [`WcStatus::None`]. With
+    /// outside this work tree, or inside `.git`, is [`WcStatus::None`], and so
+    /// is a path that is not on disk and that the index does not know. A
+    /// folder with nothing tracked under it is [`WcStatus::Ignored`] when an
+    /// ignore rule matches it or a folder above it, and otherwise
+    /// [`WcStatus::Unversioned`]: an empty folder, and a folder holding only
+    /// untracked or ignored files, as in TortoiseGit's default cache mode. With
     /// `unversioned_as_modified` (TortoiseGit's `UnversionedAsModified`),
     /// unversioned files make a versioned folder modified.
     pub fn path_states(
@@ -374,46 +425,60 @@ impl Repo {
         };
         let collected = self.collect(all, true, patterns, Some(index.clone()))?;
 
-        Ok(targets
-            .iter()
-            .map(|target| {
-                let Some((rel, _, is_dir)) = target else {
-                    return PathState::default();
+        // Built on the first folder that needs it.
+        let mut excludes = None;
+        let mut states = Vec::with_capacity(paths.len());
+        for (path, target) in paths.iter().zip(&targets) {
+            let Some((rel, _, is_dir)) = target else {
+                states.push(PathState::default());
+                continue;
+            };
+            let tracked_under = *is_dir && has_tracked_under(&index, rel);
+            let uam = unversioned_as_modified && tracked_under;
+            let folded = collected
+                .relevant(rel)
+                .map(|e| match e.wc_status() {
+                    WcStatus::Unversioned if uam => WcStatus::Modified,
+                    st => st,
+                })
+                .max();
+            if *is_dir {
+                // A folder takes the worst status under it. With nothing
+                // under it tracked, it is Ignored when an ignore rule
+                // matches it, and otherwise Unversioned: empty, or
+                // holding only untracked and ignored files, as upstream's
+                // cache shows it.
+                let status = match folded {
+                    Some(s) if s > WcStatus::Normal => s,
+                    _ if tracked_under => WcStatus::Normal,
+                    _ if self.folder_is_ignored(&index, &mut excludes, rel)? => WcStatus::Ignored,
+                    _ => WcStatus::Unversioned,
                 };
-                let tracked_under = *is_dir && has_tracked_under(&index, rel);
-                let uam = unversioned_as_modified && tracked_under;
-                let folded = collected
-                    .relevant(rel)
-                    .map(|e| match e.wc_status() {
-                        WcStatus::Unversioned if uam => WcStatus::Modified,
-                        st => st,
-                    })
-                    .max();
-                if *is_dir {
-                    // An untracked/ignored folder takes that status; any other
-                    // folder is "normal" unless a child is worse.
-                    let status = match folded {
-                        Some(s) if s > WcStatus::Normal => s,
-                        Some(s @ (WcStatus::Ignored | WcStatus::Unversioned)) if !tracked_under => {
-                            s
-                        }
-                        _ => WcStatus::Normal,
-                    };
-                    return PathState {
-                        status,
-                        ..PathState::default()
-                    };
-                }
-                let flags = index
-                    .entry_by_path(rel.as_str().into())
-                    .map_or(gix::index::entry::Flags::empty(), |e| e.flags);
-                PathState {
-                    status: folded.unwrap_or(WcStatus::Normal),
-                    assume_valid: flags.contains(gix::index::entry::Flags::ASSUME_VALID),
-                    skip_worktree: flags.contains(gix::index::entry::Flags::SKIP_WORKTREE),
-                }
-            })
-            .collect())
+                states.push(PathState {
+                    status,
+                    ..PathState::default()
+                });
+                continue;
+            }
+            // A name that is not on disk, and that the index does not know,
+            // has no status.
+            if std::fs::symlink_metadata(path).is_err()
+                && !index_knows(&index, rel)
+                && folded != Some(WcStatus::Deleted)
+            {
+                states.push(PathState::default());
+                continue;
+            }
+            let flags = index
+                .entry_by_path(rel.as_str().into())
+                .map_or(gix::index::entry::Flags::empty(), |e| e.flags);
+            states.push(PathState {
+                status: folded.unwrap_or(WcStatus::Normal),
+                assume_valid: flags.contains(gix::index::entry::Flags::ASSUME_VALID),
+                skip_worktree: flags.contains(gix::index::entry::Flags::SKIP_WORKTREE),
+            });
+        }
+        Ok(states)
     }
 
     /// A folder's status for the context menu, from the index rather than a
@@ -421,7 +486,8 @@ impl Repo {
     /// under it, is [`WcStatus::Conflicted`] when an index entry under it is
     /// unmerged and [`WcStatus::Normal`] otherwise; it is never Added, Deleted
     /// or Modified. A folder with no tracked files gets [`Repo::path_status`],
-    /// which walks only that folder (Unversioned or Ignored).
+    /// which walks only that folder (Unversioned, or Ignored when an ignore
+    /// rule matches it or a folder above it).
     pub fn folder_status(&self, path: impl AsRef<std::path::Path>) -> Result<WcStatus> {
         let path = path.as_ref();
         // Outside the tree, or not UTF-8: the single-path lookup handles both.
@@ -530,9 +596,22 @@ mod tests {
         if is_dir {
             return match folded {
                 Some(s) if s > WcStatus::Normal => s,
-                Some(s @ (WcStatus::Ignored | WcStatus::Unversioned)) if !tracked => s,
-                _ => WcStatus::Normal,
+                _ if tracked => WcStatus::Normal,
+                // `git check-ignore` looks at the folder and every folder above it.
+                _ if repo
+                    .git()
+                    .output(["check-ignore", "-q", "--", &rel])
+                    .unwrap()
+                    .success() =>
+                {
+                    WcStatus::Ignored
+                }
+                _ => WcStatus::Unversioned,
             };
+        }
+        let in_index = index.entry_by_path(rel.as_str().into()).is_some();
+        if std::fs::symlink_metadata(path).is_err() && !in_index && !tracked {
+            return WcStatus::None;
         }
         folded.unwrap_or(WcStatus::Normal)
     }
@@ -893,12 +972,149 @@ mod tests {
         std::fs::write(p("x/y"), "y").unwrap();
         git.run(["add", "x/y"]).unwrap();
 
-        assert_eq!(repo.path_status(p("u")).unwrap(), WcStatus::Ignored);
+        assert_eq!(repo.path_status(p("u")).unwrap(), WcStatus::Unversioned);
         assert_eq!(repo.path_status(p("u/x.log")).unwrap(), WcStatus::Ignored);
         assert_eq!(repo.path_status(p("x")).unwrap(), WcStatus::Added);
         let rels = ["u", "u/f", "u/x.log", "s", "s/new", "x", "x/y", "a.txt"];
         for _ in 0..3 {
             assert_matches_reference(&repo, dir.path(), &rels);
         }
+    }
+
+    /// A fixture with `*.log`, `e-ign/` and `target/` ignored and a tracked
+    /// folder `tracked`.
+    fn unknown_paths_fixture() -> (tempfile::TempDir, Repo) {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        let p = |s: &str| dir.path().join(s);
+        std::fs::write(p(".gitignore"), "*.log\ne-ign/\ntarget/\n").unwrap();
+        std::fs::create_dir(p("tracked")).unwrap();
+        std::fs::write(p("tracked/f"), "f").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "tracked"]).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn empty_folders_are_unversioned() {
+        let (dir, repo) = unknown_paths_fixture();
+        let p = |s: &str| dir.path().join(s);
+        for d in [
+            "empty",
+            "tracked/empty",
+            "e-ign",
+            "target/sub",
+            "only-empty/inner",
+        ] {
+            std::fs::create_dir_all(p(d)).unwrap();
+        }
+        let cases = [
+            ("empty", WcStatus::Unversioned),
+            ("tracked/empty", WcStatus::Unversioned),
+            ("e-ign", WcStatus::Ignored),
+            ("target/sub", WcStatus::Ignored),
+            ("only-empty", WcStatus::Unversioned),
+            ("only-empty/inner", WcStatus::Unversioned),
+            ("tracked", WcStatus::Normal),
+        ];
+        for (rel, expected) in cases {
+            for uam in [false, true] {
+                assert_eq!(
+                    repo.path_status_with(p(rel), uam).unwrap(),
+                    expected,
+                    "{rel} uam={uam}"
+                );
+            }
+        }
+        assert_eq!(
+            repo.folder_status(p("empty")).unwrap(),
+            WcStatus::Unversioned
+        );
+        assert_eq!(
+            repo.folder_status(p("tracked/empty")).unwrap(),
+            WcStatus::Unversioned
+        );
+        assert_eq!(repo.folder_status(p("e-ign")).unwrap(), WcStatus::Ignored);
+        let rels: Vec<&str> = cases.iter().map(|(rel, _)| *rel).collect();
+        assert_matches_reference(&repo, dir.path(), &rels);
+    }
+
+    #[test]
+    fn a_folder_of_only_ignored_content_is_unversioned() {
+        let (dir, repo) = unknown_paths_fixture();
+        let p = |s: &str| dir.path().join(s);
+        std::fs::create_dir_all(p("o/deep")).unwrap();
+        std::fs::write(p("o/x.log"), "").unwrap();
+        std::fs::write(p("o/deep/y.log"), "").unwrap();
+        assert_eq!(repo.path_status(p("o")).unwrap(), WcStatus::Unversioned);
+        assert_eq!(
+            repo.path_status(p("o/deep")).unwrap(),
+            WcStatus::Unversioned
+        );
+        assert_eq!(repo.path_status(p("o/x.log")).unwrap(), WcStatus::Ignored);
+        assert_eq!(repo.folder_status(p("o")).unwrap(), WcStatus::Unversioned);
+        // A file in an ignored folder stays ignored.
+        std::fs::create_dir_all(p("target/debug")).unwrap();
+        std::fs::write(p("target/debug/bin"), "").unwrap();
+        assert_eq!(repo.path_status(p("target")).unwrap(), WcStatus::Ignored);
+        assert_eq!(
+            repo.path_status(p("target/debug")).unwrap(),
+            WcStatus::Ignored
+        );
+        assert_matches_reference(
+            &repo,
+            dir.path(),
+            &["o", "o/deep", "o/x.log", "target", "target/debug"],
+        );
+    }
+
+    #[test]
+    fn a_nonexistent_path_has_no_status() {
+        let (dir, repo) = unknown_paths_fixture();
+        let git = repo.git();
+        let p = |s: &str| dir.path().join(s);
+        std::fs::write(p("skip.txt"), "s").unwrap();
+        git.run(["add", "skip.txt"]).unwrap();
+        git.run(["commit", "-qm", "skip"]).unwrap();
+        git.run(["update-index", "--skip-worktree", "skip.txt"])
+            .unwrap();
+        std::fs::create_dir(p("untracked")).unwrap();
+        std::fs::write(p("untracked/f"), "").unwrap();
+        std::fs::create_dir(p("target")).unwrap();
+        std::fs::write(p("target/f"), "").unwrap();
+
+        let missing = [
+            "missing",
+            "tracked/missing",
+            "untracked/missing",
+            "target/missing",
+            "no-dir/missing",
+        ];
+        let paths: Vec<_> = missing.iter().map(|m| p(m)).collect();
+        for uam in [false, true] {
+            for state in repo.path_states(&paths, uam).unwrap() {
+                assert_eq!(state, PathState::default(), "uam={uam}");
+                assert_eq!(state.status, WcStatus::None);
+            }
+        }
+        for path in &paths {
+            assert_eq!(repo.path_status(path).unwrap(), WcStatus::None);
+        }
+
+        // The index knows these, so they are still reported.
+        std::fs::remove_file(p("tracked/f")).unwrap();
+        std::fs::remove_file(p("a.txt")).unwrap();
+        std::fs::remove_file(p("skip.txt")).unwrap();
+        assert_eq!(repo.path_status(p("a.txt")).unwrap(), WcStatus::Deleted);
+        assert_eq!(repo.path_status(p("tracked/f")).unwrap(), WcStatus::Deleted);
+        std::fs::remove_dir(p("tracked")).unwrap();
+        assert_eq!(repo.path_status(p("tracked")).unwrap(), WcStatus::Deleted);
+        let skip = repo.path_states(&[p("skip.txt")], false).unwrap();
+        assert_eq!(skip[0].status, WcStatus::Normal);
+        assert!(skip[0].skip_worktree);
+
+        let mut rels: Vec<&str> = missing.to_vec();
+        rels.extend(["a.txt", "tracked/f", "tracked", "skip.txt"]);
+        assert_matches_reference(&repo, dir.path(), &rels);
     }
 }
