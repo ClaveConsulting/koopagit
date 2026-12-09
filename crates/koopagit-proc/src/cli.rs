@@ -6,16 +6,18 @@
 //! Every option's long name is its upstream key in kebab-case (`--close-on-end`
 //! is `/closeonend`); the upstream spelling is accepted as an alias.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use koopagit_core::launcher::Invocation;
 
 /// Whether `args` use TortoiseGitProc's grammar (`/command:log`, `-command:log`)
 /// rather than the subcommand syntax.
-pub fn is_upstream_syntax<S: AsRef<str>>(args: &[S]) -> bool {
-    match args.first().map(AsRef::as_ref) {
+pub fn is_upstream_syntax<S: AsRef<OsStr>>(args: &[S]) -> bool {
+    match args.first().map(|a| a.as_ref().to_string_lossy()) {
         Some(first) => {
+            let first = first.as_ref();
             first.starts_with('/')
                 || (first.starts_with('-')
                     && !first.starts_with("--")
@@ -121,6 +123,7 @@ fn subcommand(spec: &Spec) -> Command {
                 .value_name(p.name)
                 .help(p.help)
                 .required(p.required)
+                .value_parser(clap::value_parser!(PathBuf))
                 .action(if p.multiple {
                     ArgAction::Append
                 } else {
@@ -154,9 +157,9 @@ fn invocation(spec: &Spec, m: &ArgMatches) -> Invocation {
     match spec
         .paths
         .as_ref()
-        .and_then(|_| m.get_many::<String>(PATHS))
+        .and_then(|_| m.get_many::<PathBuf>(PATHS))
     {
-        Some(paths) => inv.with_paths(paths),
+        Some(paths) => inv.with_paths(paths.cloned()),
         None => inv,
     }
 }
@@ -898,13 +901,19 @@ mod tests {
             "dir",
         ])
         .unwrap();
-        let upstream = Invocation::parse([
-            "/command:log",
-            "/path:a.txt*dir",
-            "/rev:abc",
-            "/findstring:fix",
-            "/startrev:v1",
-        ])
+        // Outside Windows `*` is part of a name, so each path is its own `/path:`.
+        let paths: &[&str] = if cfg!(windows) {
+            &["/path:a.txt*dir"]
+        } else {
+            &["/path:a.txt", "/path:dir"]
+        };
+        let upstream = Invocation::parse(
+            ["/command:log"]
+                .iter()
+                .chain(paths)
+                .chain(&["/rev:abc", "/findstring:fix", "/startrev:v1"])
+                .copied(),
+        )
         .unwrap();
         assert_eq!(friendly, upstream);
         assert_eq!(
@@ -982,5 +991,18 @@ mod tests {
                 "{name} has no subcommand"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_and_values() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"caf\xe9.txt");
+        let inv = parse([OsStr::new("log"), name]).unwrap();
+        assert_eq!(inv.paths().unwrap(), [PathBuf::from(name)]);
+        assert!(is_upstream_syntax(&[OsStr::new("/command:log"), name]));
+        // A value of an option that is not a path must be UTF-8.
+        let err = parse([OsStr::new("log"), OsStr::new("--rev"), name]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidUtf8);
     }
 }

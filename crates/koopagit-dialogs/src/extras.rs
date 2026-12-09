@@ -483,7 +483,7 @@ pub fn firststart(repo: Option<&Repo>, mut settings: Settings) -> DialogResult<i
 
 fn drop_target(ctx: &Context) -> Option<PathBuf> {
     ctx.invocation
-        .get("droptarget")
+        .get_os("droptarget")
         .filter(|t| !t.is_empty())
         .map(PathBuf::from)
 }

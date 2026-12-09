@@ -67,7 +67,7 @@ pub fn launcher_picker(inv: Invocation, done: impl FnOnce(String) + Send + 'stat
         crate::format::now(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let inv = inv.with("outfile", out.to_string_lossy());
+    let inv = inv.with("outfile", out.as_os_str());
     let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
     std::thread::spawn(move || {
         let status = std::process::Command::new(exe).args(inv.to_args()).status();

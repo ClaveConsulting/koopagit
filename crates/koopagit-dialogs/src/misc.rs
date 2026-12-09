@@ -122,7 +122,8 @@ pub fn lfs_locks(ctx: &mut Context) -> DialogResult<i32> {
 /// version to disk without UI.
 pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
     let inv = &ctx.invocation;
-    let (Some(rel), Some(out)) = (ctx.rel_paths().into_iter().next(), inv.get("savepath")) else {
+    let (Some(rel), Some(out)) = (ctx.rel_paths().into_iter().next(), inv.get_path("savepath"))
+    else {
         msgbox::error("KoopaGit", "/command:cat needs /path and /savepath.");
         return Ok(1);
     };

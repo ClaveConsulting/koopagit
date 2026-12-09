@@ -5,6 +5,7 @@
 //! `koopagit-shell invoke <invoke...>` when the item is clicked, so the
 //! extension never needs to understand the action itself.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -15,16 +16,16 @@ use crate::json::Value;
 use crate::menu::{Action, ContextMenu, DIFF_LATER_KEY, Node, SUBMENU_LABEL, strip_accelerators};
 
 /// The `invoke` arguments that perform `action`.
-pub fn invoke_args(action: &Action) -> Vec<String> {
+pub fn invoke_args(action: &Action) -> Vec<OsString> {
     match action {
-        Action::Launch(inv) => std::iter::once("launch".to_owned())
+        Action::Launch(inv) => std::iter::once("launch".into())
             .chain(inv.to_args())
             .collect(),
-        Action::LaunchMerge(args) => std::iter::once("merge-viewer".to_owned())
+        Action::LaunchMerge(args) => std::iter::once("merge-viewer".into())
             .chain(args.iter().cloned())
             .collect(),
         Action::RememberDiffPath(p) => {
-            vec!["remember-diff".to_owned(), p.to_string_lossy().into_owned()]
+            vec!["remember-diff".into(), p.clone().into_os_string()]
         }
     }
 }
@@ -129,7 +130,7 @@ pub fn sibling_exe(name: &str, env_override: &str) -> PathBuf {
 
 /// Starts a process without waiting for it, detached from our stdio, so a
 /// file-manager extension never blocks on a dialog.
-fn spawn_detached(exe: &Path, args: &[String]) -> std::io::Result<()> {
+fn spawn_detached(exe: &Path, args: &[OsString]) -> std::io::Result<()> {
     Command::new(exe)
         .args(args)
         .stdin(Stdio::null())
@@ -141,7 +142,7 @@ fn spawn_detached(exe: &Path, args: &[String]) -> std::io::Result<()> {
 
 /// Performs `invoke` arguments. `settings` is updated (and saved) for the
 /// "Diff later" state.
-pub fn invoke(args: &[String], settings: &mut Settings) -> Result<(), String> {
+pub fn invoke(args: &[OsString], settings: &mut Settings) -> Result<(), String> {
     invoke_with(
         args,
         settings,
@@ -153,7 +154,7 @@ pub fn invoke(args: &[String], settings: &mut Settings) -> Result<(), String> {
 /// [`invoke`] with explicit launcher and merge-viewer executables (in-process
 /// extensions cannot use `current_exe`, which is the file manager).
 pub fn invoke_with(
-    args: &[String],
+    args: &[OsString],
     settings: &mut Settings,
     proc_exe: &Path,
     merge_exe: &Path,
@@ -161,13 +162,13 @@ pub fn invoke_with(
     let Some((kind, rest)) = args.split_first() else {
         return Err("invoke: missing action".to_owned());
     };
-    match kind.as_str() {
+    match kind.to_str().unwrap_or_default() {
         "launch" => {
-            let inv = Invocation::parse(rest).map_err(|e| e.to_string())?;
+            let inv = Invocation::parse(rest.iter().cloned()).map_err(|e| e.to_string())?;
             // "Diff with <stored>" consumes the remembered path.
             if inv.command == "diff" {
                 let stored = settings.string(DIFF_LATER_KEY, "");
-                if !stored.is_empty() && inv.get("path2") == Some(stored.as_str()) {
+                if !stored.is_empty() && inv.get_os("path2") == Some(OsStr::new(&stored)) {
                     settings.remove(DIFF_LATER_KEY);
                     settings.save().map_err(|e| e.to_string())?;
                 }
@@ -181,14 +182,17 @@ pub fn invoke_with(
             .map_err(|e| format!("failed to start {}: {e}", merge_exe.display())),
         "remember-diff" => {
             let path = rest.first().ok_or("remember-diff: missing path")?;
-            settings.set(DIFF_LATER_KEY, path);
+            settings.set(DIFF_LATER_KEY, path.to_string_lossy());
             settings.save().map_err(|e| e.to_string())
         }
         "forget-diff" => {
             settings.remove(DIFF_LATER_KEY);
             settings.save().map_err(|e| e.to_string())
         }
-        other => Err(format!("invoke: unknown action '{other}'")),
+        _ => Err(format!(
+            "invoke: unknown action '{}'",
+            kind.to_string_lossy()
+        )),
     }
 }
 
@@ -222,5 +226,44 @@ mod tests {
         invoke(&["forget-diff".into()], &mut s).unwrap();
         assert_eq!(s.string(DIFF_LATER_KEY, ""), "");
         assert!(invoke(&["bogus".into()], &mut s).is_err());
+    }
+
+    /// The launcher gets the exact bytes of a non-UTF-8 path.
+    #[cfg(unix)]
+    #[test]
+    fn launch_passes_non_utf8_paths_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("args.out");
+        let script = dir.path().join("fake-proc");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{0}.tmp' && mv '{0}.tmp' '{0}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = OsString::from("/path:");
+        path.push(dir.path());
+        path.push(OsStr::from_bytes(b"/caf\xe9.txt"));
+        let mut s = Settings::load(&dir.path().join("s.ini")).unwrap();
+        let args = ["launch".into(), "/command:log".into(), path.clone()];
+        invoke_with(&args, &mut s, &script, &script).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !out.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the launcher never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let got = std::fs::read(&out).unwrap();
+        let mut want = b"/command:log\0".to_vec();
+        want.extend(path.as_bytes());
+        want.push(0);
+        assert_eq!(got, want);
     }
 }

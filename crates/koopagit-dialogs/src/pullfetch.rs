@@ -385,7 +385,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
         if i.has_submodules {
             post.push(PostAction::on_success(
                 "Submodule Update...",
-                launch("subupdate").with("bkpath", i.workdir.to_string_lossy()),
+                launch("subupdate").with("bkpath", i.workdir.to_string_lossy().into_owned()),
             ));
         }
         (commands::pull(&o), post)

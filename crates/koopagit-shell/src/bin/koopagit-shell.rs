@@ -10,6 +10,7 @@
 //! `<overlay-id>\t<path>` line per path (`none` when no overlay applies), and
 //! `invoke` performs the `invoke` array of a menu item.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -23,24 +24,24 @@ const USAGE: &str = "usage:
   koopagit-shell invoke <launch|merge-viewer|remember-diff|forget-diff> [args...]";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
     let mut settings = Settings::load_default();
-    match cmd.as_str() {
+    match cmd.to_str().unwrap_or_default() {
         "menu" => {
             let mut extended = false;
             let mut background = None;
             let mut paths = Vec::new();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
-                match a.as_str() {
-                    "--extended" => extended = true,
-                    "--background" => background = it.next().map(PathBuf::from),
-                    "--" => paths.extend(it.by_ref().map(PathBuf::from)),
-                    other => paths.push(PathBuf::from(other)),
+                match a.to_str() {
+                    Some("--extended") => extended = true,
+                    Some("--background") => background = it.next().map(PathBuf::from),
+                    Some("--") => paths.extend(it.by_ref().map(PathBuf::from)),
+                    _ => paths.push(PathBuf::from(a)),
                 }
             }
             let menu = actions::query_menu(&paths, background.as_deref(), extended, &settings);
@@ -50,8 +51,9 @@ fn main() -> ExitCode {
         "status" => {
             let s = OverlaySettings::from_settings(&settings);
             for p in rest {
-                let id = overlay_for_path(&PathBuf::from(p), &s).map_or("none", |o| o.id());
-                println!("{id}\t{p}");
+                let p = PathBuf::from(p);
+                let id = overlay_for_path(&p, &s).map_or("none", |o| o.id());
+                println!("{id}\t{}", p.display());
             }
             ExitCode::SUCCESS
         }

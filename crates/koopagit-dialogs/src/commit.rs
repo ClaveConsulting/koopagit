@@ -92,7 +92,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     }
     let mut carry = Carry {
-        message: match (inv.get("logmsg"), inv.get("logmsgfile")) {
+        message: match (inv.get("logmsg"), inv.get_path("logmsgfile")) {
             (Some(m), _) => Some(m.to_owned()),
             (_, Some(f)) => std::fs::read_to_string(f).ok(),
             _ => None,

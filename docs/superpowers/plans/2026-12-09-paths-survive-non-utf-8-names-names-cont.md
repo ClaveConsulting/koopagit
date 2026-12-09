@@ -15,6 +15,9 @@ unchanged, or fail with a clear message.
 - The cli test `builds_the_same_invocation_as_upstream_syntax` compares two positional paths
   with `/path:a.txt*dir`. On non-Windows that upstream form is one path, so the test compares
   with two `/path:` arguments there and keeps the `*` form on Windows.
+- The shell's `invoke`, the menu JSON escapes and the pathfile writer must change with
+  `Invocation::to_args` to compile, so they moved from Task 4 into Task 1. Task 4 keeps the
+  status output, the scripts and the helper's integration test.
 - `Invocation` keeps the path list in its own field on every platform. On Windows the list holds
   at most one `*`-joined entry, so Windows behaviour is unchanged.
 
@@ -59,18 +62,21 @@ unchanged, or fail with a clear message.
 
 ### Task 1: the launcher command line
 
-Deliverable: `Invocation` carries `OsString` values and a path list, and `koopagit-proc` and
-`koopagit-merge` read `args_os` without panicking.
-Spec: Part 1 steps 1 (proc, merge) to 3; Part 3 "The launcher grammar" 1 and 2; Part 3 "The
-pathfile" reader; Tests 2 and 4 (launcher parts); divergences rows `/path:` lists and the
-pathfile reader half of `/pathfile:`.
+Deliverable: `Invocation` carries `OsString` values and a path list; `koopagit-proc`,
+`koopagit-merge` and `koopagit-shell` read `args_os` without panicking; the shell's `invoke`
+passes exact bytes, the menu JSON escapes them, and pathfiles are NUL records outside Windows.
+Spec: Part 1 steps 1 to 3; Part 3 "The launcher grammar" 1 to 3; Part 3 "The pathfile";
+Tests 2, 4 and 5; divergences rows `/path:` lists and `/pathfile:`.
 Files: `launcher.rs`, `koopagit-proc/src/{main,cli}.rs`, `koopagit-merge/src/main.rs`, the
-dialog readers of path keys, `docs/divergences.md`.
+dialog readers of path keys and `with` sites, `koopagit-shell/src/{actions,pathfile,json,menu}.rs`,
+`koopagit-shell/src/bin/koopagit-shell.rs` (arguments only), `docs/divergences.md`.
 Interfaces: `Invocation::with(key, impl Into<OsString>)`, `get(key) -> Option<&str>`,
 `get_os(key) -> Option<&OsStr>`, `get_path(key) -> Option<PathBuf>`,
 `parse(impl IntoIterator<Item = impl Into<OsString>>) -> Result<Invocation>`,
 `to_args() -> Vec<OsString>`, `paths() -> Result<Vec<PathBuf>>`, `PATH_KEYS: &[&str]`;
-`cli::is_upstream_syntax(&[OsString])`, `cli::parse` with `OsString` input.
+`cli::is_upstream_syntax(&[impl AsRef<OsStr>])`, `cli::parse` with `OsString` input;
+`actions::invoke(&[OsString], ..)`, `invoke_with(&[OsString], ..)`,
+`json::os_string(&OsStr) -> String`, `pathfile::write_pathfile(dir, &[PathBuf])`.
 
 ### Task 2: the git argument check
 
@@ -96,23 +102,18 @@ Interfaces: `Repo::relative_path(path) -> Result<String>`, `repo::is_tree_dir(pa
 
 ### Task 4: the shell helper and the file-manager scripts
 
-Deliverable: `koopagit-shell` reads `args_os`, prints NUL status records, escapes non-UTF-8
-bytes in the menu JSON, writes NUL pathfiles, and the Nautilus and Finder scripts read the new
-output.
-Spec: Part 1 step 1 (shell); Part 3 menu JSON step 3, pathfile writer, `koopagit-shell status`
-output; Tests 1, 4 (pathfile part) and 5; divergences rows `/pathfile:` and "Helper status
-output".
-Files: `koopagit-shell/src/bin/koopagit-shell.rs`, `actions.rs`, `pathfile.rs`, `json.rs`,
-`koopagit-shell/tests/status_cli.rs`, `koopagit_nautilus.py`, `FinderSync.swift`,
-`docs/divergences.md`.
-Interfaces: `actions::invoke(&[OsString], ..)`, `invoke_with(&[OsString], ..)`,
-`json::os_string(&OsStr) -> String`, `pathfile::write_pathfile(dir, &[PathBuf])`.
+Deliverable: `koopagit-shell status` prints NUL records with raw path bytes, and the Nautilus
+and Finder scripts read them.
+Spec: Part 3 `koopagit-shell status` output; Test 1; divergences row "Helper status output".
+Files: `koopagit-shell/src/bin/koopagit-shell.rs`, `koopagit-shell/tests/status_cli.rs`,
+`koopagit_nautilus.py`, `FinderSync.swift`, `docs/divergences.md`.
+Interfaces: none for later tasks.
 
 ## Spec coverage
 
-- Part 1: Task 1 (proc, merge, `Invocation`), Task 4 (shell).
+- Part 1: Task 1.
 - Part 2: Task 2 (steps 1, 2, 4, 5), Task 3 (step 3).
-- Part 3: Task 1 (grammar, pathfile reader), Task 4 (menu JSON, writer, status output, scripts).
+- Part 3: Task 1 (grammar, menu JSON, pathfile), Task 4 (status output, scripts).
 - Part 4: Task 3.
 - `docs/divergences.md`: Tasks 1, 3 and 4, each row with the task that makes it true.
 - Tests 1 to 7: as listed under each task.

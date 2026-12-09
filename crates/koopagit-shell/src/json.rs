@@ -1,9 +1,39 @@
 //! A tiny JSON writer for the helper binary's output (no serde dependency).
 
+use std::ffi::{OsStr, OsString};
+
 /// Escapes `s` as a JSON string literal, including the quotes.
 pub fn string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
+    escape_into(&mut out, s);
+    out.push('"');
+    out
+}
+
+/// Escapes a file name or argument as a JSON string literal. Each byte that is
+/// not valid UTF-8 becomes `\udcXX` (PEP 383 "surrogateescape"), which Python's
+/// `json` and `subprocess` turn back into the same byte.
+pub fn os_string(s: &OsStr) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for chunk in s.as_bytes().utf8_chunks() {
+            escape_into(&mut out, chunk.valid());
+            for b in chunk.invalid() {
+                out.push_str(&format!("\\udc{b:02x}"));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    escape_into(&mut out, &s.to_string_lossy());
+    out.push('"');
+    out
+}
+
+fn escape_into(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -15,8 +45,6 @@ pub fn string(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out.push('"');
-    out
 }
 
 /// A JSON value under construction.
@@ -25,6 +53,8 @@ pub enum Value {
     Null,
     Bool(bool),
     Str(String),
+    /// A file name or argument, written with [`os_string`].
+    OsStr(OsString),
     Array(Vec<Value>),
     /// Keys keep insertion order.
     Object(Vec<(String, Value)>),
@@ -54,6 +84,7 @@ impl Value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Str(s) => out.push_str(&string(s)),
+            Value::OsStr(s) => out.push_str(&os_string(s)),
             Value::Array(items) => {
                 out.push('[');
                 for (i, v) in items.iter().enumerate() {
@@ -110,6 +141,12 @@ impl From<Vec<String>> for Value {
     }
 }
 
+impl From<Vec<OsString>> for Value {
+    fn from(v: Vec<OsString>) -> Self {
+        Value::Array(v.into_iter().map(Value::OsStr).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +163,16 @@ mod tests {
             v.render(),
             r#"{"label":"Diff with \"x\"","top":true,"argv":["/command:log"],"none":null}"#
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_bytes_become_surrogate_escapes() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(
+            os_string(OsStr::from_bytes(b"caf\xe9.txt")),
+            r#""caf\udce9.txt""#
+        );
+        assert_eq!(os_string(OsStr::new("a\"é\n")), string("a\"é\n"));
     }
 }

@@ -183,9 +183,9 @@ pub fn new_worktree(ctx: &mut Context, target: Option<String>) -> DialogResult<i
 pub fn drop_new_worktree(ctx: &mut Context) -> DialogResult<i32> {
     let target = ctx
         .invocation
-        .get("droptarget")
-        .unwrap_or_default()
-        .to_owned();
+        .get_path("droptarget")
+        .map(|t| t.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let repo_dir = ctx.repo.workdir().to_string_lossy().into_owned();
     let dir = extras::drop_worktree_dir(&target, &repo_dir);
     new_worktree(ctx, Some(dir))

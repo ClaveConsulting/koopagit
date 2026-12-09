@@ -134,7 +134,7 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         .map(|c| c.settings.clone())
         .unwrap_or_else(Settings::load_default);
 
-    if let Some(path2) = inv.get("path2").map(|p| abs(Path::new(p))) {
+    if let Some(path2) = inv.get_path("path2").map(|p| abs(&p)) {
         // Two repository paths at two revisions, else two files on disk.
         if let (Some(ctx), Some(s), Some(e)) = (ctx, start, end)
             && let (Some(r1), Some(r2)) = (
@@ -436,7 +436,7 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
 /// `/base: /mine: [/theirs: /merged:] /basename: /minename: /theirsname:
 /// /mergedname: /line: /diff:<patch>`.
 pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
-    let p = |k: &str| inv.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let p = |k: &str| inv.get_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let name = |k: &str, file: &Option<PathBuf>| {
         inv.get(k)
             .filter(|v| !v.is_empty())
