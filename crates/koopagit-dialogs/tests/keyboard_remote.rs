@@ -194,6 +194,23 @@ fn sync_enter_is_swallowed_in_remote_combos() {
 }
 
 #[test]
+fn sync_typing_in_remote_branch_waits_for_the_timer() {
+    init();
+    let dlg = sync_dialog();
+    enable_access_keys!(dlg);
+    let (refreshes, on_refresh) = counter();
+    let (edits, on_edit) = counter();
+    dlg.on_refs_changed(on_refresh);
+    dlg.on_remote_branch_edited(on_edit);
+    dlg.show().unwrap();
+    alt(dlg.window(), "r");
+    type_text(dlg.window(), "dev");
+    assert_eq!(dlg.get_remote_branch(), "dev");
+    assert_eq!(edits.get(), 3);
+    assert_eq!(refreshes.get(), 0);
+}
+
+#[test]
 fn sync_access_keys_follow_the_menu_buttons() {
     init();
     let dlg = sync_dialog();

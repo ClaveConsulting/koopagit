@@ -120,6 +120,7 @@ export component SyncDialog inherits KoopaWindow {
     pure callback commit-menu(int, int) -> [MenuBlock];
     callback commit-action(int, int, int);
     callback refs-changed();
+    callback remote-branch-edited();
     callback pull();
     callback push();
     callback manage();
@@ -188,7 +189,8 @@ export component SyncDialog inherits KoopaWindow {
                     want-return: true;
                     text <=> root.remote-branch;
                     items: root.remote-branch-items;
-                    edited => { root.refs-changed(); }
+                    // SyncDlg's IDT_INPUT: refresh 1000 ms after the last keystroke.
+                    edited => { root.remote-branch-edited(); }
                     selected => { root.refs-changed(); }
                 }
             }

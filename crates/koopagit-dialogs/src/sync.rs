@@ -8,16 +8,18 @@
 //! docs/divergences.md).
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use koopagit_core::Repo;
-use koopagit_core::extras::DiffOptions;
+use koopagit_core::extras::{ChangedFile, DiffOptions};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::log::{LogEntry, LogOptions};
 use koopagit_core::remote::{SyncOptions, SyncPull, sync_pull, sync_push};
 use koopagit_core::settings::Settings;
+use koopagit_core::state::RepoState;
 use koopagit_core::status::StatusEntry;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
@@ -31,6 +33,7 @@ use crate::menus::MenuCache;
 use crate::output::{OutputBuffer, output_limit};
 use crate::remote_util::{merged, remote_branches_of, save, strings, wd_key};
 use crate::selection::{Mods, Selection};
+use crate::worker::{Emit, LatestWorker};
 use crate::{Context, DialogResult, FileListBridge, SyncCommit, SyncDialog, spawn_launcher};
 
 type Answer = Box<dyn Fn(i32)>;
@@ -84,6 +87,9 @@ fn request_abort(weak: &slint::Weak<SyncDialog>, state: &Rc<RefCell<State>>) {
         }
     });
 }
+
+/// The wait after a keystroke in the Remote Branch box (`IDT_INPUT`).
+const INPUT_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// Push menu-button entries (IDS_PROC_SYNC_PUSH, IDS_PROC_SYNC_PUSH_TAGS).
 const PUSH_ENTRIES: [&str; 2] = ["Pus&h", "Push ta&gs"];
@@ -188,19 +194,9 @@ impl ChangeList {
         }
     }
 
-    /// `AddDiffFileList(list, rev1, rev2)`: the files changed from `rev2` to
-    /// `rev1`; the menu's "Compare revisions" uses the same pair.
-    fn fill(&self, repo: &Repo, rev1: Option<&str>, rev2: Option<&str>) {
-        let (items, revs) = match (rev1, rev2) {
-            (Some(r1), Some(r2)) => {
-                // An error (including a failed index refresh) leaves the list empty.
-                let files = repo
-                    .changed_files(r2, r1, &DiffOptions::default(), false)
-                    .unwrap_or_default();
-                (files, Some((r1.to_owned(), r2.to_owned())))
-            }
-            _ => (Vec::new(), None),
-        };
+    /// Shows the rows of [`changed_between`]'s result; the menu's "Compare
+    /// revisions" uses the same pair.
+    fn show(&self, items: Vec<ChangedFile>, revs: Option<(String, String)>) {
         let stats: std::collections::HashMap<String, (u32, u32)> = items
             .iter()
             .filter(|f| f.has_stat)
@@ -234,6 +230,130 @@ impl ChangeList {
         self.menu.set_revisions(revs);
         self.menu.after_rebuild();
     }
+}
+
+/// `AddDiffFileList(list, rev1, rev2)`: the files changed from `rev2` to
+/// `rev1`, with the pair they were compared at.
+fn changed_between(
+    repo: &Repo,
+    rev1: Option<&str>,
+    rev2: Option<&str>,
+) -> (Vec<ChangedFile>, Option<(String, String)>) {
+    match (rev1, rev2) {
+        (Some(r1), Some(r2)) => {
+            // An error (including a failed index refresh) leaves the list empty.
+            let files = repo
+                .changed_files(r2, r1, &DiffOptions::default(), false)
+                .unwrap_or_default();
+            (files, Some((r1.to_owned(), r2.to_owned())))
+        }
+        _ => (Vec::new(), None),
+    }
+}
+
+/// What a refresh reads from the window, on the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefreshRequest {
+    local_branch: String,
+    url: String,
+    remote_branch: String,
+}
+
+/// Everything a refresh shows, computed on the worker.
+struct RefreshResult {
+    out_summary: String,
+    incoming: Vec<LogEntry>,
+    outgoing: Vec<LogEntry>,
+    in_files: (Vec<ChangedFile>, Option<(String, String)>),
+    out_files: (Vec<ChangedFile>, Option<(String, String)>),
+    remote_branches: Vec<String>,
+    repo_state: (RepoState, Option<String>),
+}
+
+/// The refresh without the window: the In/Out commits and files against
+/// the remote branch's tracking ref, and the URL's remote branches. `None`
+/// when a newer request is waiting or the repository cannot be opened.
+fn compute_refresh(
+    workdir: &Path,
+    req: &RefreshRequest,
+    is_stale: impl Fn() -> bool,
+) -> Option<RefreshResult> {
+    let repo = Repo::discover(workdir).ok()?;
+    let is_named_remote = repo.remotes().contains(&req.url);
+    let tracking_ref_exists =
+        is_named_remote && repo.has_remote_tracking_ref(&req.url, &req.remote_branch);
+    let remote_ref = format!("remotes/{}/{}", req.url, req.remote_branch);
+    let ok = !req.remote_branch.is_empty() && tracking_ref_exists;
+    let both = ok && !req.local_branch.is_empty();
+    if is_stale() {
+        return None;
+    }
+    let incoming = if both {
+        commits_in(&repo, &req.local_branch, &remote_ref)
+    } else {
+        Vec::new()
+    };
+    if is_stale() {
+        return None;
+    }
+    let outgoing = if both {
+        commits_in(&repo, &remote_ref, &req.local_branch)
+    } else {
+        Vec::new()
+    };
+    let out_summary = if ok {
+        format!(
+            "{} commits ahead \"{}/{}\"",
+            outgoing.len(),
+            req.url,
+            req.remote_branch
+        )
+    } else {
+        String::new()
+    };
+    if is_stale() {
+        return None;
+    }
+    // In: remote vs. the merge base; Out: local vs. the remote (fast
+    // forward) or the merge base (SyncDlg.cpp:537, 1436-1442).
+    let base = if both {
+        merge_base(&repo, &req.local_branch, &remote_ref)
+    } else {
+        None
+    };
+    let (in_revs, out_revs) = if both {
+        (
+            (Some(remote_ref.as_str()), base.as_deref()),
+            (Some(req.local_branch.as_str()), base.as_deref()),
+        )
+    } else {
+        ((None, None), (None, None))
+    };
+    if is_stale() {
+        return None;
+    }
+    let in_files = changed_between(&repo, in_revs.0, in_revs.1);
+    if is_stale() {
+        return None;
+    }
+    let out_files = changed_between(&repo, out_revs.0, out_revs.1);
+    if is_stale() {
+        return None;
+    }
+    let remote_branches = remote_branches_of(&repo, &req.url);
+    let repo_state = (repo.state(), repo.head_id().ok().flatten());
+    if is_stale() {
+        return None;
+    }
+    Some(RefreshResult {
+        out_summary,
+        incoming,
+        outgoing,
+        in_files,
+        out_files,
+        remote_branches,
+        repo_state,
+    })
 }
 
 fn merge_base(repo: &Repo, a: &str, b: &str) -> Option<String> {
@@ -277,7 +397,6 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         .or_else(|| current.clone())
         .unwrap_or_default();
     dlg.set_remote_branch(rb.into());
-    dlg.set_remote_branch_items(strings(&remote_branches_of(repo, &url)));
 
     let labels: Vec<&str> = SyncPull::ALL.iter().map(|p| pull_caption(*p)).collect();
     let (pull, pull_keys) = split_captions(&labels);
@@ -350,75 +469,74 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         });
     }
 
-    let refresh = {
+    // Refreshes run on a worker; a newer request drops an older result.
+    let worker = {
         let weak = dlg.as_weak();
-        let workdir = workdir.clone();
         let lists = lists.clone();
         let repo_state = repo_state.clone();
         let changes = changes.clone();
+        let first = Cell::new(true);
+        let workdir = workdir.clone();
+        LatestWorker::spawn(
+            move || workdir,
+            |workdir: &mut PathBuf, req: RefreshRequest, emit: &Emit<RefreshResult>| {
+                if let Some(r) = compute_refresh(workdir, &req, || emit.is_stale()) {
+                    emit.send(r);
+                }
+            },
+            move |r: RefreshResult| {
+                let Some(d) = weak.upgrade() else { return };
+                d.set_out_summary(r.out_summary.into());
+                *repo_state.borrow_mut() = r.repo_state;
+                // Like upstream, open on the outgoing commits when there are any.
+                if first.replace(false) && !r.outgoing.is_empty() {
+                    d.set_current_tab(3);
+                }
+                for (list, commits) in lists.iter().zip([r.incoming, r.outgoing]) {
+                    let mut l = list.borrow_mut();
+                    l.entries = commits;
+                    l.sel = Selection::default();
+                    l.cache.invalidate();
+                }
+                d.set_in_commits(to_rows(&lists[0].borrow().entries, &Selection::default()));
+                d.set_out_commits(to_rows(&lists[1].borrow().entries, &Selection::default()));
+                changes[0].show(r.in_files.0, r.in_files.1);
+                changes[1].show(r.out_files.0, r.out_files.1);
+                d.set_remote_branch_items(strings(&r.remote_branches));
+            },
+        )
+    };
+    let refresh: Rc<dyn Fn()> = {
+        let weak = dlg.as_weak();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
-            let Ok(repo) = Repo::discover(&workdir) else {
-                return;
-            };
-            let opts = options(&d, &repo);
-            let remote_ref = format!("remotes/{}/{}", opts.url, opts.remote_branch);
-            let ok = !opts.remote_branch.is_empty() && opts.tracking_ref_exists;
-            let (incoming, outgoing) = if ok && !opts.local_branch.is_empty() {
-                (
-                    commits_in(&repo, &opts.local_branch, &remote_ref),
-                    commits_in(&repo, &remote_ref, &opts.local_branch),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            d.set_out_summary(
-                if ok {
-                    format!(
-                        "{} commits ahead \"{}/{}\"",
-                        outgoing.len(),
-                        opts.url,
-                        opts.remote_branch
-                    )
-                } else {
-                    String::new()
-                }
-                .into(),
-            );
-            *repo_state.borrow_mut() = (repo.state(), repo.head_id().ok().flatten());
-            for (list, commits) in lists.iter().zip([incoming, outgoing]) {
-                let mut l = list.borrow_mut();
-                l.entries = commits;
-                l.sel = Selection::default();
-                l.cache.invalidate();
-            }
-            d.set_in_commits(to_rows(&lists[0].borrow().entries, &Selection::default()));
-            d.set_out_commits(to_rows(&lists[1].borrow().entries, &Selection::default()));
-            // In: remote vs. the merge base; Out: local vs. the remote (fast
-            // forward) or the merge base (SyncDlg.cpp:537, 1436-1442).
-            let (in_revs, out_revs) = if ok && !opts.local_branch.is_empty() {
-                let base = merge_base(&repo, &opts.local_branch, &remote_ref);
-                (
-                    (Some(remote_ref.clone()), base.clone()),
-                    (Some(opts.local_branch.clone()), base),
-                )
-            } else {
-                ((None, None), (None, None))
-            };
-            changes[0].fill(&repo, in_revs.0.as_deref(), in_revs.1.as_deref());
-            changes[1].fill(&repo, out_revs.0.as_deref(), out_revs.1.as_deref());
-            d.set_remote_branch_items(strings(&remote_branches_of(&repo, &opts.url)));
+            let local_branch = d
+                .get_local_branches()
+                .row_data(d.get_local_index().max(0) as usize)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            worker.submit(RefreshRequest {
+                local_branch,
+                url: d.get_url().trim().to_owned(),
+                remote_branch: d.get_remote_branch().trim().to_owned(),
+            });
         })
     };
     *changes_refresh.borrow_mut() = Some(refresh.clone());
     refresh();
-    // Like upstream, open on the outgoing commits when there are any.
-    if dlg.get_out_commits().row_count() > 0 {
-        dlg.set_current_tab(3);
-    }
     {
         let refresh = refresh.clone();
         dlg.on_refs_changed(move || refresh());
+    }
+    {
+        // Typing in the Remote Branch box refreshes 1000 ms after the last
+        // keystroke (`IDT_INPUT` in `CSyncDlg::OnCbnEditchangeComboboxex`).
+        let refresh = refresh.clone();
+        let timer = Rc::new(slint::Timer::default());
+        dlg.on_remote_branch_edited(move || {
+            let refresh = refresh.clone();
+            timer.start(slint::TimerMode::SingleShot, INPUT_DELAY, move || refresh());
+        });
     }
     for (cb, command) in [("manage", "settings"), ("log", "log"), ("commit", "commit")] {
         let workdir = workdir.clone();
@@ -911,7 +1029,8 @@ mod tests {
         let refresh: LateRefresh = Rc::default();
         let list = ChangeList::new(2, repo.workdir(), refresh);
         let base = merge_base(&repo, "main", "remote-side").unwrap();
-        list.fill(&repo, Some("main"), Some(&base));
+        let (files, revs) = changed_between(&repo, Some("main"), Some(&base));
+        list.show(files, revs);
         let paths: Vec<String> = list
             .items
             .borrow()
@@ -924,8 +1043,44 @@ mod tests {
             list.revs.borrow().clone(),
             Some(("main".to_owned(), base.clone()))
         );
-        list.fill(&repo, None, None);
+        let (files, revs) = changed_between(&repo, None, None);
+        list.show(files, revs);
         assert_eq!(list.model.row_count(), 0);
         assert!(list.revs.borrow().is_none());
+    }
+
+    #[test]
+    fn compute_refresh_off_the_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        git.run(["config", "user.name", "T"]).unwrap();
+        git.run(["config", "user.email", "t@e"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "base"]).unwrap();
+        git.run(["remote", "add", "origin", "/nowhere"]).unwrap();
+        git.run(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "ahead"]).unwrap();
+
+        let req = RefreshRequest {
+            local_branch: "main".into(),
+            url: "origin".into(),
+            remote_branch: "main".into(),
+        };
+        let r = compute_refresh(dir.path(), &req, || false).unwrap();
+        assert!(r.incoming.is_empty());
+        assert_eq!(r.outgoing.len(), 1);
+        assert_eq!(r.outgoing[0].subject, "ahead");
+        assert_eq!(r.out_summary, "1 commits ahead \"origin/main\"");
+        let paths: Vec<&str> = r.out_files.0.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["b.txt"]);
+        assert!(r.in_files.0.is_empty());
+        assert_eq!(r.remote_branches, ["main"]);
+        assert!(r.repo_state.1.is_some());
+        assert!(compute_refresh(dir.path(), &req, || true).is_none());
     }
 }
