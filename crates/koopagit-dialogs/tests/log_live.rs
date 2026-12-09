@@ -135,15 +135,21 @@ fn log_selection_loads_in_the_background() {
     }));
     assert_eq!(first_title(&dlg), "&Compare revisions");
     click_row(2, false);
-    assert!(spin_until({
-        let weak = weak.clone();
-        move || {
-            weak.upgrade()
-                .is_some_and(|d| file_paths(&d) == ["a.txt", "b.txt"] && d.get_current_row() == 2)
-        }
-    }));
-    settle_for(50);
-    assert_eq!(first_title(&dlg), "Compare with base");
+    // The file list is the same pair of files as before, so wait for the
+    // single-version menu itself, not for the list or a fixed delay.
+    assert!(
+        spin_until({
+            let weak = weak.clone();
+            move || {
+                weak.upgrade().is_some_and(|d| {
+                    file_paths(&d) == ["a.txt", "b.txt"]
+                        && d.get_current_row() == 2
+                        && first_title(&d) == "Compare with base"
+                })
+            }
+        }),
+        "one selected commit gets the single-version menu"
+    );
 
     // A file picked before the new selection's files arrive: the list and
     // diff follow the new selection (not the old pair), keeping the pick.

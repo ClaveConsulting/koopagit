@@ -106,7 +106,7 @@ platform forces a change.
 
 | Area | TortoiseGit | KoopaGit | Reason |
 |---|---|---|---|
-| Questions inside dialogs | Separate message boxes. | Shown in a notice bar inside the dialog. | Slint does not support nested modal event loops. |
+| Questions inside dialogs | Separate message boxes. | Shown in a notice bar inside the dialog. Because the dialog stays usable, a question is withdrawn when the list reloads or another notice replaces it, and a delete is checked against the repository again when confirmed. | Slint does not support nested modal event loops. |
 | Revert pre-check | Only directly selected and added files are pre-checked. | When the whole repository is selected every row starts checked. | Avoids an all-unchecked list. |
 | Git Init special folders | Drive roots, Desktop, Profile, Documents, Windows, System, Program Files. | `/`, the home folder, `~/Desktop`, `~/Documents` (Windows equivalents on Windows). | Platform equivalents. |
 

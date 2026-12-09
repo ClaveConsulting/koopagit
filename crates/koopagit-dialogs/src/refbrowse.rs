@@ -13,6 +13,7 @@ use koopagit_core::history::{RefInfo, RefType};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::confirm::{Confirm, OUT_OF_DATE};
 use crate::menus::refbrowse::{
     self as menu, RefAction as A, RefLeaf, RefMenuInput, decode, strip_ref_name,
 };
@@ -157,10 +158,33 @@ pub fn initial_selection(
     }
 }
 
+/// What a confirmed question will do. It stores each ref's full name and commit
+/// id, so a reload cannot make it act on other refs.
 #[derive(Clone)]
 enum Pending {
-    None,
-    Delete(Vec<RefLeaf>),
+    Delete(Vec<(RefLeaf, String)>),
+}
+
+/// The leaves and commit ids a delete question is about.
+fn pending_targets(refs: &[RefInfo]) -> Vec<(RefLeaf, String)> {
+    refs.iter()
+        .map(|r| (Actions::leaf_of(r), r.id.clone()))
+        .collect()
+}
+
+/// The leaves a pending delete asked about, when `fresh` (the refs as they are
+/// now) still holds every one of them with the same commit id.
+fn resolve_delete(pending: &Pending, fresh: &[RefInfo]) -> Option<Vec<RefLeaf>> {
+    let Pending::Delete(targets) = pending;
+    targets
+        .iter()
+        .map(|(leaf, id)| {
+            fresh
+                .iter()
+                .any(|r| r.full_name == leaf.full && r.id == *id)
+                .then(|| leaf.clone())
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -180,7 +204,7 @@ struct State {
     rows: Vec<usize>,
     current: Option<String>,
     remotes: Vec<String>,
-    pending: Pending,
+    confirm: Confirm<Pending>,
     input: Input,
 }
 
@@ -210,7 +234,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         rows: Vec::new(),
         current: ctx.repo.current_branch()?,
         remotes: ctx.repo.remotes(),
-        pending: Pending::None,
+        confirm: Confirm::default(),
         input: Input::None,
     }));
     let sel = Rc::new(ListSel::default());
@@ -305,7 +329,16 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         let refilter = refilter.clone();
         let paint_tree = paint_tree.clone();
         let workdir = workdir.clone();
+        let weak = dlg.as_weak();
         Rc::new(move || {
+            // A question about the old list is withdrawn with its notice.
+            if state.borrow_mut().confirm.withdraw()
+                && let Some(d) = weak.upgrade()
+            {
+                d.set_notice_text("".into());
+                d.set_notice_buttons(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+                d.set_notice_error(false);
+            }
             if let Ok(repo) = Repo::discover(&workdir) {
                 let mut st = state.borrow_mut();
                 st.refs = repo.ref_infos().unwrap_or_default();
@@ -506,7 +539,19 @@ struct Actions {
 }
 
 impl Actions {
+    /// Shows a notice. It replaces any question, so the question is withdrawn.
     fn notice(&self, text: &str, buttons: &[&str], error: bool) {
+        self.state.borrow_mut().confirm.withdraw();
+        self.show_notice(text, buttons, error);
+    }
+
+    /// Shows a question in the notice bar and remembers what it will do.
+    fn confirm(&self, text: &str, buttons: &[&str], pending: Pending) {
+        self.show_notice(text, buttons, false);
+        self.state.borrow_mut().confirm.ask(pending);
+    }
+
+    fn show_notice(&self, text: &str, buttons: &[&str], error: bool) {
         if let Some(d) = self.weak.upgrade() {
             d.set_notice_text(text.into());
             let labels: Vec<SharedString> = buttons.iter().map(|b| (*b).into()).collect();
@@ -630,15 +675,19 @@ impl Actions {
         }
     }
 
-    fn ask_delete(&self, leaves: Vec<RefLeaf>) {
-        if leaves.is_empty() {
+    fn ask_delete(&self, refs: &[RefInfo]) {
+        if refs.is_empty() {
             return;
         }
+        let leaves: Vec<RefLeaf> = refs.iter().map(Self::leaf_of).collect();
         let unmerged = leaves.len() == 1
             && !Repo::discover(&self.workdir).is_ok_and(|r| r.is_ancestor(&leaves[0].full, "HEAD"));
         let text = menu::confirm_delete_text(&leaves, unmerged);
-        self.state.borrow_mut().pending = Pending::Delete(leaves);
-        self.notice(&text, &["Yes", "No"], false);
+        self.confirm(
+            &text,
+            &["Yes", "No"],
+            Pending::Delete(pending_targets(refs)),
+        );
     }
 
     fn list_action(&self, row: usize, id: i32) {
@@ -750,9 +799,7 @@ impl Actions {
                     spawn_launcher(&self.launch("log").with("range", range));
                 }
             }
-            A::DeleteRemoteBranch | A::DeleteBranch | A::DeleteTag => {
-                self.ask_delete(refs.iter().map(Self::leaf_of).collect())
-            }
+            A::DeleteRemoteBranch | A::DeleteBranch | A::DeleteTag => self.ask_delete(&refs),
             A::Copy => self.copy(
                 &refs
                     .iter()
@@ -796,15 +843,15 @@ impl Actions {
             A::CreateBranch => spawn_launcher(&self.launch("branch")),
             A::CreateTag => spawn_launcher(&self.launch("tag")),
             A::DeleteAllTags => {
-                let tags: Vec<RefLeaf> = self
+                let tags: Vec<RefInfo> = self
                     .state
                     .borrow()
                     .refs
                     .iter()
                     .filter(|r| r.kind == RefType::Tag)
-                    .map(Self::leaf_of)
+                    .cloned()
                     .collect();
-                self.ask_delete(tags);
+                self.ask_delete(&tags);
             }
             _ => {}
         }
@@ -885,12 +932,22 @@ impl Actions {
     }
 
     fn notice_clicked(&self, i: i32) {
-        let pending = std::mem::replace(&mut self.state.borrow_mut().pending, Pending::None);
-        self.notice("", &[], false);
-        if let (Pending::Delete(leaves), 0) = (pending, i) {
-            let remotes = self.state.borrow().remotes.clone();
-            self.job("Delete", menu::delete_commands(&leaves, &remotes));
-        }
+        let pending = self.state.borrow_mut().confirm.answer(i);
+        self.show_notice("", &[], false);
+        let Some(pending) = pending else {
+            return;
+        };
+        // The refs may have changed since the question: read them again.
+        let fresh = Repo::discover(&self.workdir).and_then(|r| r.ref_infos());
+        let Some(leaves) = fresh
+            .ok()
+            .and_then(|fresh| resolve_delete(&pending, &fresh))
+        else {
+            self.notice(OUT_OF_DATE, &[], true);
+            return;
+        };
+        let remotes = self.state.borrow().remotes.clone();
+        self.job("Delete", menu::delete_commands(&leaves, &remotes));
     }
 }
 
@@ -1153,5 +1210,30 @@ mod tests {
         git.run(["branch", "--set-upstream-to=main", "--", "new"])
             .unwrap();
         git.run(["branch", "--unset-upstream", "new"]).unwrap();
+    }
+
+    #[test]
+    fn pending_delete_needs_the_same_refs_and_ids() {
+        let with_id = |full: &str, kind: RefType, id: char| RefInfo {
+            id: id.to_string().repeat(40),
+            ..info(full, kind)
+        };
+        let asked = [
+            with_id("refs/heads/a", RefType::Branch, '1'),
+            with_id("refs/tags/v1", RefType::Tag, '2'),
+        ];
+        let pending = Pending::Delete(pending_targets(&asked));
+        let fresh = asked.to_vec();
+        let leaves = resolve_delete(&pending, &fresh).expect("nothing changed");
+        let names: Vec<&str> = leaves.iter().map(|l| l.full.as_str()).collect();
+        assert_eq!(names, ["refs/heads/a", "refs/tags/v1"]);
+        // A ref that moved to another commit.
+        let moved = [
+            with_id("refs/heads/a", RefType::Branch, '9'),
+            asked[1].clone(),
+        ];
+        assert!(resolve_delete(&pending, &moved).is_none());
+        // A ref that is gone.
+        assert!(resolve_delete(&pending, &fresh[..1]).is_none());
     }
 }
