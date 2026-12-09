@@ -35,7 +35,7 @@ jobs:
             scripts=true
           else
             list=$(mktemp)
-            git -c core.quotepath=off diff --name-only HEAD^1 HEAD > "$list"
+            git -c core.quotepath=off diff --name-only --no-renames HEAD^1 HEAD > "$list"
             echo "Changed files:"
             sed 's/^/  /' "$list"
             rust=()
@@ -44,6 +44,9 @@ jobs:
                 integrations/macos/*) macos=true ;;
                 integrations/nautilus/*) nautilus=true ;;
                 .github/workflows/*) macos=true; nautilus=true; scripts=true ;;
+              esac
+              # Separate from the case above: a script under integrations/ counts too.
+              case "$f" in
                 *.sh | install.ps1 | PSScriptAnalyzerSettings.psd1) scripts=true ;;
               esac
               # Rust files that still exist; a deleted file has no text to search.
