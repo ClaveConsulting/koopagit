@@ -4,16 +4,17 @@
 
 **Spec:** docs/superpowers/specs/2026-12-09-commit-dialog-message-editor-collapses-t-design.md (sections Change and Verification).
 
-**Drift:** None. `commit.slint` and `viewers.slint` match the spec's description.
+**Drift:** `commit.slint` and `viewers.slint` match the spec. One change: the test needs Slint debug info, which the compiler does not emit. A person chose (issue #14 answer A) a `debug-info` feature on `koopagit-ui`. Its `build.rs` reads the feature, and `koopagit-dialogs` enables it as a dev-dependency. Shipped binaries are unchanged. The `build.rs` constraint below applies only to the manual style switch.
 
 **Global constraints:**
 - Change nothing beyond the two size lines, their comment and the new test.
-- Do not edit `crates/koopagit-ui/build.rs` in any commit. The style switch for the manual check is reverted.
+- The temporary style switch in `crates/koopagit-ui/build.rs` for the manual check is reverted. The only committed `build.rs` change is the debug-info feature.
 - Nothing is added to `docs/divergences.md`.
 - The test asserts size (width at least 200, height at least 60 logical pixels), not typing.
 
 **File list:**
 - `crates/koopagit-dialogs/tests/commit_layout.rs`: new regression test that measures the message editor.
+- `crates/koopagit-ui/Cargo.toml`, `crates/koopagit-ui/build.rs`, `crates/koopagit-dialogs/Cargo.toml`: the `debug-info` feature and its dev-dependency use.
 - `crates/koopagit-ui/ui/commit.slint`: bind the editor's width and height to its parent, with a comment.
 
 ## Tasks
