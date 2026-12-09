@@ -8,10 +8,10 @@ use std::rc::Rc;
 use koopagit_core::Repo;
 use koopagit_core::blame::{Blame, BlameOptions};
 use koopagit_core::conflict::{self, Choice, ConflictFile, Segment};
-use koopagit_core::diff::{self, DiffOptions, RowKind, Whitespace};
+use koopagit_core::diff::{self, DiffOptions, Whitespace};
 use koopagit_core::diffload::FileDiff;
 use koopagit_core::launcher::Invocation;
-use koopagit_core::mergeview::{BlockOp, DiffDoc, Hunk};
+use koopagit_core::mergeview::{self, BlockOp, DiffDoc, Hunk};
 use koopagit_core::settings::Settings;
 use koopagit_core::textfile::{Line, TextFile};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -263,7 +263,10 @@ pub fn run_diff(
         )
     };
     let highlight_path = right.to_string_lossy().into_owned();
+    // The hunks of the shown diff, for the block menus.
+    let hunks: Rc<RefCell<Vec<Hunk>>> = Rc::default();
     let recompute = {
+        let hunks = hunks.clone();
         let weak = dlg.as_weak();
         let pane = pane.clone();
         let highlighter = Rc::new(highlighter);
@@ -279,6 +282,7 @@ pub fn run_diff(
             let b = doc.right_texts();
             let fd = lines_diff(&a, &b, &opts);
             let differences = fd.blocks.len();
+            *hunks.borrow_mut() = mergeview::hunks_of_rows(&fd.rows);
             let job = HighlightJob::of(&highlight_path, &fd);
             pane.replace(Rc::new(fd));
             highlighter.submit(job);
@@ -313,19 +317,15 @@ pub fn run_diff(
         let doc = doc.borrow();
         editable_sides((writable(left), writable(right)), &doc.left, &doc.right)
     };
-    // The menus get list rows; the hunk is found from the diff row shown there.
+    // The menus get list rows; the hunk is found from the diff row shown
+    // there, in the shown diff's hunks.
     let hunk_at_row = {
         let pane = pane.clone();
-        let doc = doc.clone();
-        let weak = dlg.as_weak();
+        let hunks = hunks.clone();
         move |row: i32| -> Option<Hunk> {
-            let d = weak.upgrade()?;
             let fd = pane.current_diff();
-            let r = fd.rows.get(pane.file_row(usize::try_from(row).ok()?)?)?;
-            if r.kind == RowKind::Equal {
-                return None;
-            }
-            doc.borrow().hunk_at(&diff_options(&d), r.left, r.right)
+            let row = pane.file_row(usize::try_from(row).ok()?)?;
+            mergeview::hunk_at_row(&fd.rows, &fd.blocks, &hunks.borrow(), row)
         }
     };
     {
@@ -334,14 +334,16 @@ pub fn run_diff(
         let menu_cache = menu_cache.clone();
         let model = pane.clone();
         dlg.global::<DiffPane>().on_pane_menu(move |row, side| {
-            let hunk = hunk_at_row(row);
-            let marked = hunk.is_some_and(|h| doc.borrow().is_marked(h));
             // Keyed by diff row: opening a fold moves the list rows.
             let key = usize::try_from(row)
                 .ok()
                 .and_then(|i| model.file_row(i))
                 .map_or(-1, |k| k as i32);
+            // Slint asks once per menu block: the hunk is found only when
+            // the cache has no menu for this row.
             menu_cache.get(key * 2 + side, || {
+                let hunk = hunk_at_row(row);
+                let marked = hunk.is_some_and(|h| doc.borrow().is_marked(h));
                 vmenu::two_pane(
                     if side == 0 { Pane::Left } else { Pane::Right },
                     &DiffMenuInput {
@@ -357,15 +359,14 @@ pub fn run_diff(
     {
         let doc = doc.clone();
         let recompute = recompute.clone();
-        let weak = dlg.as_weak();
+        let menu_cache = menu_cache.clone();
+        let hunks = hunks.clone();
         dlg.global::<DiffPane>()
             .on_pane_menu_action(move |row, pane, id| {
-                let Some(d) = weak.upgrade() else { return };
                 let Some(action) = <ViewAction as crate::menus::ActionId>::from_id(id) else {
                     return;
                 };
                 let hunk = hunk_at_row(row);
-                let opts = diff_options(&d);
                 let mut doc = doc.borrow_mut();
                 let op = |h: Option<Hunk>, op: BlockOp, doc: &mut DiffDoc| {
                     if let Some(h) = h {
@@ -385,17 +386,15 @@ pub fn run_diff(
                     ViewAction::AppendRightToLeft => op(hunk, BlockOp::AppendRightToLeft, &mut doc),
                     ViewAction::UseLeftFile => doc.use_left_file(),
                     ViewAction::UseRightFile => doc.use_right_file(),
-                    ViewAction::MarkBlock => {
+                    ViewAction::LeaveOnlyMarked => doc.leave_only_marked(&hunks.borrow()),
+                    // Marks change no text, and Copy changes nothing: no diff.
+                    ViewAction::MarkBlock | ViewAction::UnmarkBlock => {
                         if let Some(h) = hunk {
-                            doc.mark(h, true);
+                            doc.mark(h, action == ViewAction::MarkBlock);
+                            menu_cache.invalidate();
                         }
+                        return;
                     }
-                    ViewAction::UnmarkBlock => {
-                        if let Some(h) = hunk {
-                            doc.mark(h, false);
-                        }
-                    }
-                    ViewAction::LeaveOnlyMarked => doc.leave_only_marked(&opts),
                     ViewAction::Copy => {
                         if let Some(h) = hunk {
                             let lines = if pane == 0 {
@@ -405,8 +404,9 @@ pub fn run_diff(
                             };
                             let _ = crate::clipboard::copy(&lines.join("\n"));
                         }
+                        return;
                     }
-                    _ => {}
+                    _ => return,
                 }
                 drop(doc);
                 recompute();

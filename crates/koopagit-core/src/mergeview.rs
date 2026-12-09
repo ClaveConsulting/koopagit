@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::diff::{self, DiffOptions, Edit};
+use crate::diff::{self, AlignedRow, DiffOptions, Edit, RowKind};
 use crate::textfile::{Eol, Line, SaveError, TextFile};
 
 /// Files over this size (20 MB) load only after the user confirms.
@@ -122,25 +122,12 @@ impl DiffDoc {
         self.right.texts()
     }
 
-    /// The hunks for the current text.
+    /// The hunks for the current text (by a diff of its own; the window
+    /// takes them from the shown diff with [`hunks_of_rows`]).
     pub fn hunks(&self, opts: &DiffOptions) -> Vec<Hunk> {
         let a = self.left_texts();
         let b = self.right_texts();
         hunks_of(&diff::diff_lines(&a, &b, opts), a.len(), b.len())
-    }
-
-    /// The hunk containing right line `r` or left line `l` (whichever is given).
-    pub fn hunk_at(
-        &self,
-        opts: &DiffOptions,
-        left: Option<usize>,
-        right: Option<usize>,
-    ) -> Option<Hunk> {
-        self.hunks(opts).into_iter().find(|h| {
-            let in_left = left.is_some_and(|l| l >= h.left && l < h.left + h.left_len.max(1));
-            let in_right = right.is_some_and(|r| r >= h.right && r < h.right + h.right_len.max(1));
-            in_left || in_right
-        })
     }
 
     pub fn apply(&mut self, hunk: Hunk, op: BlockOp) {
@@ -190,12 +177,11 @@ impl DiffDoc {
             && (hunk.right..hunk.right + hunk.right_len).all(|i| self.marks.contains(&i))
     }
 
-    /// "Leave only marked blocks": every hunk without marks is reverted to the left text.
-    pub fn leave_only_marked(&mut self, opts: &DiffOptions) {
+    /// "Leave only marked blocks": every hunk without marks is reverted to
+    /// the left text. `hunks` are the shown diff's, for the current text.
+    pub fn leave_only_marked(&mut self, hunks: &[Hunk]) {
         // Work from the bottom up so earlier hunk positions stay valid.
-        let mut hunks = self.hunks(opts);
-        hunks.reverse();
-        for h in hunks {
+        for &h in hunks.iter().rev() {
             let marked = (h.right..h.right + h.right_len).any(|i| self.marks.contains(&i));
             if !marked {
                 self.apply(h, BlockOp::UseLeftBlock);
@@ -315,6 +301,57 @@ pub fn hunks_of(edits: &[Edit], left_len: usize, right_len: usize) -> Vec<Hunk> 
     out
 }
 
+/// The hunks of an aligned diff: one per run of non-Equal rows. A side
+/// without a line in the run starts after its line in the Equal row before
+/// the run (0 at the top). Gives the same hunks as [`hunks_of`] on the edits
+/// the rows were aligned from, with no diff.
+pub fn hunks_of_rows(rows: &[AlignedRow]) -> Vec<Hunk> {
+    let mut out = Vec::new();
+    // The first left and right line after the last Equal row.
+    let (mut next_l, mut next_r) = (0usize, 0usize);
+    let mut cur: Option<Hunk> = None;
+    for r in rows {
+        if r.kind == RowKind::Equal {
+            out.extend(cur.take());
+            next_l = r.left.map_or(next_l, |l| l + 1);
+            next_r = r.right.map_or(next_r, |x| x + 1);
+            continue;
+        }
+        let h = cur.get_or_insert(Hunk {
+            left: next_l,
+            left_len: 0,
+            right: next_r,
+            right_len: 0,
+        });
+        if let Some(l) = r.left {
+            h.left = if h.left_len == 0 { l } else { h.left.min(l) };
+            h.left_len += 1;
+        }
+        if let Some(x) = r.right {
+            h.right = if h.right_len == 0 { x } else { h.right.min(x) };
+            h.right_len += 1;
+        }
+    }
+    out.extend(cur);
+    out
+}
+
+/// The hunk of diff row `row`: `None` on an Equal row. `blocks` are the
+/// rows' block starts (`diff::difference_blocks`) and `hunks` their
+/// [`hunks_of_rows`]; nothing is diffed.
+pub fn hunk_at_row(
+    rows: &[AlignedRow],
+    blocks: &[usize],
+    hunks: &[Hunk],
+    row: usize,
+) -> Option<Hunk> {
+    if rows.get(row)?.kind == RowKind::Equal {
+        return None;
+    }
+    let i = blocks.partition_point(|&b| b <= row).checked_sub(1)?;
+    hunks.get(i).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,8 +406,6 @@ mod tests {
         let mut x = d.clone();
         x.apply(h[0], BlockOp::AppendRightToLeft);
         assert_eq!(x.left_texts()[1..3], ["b", "B"]);
-        assert_eq!(d.hunk_at(&o, None, Some(5)), Some(h[1]));
-        assert_eq!(d.hunk_at(&o, Some(0), None), None);
         let mut x = d.clone();
         x.use_left_file();
         assert!(x.hunks(&o).is_empty());
@@ -383,8 +418,15 @@ mod tests {
         let h = d.hunks(&o);
         d.mark(h[1], true);
         assert!(d.is_marked(h[1]) && !d.is_marked(h[0]));
-        d.leave_only_marked(&o);
+        let mut from_rows = d.clone();
+        d.leave_only_marked(&h);
         assert_eq!(d.right_bytes().unwrap(), b"a\nb\nc\nd\nx\ny\ne\n");
+        // The hunks of the shown diff's rows give the same result.
+        let (a, b) = (from_rows.left_texts(), from_rows.right_texts());
+        let rows = diff::align(&diff::diff_lines(&a, &b, &o), &a, &b);
+        let shown = hunks_of_rows(&rows);
+        from_rows.leave_only_marked(&shown);
+        assert_eq!(from_rows.right_bytes().unwrap(), d.right_bytes().unwrap());
         // Marks shift when an earlier block grows.
         let mut d = doc();
         let h = d.hunks(&o);
@@ -489,6 +531,86 @@ mod tests {
                 encoding: Encoding::Windows1252
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod row_hunk_tests {
+    use super::*;
+    use crate::diff::{AlignedRow, RowKind, Whitespace, align, diff_lines, difference_blocks};
+
+    const PAIRS: &[(&str, &str)] = &[
+        ("a\nb\nc\n", "a\nB\nc\n"),
+        ("a\nb\n", "x\ny\na\nb\n"),
+        ("a\nb\n", "a\nb\nx\ny\n"),
+        ("", "x\ny\n"),
+        ("x\ny\n", ""),
+        ("x\na\nb\n", "a\nb\n"),
+        ("a\nb\nx\n", "a\nb\n"),
+        ("a\nb\nc\nd\ne\nf\n", "a\nB\nnew\nd\nf\n"),
+        ("a\n  b c\nC\nd\n", "a\nb  c\nc\nd\nq\n"),
+        ("one\ntwo\nthree\nfour\n", "one\nTWO\n three\nfive\nsix\n"),
+    ];
+
+    fn options() -> [DiffOptions; 3] {
+        [
+            DiffOptions::default(),
+            DiffOptions {
+                whitespace: Whitespace::IgnoreAll,
+                ..Default::default()
+            },
+            DiffOptions {
+                ignore_case: true,
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn rows(d: &DiffDoc, o: &DiffOptions) -> Vec<AlignedRow> {
+        let (a, b) = (d.left_texts(), d.right_texts());
+        align(&diff_lines(&a, &b, o), &a, &b)
+    }
+
+    #[test]
+    fn hunks_from_rows_match_the_hunks_of_a_diff() {
+        for (l, r) in PAIRS {
+            let d = DiffDoc::from_bytes(l.as_bytes(), r.as_bytes());
+            for o in options() {
+                assert_eq!(
+                    hunks_of_rows(&rows(&d, &o)),
+                    d.hunks(&o),
+                    "{l:?} / {r:?} with {o:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hunk_at_row_finds_the_block_of_every_row() {
+        for (l, r) in PAIRS {
+            let d = DiffDoc::from_bytes(l.as_bytes(), r.as_bytes());
+            for o in options() {
+                let rows = rows(&d, &o);
+                let blocks = difference_blocks(&rows);
+                let hunks = hunks_of_rows(&rows);
+                for (i, row) in rows.iter().enumerate() {
+                    let found = hunk_at_row(&rows, &blocks, &hunks, i);
+                    if row.kind == RowKind::Equal {
+                        assert_eq!(found, None);
+                        continue;
+                    }
+                    let h = found.expect("a hunk for a row in a block");
+                    let in_left = row
+                        .left
+                        .is_some_and(|x| x >= h.left && x < h.left + h.left_len);
+                    let in_right = row
+                        .right
+                        .is_some_and(|x| x >= h.right && x < h.right + h.right_len);
+                    assert!(in_left || in_right, "row {i} of {l:?} / {r:?}: {h:?}");
+                }
+                assert_eq!(hunk_at_row(&rows, &blocks, &hunks, rows.len()), None);
+            }
+        }
     }
 }
 
