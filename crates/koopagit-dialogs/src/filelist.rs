@@ -49,7 +49,9 @@ impl CheckLink {
             CheckLink::Versioned => !matches!(a, Action::Unversioned | Action::Ignored),
             CheckLink::Added => matches!(a, Action::Added | Action::Copied),
             CheckLink::Deleted => matches!(a, Action::Deleted | Action::Missing),
-            CheckLink::Modified => matches!(a, Action::Modified | Action::Renamed),
+            CheckLink::Modified => {
+                matches!(a, Action::Modified | Action::Renamed | Action::Merged)
+            }
             CheckLink::Files => !item.is_dir,
             CheckLink::Submodules => item.is_dir,
         }
@@ -66,10 +68,12 @@ impl CheckLink {
     }
 }
 
-/// Colour class used by the Slint list (see `common.slint`).
-fn kind(a: Action) -> i32 {
+/// Colour class used by the Slint list (see `common.slint`). Merged uses the
+/// Added colour; the index-flag statuses are unchanged files.
+pub(crate) fn kind(a: Action) -> i32 {
     match a {
-        Action::Added | Action::Copied => 1,
+        Action::Added | Action::Copied | Action::Merged => 1,
+        Action::AssumeValid | Action::SkipWorktree => 0,
         Action::Deleted | Action::Missing => 2,
         Action::Modified => 3,
         Action::Unmerged => 4,
@@ -157,5 +161,23 @@ mod tests {
         assert_eq!(extension(".gitignore"), "");
         let row = to_row(&items[1], &HashMap::new());
         assert_eq!(row.status.as_str(), "Unknown");
+    }
+
+    #[test]
+    fn new_statuses_follow_their_kin() {
+        let merged = item("m.rs", Action::Merged, false);
+        let skip = item("s.rs", Action::SkipWorktree, false);
+        let assume = item("a.rs", Action::AssumeValid, false);
+        assert!(CheckLink::Modified.matches(&merged));
+        assert!(CheckLink::Versioned.matches(&skip));
+        assert!(CheckLink::Versioned.matches(&assume));
+        assert!(!CheckLink::Modified.matches(&skip));
+        assert_eq!(kind(Action::Merged), kind(Action::Added));
+        assert_eq!(kind(Action::SkipWorktree), 0);
+        assert_eq!(to_row(&merged, &HashMap::new()).status.as_str(), "Merged");
+        assert_eq!(
+            to_row(&assume, &HashMap::new()).status.as_str(),
+            "Assume valid/unchanged"
+        );
     }
 }

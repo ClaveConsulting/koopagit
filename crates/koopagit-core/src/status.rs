@@ -45,6 +45,13 @@ pub enum Action {
     Missing,
     Unversioned,
     Ignored,
+    /// A file of a merge commit that differs from every parent
+    /// (`LOGACTIONS_MERGED`).
+    Merged,
+    /// An unchanged tracked file whose index entry has assume-valid set.
+    AssumeValid,
+    /// An unchanged tracked file whose index entry has skip-worktree set.
+    SkipWorktree,
 }
 
 impl Action {
@@ -61,13 +68,17 @@ impl Action {
             Action::Copied => "Copy",
             Action::Ignored => "Ignored",
             Action::Unversioned => "Unknown",
+            Action::Merged => "Merged",
+            Action::AssumeValid => "Assume valid/unchanged",
+            Action::SkipWorktree => "Skip worktree",
         }
     }
 
     pub fn wc_status(self) -> WcStatus {
         match self {
             Action::Added | Action::Copied => WcStatus::Added,
-            Action::Modified | Action::Renamed => WcStatus::Modified,
+            Action::Modified | Action::Renamed | Action::Merged => WcStatus::Modified,
+            Action::AssumeValid | Action::SkipWorktree => WcStatus::Normal,
             Action::Deleted | Action::Missing => WcStatus::Deleted,
             Action::Unmerged => WcStatus::Conflicted,
             Action::Unversioned => WcStatus::Unversioned,
@@ -383,6 +394,108 @@ impl Repo {
         Ok(Collected {
             entries: entries.into_values().collect(),
         })
+    }
+
+    /// Index entries with assume-valid or skip-worktree set
+    /// (`FillBasedOnIndexFlags`), sorted by path. Skip-worktree wins when both
+    /// are set. `pathspecs` limits the result as in [`Repo::status`]: a folder
+    /// matches the files under it, and an empty list means every file.
+    pub fn index_flagged(&self, pathspecs: &[String]) -> Result<Vec<StatusEntry>> {
+        use gix::index::entry::Flags;
+        let index = self.gix().index_or_empty().map_err(Error::gix)?;
+        let wanted = |p: &str| {
+            pathspecs.is_empty()
+                || pathspecs.iter().any(|s| {
+                    s.is_empty()
+                        || p == s
+                        || p.starts_with(&format!("{}/", s.trim_end_matches('/')))
+                })
+        };
+        let mut out: Vec<StatusEntry> = index
+            .entries()
+            .iter()
+            .filter(|e| e.stage_raw() == 0)
+            .filter_map(|e| {
+                let action = if e.flags.contains(Flags::SKIP_WORKTREE) {
+                    Action::SkipWorktree
+                } else if e.flags.contains(Flags::ASSUME_VALID) {
+                    Action::AssumeValid
+                } else {
+                    return None;
+                };
+                let path = e.path(&index).to_str_lossy().into_owned();
+                wanted(&path).then_some(StatusEntry {
+                    path,
+                    old_path: None,
+                    staged: None,
+                    unstaged: Some(action),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
+    /// The files of `commit` that differ from each of its parents: the paths
+    /// of a combined diff (`LOGACTIONS_MERGED`). Empty for a commit with
+    /// fewer than two parents.
+    pub fn merged_paths(&self, commit: &str) -> Result<std::collections::HashSet<String>> {
+        use gix::object::tree::diff::ChangeDetached as C;
+        use std::collections::HashSet;
+        let repo = self.gix();
+        let c = repo
+            .rev_parse_single(commit)
+            .map_err(Error::gix)?
+            .object()
+            .map_err(Error::gix)?
+            .try_into_commit()
+            .map_err(Error::gix)?;
+        let parents: Vec<_> = c.parent_ids().map(|id| id.detach()).collect();
+        if parents.len() < 2 {
+            return Ok(HashSet::new());
+        }
+        let tree = c.tree().map_err(Error::gix)?;
+        let mut common: Option<HashSet<String>> = None;
+        for parent in parents {
+            let ptree = repo
+                .find_commit(parent)
+                .map_err(Error::gix)?
+                .tree()
+                .map_err(Error::gix)?;
+            let changes = repo
+                .diff_tree_to_tree(Some(&ptree), Some(&tree), gix::diff::Options::default())
+                .map_err(Error::gix)?;
+            let paths: HashSet<String> = changes
+                .iter()
+                .filter_map(|ch| match ch {
+                    C::Addition {
+                        location,
+                        entry_mode,
+                        ..
+                    }
+                    | C::Deletion {
+                        location,
+                        entry_mode,
+                        ..
+                    }
+                    | C::Modification {
+                        location,
+                        entry_mode,
+                        ..
+                    } => (!entry_mode.is_tree()).then(|| location.to_string()),
+                    C::Rewrite {
+                        location,
+                        entry_mode,
+                        ..
+                    } => (!entry_mode.is_tree()).then(|| location.to_string()),
+                })
+                .collect();
+            common = Some(match common {
+                None => paths,
+                Some(prev) => prev.intersection(&paths).cloned().collect(),
+            });
+        }
+        Ok(common.unwrap_or_default())
     }
 
     /// The overlay state of each of `paths`, in input order, from one status
@@ -1220,5 +1333,86 @@ mod tests {
             repo.path_status(folder.join("empty")).unwrap(),
             WcStatus::Unversioned
         );
+    }
+
+    #[test]
+    fn new_action_names() {
+        assert_eq!(Action::Merged.name(), "Merged");
+        assert_eq!(Action::AssumeValid.name(), "Assume valid/unchanged");
+        assert_eq!(Action::SkipWorktree.name(), "Skip worktree");
+        assert_eq!(Action::Merged.wc_status(), WcStatus::Modified);
+        assert_eq!(Action::SkipWorktree.wc_status(), WcStatus::Normal);
+    }
+
+    #[test]
+    fn index_flagged_lists_flagged_files() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        for f in ["assume.txt", "skip.txt", "both.txt", "sub/s.txt"] {
+            std::fs::write(dir.path().join(f), "x\n").unwrap();
+        }
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-q", "-m", "files"]).unwrap();
+        git.run([
+            "update-index",
+            "--assume-unchanged",
+            "assume.txt",
+            "both.txt",
+        ])
+        .unwrap();
+        git.run([
+            "update-index",
+            "--skip-worktree",
+            "skip.txt",
+            "both.txt",
+            "sub/s.txt",
+        ])
+        .unwrap();
+        let repo = Repo::discover(repo.workdir()).unwrap();
+        let all = repo.index_flagged(&[]).unwrap();
+        let got: Vec<(&str, Option<Action>)> =
+            all.iter().map(|e| (e.path.as_str(), e.unstaged)).collect();
+        assert_eq!(
+            got,
+            [
+                ("assume.txt", Some(Action::AssumeValid)),
+                ("both.txt", Some(Action::SkipWorktree)),
+                ("skip.txt", Some(Action::SkipWorktree)),
+                ("sub/s.txt", Some(Action::SkipWorktree)),
+            ]
+        );
+        assert!(all.iter().all(|e| e.staged.is_none()));
+        let sub = repo.index_flagged(&["sub".into()]).unwrap();
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].path, "sub/s.txt");
+    }
+
+    #[test]
+    fn merged_paths_differ_from_every_parent() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        let w = |f: &str, t: &str| std::fs::write(dir.path().join(f), t).unwrap();
+        w("both.txt", "base\n");
+        w("one.txt", "base\n");
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-q", "-m", "base"]).unwrap();
+        git.run(["checkout", "-q", "-b", "side"]).unwrap();
+        w("one.txt", "side\n");
+        w("both.txt", "side\n");
+        git.run(["commit", "-q", "-am", "side"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        w("a.txt", "main\n");
+        git.run(["commit", "-q", "-am", "main"]).unwrap();
+        git.run(["merge", "-q", "--no-commit", "side"]).unwrap();
+        // Resolve both.txt to something neither parent has.
+        w("both.txt", "merged\n");
+        git.run(["commit", "-q", "-am", "merge"]).unwrap();
+        let merged = repo.merged_paths("HEAD").unwrap();
+        assert_eq!(
+            merged.into_iter().collect::<Vec<_>>(),
+            ["both.txt".to_owned()]
+        );
+        assert!(repo.merged_paths("HEAD~1").unwrap().is_empty());
     }
 }

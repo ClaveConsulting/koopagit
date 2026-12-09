@@ -3534,6 +3534,7 @@ dependencies = [
  "encoding_rs",
  "gix",
  "regex",
+ "serde_json",
  "syntect",
  "tempfile",
  "thiserror 2.0.21",

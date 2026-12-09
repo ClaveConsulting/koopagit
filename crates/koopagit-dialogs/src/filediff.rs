@@ -57,14 +57,7 @@ pub fn matches_filter(f: &ChangedFile, filter: &str) -> bool {
 }
 
 fn to_row(f: &ChangedFile) -> FileRow {
-    let kind = match f.action {
-        Action::Added | Action::Copied => 1,
-        Action::Deleted | Action::Missing => 2,
-        Action::Modified => 3,
-        Action::Unmerged => 4,
-        Action::Renamed => 5,
-        Action::Unversioned | Action::Ignored => 6,
-    };
+    let kind = crate::filelist::kind(f.action);
     let stat = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
     FileRow {
         path: row_name(f).into(),
