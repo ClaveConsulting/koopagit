@@ -46,6 +46,10 @@ platform forces a change.
 - **Sync dialog**: Push notes, Compare tags, Ref List, the Submodule and Stash split buttons, and Apply/Email Patch are not implemented yet. Shift+click shortcuts to the full Pull/Fetch/Push dialogs are not available.
 - **Sync In/Out ChangeList tabs**: filled when the dialog opens or the refs change, from the merge base of the local and remote branch (In: merge base → remote; Out: merge base → local). Upstream fills In ChangeList only after a pull/fetch, from the old and new remote hash. The Conflicts tab is not implemented.
 - **Pull "Merge unrelated histories" and "Reset" post-buttons**: not offered. The post-command buttons launch `/command:` invocations, and TortoiseGit has no command-line form for these two actions.
+- **Askpass helper**: `koopagit-askpass`, not `SshAskPass.exe`. KoopaGit sets `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_ASK_YESNO` and `SSH_ASKPASS_REQUIRE=force`, but not `DISPLAY=:9999`. On Linux a fake display would break programs git starts that need the real one, such as a graphical `pinentry` for signing. OpenSSH 8.4 and newer use the helper through `SSH_ASKPASS_REQUIRE=force` without `DISPLAY`; an older ssh behaves as before (no prompt).
+- **Askpass text box length**: no 255-character limit, so long access tokens fit.
+- **Askpass Cancel** writes nothing to stdout and exits 1, where SshAskPass writes a newline and exits -1. Git and ssh treat both as a cancel.
+- **Askpass Yes / No questions** (unknown host key, "Should I try again?") use KoopaGit's message box, not a Windows task dialog.
 - **Fetch/Pull "Launch Rebase After Fetch"** opens `/command:rebase /upstream:<ref>` after the fetch, instead of opening the Rebase dialog in-process.
 - **Abort in the progress and Sync dialogs**: upstream sends Ctrl+C, waits up to 10 s, then terminates the process tree. KoopaGit on Unix sends SIGTERM to git's process group, waits up to 10 s, then sends SIGKILL. On Windows it terminates git's Job Object at once. Reason: KoopaGit's dialogs have no console to send Ctrl+C through, and on Unix SIGTERM is the signal git cleans up its lock files on.
 

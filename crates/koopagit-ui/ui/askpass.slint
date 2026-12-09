@@ -1,0 +1,50 @@
+// SshAskPass's text box: the prompt git or ssh passed, one edit box and OK / Cancel.
+import { Button, LineEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { KoopaWindow } from "window.slint";
+import { DialogKeys } from "keys.slint";
+
+export component AskPassDialog inherits KoopaWindow {
+    in property <string> dialog-title;
+    in property <string> prompt;
+    in-out property <string> value;
+    in property <bool> masked;
+    callback ok();
+    callback cancel();
+    title: root.dialog-title;
+    min-width: 440px;
+    forward-focus: edit;
+    DialogKeys {
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
+        VerticalBox {
+            Text {
+                text: root.prompt;
+                wrap: word-wrap;
+            }
+            edit := LineEdit {
+                text <=> root.value;
+                input-type: root.masked ? InputType.password : InputType.text;
+                accepted => {
+                    root.ok();
+                }
+            }
+            HorizontalBox {
+                padding: 0;
+                alignment: end;
+                Button {
+                    text: "OK";
+                    primary: true;
+                    clicked => {
+                        root.ok();
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+            }
+        }
+    }
+}

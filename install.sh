@@ -23,7 +23,7 @@ MIN_NAUTILUS=43
 REPO_URL=https://github.com/ClaveConsulting/koopagit.git
 FINDER_EXT_ID=dev.koopagit.FinderSync
 MARKER="# added by the KoopaGit installer"
-CRATES="koopagit-shell koopagit-proc koopagit-merge"
+CRATES="koopagit-shell koopagit-proc koopagit-merge koopagit-askpass"
 
 mode=install
 assume_yes=0
@@ -778,7 +778,7 @@ print_plan() {
         plan_row Command "$(tilde "$bin_dir")/koopagit"
         plan_row Finder 'enable the KoopaGit extension (Finder restarts)'
     else
-        plan_row 'Install to' "$(tilde "$cargo_bin")  (koopagit-shell, koopagit-proc, koopagit-merge)"
+        plan_row 'Install to' "$(tilde "$cargo_bin")  (koopagit-shell, koopagit-proc, koopagit-merge, koopagit-askpass)"
         if [ "$link_cmd" = 1 ]; then plan_row Command "$(tilde "$bin_dir")/koopagit"; else plan_row Command 'none'; fi
         if [ "$with_nautilus" = 1 ]; then
             n='menus and emblems'
@@ -1126,7 +1126,7 @@ uninstall() {
             [ -d "$d/KoopaGit.app" ] && info "$(tilde "$d")/KoopaGit.app and its Finder extension" && found=1
         done
     else
-        [ -x "$cargo_bin/koopagit-proc" ] && info "$(tilde "$cargo_bin")/koopagit-{shell,proc,merge}" && found=1
+        [ -x "$cargo_bin/koopagit-proc" ] && info "$(tilde "$cargo_bin")/koopagit-{shell,proc,merge,askpass}" && found=1
         [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/koopagit_nautilus.py" ] &&
             info "The Nautilus extension and emblems" && found=1
     fi

@@ -17,7 +17,7 @@ arch=$(uname -m)
 target="$arch-apple-macos12.0"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 
-cargo build --release --manifest-path "$root/Cargo.toml" -p koopagit-shell -p koopagit-proc -p koopagit-merge
+cargo build --release --manifest-path "$root/Cargo.toml" -p koopagit-shell -p koopagit-proc -p koopagit-merge -p koopagit-askpass
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$appex/Contents/MacOS"
@@ -27,7 +27,7 @@ cp "$here/Host/Info.plist" "$app/Contents/Info.plist"
 cp "$here/Host/AppIcon.icns" "$app/Contents/Resources/"
 xcrun swiftc -O -sdk "$sdk" -target "$target" \
     -o "$app/Contents/MacOS/KoopaGit" "$here/Host/main.swift"
-for bin in koopagit-shell koopagit-proc koopagit-merge; do
+for bin in koopagit-shell koopagit-proc koopagit-merge koopagit-askpass; do
     cp "$root/target/release/$bin" "$app/Contents/MacOS/"
 done
 
@@ -43,7 +43,7 @@ xcrun swiftc -O -sdk "$sdk" -target "$target" -parse-as-library \
 
 # Sign inside-out: helpers, extension (sandboxed), then the app.
 codesign --force --sign - "$app/Contents/MacOS/koopagit-shell" "$app/Contents/MacOS/koopagit-proc" \
-    "$app/Contents/MacOS/koopagit-merge"
+    "$app/Contents/MacOS/koopagit-merge" "$app/Contents/MacOS/koopagit-askpass"
 codesign --force --sign - --entitlements "$here/FinderSync/FinderSync.entitlements" "$appex"
 codesign --force --sign - "$app"
 
