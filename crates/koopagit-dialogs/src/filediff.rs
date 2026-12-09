@@ -371,9 +371,12 @@ fn build(
         let state = state.clone();
         let weak = dlg.as_weak();
         let rows_model = rows_model.clone();
-        let menu = menu.clone();
+        // Weak: `menu.reload` holds `reload`, which holds this closure.
+        let menu = Rc::downgrade(&menu);
         Rc::new(move || {
-            let Some(d) = weak.upgrade() else { return };
+            let (Some(d), Some(menu)) = (weak.upgrade(), menu.upgrade()) else {
+                return;
+            };
             let kept = menu.current_path();
             let mut st = state.borrow_mut();
             let filter = d.get_filter_text().to_string();
@@ -419,7 +422,10 @@ fn build(
                 if !rev.is_empty() && repo.resolve_commit(rev).is_none() {
                     // IDS_PROC_REFINVALID
                     d.set_list_text(format!("\"{rev}\" is invalid.").into());
-                    d.set_rows(ModelRc::default());
+                    // Empty the shared model rather than replacing it, so
+                    // the next reload still reaches the dialog.
+                    state.borrow_mut().files.clear();
+                    apply_filter();
                     return;
                 }
             }
@@ -751,7 +757,9 @@ impl ChangedFilesMenu {
     fn current_path(&self) -> Option<String> {
         let row = self.sel.borrow().current()?;
         let st = self.state.borrow();
-        st.filtered.get(row).map(|&i| st.files[i].path.clone())
+        // `filtered` may still index files a failed reload just cleared.
+        let &i = st.filtered.get(row)?;
+        st.files.get(i).map(|f| f.path.clone())
     }
 
     fn select_row(&self, row: usize) {
