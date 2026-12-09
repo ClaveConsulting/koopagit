@@ -398,6 +398,7 @@ mod tests {
 }
 
 pub mod filediff;
+pub mod progresslist;
 pub mod repobrowser;
 pub mod worktree;
 // Menu builders (worker C).

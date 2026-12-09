@@ -1822,7 +1822,7 @@ impl FileListMenu {
                 };
                 // `CGitStatusListCtrl::OpenFile` (GitStatusListCtrl.cpp:4673).
                 match action {
-                    A::OpenWith => open_with(&file),
+                    A::OpenWith => crate::osopen::open_with(&file),
                     A::ViewRev => crate::editor::launch(&file)?,
                     _ => open_path(&file),
                 }
@@ -2118,39 +2118,6 @@ fn explore_to(p: &Path) {
     };
     if let Err(e) = r {
         eprintln!("koopagit: explore {}: {e}", p.display());
-    }
-}
-
-/// "Open with...": the Windows "Open with" dialog; elsewhere an application picker.
-fn open_with(p: &Path) {
-    if cfg!(windows) {
-        let _ = koopagit_core::process::spawn_detached(
-            std::process::Command::new("rundll32")
-                .arg("shell32.dll,OpenAs_RunDLL")
-                .arg(p),
-        );
-        return;
-    }
-    let apps = if cfg!(target_os = "macos") {
-        Some(PathBuf::from("/Applications"))
-    } else {
-        Some(PathBuf::from("/usr/bin"))
-    };
-    let Some(app) = crate::pick::open_file("Open with", apps.as_deref(), &[]) else {
-        return;
-    };
-    let r = if cfg!(target_os = "macos") {
-        koopagit_core::process::spawn_detached(
-            std::process::Command::new("open")
-                .arg("-a")
-                .arg(&app)
-                .arg(p),
-        )
-    } else {
-        koopagit_core::process::spawn_detached(std::process::Command::new(&app).arg(p))
-    };
-    if let Err(e) = r {
-        eprintln!("koopagit: open with {}: {e}", app.display());
     }
 }
 

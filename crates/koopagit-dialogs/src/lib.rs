@@ -26,6 +26,7 @@ pub mod format;
 pub mod geometry;
 pub mod gitrun;
 pub mod help;
+pub mod listprogress;
 pub mod msgbox;
 pub mod osopen;
 pub mod output;

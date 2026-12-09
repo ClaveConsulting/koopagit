@@ -438,12 +438,7 @@ fn start_inner(
         let ok = ok && !thread_runner.is_aborted();
         *thread_success.lock().unwrap() = ok;
         let text = thread_output.lock().unwrap().text();
-        let actions: Vec<PostAction> = job
-            .post_actions
-            .iter()
-            .filter(|a| a.when.matches(ok, &text))
-            .cloned()
-            .collect();
+        let actions = offered(&job.post_actions, ok, &text);
         let close = job.close_on_end.closes(ok, !actions.is_empty());
         // The callback is queued apart from the window update, so it runs even when the
         // progress window was closed and dropped before the job ended. When the event loop
@@ -478,18 +473,9 @@ fn start_inner(
             d.set_failed(!ok);
             d.set_percent(100);
             d.set_current_line(if ok { "Success".to_owned() } else { failure }.into());
-            let (labels, keys): (Vec<SharedString>, Vec<SharedString>) = actions
-                .iter()
-                .map(|a| {
-                    let (label, key) = crate::msgbox::split_mnemonic(&post_caption(&a.label));
-                    (
-                        label.into(),
-                        key.map(String::from).unwrap_or_default().into(),
-                    )
-                })
-                .unzip();
-            d.set_post_actions(ModelRc::new(VecModel::from(labels)));
-            d.set_post_keys(ModelRc::new(VecModel::from(keys)));
+            let (labels, keys) = post_models(&actions);
+            d.set_post_actions(labels);
+            d.set_post_keys(keys);
             let w = d.as_weak();
             let clicked = POST_CLICKED.with(|m| m.borrow_mut().remove(&id));
             d.on_post_action(move |i| {
@@ -497,24 +483,7 @@ fn start_inner(
                     if let Some(c) = &clicked {
                         c.set(true);
                     }
-                    if let Some(local) = &a.local {
-                        run_local(local, post_git.workdir());
-                    } else if a.git.is_empty() && a.prepare.is_none() {
-                        spawn_launcher(&a.invocation);
-                        a.more.iter().for_each(spawn_launcher);
-                    } else {
-                        let follow_up = ProgressJob {
-                            title: a.label.replace('&', ""),
-                            git: post_git.clone(),
-                            commands: a.git.clone(),
-                            post_actions: Vec::new(),
-                            close_on_end: default_close_on_end(),
-                            prepare: a.prepare.clone(),
-                        };
-                        if let Err(e) = start(follow_up, |_| {}) {
-                            eprintln!("koopagit: {e}");
-                        }
-                    }
+                    run_post_action(a, &post_git);
                     if let Some(d) = w.upgrade() {
                         let _ = d.hide();
                     }
@@ -554,6 +523,62 @@ fn run_local(action: &LocalAction, workdir: &std::path::Path) {
     if let Err(e) = result {
         eprintln!("koopagit: {e}");
     }
+}
+
+/// A post-command button's click: runs its local action, launches its
+/// command and any further ones, or opens a git command window for its
+/// `git` or `prepare` commands.
+pub(crate) fn run_post_action(a: &PostAction, git: &Git) {
+    if let Some(local) = &a.local {
+        run_local(local, git.workdir());
+        return;
+    }
+    if a.git.is_empty() && a.prepare.is_none() {
+        spawn_launcher(&a.invocation);
+        a.more.iter().for_each(spawn_launcher);
+        return;
+    }
+    let follow_up = ProgressJob {
+        title: a.label.replace('&', ""),
+        git: git.clone(),
+        commands: a.git.clone(),
+        post_actions: Vec::new(),
+        close_on_end: default_close_on_end(),
+        prepare: a.prepare.clone(),
+    };
+    if let Err(e) = start(follow_up, |_| {}) {
+        eprintln!("koopagit: {e}");
+    }
+}
+
+/// The buttons offered at the end of a job: those whose `When` matches the
+/// result. `FailureWith` and `FailureWithout` look in `output`.
+pub(crate) fn offered(actions: &[PostAction], ok: bool, output: &str) -> Vec<PostAction> {
+    actions
+        .iter()
+        .filter(|a| a.when.matches(ok, output))
+        .cloned()
+        .collect()
+}
+
+/// The post-command buttons' captions and access letters, for the window.
+pub(crate) fn post_models(
+    actions: &[PostAction],
+) -> (ModelRc<SharedString>, ModelRc<SharedString>) {
+    let (labels, keys): (Vec<SharedString>, Vec<SharedString>) = actions
+        .iter()
+        .map(|a| {
+            let (label, key) = crate::msgbox::split_mnemonic(&post_caption(&a.label));
+            (
+                label.into(),
+                key.map(String::from).unwrap_or_default().into(),
+            )
+        })
+        .unzip();
+    (
+        ModelRc::new(VecModel::from(labels)),
+        ModelRc::new(VecModel::from(keys)),
+    )
 }
 
 /// What the label says when git never ran or never finished.

@@ -92,6 +92,7 @@ pub mod names {
     pub const REV_GRAPH: &str = "RevisionGraphDlg";
     pub const WORKING_TREE: &str = "WorkingTreeDlg";
     pub const PROGRESS: &str = "GITProgressDlg";
+    pub const LIST_PROGRESS: &str = "GitProgressListDlg";
     pub const MERGE_DIFF: &str = "KoopaGitMergeDiff";
     pub const MERGE_CONFLICT: &str = "KoopaGitMergeConflict";
     pub const UDIFF: &str = "KoopaGitUDiff";
