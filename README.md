@@ -97,6 +97,7 @@ options. The installer then builds that clone instead of downloading one.
 | `--check` / `-Check` | Report what's installed and what's missing |
 | `--uninstall` / `-Uninstall` | Remove KoopaGit (asks before deleting your settings) |
 | `--yes` / `-Yes` | Install with the recommended setup without asking |
+| `--update` / `-Update` | Update the existing installation with its current settings, without asking |
 | `-Explorer` (Windows only) | Register the Explorer extension without asking |
 | `-Dest <folder>` (Windows only) | Install somewhere other than `C:\Program Files\KoopaGit` |
 
