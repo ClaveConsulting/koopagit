@@ -743,11 +743,8 @@ impl Ui {
                 let r = self.with_seq(|seq, repo| seq.continue_with(repo, msg.as_deref()));
                 self.after(r);
             }
-            Stage::Finished => {
-                if let Some(d) = self.dlg() {
-                    let _ = d.hide();
-                }
-            }
+            // Done closes like Close, so a stash still held is restored or asked about.
+            Stage::Finished => self.abort(),
         }
     }
 
