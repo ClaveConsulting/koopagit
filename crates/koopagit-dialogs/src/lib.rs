@@ -150,10 +150,9 @@ fn common_dir(paths: &[PathBuf]) -> Option<PathBuf> {
 /// a failed spawn must not take down the current dialog.
 pub fn spawn_launcher(invocation: &Invocation) {
     let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
-    if let Err(e) = std::process::Command::new(exe)
-        .args(invocation.to_args())
-        .spawn()
-    {
+    if let Err(e) = koopagit_core::process::spawn_detached(
+        std::process::Command::new(exe).args(invocation.to_args()),
+    ) {
         eprintln!("koopagit: failed to launch {:?}: {e}", invocation.command);
     }
 }

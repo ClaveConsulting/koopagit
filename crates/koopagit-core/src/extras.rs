@@ -948,8 +948,25 @@ mod tests {
     fn changed_files_reports_a_failed_index_refresh() {
         let (dir, repo) = fixture();
         let o = DiffOptions::default();
+        // `update-index --refresh` takes `index.lock` only when it has to rewrite the
+        // index, which needs a tracked file whose stat data is stale but whose content
+        // is the same. Without this, a slow machine never needs the lock and the call
+        // succeeds.
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("a.txt"))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(file);
         std::fs::write(dir.path().join(".git/index.lock"), "").unwrap();
         assert!(repo.changed_files("HEAD", "", &o, false).is_err());
+        std::fs::remove_file(dir.path().join(".git/index.lock")).unwrap();
+        assert!(
+            repo.changed_files("HEAD", "", &o, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -154,7 +154,8 @@ pub fn help() -> DialogResult<i32> {
     } else {
         "xdg-open"
     };
-    if std::process::Command::new(opener).arg(url).spawn().is_err() {
+    if koopagit_core::process::spawn_detached(std::process::Command::new(opener).arg(url)).is_err()
+    {
         msgbox::info("KoopaGit", url);
     }
     Ok(0)

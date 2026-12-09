@@ -174,7 +174,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         };
         let merge = |args: Vec<String>| {
             let exe = crate::diffcmd::sibling_exe("koopagit-merge");
-            if let Err(e) = std::process::Command::new(exe).args(args).spawn() {
+            if let Err(e) =
+                koopagit_core::process::spawn_detached(std::process::Command::new(exe).args(args))
+            {
                 eprintln!("koopagit: {e}");
             }
         };

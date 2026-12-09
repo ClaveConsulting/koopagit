@@ -21,8 +21,8 @@ pub fn configured(settings: &Settings) -> Option<String> {
 /// (`CAppUtils::LaunchAlternativeEditor`, AppUtils.cpp:684).
 pub fn launch(path: &Path) -> std::io::Result<()> {
     match configured(&Settings::load_default()) {
-        Some(editor) => Command::new(editor).arg(path).spawn().map(drop),
-        None => platform::command(path).spawn().map(drop),
+        Some(editor) => koopagit_core::process::spawn_detached(Command::new(editor).arg(path)),
+        None => koopagit_core::process::spawn_detached(&mut platform::command(path)),
     }
 }
 

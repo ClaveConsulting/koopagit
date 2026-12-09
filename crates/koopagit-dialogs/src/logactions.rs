@@ -733,10 +733,9 @@ fn show_patch_text(id: &str, text: &str) {
     }
     drop(f);
     let exe = crate::diffcmd::sibling_exe("koopagit-merge");
-    if let Err(e) = std::process::Command::new(exe)
-        .arg(format!("/diff:{}", file.to_string_lossy()))
-        .spawn()
-    {
+    if let Err(e) = koopagit_core::process::spawn_detached(
+        std::process::Command::new(exe).arg(format!("/diff:{}", file.to_string_lossy())),
+    ) {
         eprintln!("koopagit: {e}");
     }
 }

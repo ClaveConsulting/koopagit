@@ -14,7 +14,7 @@ pub fn open(path: &Path) -> std::io::Result<()> {
     } else {
         Command::new("xdg-open")
     };
-    c.arg(path).spawn().map(|_| ())
+    koopagit_core::process::spawn_detached(c.arg(path))
 }
 
 /// Shows `path` in the file manager (`CAppUtils::ExploreTo`): a folder is
@@ -24,12 +24,11 @@ pub fn explore_to(path: &Path) -> std::io::Result<()> {
         return open(path);
     }
     if cfg!(target_os = "macos") {
-        Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
+        koopagit_core::process::spawn_detached(Command::new("open").arg("-R").arg(path))
     } else if cfg!(windows) {
-        Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn()
-            .map(|_| ())
+        koopagit_core::process::spawn_detached(
+            Command::new("explorer").arg(format!("/select,{}", path.display())),
+        )
     } else {
         open(path.parent().unwrap_or(path))
     }
