@@ -124,7 +124,10 @@ export component LogDialog inherits KoopaWindow {
     in property <bool> lane-colors-default: true;
 
     callback refresh();
+    // Filter now: Enter, and Escape clearing the text.
     callback filter-changed();
+    // The text or a filter option changed: filter after a pause.
+    callback filter-edited();
     callback labels-changed();
     // Left click with modifiers: (row, toggle (Ctrl/Cmd), range (Shift)).
     callback row-pressed(int, bool, bool);
@@ -298,7 +301,7 @@ export component LogDialog inherits KoopaWindow {
                         + (root.filter-sha ? "SHA-1, " : "")
                         + (root.filter-refs ? "Refname, " : "")
                         + (root.filter-notes ? "Notes" : "");
-                    edited => { root.filter-changed(); }
+                    edited => { root.filter-edited(); }
                     accepted => { root.filter-changed(); }
                 }
                 Button { text: "▾"; width: 28px; clicked => { filter-popup.show(); } }
@@ -595,17 +598,17 @@ export component LogDialog inherits KoopaWindow {
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
-                CheckBox { text: "Subject"; checked <=> root.filter-subject; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Messages"; checked <=> root.filter-messages; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Paths"; checked <=> root.filter-paths; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Authors"; checked <=> root.filter-authors; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Emails"; checked <=> root.filter-emails; toggled => { root.filter-changed(); } }
-                CheckBox { text: "SHA-1"; checked <=> root.filter-sha; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Refname"; checked <=> root.filter-refs; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Notes"; checked <=> root.filter-notes; toggled => { root.filter-changed(); } }
+                CheckBox { text: "Subject"; checked <=> root.filter-subject; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Messages"; checked <=> root.filter-messages; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Paths"; checked <=> root.filter-paths; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Authors"; checked <=> root.filter-authors; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Emails"; checked <=> root.filter-emails; toggled => { root.filter-edited(); } }
+                CheckBox { text: "SHA-1"; checked <=> root.filter-sha; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Refname"; checked <=> root.filter-refs; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Notes"; checked <=> root.filter-notes; toggled => { root.filter-edited(); } }
                 Rectangle { height: 1px; background: Theme.border; }
-                CheckBox { text: "Use regular expression"; checked <=> root.filter-regex; toggled => { root.filter-changed(); } }
-                CheckBox { text: "Case-sensitive"; checked <=> root.filter-case; toggled => { root.filter-changed(); } }
+                CheckBox { text: "Use regular expression"; checked <=> root.filter-regex; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Case-sensitive"; checked <=> root.filter-case; toggled => { root.filter-edited(); } }
             }
         }
     }

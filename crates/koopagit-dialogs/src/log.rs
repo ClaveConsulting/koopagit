@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -242,12 +242,38 @@ fn wc_entry(head: &str, name: &str, email: &str) -> LogEntry {
     }
 }
 
-/// Per-commit changed paths and notes, fetched for the Paths/Notes filters.
-type Extra = HashMap<String, (Vec<String>, String)>;
+/// One commit's changed paths and notes, fetched for the Paths/Notes filters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Extra {
+    /// The changed paths, one per line.
+    paths: Box<str>,
+    notes: Box<str>,
+}
 
-/// Loads changed paths and notes for `ids` with one `git log --no-walk --stdin`.
-fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
-    let mut out = Extra::new();
+/// How long typing in the filter box waits before filtering (`LOGFILTER_TIMER`).
+const FILTER_DELAY_MS: u64 = 1000;
+
+/// Commits per paths/notes `git` run: the most output held at once.
+const EXTRA_CHUNK: usize = 1000;
+
+/// Loads changed paths and notes for `ids`, [`EXTRA_CHUNK`] commits per run.
+fn load_extra(workdir: &Path, ids: &[String]) -> HashMap<String, Extra> {
+    load_extra_in(workdir, ids, EXTRA_CHUNK)
+}
+
+fn load_extra_in(workdir: &Path, ids: &[String], chunk: usize) -> HashMap<String, Extra> {
+    let mut out = HashMap::new();
+    for part in ids.chunks(chunk) {
+        let part: Vec<&str> = part.iter().map(String::as_str).collect();
+        out.extend(load_extra_chunk(workdir, &part));
+    }
+    out
+}
+
+/// Loads changed paths and notes for `ids` with one `git log --no-walk --stdin`;
+/// a failed run gives an empty map.
+fn load_extra_chunk(workdir: &Path, ids: &[&str]) -> HashMap<String, Extra> {
+    let mut out = HashMap::new();
     if ids.is_empty() {
         return out;
     }
@@ -280,11 +306,199 @@ fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect();
-        out.insert(id.trim().to_owned(), (paths, notes.trim().to_owned()));
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.insert(
+            id.trim().to_owned(),
+            Extra {
+                paths: paths.into(),
+                notes: notes.trim().into(),
+            },
+        );
     }
     out
+}
+
+/// One entry's paths and notes in the filter worker's cache.
+enum Slot {
+    NotLoaded,
+    /// The chunk's output did not name the commit: no paths, no notes.
+    Missing,
+    Loaded(Extra),
+}
+
+/// The filter worker's paths and notes, for one loaded history.
+struct ExtraCache {
+    load: u64,
+    /// One slot per entry of that load, by entry index.
+    slots: Vec<Slot>,
+}
+
+impl ExtraCache {
+    /// The cache for a request of `load` over `len` entries; a different
+    /// load starts empty, so an edited note is read again after a reload.
+    fn for_load(cache: &mut Option<ExtraCache>, load: u64, len: usize) -> &mut ExtraCache {
+        if cache.as_ref().is_some_and(|c| c.load != load) {
+            *cache = None;
+        }
+        cache.get_or_insert_with(|| ExtraCache {
+            load,
+            slots: (0..len).map(|_| Slot::NotLoaded).collect(),
+        })
+    }
+
+    /// No filter runs: keep the cache only for the same load with Paths or
+    /// Notes ticked.
+    fn idle(cache: &mut Option<ExtraCache>, load: u64, keep_extra: bool) {
+        if !keep_extra || cache.as_ref().is_some_and(|c| c.load != load) {
+            *cache = None;
+        }
+    }
+
+    /// Loads the slots not loaded yet, `chunk` commits per `load_chunk` call;
+    /// `false` when the request turned stale first.
+    fn fill(
+        &mut self,
+        entries: &[LogEntry],
+        chunk: usize,
+        load_chunk: &mut dyn FnMut(&[&str]) -> HashMap<String, Extra>,
+        stale: &dyn Fn() -> bool,
+    ) -> bool {
+        let todo: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, slot)| {
+                matches!(slot, Slot::NotLoaded) && entries.get(i).is_some_and(|e| !is_wc(e))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for part in todo.chunks(chunk.max(1)) {
+            if stale() {
+                return false;
+            }
+            let ids: Vec<&str> = part.iter().map(|&i| entries[i].id.as_str()).collect();
+            let mut got = load_chunk(&ids);
+            for &i in part {
+                self.slots[i] = match got.remove(&entries[i].id) {
+                    Some(x) => Slot::Loaded(x),
+                    None => Slot::Missing,
+                };
+            }
+        }
+        true
+    }
+
+    /// Entry `i`'s paths and notes, `None` when they are not known.
+    fn get(&self, i: usize) -> (Option<&str>, Option<&str>) {
+        match self.slots.get(i) {
+            Some(Slot::Loaded(x)) => (Some(&x.paths), Some(&x.notes)),
+            _ => (None, None),
+        }
+    }
+}
+
+/// Entries between two stale checks of a filter run.
+const STALE_CHECK: usize = 1024;
+
+/// The visible entries of load `load` for `matcher`, loading paths and notes
+/// into `cache` first when the matcher needs them; `None` when the request
+/// turned stale. The working-tree row is always visible.
+fn run_filter(
+    cache: &mut Option<ExtraCache>,
+    load: u64,
+    entries: &[LogEntry],
+    matcher: &history::LogMatcher,
+    chunk: usize,
+    load_chunk: &mut dyn FnMut(&[&str]) -> HashMap<String, Extra>,
+    stale: &dyn Fn() -> bool,
+) -> Option<Vec<usize>> {
+    if matcher.needs_extra() {
+        if !ExtraCache::for_load(cache, load, entries.len()).fill(entries, chunk, load_chunk, stale)
+        {
+            return None;
+        }
+    } else {
+        *cache = None;
+    }
+    let mut visible = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if i % STALE_CHECK == 0 && stale() {
+            return None;
+        }
+        let (paths, notes) = cache.as_ref().map_or((None, None), |c| c.get(i));
+        if is_wc(e) || matcher.matches(e, paths, notes) {
+            visible.push(i);
+        }
+    }
+    Some(visible)
+}
+
+/// A request to the filter worker.
+enum FilterWork {
+    /// No filtering: makes a running filter stale and lets the worker drop
+    /// its cache. `keep_extra`: Paths or Notes is ticked.
+    Idle { load: u64, keep_extra: bool },
+    Filter {
+        load: u64,
+        entries: Arc<Vec<LogEntry>>,
+        matcher: history::LogMatcher,
+        workdir: PathBuf,
+    },
+}
+
+/// The visible entries of history load `load`.
+struct FilterMsg {
+    load: u64,
+    visible: Vec<usize>,
+}
+
+/// Serves one filter request on the filter worker.
+fn filter_work(cache: &mut Option<ExtraCache>, req: FilterWork, emit: &Emit<FilterMsg>) {
+    match req {
+        FilterWork::Idle { load, keep_extra } => ExtraCache::idle(cache, load, keep_extra),
+        FilterWork::Filter {
+            load,
+            entries,
+            matcher,
+            workdir,
+        } => {
+            let visible = run_filter(
+                cache,
+                load,
+                &entries,
+                &matcher,
+                EXTRA_CHUNK,
+                &mut |ids| load_extra_chunk(&workdir, ids),
+                &|| emit.is_stale(),
+            );
+            if let Some(visible) = visible {
+                emit.send(FilterMsg { load, visible });
+            }
+        }
+    }
+}
+
+/// Installs a filter result: load number, visible entries, whether a filter
+/// text is set, and the invalid regular expression's message.
+type Install = dyn Fn(u64, Vec<usize>, bool, Option<String>);
+
+/// A loaded history waiting for its filter result.
+struct PendingLoad {
+    load: u64,
+    entries: Arc<Vec<LogEntry>>,
+    graph: Vec<GraphRow>,
+    head: Option<String>,
+    repo_state: RepoState,
+}
+
+/// What follows installing the newest filter result.
+#[derive(Clone, Copy)]
+enum After {
+    /// Select row 0 when there is one.
+    SelectFirst,
+    /// Select the highlighted or HEAD row, as a history load does.
+    RestoreRow,
 }
 
 /// The Log's file list: the single-version menu, or for several commits
@@ -693,8 +907,19 @@ impl Model for LogRows {
 }
 
 struct State {
-    /// Loaded rows; index 0 is the working-tree row when present.
-    entries: Vec<LogEntry>,
+    /// Loaded rows; index 0 is the working-tree row when present. Replaced
+    /// whole, so a filter request takes a cheap clone.
+    entries: Arc<Vec<LogEntry>>,
+    /// Number of the newest history load, installed or pending.
+    load: u64,
+    /// Number of the history load in `entries`.
+    installed: u64,
+    /// A history load is running on the history worker.
+    fetching: bool,
+    /// A loaded history waiting for its filter result.
+    pending: Option<PendingLoad>,
+    /// The follow-up of the newest filter request.
+    after: After,
     /// The graph over all of `entries`, computed by the loader.
     graph: Vec<GraphRow>,
     /// Whether rows draw `graph` (no filter text, so every entry is shown).
@@ -715,7 +940,6 @@ struct State {
     /// Visible rows visited, for "Selection History" jumps.
     history: Vec<usize>,
     mode: RefMode,
-    extra: Extra,
     repo_state: RepoState,
     highlight: Option<String>,
     /// Row whose menu was built with Shift held (not observable; always false).
@@ -912,7 +1136,12 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     };
 
     let state = Rc::new(RefCell::new(State {
-        entries: Vec::new(),
+        entries: Arc::default(),
+        load: 0,
+        installed: 0,
+        fetching: false,
+        pending: None,
+        after: After::SelectFirst,
         graph: Vec::new(),
         draw_graph: true,
         labels: LabelFilter::ALL,
@@ -925,7 +1154,6 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         shown: Selection::default(),
         history: Vec::new(),
         mode,
-        extra: Extra::new(),
         repo_state: repo.state(),
         // `/rev` may be any revision expression; select the commit it names.
         highlight: inv.get("rev").and_then(|r| {
@@ -1262,93 +1490,6 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let ref_history_key = format!(r"History\LogRefs\{wd_key}");
     let ref_history = Rc::new(RefCell::new(settings.history(&ref_history_key, "ref")));
 
-    // Rebuilds the visible rows from `entries` and the filter.
-    let apply_filter = {
-        let state = state.clone();
-        let rows_model = rows_model.clone();
-        let weak = dlg.as_weak();
-        let menu_cache = menu_cache.clone();
-        let workdir = workdir.clone();
-        Rc::new(move || {
-            let Some(d) = weak.upgrade() else { return };
-            let filter = LogFilter {
-                text: d.get_filter_text().to_string(),
-                fields: FilterFields {
-                    subject: d.get_filter_subject(),
-                    messages: d.get_filter_messages(),
-                    authors: d.get_filter_authors(),
-                    emails: d.get_filter_emails(),
-                    sha1: d.get_filter_sha(),
-                    refnames: d.get_filter_refs(),
-                    paths: d.get_filter_paths(),
-                    notes: d.get_filter_notes(),
-                },
-                case_sensitive: d.get_filter_case(),
-                regex: d.get_filter_regex(),
-            };
-            let filter_error = filter.compile().err();
-            d.set_filter_error(filter_error.is_some());
-            let labels = LabelFilter {
-                tags: d.get_show_tags(),
-                local: d.get_show_local_branches(),
-                remote: d.get_show_remote_branches(),
-                other: d.get_show_other_refs(),
-            };
-            let mut st = state.borrow_mut();
-            if !filter.text.is_empty() && (filter.fields.paths || filter.fields.notes) {
-                let missing: Vec<String> = st
-                    .entries
-                    .iter()
-                    .filter(|e| !is_wc(e) && !st.extra.contains_key(&e.id))
-                    .map(|e| e.id.clone())
-                    .collect();
-                let loaded = load_extra(&workdir, &missing);
-                st.extra.extend(loaded);
-            }
-            let visible: Vec<usize> = st
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    if is_wc(e) {
-                        return true;
-                    }
-                    let extra = st.extra.get(&e.id);
-                    filter.matches_with(
-                        e,
-                        extra.map(|x| x.0.as_slice()),
-                        extra.map(|x| x.1.as_str()),
-                    )
-                })
-                .map(|(i, _)| i)
-                .collect();
-            // Without filter text every entry is visible, so the loaded
-            // graph fits; a filtered list draws no graph.
-            let filtering = !filter.text.is_empty();
-            let graph: &[GraphRow] = if filtering { &[] } else { &st.graph };
-            d.set_graph_width(graph_width(graph));
-            rows_model
-                .row_height
-                .set(d.global::<crate::Theme>().get_row_height());
-            st.draw_graph = !filtering;
-            st.labels = labels;
-            st.visible = visible;
-            st.sel = Selection::default();
-            st.shown = Selection::default();
-            menu_cache.invalidate();
-            d.set_info_text(
-                match filter_error {
-                    Some(err) => format!("Invalid regular expression: {err}"),
-                    None => info_text(&st),
-                }
-                .into(),
-            );
-            // The model reads the state; release it first.
-            drop(st);
-            rows_model.reset();
-        })
-    };
-
     // Reflects the selection in the model, shows the current row's details
     // and asks the worker for the selection's files and diff.
     let show_selection = {
@@ -1432,13 +1573,165 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     };
     *files_refresh.borrow_mut() = Some(show_selection.clone());
 
+    // Installs the visible entries of history load `load`: a pending load
+    // becomes the current one first; a result for any other load is
+    // dropped. `filtering`: a filter text is set (no graph is drawn);
+    // `error`: the invalid regular expression's message.
+    let install: Rc<Install> = {
+        let state = state.clone();
+        let rows_model = rows_model.clone();
+        let weak = dlg.as_weak();
+        let menu_cache = menu_cache.clone();
+        let show_selection = show_selection.clone();
+        Rc::new(move |load, visible, filtering, error| {
+            let Some(d) = weak.upgrade() else { return };
+            let labels = LabelFilter {
+                tags: d.get_show_tags(),
+                local: d.get_show_local_branches(),
+                remote: d.get_show_remote_branches(),
+                other: d.get_show_other_refs(),
+            };
+            let mut st = state.borrow_mut();
+            if let Some(p) = st.pending.take_if(|p| p.load == load) {
+                st.entries = p.entries;
+                st.graph = p.graph;
+                st.head = p.head;
+                st.repo_state = p.repo_state;
+                st.installed = p.load;
+                if !st.fetching {
+                    d.set_loading(false);
+                }
+            } else if load != st.installed {
+                return;
+            }
+            // Without filter text every entry is visible, so the loaded
+            // graph fits; a filtered list draws no graph.
+            let graph: &[GraphRow] = if filtering { &[] } else { &st.graph };
+            d.set_graph_width(graph_width(graph));
+            rows_model
+                .row_height
+                .set(d.global::<crate::Theme>().get_row_height());
+            st.draw_graph = !filtering;
+            st.labels = labels;
+            st.visible = visible;
+            st.sel = Selection::default();
+            st.shown = Selection::default();
+            menu_cache.invalidate();
+            d.set_info_text(
+                match error {
+                    Some(err) => format!("Invalid regular expression: {err}"),
+                    None => info_text(&st),
+                }
+                .into(),
+            );
+            let after = st.after;
+            // The model reads the state; release it first.
+            drop(st);
+            rows_model.reset();
+            let row = match after {
+                After::SelectFirst => 0,
+                After::RestoreRow => {
+                    let st = state.borrow();
+                    let target = st.highlight.clone().or(st.head.clone());
+                    target
+                        .and_then(|t| {
+                            st.visible.iter().position(|&i| {
+                                !st.entries[i].id.is_empty() && st.entries[i].id.starts_with(&t)
+                            })
+                        })
+                        .unwrap_or(0)
+                }
+            };
+            if !state.borrow().visible.is_empty() {
+                state.borrow_mut().sel.select_only(row);
+            }
+            show_selection();
+        })
+    };
+
+    // A non-empty filter runs on its own worker; only the newest request's
+    // result reaches the list.
+    let filter_worker: Rc<LatestWorker<FilterWork>> = {
+        let install = install.clone();
+        Rc::new(LatestWorker::spawn(
+            || None::<ExtraCache>,
+            filter_work,
+            move |msg: FilterMsg| install(msg.load, msg.visible, true, None),
+        ))
+    };
+
+    // Filters the newest entries (a pending load's, else the shown ones)
+    // with the controls' filter, then runs `after`. An empty text or an
+    // invalid regular expression installs at once; any other text filters on
+    // the worker while the list keeps its rows.
+    let request_filter: Rc<dyn Fn(After)> = {
+        let state = state.clone();
+        let weak = dlg.as_weak();
+        let install = install.clone();
+        let filter_worker = filter_worker.clone();
+        let workdir = workdir.clone();
+        Rc::new(move |after| {
+            let Some(d) = weak.upgrade() else { return };
+            let filter = LogFilter {
+                text: d.get_filter_text().to_string(),
+                fields: FilterFields {
+                    subject: d.get_filter_subject(),
+                    messages: d.get_filter_messages(),
+                    authors: d.get_filter_authors(),
+                    emails: d.get_filter_emails(),
+                    sha1: d.get_filter_sha(),
+                    refnames: d.get_filter_refs(),
+                    paths: d.get_filter_paths(),
+                    notes: d.get_filter_notes(),
+                },
+                case_sensitive: d.get_filter_case(),
+                regex: d.get_filter_regex(),
+            };
+            let matcher = filter.matcher();
+            d.set_filter_error(matcher.is_err());
+            let keep_extra = filter.fields.paths || filter.fields.notes;
+            let (load, entries) = {
+                let mut st = state.borrow_mut();
+                st.after = after;
+                match &st.pending {
+                    Some(p) => (p.load, p.entries.clone()),
+                    None => (st.installed, st.entries.clone()),
+                }
+            };
+            match matcher {
+                Ok(None) => {
+                    filter_worker.submit(FilterWork::Idle { load, keep_extra });
+                    install(load, (0..entries.len()).collect(), false, None);
+                }
+                Err(err) => {
+                    filter_worker.submit(FilterWork::Idle { load, keep_extra });
+                    let wc = entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| is_wc(e))
+                        .map(|(i, _)| i)
+                        .collect();
+                    install(load, wc, true, Some(err));
+                }
+                Ok(Some(matcher)) => {
+                    d.set_info_text("Filtering...".into());
+                    filter_worker.submit(FilterWork::Filter {
+                        load,
+                        entries,
+                        matcher,
+                        workdir: workdir.clone(),
+                    });
+                }
+            }
+        })
+    };
+
     // History loads on its own worker thread. A newer reload makes the
     // running walk stop at its next cancel check, and only the newest
     // load's result is applied.
     let history_worker: Rc<LatestWorker<HistoryReq>> = {
         let state = state.clone();
-        let apply_filter = apply_filter.clone();
-        let show_selection = show_selection.clone();
+        let request_filter = request_filter.clone();
         let weak = dlg.as_weak();
         Rc::new(LatestWorker::spawn(
             || (),
@@ -1451,7 +1744,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             },
             move |msg: HistoryMsg| {
                 let Some(d) = weak.upgrade() else { return };
-                d.set_loading(false);
+                // Only the newest load's message arrives.
+                state.borrow_mut().fetching = false;
                 match msg {
                     HistoryMsg::Loaded {
                         entries,
@@ -1459,32 +1753,23 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         repo_state,
                         graph,
                     } => {
+                        // The loaded history waits for its filter result, so
+                        // `visible` never indexes into the wrong entries.
                         {
                             let mut st = state.borrow_mut();
-                            st.entries = entries;
-                            st.graph = graph;
-                            st.head = head;
-                            st.repo_state = repo_state;
+                            st.load += 1;
+                            st.pending = Some(PendingLoad {
+                                load: st.load,
+                                entries: Arc::new(entries),
+                                graph,
+                                head,
+                                repo_state,
+                            });
                         }
-                        apply_filter();
-                        let row = {
-                            let st = state.borrow();
-                            let target = st.highlight.clone().or(st.head.clone());
-                            target
-                                .and_then(|t| {
-                                    st.visible.iter().position(|&i| {
-                                        !st.entries[i].id.is_empty()
-                                            && st.entries[i].id.starts_with(&t)
-                                    })
-                                })
-                                .unwrap_or(0)
-                        };
-                        if !state.borrow().visible.is_empty() {
-                            state.borrow_mut().sel.select_only(row);
-                        }
-                        show_selection();
+                        request_filter(After::RestoreRow);
                     }
                     HistoryMsg::Failed(e) => {
+                        d.set_loading(false);
                         d.set_notice_error(true);
                         d.set_notice_text(e.into());
                     }
@@ -1539,6 +1824,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 && (setup.range.is_none() || matches!(mode, RefMode::All))
                 && until.is_none();
             d.set_loading(true);
+            state.borrow_mut().fetching = true;
             history_worker.submit(HistoryReq {
                 workdir: setup.workdir.clone(),
                 options,
@@ -1581,32 +1867,64 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         dlg.on_refresh(move || reload());
     }
     {
-        let apply_filter = apply_filter.clone();
-        let show_selection = show_selection.clone();
-        let state = state.clone();
+        // `LOGFILTER_TIMER`: typing and the filter options wait for a pause
+        // before the list is filtered; Enter, Escape and an empty text filter
+        // at once.
+        let timer = Rc::new(slint::Timer::default());
+        {
+            let request_filter = request_filter.clone();
+            let timer = timer.clone();
+            dlg.on_filter_changed(move || {
+                timer.stop();
+                request_filter(After::SelectFirst);
+            });
+        }
+        let request_filter = request_filter.clone();
         let mut settings = settings.clone();
+        // The options as last saved: written when they change, as upstream's
+        // `OnClickedInfoIcon` does, never while typing.
+        let saved = std::cell::Cell::new((
+            settings.bool("UseRegexFilter", false),
+            settings.bool("FilterCaseSensitively", false),
+        ));
         let weak = dlg.as_weak();
-        dlg.on_filter_changed(move || {
-            apply_filter();
-            if !state.borrow().visible.is_empty() {
-                state.borrow_mut().sel.select_only(0);
-            }
-            show_selection();
-            if let Some(d) = weak.upgrade() {
-                settings.set_bool("UseRegexFilter", d.get_filter_regex());
-                settings.set_bool("FilterCaseSensitively", d.get_filter_case());
+        dlg.on_filter_edited(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let options = (d.get_filter_regex(), d.get_filter_case());
+            if options != saved.get() {
+                settings.set_bool("UseRegexFilter", options.0);
+                settings.set_bool("FilterCaseSensitively", options.1);
                 let _ = settings.save();
+                saved.set(options);
+            }
+            if d.get_filter_text().is_empty() {
+                timer.stop();
+                request_filter(After::SelectFirst);
+            } else {
+                let request_filter = request_filter.clone();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(FILTER_DELAY_MS),
+                    move || request_filter(After::SelectFirst),
+                );
             }
         });
     }
     {
-        let apply_filter = apply_filter.clone();
+        // Labels only change which ref chips a row shows.
+        let rows_model = rows_model.clone();
         let show_selection = show_selection.clone();
         let state = state.clone();
+        let weak = dlg.as_weak();
         dlg.on_labels_changed(move || {
-            let keep = state.borrow().sel.clone();
-            apply_filter();
-            state.borrow_mut().sel = keep;
+            let Some(d) = weak.upgrade() else { return };
+            state.borrow_mut().labels = LabelFilter {
+                tags: d.get_show_tags(),
+                local: d.get_show_local_branches(),
+                remote: d.get_show_remote_branches(),
+                other: d.get_show_other_refs(),
+            };
+            rows_model.reset();
             show_selection();
         });
     }
@@ -2077,7 +2395,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 (entries, ids)
             };
             let extra = load_extra(&workdir, &ids);
-            let files: HashSet<&String> = extra.values().flat_map(|x| x.0.iter()).collect();
+            let files: HashSet<&str> = extra.values().flat_map(|x| x.paths.lines()).collect();
             let refs: Vec<&LogEntry> = entries.iter().collect();
             let s = logtools::statistics(&refs, files.len());
             if let Err(e) = show_statistics(&workdir, &s) {
@@ -2396,7 +2714,12 @@ mod tests {
                 tags: false,
                 ..LabelFilter::ALL
             },
-            entries,
+            entries: Arc::new(entries),
+            load: 0,
+            installed: 0,
+            fetching: false,
+            pending: None,
+            after: After::SelectFirst,
             head: Some(head.clone()),
             files: Vec::new(),
             pair: None,
@@ -2405,7 +2728,6 @@ mod tests {
             shown: Selection::default(),
             history: Vec::new(),
             mode: RefMode::Head,
-            extra: Extra::new(),
             repo_state: RepoState::default(),
             highlight: None,
             shift: false,
@@ -2547,22 +2869,198 @@ mod tests {
         assert!(f.shows(RefKind::CurrentBranch));
     }
 
-    #[test]
-    fn extra_loader_reads_paths_and_notes() {
+    /// A repository with `n` commits, each adding `f<i>.txt`; returns it
+    /// with the ids, newest first.
+    fn repo_with_commits(n: usize) -> (tempfile::TempDir, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let git = Git::new(dir.path());
         git.run(["init", "-q", "-b", "main"]).unwrap();
         git.run(["config", "user.name", "T"]).unwrap();
         git.run(["config", "user.email", "t@x"]).unwrap();
-        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        git.run(["add", "."]).unwrap();
-        git.run(["commit", "-qm", "one"]).unwrap();
-        git.run(["notes", "add", "-m", "Reviewed-by: X", "HEAD"])
+        let mut ids = Vec::new();
+        for i in 0..n {
+            std::fs::write(dir.path().join(format!("f{i}.txt")), "a").unwrap();
+            git.run(["add", "."]).unwrap();
+            git.run(["commit", "-qm", &format!("c{i}")]).unwrap();
+            ids.insert(0, git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned());
+        }
+        (dir, ids)
+    }
+
+    #[test]
+    fn extra_loader_reads_paths_and_notes() {
+        let (dir, ids) = repo_with_commits(2);
+        let git = Git::new(dir.path());
+        git.run(["notes", "add", "-m", "Reviewed-by: X", &ids[0]])
             .unwrap();
-        let id = git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned();
-        let extra = load_extra(&dir.path().to_owned(), std::slice::from_ref(&id));
-        let (paths, notes) = &extra[&id];
-        assert_eq!(paths, &["a.txt"]);
-        assert_eq!(notes, "Reviewed-by: X");
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let extra = load_extra_chunk(dir.path(), &refs);
+        assert_eq!(&*extra[&ids[0]].paths, "f1.txt");
+        assert_eq!(&*extra[&ids[0]].notes, "Reviewed-by: X");
+        assert_eq!(&*extra[&ids[1]].paths, "f0.txt");
+        assert_eq!(&*extra[&ids[1]].notes, "");
+    }
+
+    #[test]
+    fn extra_loader_covers_every_chunk() {
+        let (dir, ids) = repo_with_commits(5);
+        let extra = load_extra_in(dir.path(), &ids, 2);
+        assert_eq!(extra.len(), 5);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(&*extra[id].paths, format!("f{}.txt", 4 - i));
+        }
+        assert_eq!(load_extra(dir.path(), &ids).len(), 5);
+    }
+
+    fn extra(paths: &str, notes: &str) -> Extra {
+        Extra {
+            paths: paths.into(),
+            notes: notes.into(),
+        }
+    }
+
+    /// A fake chunk loader: knows `known` ids, records every request.
+    fn fake_loader(
+        known: &[&str],
+        asked: &RefCell<Vec<Vec<String>>>,
+    ) -> impl FnMut(&[&str]) -> HashMap<String, Extra> {
+        let known: Vec<String> = known.iter().map(|s| s.to_string()).collect();
+        move |ids: &[&str]| {
+            asked
+                .borrow_mut()
+                .push(ids.iter().map(|s| s.to_string()).collect());
+            ids.iter()
+                .filter(|id| known.iter().any(|k| k == *id))
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        extra(&format!("{id}.rs"), &format!("note {id}")),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    fn entries3() -> Vec<LogEntry> {
+        vec![
+            wc_entry("c", "Me", "me@x"),
+            commit("c", &["b"], Vec::new()),
+            commit("b", &["a"], Vec::new()),
+            commit("a", &[], Vec::new()),
+        ]
+    }
+
+    fn matcher(text: &str, paths: bool, notes: bool) -> history::LogMatcher {
+        LogFilter {
+            text: text.into(),
+            fields: FilterFields {
+                paths,
+                notes,
+                ..FilterFields::default()
+            },
+            ..Default::default()
+        }
+        .matcher()
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn extra_cache_fills_in_chunks_and_marks_missing_ids() {
+        let entries = entries3();
+        let asked = RefCell::new(Vec::new());
+        let mut cache = None;
+        let c = ExtraCache::for_load(&mut cache, 1, entries.len());
+        assert!(
+            c.fill(&entries, 2, &mut fake_loader(&["c", "a"], &asked), &|| {
+                false
+            })
+        );
+        // The working-tree row is never asked for.
+        assert_eq!(*asked.borrow(), [vec!["c", "b"], vec!["a"]]);
+        assert_eq!(c.get(1), (Some("c.rs"), Some("note c")));
+        assert_eq!(c.get(2), (None, None), "missing");
+        assert_eq!(c.get(0), (None, None), "working tree");
+        // A newer request for the same load asks for nothing again.
+        let c = ExtraCache::for_load(&mut cache, 1, entries.len());
+        assert!(c.fill(&entries, 2, &mut fake_loader(&["b"], &asked), &|| false));
+        assert_eq!(asked.borrow().len(), 2);
+        assert_eq!(c.get(2), (None, None), "still missing");
+    }
+
+    #[test]
+    fn extra_cache_is_cleared_for_a_new_load_and_dropped_when_idle() {
+        let entries = entries3();
+        let asked = RefCell::new(Vec::new());
+        let mut cache = None;
+        let c = ExtraCache::for_load(&mut cache, 1, entries.len());
+        assert!(c.fill(
+            &entries,
+            10,
+            &mut fake_loader(&["c", "b", "a"], &asked),
+            &|| false
+        ));
+        // A request for a new load clears the slots.
+        let c = ExtraCache::for_load(&mut cache, 2, entries.len());
+        assert_eq!(c.get(1), (None, None));
+        assert!(c.fill(
+            &entries,
+            10,
+            &mut fake_loader(&["c", "b", "a"], &asked),
+            &|| false
+        ));
+        assert_eq!(asked.borrow().len(), 2, "loaded again");
+        // Idle for the same load with Paths or Notes ticked keeps it.
+        ExtraCache::idle(&mut cache, 2, true);
+        assert!(cache.as_ref().is_some_and(|c| c.get(1).0.is_some()));
+        // Idle for another load drops it, and so does unticking both.
+        ExtraCache::idle(&mut cache, 3, true);
+        assert!(cache.is_none());
+        let c = ExtraCache::for_load(&mut cache, 2, entries.len());
+        assert!(c.fill(&entries, 10, &mut fake_loader(&["c"], &asked), &|| false));
+        ExtraCache::idle(&mut cache, 2, false);
+        assert!(cache.is_none());
+    }
+
+    #[test]
+    fn filter_run_matches_notes_and_stops_when_stale() {
+        let entries = entries3();
+        let asked = RefCell::new(Vec::new());
+        let mut cache = None;
+        let m = matcher("note b", false, true);
+        let visible = run_filter(
+            &mut cache,
+            1,
+            &entries,
+            &m,
+            10,
+            &mut fake_loader(&["c", "b", "a"], &asked),
+            &|| false,
+        );
+        assert_eq!(visible, Some(vec![0, 2]));
+        // Paths and notes are not needed: the cache is dropped.
+        let visible = run_filter(
+            &mut cache,
+            1,
+            &entries,
+            &matcher("subject a", false, false),
+            10,
+            &mut fake_loader(&[], &asked),
+            &|| false,
+        );
+        assert_eq!(visible, Some(vec![0, 3]));
+        assert!(cache.is_none());
+        // A stale request loads nothing and sends nothing.
+        let visible = run_filter(
+            &mut cache,
+            1,
+            &entries,
+            &m,
+            10,
+            &mut fake_loader(&["c", "b", "a"], &asked),
+            &|| true,
+        );
+        assert_eq!(visible, None);
+        assert_eq!(asked.borrow().len(), 1);
     }
 }

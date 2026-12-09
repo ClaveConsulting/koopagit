@@ -121,7 +121,7 @@ pub struct FilterFields {
     pub emails: bool,
     pub sha1: bool,
     pub refnames: bool,
-    /// Changed paths (needs per-commit path lists, see [`LogFilter::matches_with`]).
+    /// Changed paths (needs per-commit path lists, see [`LogMatcher::matches`]).
     pub paths: bool,
     /// Git notes (needs per-commit notes).
     pub notes: bool,
@@ -153,56 +153,100 @@ pub struct LogFilter {
 }
 
 impl LogFilter {
-    /// Validates the filter; an invalid regular expression is an error message.
-    pub fn compile(&self) -> std::result::Result<Option<regex::Regex>, String> {
-        if !self.regex || self.text.is_empty() {
+    /// Compiles the filter once per change: `Ok(None)` for an empty text,
+    /// `Err(message)` for an invalid regular expression.
+    pub fn matcher(&self) -> std::result::Result<Option<LogMatcher>, String> {
+        if self.text.is_empty() {
             return Ok(None);
         }
-        regex::RegexBuilder::new(&self.text)
-            .case_insensitive(!self.case_sensitive)
-            .build()
-            .map(Some)
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn matches(&self, e: &LogEntry) -> bool {
-        self.matches_with(e, None, None)
-    }
-
-    /// Like [`LogFilter::matches`], with the commit's changed paths and notes
-    /// for the Paths and Notes fields. An invalid regex matches nothing.
-    pub fn matches_with(
-        &self,
-        e: &LogEntry,
-        paths: Option<&[String]>,
-        notes: Option<&str>,
-    ) -> bool {
-        if self.text.is_empty() {
-            return true;
-        }
-        let Ok(re) = self.compile() else {
-            return false;
-        };
-        let needle = if self.case_sensitive {
-            self.text.clone()
+        let how = if self.regex {
+            How::Regex(
+                regex::RegexBuilder::new(&self.text)
+                    .case_insensitive(!self.case_sensitive)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            )
+        } else if self.case_sensitive {
+            How::Plain {
+                needle: self.text.clone(),
+                case_sensitive: true,
+            }
         } else {
-            self.text.to_lowercase()
+            How::Plain {
+                needle: self.text.to_lowercase(),
+                case_sensitive: false,
+            }
         };
-        let hit = |s: &str| match &re {
-            Some(re) => re.is_match(s),
-            None if self.case_sensitive => s.contains(&needle),
-            None => s.to_lowercase().contains(&needle),
-        };
-        let f = self.fields;
-        (f.subject && hit(&e.subject))
-            || (f.messages && hit(&e.message))
-            || (f.authors && (hit(&e.author.name) || hit(&e.committer.name)))
-            || (f.emails && (hit(&e.author.email) || hit(&e.committer.email)))
-            || (f.sha1 && hit(&e.id))
-            || (f.refnames && e.refs.iter().any(|r| hit(&r.name)))
-            || (f.paths && paths.is_some_and(|ps| ps.iter().any(|p| hit(p))))
-            || (f.notes && notes.is_some_and(hit))
+        Ok(Some(LogMatcher {
+            fields: self.fields,
+            how,
+        }))
     }
+}
+
+/// A compiled Log filter: built once per filter change, then used for every entry.
+#[derive(Debug, Clone)]
+pub struct LogMatcher {
+    fields: FilterFields,
+    how: How,
+}
+
+#[derive(Debug, Clone)]
+enum How {
+    Regex(regex::Regex),
+    /// `needle` is lowercased already when not `case_sensitive`.
+    Plain {
+        needle: String,
+        case_sensitive: bool,
+    },
+}
+
+impl LogMatcher {
+    /// Whether the Paths or Notes field is ticked.
+    pub fn needs_extra(&self) -> bool {
+        self.fields.paths || self.fields.notes
+    }
+
+    /// `paths` holds the commit's changed paths, one per line; `notes` its notes.
+    pub fn matches(&self, e: &LogEntry, paths: Option<&str>, notes: Option<&str>) -> bool {
+        let f = self.fields;
+        (f.subject && self.hit(&e.subject))
+            || (f.messages && self.hit(&e.message))
+            || (f.authors && (self.hit(&e.author.name) || self.hit(&e.committer.name)))
+            || (f.emails && (self.hit(&e.author.email) || self.hit(&e.committer.email)))
+            || (f.sha1 && self.hit(&e.id))
+            || (f.refnames && e.refs.iter().any(|r| self.hit(&r.name)))
+            || (f.paths && paths.is_some_and(|ps| ps.lines().any(|p| self.hit(p))))
+            || (f.notes && notes.is_some_and(|n| self.hit(n)))
+    }
+
+    fn hit(&self, s: &str) -> bool {
+        match &self.how {
+            How::Regex(re) => re.is_match(s),
+            How::Plain {
+                needle,
+                case_sensitive: true,
+            } => s.contains(needle.as_str()),
+            How::Plain { needle, .. } if s.is_ascii() => contains_ascii_lowercased(s, needle),
+            // `str::to_lowercase` keeps context rules such as the final sigma.
+            How::Plain { needle, .. } => s.to_lowercase().contains(needle.as_str()),
+        }
+    }
+}
+
+/// Whether `needle` occurs in the ASCII text `hay` with every byte of `hay`
+/// ASCII-lowercased; allocates nothing. A needle with non-ASCII bytes never
+/// matches.
+fn contains_ascii_lowercased(hay: &str, needle: &str) -> bool {
+    let (hay, needle) = (hay.as_bytes(), needle.as_bytes());
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(needle)
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +795,15 @@ mod tests {
         assert_eq!(order, ["m", "f2", "f1", "c", "a"]);
     }
 
+    /// Matches with `f`, compiled once.
+    fn hit(f: &LogFilter, e: &LogEntry, paths: Option<&str>, notes: Option<&str>) -> bool {
+        match f.matcher() {
+            Ok(None) => true,
+            Ok(Some(m)) => m.matches(e, paths, notes),
+            Err(_) => false,
+        }
+    }
+
     #[test]
     fn filter_fields_and_case() {
         let e = entry("Fix Crash");
@@ -758,35 +811,173 @@ mod tests {
             text: "crash".into(),
             ..Default::default()
         };
-        assert!(f.matches(&e));
+        assert!(hit(&f, &e, None, None));
         f.case_sensitive = true;
-        assert!(!f.matches(&e));
+        assert!(!hit(&f, &e, None, None));
         f.text = "ABCDEF".into();
-        assert!(!f.matches(&e));
+        assert!(!hit(&f, &e, None, None));
         f.case_sensitive = false;
-        assert!(f.matches(&e));
+        assert!(hit(&f, &e, None, None));
         f.fields.sha1 = false;
-        assert!(!f.matches(&e));
+        assert!(!hit(&f, &e, None, None));
         f.text = "ann@".into();
-        assert!(!f.matches(&e));
+        assert!(!hit(&f, &e, None, None));
         f.fields.emails = true;
-        assert!(f.matches(&e));
+        assert!(hit(&f, &e, None, None));
         f.text = "^fix c".into();
-        assert!(!f.matches(&e));
+        assert!(!hit(&f, &e, None, None));
         f.regex = true;
-        assert!(f.matches(&e));
+        assert!(hit(&f, &e, None, None));
         f.text = "(".into();
-        assert!(f.compile().is_err());
-        assert!(!f.matches(&e));
+        assert!(f.matcher().is_err());
         f.regex = false;
         f.text = "src/main".into();
         f.fields.paths = true;
-        let paths = vec!["src/main.rs".to_owned()];
-        assert!(f.matches_with(&e, Some(&paths), None));
-        assert!(!f.matches(&e));
+        assert!(f.matcher().unwrap().unwrap().needs_extra());
+        assert!(hit(&f, &e, Some("doc/readme.md\nsrc/main.rs"), None));
+        assert!(!hit(&f, &e, None, None));
         f.text = "reviewed".into();
         f.fields.notes = true;
-        assert!(f.matches_with(&e, None, Some("Reviewed-by: X")));
+        assert!(hit(&f, &e, None, Some("Reviewed-by: X")));
+        f.fields.paths = false;
+        f.fields.notes = false;
+        assert!(!f.matcher().unwrap().unwrap().needs_extra());
+    }
+
+    #[test]
+    fn empty_filter_text_has_no_matcher() {
+        let f = LogFilter::default();
+        assert!(matches!(f.matcher(), Ok(None)));
+        let f = LogFilter {
+            regex: true,
+            ..Default::default()
+        };
+        assert!(matches!(f.matcher(), Ok(None)));
+    }
+
+    /// The filter logic before `LogMatcher`: the reference for identical results.
+    fn reference_matches(
+        f: &LogFilter,
+        e: &LogEntry,
+        paths: Option<&[String]>,
+        notes: Option<&str>,
+    ) -> bool {
+        if f.text.is_empty() {
+            return true;
+        }
+        let re = if f.regex {
+            match regex::RegexBuilder::new(&f.text)
+                .case_insensitive(!f.case_sensitive)
+                .build()
+            {
+                Ok(re) => Some(re),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
+        let needle = if f.case_sensitive {
+            f.text.clone()
+        } else {
+            f.text.to_lowercase()
+        };
+        let hit = |s: &str| match &re {
+            Some(re) => re.is_match(s),
+            None if f.case_sensitive => s.contains(&needle),
+            None => s.to_lowercase().contains(&needle),
+        };
+        let ff = f.fields;
+        (ff.subject && hit(&e.subject))
+            || (ff.messages && hit(&e.message))
+            || (ff.authors && (hit(&e.author.name) || hit(&e.committer.name)))
+            || (ff.emails && (hit(&e.author.email) || hit(&e.committer.email)))
+            || (ff.sha1 && hit(&e.id))
+            || (ff.refnames && e.refs.iter().any(|r| hit(&r.name)))
+            || (ff.paths && paths.is_some_and(|ps| ps.iter().any(|p| hit(p))))
+            || (ff.notes && notes.is_some_and(hit))
+    }
+
+    #[test]
+    fn matcher_agrees_with_the_old_filter() {
+        let texts = [
+            "Fix Crash",
+            "Straße",
+            "STRASSE",
+            "İstanbul",
+            "i̇stanbul",
+            "\u{212a}elvin",
+            "ΟΔΟΣ",
+            "οδος",
+            "odoς",
+            "src/Main.rs",
+            "Reviewed-by: X",
+            "",
+        ];
+        let needles = [
+            "crash", "CRASH", "straße", "STRASSE", "ss", "İ", "i̇", "istanbul", "\u{212a}", "k",
+            "K", "ς", "σ", "Σ", "οδος", "ΟΔΟΣ", "main", "^$", "^fix", "x$", "a", "(",
+        ];
+        let mut cases = Vec::new();
+        for (i, t) in texts.iter().enumerate() {
+            let mut e = entry(t);
+            e.message = (*t).to_owned();
+            e.author.name = texts[(i + 1) % texts.len()].to_owned();
+            e.refs = vec![crate::log::RefLabel {
+                kind: crate::log::RefKind::Tag,
+                name: texts[(i + 2) % texts.len()].to_owned(),
+            }];
+            let paths: Vec<String> = [texts[(i + 3) % texts.len()], "src/main.rs"]
+                .iter()
+                .map(|p| p.to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            cases.push((
+                e,
+                Some(paths),
+                Some(texts[(i + 4) % texts.len()].to_owned()),
+            ));
+        }
+        cases.push((entry("plain"), None, None));
+        cases.push((entry("empty notes"), Some(Vec::new()), Some(String::new())));
+        let all = FilterFields {
+            subject: true,
+            messages: true,
+            authors: true,
+            emails: true,
+            sha1: true,
+            refnames: true,
+            paths: true,
+            notes: true,
+        };
+        for fields in [FilterFields::default(), all] {
+            for needle in needles {
+                for regex in [false, true] {
+                    for case_sensitive in [false, true] {
+                        let f = LogFilter {
+                            text: needle.to_owned(),
+                            fields,
+                            case_sensitive,
+                            regex,
+                        };
+                        let m = f.matcher();
+                        for (e, paths, notes) in &cases {
+                            let joined = paths.as_ref().map(|p| p.join("\n"));
+                            let got = match &m {
+                                Ok(None) => true,
+                                Ok(Some(m)) => m.matches(e, joined.as_deref(), notes.as_deref()),
+                                Err(_) => false,
+                            };
+                            let want = reference_matches(&f, e, paths.as_deref(), notes.as_deref());
+                            assert_eq!(
+                                got, want,
+                                "{needle:?} regex={regex} case={case_sensitive} on {:?}",
+                                e.subject
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
