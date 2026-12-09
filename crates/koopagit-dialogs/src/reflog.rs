@@ -12,6 +12,7 @@ use koopagit_core::history::ReflogEntry;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::confirm::{Confirm, OUT_OF_DATE};
 use crate::log_menu::{ALL_PARENTS, EXTRA_AFTER_MERGE, ONLY_MERGED, parent_label};
 use crate::menus::ActionId;
 use crate::menus::reflog::{self as menu, ClipRow, ReflogAction as A, ReflogMenuInput};
@@ -61,13 +62,39 @@ pub fn delete_args(selector: &str) -> Vec<String> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// What a confirmed question will do. It stores the entries' identity, not row
+/// numbers, so a reload cannot make it act on other entries.
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Pending {
-    None,
-    Delete(Vec<usize>),
-    /// Rows and the parent (1-based, 0 = first) to revert merges against.
-    Revert(Vec<usize>, u32),
+    /// The reflog and the entries (selector and commit id) to delete from it.
+    Delete {
+        refname: String,
+        entries: Vec<ReflogEntry>,
+    },
+    /// Commit ids in list order, and the parent (1-based, 0 = first) to revert
+    /// merges against.
+    Revert {
+        ids: Vec<String>,
+        parent: u32,
+    },
     ClearStash,
+}
+
+/// The entries a pending delete asked about, when `fresh` (the reflog as it is
+/// now) still holds every one of them under the same selector and commit id.
+fn resolve_delete(pending: &Pending, fresh: &[ReflogEntry]) -> Option<Vec<ReflogEntry>> {
+    let Pending::Delete { entries, .. } = pending else {
+        return None;
+    };
+    entries
+        .iter()
+        .map(|e| {
+            fresh
+                .iter()
+                .find(|f| f.selector == e.selector && f.id == e.id)
+                .cloned()
+        })
+        .collect()
 }
 
 struct State {
@@ -77,7 +104,7 @@ struct State {
     head: Option<String>,
     current_branch: String,
     merge_active: bool,
-    pending: Pending,
+    confirm: Confirm<Pending>,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -104,7 +131,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         head: None,
         current_branch: String::new(),
         merge_active: false,
-        pending: Pending::None,
+        confirm: Confirm::default(),
     }));
     let sel = Rc::new(ListSel::default());
     let model = Rc::new(VecModel::<ReflogRow>::default());
@@ -161,6 +188,12 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             d.set_is_stash(refname == STASH_REF);
             sel.reset(entries.len(), true);
             let mut st = state.borrow_mut();
+            // A question about the old list is withdrawn with its notice.
+            if st.confirm.withdraw() {
+                d.set_notice_text("".into());
+                d.set_notice_buttons(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+                d.set_notice_error(false);
+            }
             if let Some(repo) = &repo {
                 let rs = repo.state();
                 st.head = rs.head;
@@ -271,7 +304,19 @@ struct Actions {
 }
 
 impl Actions {
+    /// Shows a notice. It replaces any question, so the question is withdrawn.
     fn notice(&self, text: &str, buttons: &[&str], error: bool) {
+        self.state.borrow_mut().confirm.withdraw();
+        self.show_notice(text, buttons, error);
+    }
+
+    /// Shows a question in the notice bar and remembers what it will do.
+    fn confirm(&self, text: &str, buttons: &[&str], pending: Pending) {
+        self.show_notice(text, buttons, false);
+        self.state.borrow_mut().confirm.ask(pending);
+    }
+
+    fn show_notice(&self, text: &str, buttons: &[&str], error: bool) {
         if let Some(d) = self.weak.upgrade() {
             d.set_notice_text(text.into());
             let labels: Vec<SharedString> = buttons.iter().map(|b| (*b).into()).collect();
@@ -395,7 +440,6 @@ impl Actions {
             A::RebaseOnto => spawn_launcher(&self.launch("rebase").with("upstream", id)),
             A::Export => spawn_launcher(&self.launch("export").with("rev", id)),
             A::Revert => {
-                self.state.borrow_mut().pending = Pending::Revert(rows.clone(), k);
                 let text = if rows.len() == 1 {
                     "Do you really want to revert the changes of the selected commit?".to_owned()
                 } else {
@@ -404,7 +448,11 @@ impl Actions {
                         rows.len()
                     )
                 };
-                self.notice(&text, &["Revert", "Abort"], false);
+                let pending = Pending::Revert {
+                    ids: sel.iter().map(|e| e.id.clone()).collect(),
+                    parent: k,
+                };
+                self.confirm(&text, &["Revert", "Abort"], pending);
             }
             A::EditNotes => self.edit_notes(&id),
             A::DeleteRef => {
@@ -420,11 +468,7 @@ impl Actions {
                         || fresh.last().map(|e| &e.id) != st.entries.last().map(|e| &e.id)
                 };
                 if stale {
-                    self.notice(
-                        "The current view seems to be out of date. Please refresh, e.g. by pressing F5 and recheck the selection.",
-                        &[],
-                        true,
-                    );
+                    self.notice(OUT_OF_DATE, &[], true);
                     return;
                 }
                 let text = if rows.len() == 1 {
@@ -438,8 +482,11 @@ impl Actions {
                         rows.len()
                     )
                 };
-                self.state.borrow_mut().pending = Pending::Delete(rows.clone());
-                self.notice(&text, &["Delete", "Abort"], false);
+                let pending = Pending::Delete {
+                    refname,
+                    entries: sel.clone(),
+                };
+                self.confirm(&text, &["Delete", "Abort"], pending);
             }
             A::StashApply => self.git_job(
                 "Stash Apply",
@@ -562,58 +609,66 @@ impl Actions {
 
     fn ask_clear(&self) {
         let n = self.state.borrow().entries.len();
-        self.state.borrow_mut().pending = Pending::ClearStash;
-        self.notice(
+        self.confirm(
             &format!("Do you really want to delete ALL {n} stash?"),
             &["Yes", "No"],
-            false,
+            Pending::ClearStash,
         );
     }
 
     fn notice_clicked(&self, i: i32) {
-        let pending = std::mem::replace(&mut self.state.borrow_mut().pending, Pending::None);
-        self.notice("", &[], false);
-        if i != 0 {
+        let pending = self.state.borrow_mut().confirm.answer(i);
+        self.show_notice("", &[], false);
+        let Some(pending) = pending else {
             return;
-        }
+        };
         match pending {
             Pending::ClearStash => self.git_job(
                 "Clear stash",
                 vec![vec!["stash".into(), "clear".into()]],
                 Vec::new(),
             ),
-            Pending::Delete(rows) => {
+            Pending::Delete {
+                ref refname,
+                entries: _,
+            } => {
+                // The list may have changed since the question: read it again.
+                let fresh = Repo::discover(&self.workdir).and_then(|r| r.reflog(refname));
+                let Some(entries) = fresh
+                    .ok()
+                    .and_then(|fresh| resolve_delete(&pending, &fresh))
+                else {
+                    self.notice(OUT_OF_DATE, &[], true);
+                    return;
+                };
                 // Last to first, so stash indices stay valid.
-                let cmds = self
-                    .entries(&rows)
+                let cmds = entries
                     .iter()
                     .rev()
                     .map(|e| delete_args(&e.selector))
                     .collect();
                 self.git_job("Delete", cmds, Vec::new());
             }
-            Pending::Revert(rows, parent) => {
+            Pending::Revert { ids, parent } => {
                 let git = Git::new(&self.workdir);
-                let cmds = self
-                    .entries(&rows)
+                let cmds = ids
                     .iter()
-                    .map(|e| {
+                    .map(|id| {
                         let merge = git
-                            .run(["rev-list", "--parents", "-n", "1", &e.id])
+                            .run(["rev-list", "--parents", "-n", "1", id])
                             .map(|o| o.split_whitespace().count() > 2)
                             .unwrap_or(false);
                         let mut c = vec!["revert".into(), "--no-edit".into(), "--no-commit".into()];
                         if merge {
                             c.extend(["-m".into(), parent.max(1).to_string()]);
                         }
-                        c.push(e.id.clone());
+                        c.push(id.clone());
                         c
                     })
                     .collect();
                 let post = vec![PostAction::on_success("Commit", self.launch("commit"))];
                 self.git_job("Revert", cmds, post);
             }
-            Pending::None => {}
         }
     }
 }
@@ -693,5 +748,53 @@ mod tests {
             delete_args("refs/heads/main@{0}").join(" "),
             "reflog delete -- refs/heads/main@{0}"
         );
+    }
+
+    #[test]
+    fn pending_delete_is_refused_after_the_rows_shift() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "T"],
+            &["config", "user.email", "t@example.com"],
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        ] {
+            git.run(args.iter().copied()).unwrap();
+        }
+        let stash = |n: u32| {
+            std::fs::write(dir.path().join("f.txt"), n.to_string()).unwrap();
+            git.run(["add", "f.txt"]).unwrap();
+            git.run(["stash", "push", "-q", "-m", &format!("s{n}")])
+                .unwrap();
+        };
+        // The first stash needs a tracked file to change.
+        std::fs::write(dir.path().join("f.txt"), "0").unwrap();
+        git.run(["add", "f.txt"]).unwrap();
+        git.run(["commit", "-q", "-m", "file"]).unwrap();
+        for n in 1..=3 {
+            stash(n);
+        }
+        let repo = Repo::discover(dir.path()).unwrap();
+        let before = repo.reflog(STASH_REF).unwrap();
+        assert_eq!(before.len(), 3);
+        // The user is asked about stash@{1}.
+        let pending = Pending::Delete {
+            refname: STASH_REF.to_owned(),
+            entries: vec![before[1].clone()],
+        };
+        let resolved = resolve_delete(&pending, &before).expect("nothing changed");
+        assert_eq!(resolved, vec![before[1].clone()]);
+        assert_eq!(
+            delete_args(&resolved[0].selector).join(" "),
+            "stash drop -- stash@{1}"
+        );
+        // Another window creates a stash: every row shifts by one.
+        stash(4);
+        let after = repo.reflog(STASH_REF).unwrap();
+        assert_eq!(after.len(), 4);
+        assert_eq!(resolve_delete(&pending, &after), None);
+        // A pending action that is not a delete never resolves as one.
+        assert_eq!(resolve_delete(&Pending::ClearStash, &after), None);
     }
 }
