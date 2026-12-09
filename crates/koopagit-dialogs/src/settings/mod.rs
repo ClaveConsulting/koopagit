@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::gitconfig::{self, ConfigScope, GitConfig};
+use koopagit_core::gitconfig::{self, ConfigMap, ConfigScope, GitConfig};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::{Settings, keys};
 use koopagit_core::{tempfiles, tools};
@@ -50,6 +50,8 @@ struct GitPage {
     save_to: ConfigScope,
     values: HashMap<&'static str, Option<String>>,
     dirty: HashSet<&'static str>,
+    /// Values were read; a page is filled the first time it is shown.
+    filled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,9 +74,14 @@ struct State {
     settings: Settings,
     reg_dirty: bool,
     cfg: GitConfig,
+    /// One `git config --list -z` per level, read when a page first needs
+    /// it, read again on a level click and dropped after every write.
+    config: HashMap<ConfigScope, ConfigMap>,
     in_repo: bool,
     git: HashMap<usize, GitPage>,
     remote: RemoteEdit,
+    /// The remote list was read (the Remote page was shown).
+    remotes_loaded: bool,
     /// Opened with `/page:gitremote`: no "fetch newly added remote?" prompt.
     no_fetch: bool,
     pending: Pending,
@@ -158,9 +165,11 @@ impl State {
             settings,
             reg_dirty: false,
             cfg,
+            config: HashMap::new(),
             in_repo,
             git: HashMap::new(),
             remote: RemoteEdit::default(),
+            remotes_loaded: false,
             no_fetch: requested == Some("gitremote"),
             pending: Pending::None,
             tag_answer: None,
@@ -190,28 +199,62 @@ impl State {
                         save_to,
                         values: HashMap::new(),
                         dirty: HashSet::new(),
+                        filled: false,
                     },
                 );
-                st.load_git(i);
-                // Git page: with no identity at all, start on the Global level.
-                if st.pages[i].id == "gitconfig" {
-                    let g = &st.git[&i];
-                    let empty = |k| {
-                        g.values
-                            .get(k)
-                            .cloned()
-                            .flatten()
-                            .unwrap_or_default()
-                            .is_empty()
-                    };
-                    if empty("user.name") && empty("user.email") {
-                        st.set_scope(i, ConfigScope::Global);
-                    }
+            }
+        }
+        st.show_page(current);
+        st
+    }
+
+    /// Makes `page` current and fills it the first time it is shown.
+    fn show_page(&mut self, page: usize) {
+        self.current = page.min(self.pages.len() - 1);
+        let page = self.current;
+        if self.git.get(&page).is_some_and(|g| !g.filled) {
+            self.load_git(page);
+            // Git page: with no identity at all, start on the Global level.
+            if self.pages[page].id == "gitconfig" {
+                let g = &self.git[&page];
+                let empty = |k| {
+                    g.values
+                        .get(k)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_default()
+                        .is_empty()
+                };
+                if empty("user.name") && empty("user.email") {
+                    self.set_scope(page, ConfigScope::Global);
                 }
             }
         }
-        st.reload_remotes(None);
-        st
+        if self.pages[page].special == Special::Remote && !self.remotes_loaded {
+            self.remotes_loaded = true;
+            self.reload_remotes(None);
+        }
+    }
+
+    /// The map of one level, read on first use.
+    fn level(&mut self, scope: ConfigScope) -> &ConfigMap {
+        let cfg = &self.cfg;
+        self.config.entry(scope).or_insert_with(|| cfg.list(scope))
+    }
+
+    /// The value of `key` at `scope`, as [`GitConfig::get`] returns it:
+    /// for Effective with `honor_project`, `.tgitconfig` below the rest.
+    fn config_value(&mut self, scope: ConfigScope, key: &str, honor: bool) -> Option<String> {
+        let v = self.level(scope).get(key).map(str::to_owned);
+        if v.is_none() && scope == ConfigScope::Effective && honor {
+            return self.level(ConfigScope::Project).get(key).map(str::to_owned);
+        }
+        v
+    }
+
+    /// Forgets every level after a write; the next read loads it again.
+    fn drop_config_cache(&mut self) {
+        self.config.clear();
     }
 
     fn page(&self) -> &Page {
@@ -221,15 +264,22 @@ impl State {
     fn load_git(&mut self, page: usize) {
         let Some(g) = self.git.get(&page) else { return };
         let (scope, honor) = (g.scope, g.honor_project);
-        let mut values = HashMap::new();
-        for opt in &self.pages[page].options {
-            if let Store::Git(key) = opt.store {
-                values.insert(key, self.cfg.get(scope, key, honor));
-            }
-        }
+        let keys: Vec<&'static str> = self.pages[page]
+            .options
+            .iter()
+            .filter_map(|o| match o.store {
+                Store::Git(key) => Some(key),
+                _ => None,
+            })
+            .collect();
+        let values = keys
+            .into_iter()
+            .map(|key| (key, self.config_value(scope, key, honor)))
+            .collect();
         let g = self.git.get_mut(&page).expect("git page");
         g.values = values;
         g.dirty.clear();
+        g.filled = true;
     }
 
     fn set_scope(&mut self, page: usize, scope: ConfigScope) {
@@ -242,6 +292,8 @@ impl State {
                 g.save_to = scope;
             }
         }
+        // A click reads the level again, so edits made in an editor show up.
+        self.config.remove(&scope);
         self.load_git(page);
     }
 
@@ -858,13 +910,19 @@ impl State {
             return;
         }
         self.remote.list = self.cfg.remotes();
+        // The list is read fresh, so the remotes' keys must be too.
+        self.config.remove(&ConfigScope::Local);
         let idx = select.and_then(|s| self.remote.list.iter().position(|r| r == s));
         self.select_remote(idx);
     }
 
     fn select_remote(&mut self, idx: Option<usize>) {
         let name = idx.and_then(|i| self.remote.list.get(i).cloned());
-        let get = |k: String| self.cfg.get(ConfigScope::Local, &k, false);
+        if name.is_some() {
+            self.level(ConfigScope::Local);
+        }
+        let local = self.config.get(&ConfigScope::Local);
+        let get = |k: String| local.and_then(|m| m.get(&k)).map(str::to_owned);
         let r = match &name {
             Some(n) => RemoteEdit {
                 list: std::mem::take(&mut self.remote.list),
@@ -908,19 +966,34 @@ impl State {
             return Ok(());
         }
         let added = !exists;
-        if added {
-            if !self.remote.list.is_empty() && self.remote.tags != 1 {
-                match self.tag_answer {
-                    None => {
-                        self.pending = Pending::TagOpt;
-                        return Ok(());
-                    }
-                    Some(true) => self.remote.tags = 1,
-                    Some(false) => {}
+        if added && !self.remote.list.is_empty() && self.remote.tags != 1 {
+            match self.tag_answer {
+                None => {
+                    self.pending = Pending::TagOpt;
+                    return Ok(());
                 }
+                Some(true) => self.remote.tags = 1,
+                Some(false) => {}
             }
+        }
+        let written = self.write_remote(&name, &url, added);
+        self.drop_config_cache();
+        written?;
+        self.tag_answer = None;
+        self.overwrite_confirmed = false;
+        self.reload_remotes(Some(&name));
+        if added && !self.no_fetch {
+            self.pending = Pending::Fetch(name);
+        }
+        Ok(())
+    }
+
+    /// The git writes of "Add New/Save": `git remote add` for a new remote,
+    /// then the remote's keys at the Local level.
+    fn write_remote(&self, name: &str, url: &str, added: bool) -> Result<(), String> {
+        if added {
             self.cfg
-                .run_git(&gitconfig::remote_add(&name, &url))
+                .run_git(&gitconfig::remote_add(name, url))
                 .map_err(|e| e.to_string())?;
         }
         let r = self.remote.clone();
@@ -934,7 +1007,7 @@ impl State {
                     )
                 })
         };
-        set(format!("remote.{name}.url"), Some(&url))?;
+        set(format!("remote.{name}.url"), Some(url))?;
         set(
             format!("remote.{name}.pushurl"),
             (!r.push_url.trim().is_empty()).then(|| r.push_url.trim()),
@@ -955,15 +1028,9 @@ impl State {
             .cfg
             .get(ConfigScope::Local, "remote.pushdefault", false);
         if r.push_default {
-            set("remote.pushdefault".to_owned(), Some(&name))?;
-        } else if current_default.as_deref() == Some(name.as_str()) {
+            set("remote.pushdefault".to_owned(), Some(name))?;
+        } else if current_default.as_deref() == Some(name) {
             set("remote.pushdefault".to_owned(), None)?;
-        }
-        self.tag_answer = None;
-        self.overwrite_confirmed = false;
-        self.reload_remotes(Some(&name));
-        if added && !self.no_fetch {
-            self.pending = Pending::Fetch(name);
         }
         Ok(())
     }
@@ -984,6 +1051,7 @@ impl State {
             self.cfg
                 .run_git(&gitconfig::remote_rename(&old, &new))
                 .map_err(|e| e.to_string())?;
+            self.drop_config_cache();
         }
         self.reload_remotes(Some(&new));
         Ok(())
@@ -993,6 +1061,7 @@ impl State {
         self.cfg
             .run_git(&gitconfig::remote_remove(name))
             .map_err(|e| e.to_string())?;
+        self.drop_config_cache();
         self.reload_remotes(None);
         Ok(())
     }
@@ -1016,6 +1085,13 @@ impl State {
             }
         }
         self.save_to_confirmed = false;
+        let written = self.write_all();
+        // Every write through git config makes the cached levels stale.
+        self.drop_config_cache();
+        written
+    }
+
+    fn write_all(&mut self) -> Result<(), String> {
         if self.reg_dirty {
             self.settings.save().map_err(|e| e.to_string())?;
             self.reg_dirty = false;
@@ -1439,7 +1515,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
     on!(
         on_page_selected,
         |st, i: i32| {
-            st.current = (i.max(0) as usize).min(st.pages.len() - 1);
+            st.show_page(i.max(0) as usize);
             Ok(())
         },
         true
@@ -1666,7 +1742,8 @@ mod tests {
     }
 
     fn goto(st: &mut State, id: &str) {
-        st.current = st.pages.iter().position(|p| p.id == id).unwrap();
+        let i = st.pages.iter().position(|p| p.id == id).unwrap();
+        st.show_page(i);
     }
 
     fn row_index(st: &State, label: &str) -> usize {
@@ -1783,6 +1860,80 @@ mod tests {
         st.edit_text(name, "x");
         st.apply().unwrap();
         assert_eq!(st.pending, Pending::SaveTo);
+    }
+
+    #[test]
+    fn pages_fill_on_first_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        Git::new(&wt).run(["init", "-q"]).unwrap();
+        let global = dir.path().join("global");
+        std::fs::write(&global, "[core]\n\tautocrlf = input\n").unwrap();
+        let cfg = GitConfig::new(Some(&wt))
+            .with_env("GIT_CONFIG_GLOBAL", &global)
+            .with_env("GIT_CONFIG_NOSYSTEM", "1");
+        cfg.set(ConfigScope::Local, "core.sshCommand", "ssh -v")
+            .unwrap();
+        cfg.set(ConfigScope::Project, "tgit.logminsize", "7")
+            .unwrap();
+        let settings = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        let repo = Repo::discover(&wt).unwrap();
+        let mut st = State::new(Some(&repo), settings, cfg.clone(), Some("main"));
+        assert_eq!(st.page().id, "main");
+        assert!(st.git.values().all(|g| !g.filled));
+        assert!(
+            st.config.is_empty(),
+            "no config read for a page without git options"
+        );
+        assert!(st.remote.list.is_empty() && !st.remotes_loaded);
+
+        // No identity: the Git page starts on the Global level.
+        goto(&mut st, "gitconfig");
+        let g = &st.git[&st.current];
+        assert!(g.filled);
+        assert_eq!(g.scope, ConfigScope::Global);
+        for page in 0..st.pages.len() {
+            if !st.git.contains_key(&page) {
+                continue;
+            }
+            st.show_page(page);
+            for scope in scope_list(st.git[&page].honor_project) {
+                st.set_scope(page, scope);
+                let g = &st.git[&page];
+                for (key, v) in &g.values {
+                    assert_eq!(
+                        *v,
+                        cfg.get(scope, key, g.honor_project),
+                        "{} {scope:?} {key}",
+                        st.pages[page].id
+                    );
+                }
+            }
+        }
+
+        cfg.run_git(&gitconfig::remote_add("origin", "/srv/x"))
+            .unwrap();
+        goto(&mut st, "gitremote");
+        assert_eq!(st.remote.list, ["origin"]);
+        st.select_remote(Some(0));
+        assert_eq!(st.remote.url, "/srv/x");
+    }
+
+    #[test]
+    fn writes_drop_the_config_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        assert!(!st.config.is_empty());
+        let page = st.current;
+        st.set_scope(page, ConfigScope::Local);
+        let name = row_index(&st, "Name:");
+        st.edit_inherit(name, false);
+        st.edit_text(name, "L");
+        st.apply().unwrap();
+        assert!(st.config.is_empty());
+        st.set_scope(page, ConfigScope::Effective);
+        assert_eq!(st.rows()[name].text.as_str(), "L");
     }
 
     #[test]
