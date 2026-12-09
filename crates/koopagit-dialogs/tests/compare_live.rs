@@ -3,34 +3,11 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
-
 use common::*;
 use koopagit_core::git_cli::Git;
 use koopagit_dialogs::diffpane::side_text;
 use koopagit_dialogs::{DiffPane, filediff};
 use slint::{ComponentHandle, Model};
-
-/// Runs the event loop until `done` holds (or a few seconds pass).
-fn spin_until(done: impl Fn() -> bool + 'static) -> bool {
-    let start = Instant::now();
-    let done = std::rc::Rc::new(done);
-    let timer = slint::Timer::default();
-    {
-        let done = done.clone();
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(5),
-            move || {
-                if done() || start.elapsed() > Duration::from_secs(10) {
-                    let _ = slint::quit_event_loop();
-                }
-            },
-        );
-    }
-    slint::run_event_loop().unwrap();
-    done()
-}
 
 fn commit(git: &Git, files: &[(&str, &str)], msg: &str) -> String {
     for (name, text) in files {

@@ -4,42 +4,11 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
-
 use common::*;
 use koopagit_core::git_cli::Git;
 use koopagit_dialogs::diffpane::side_text;
 use koopagit_dialogs::{DiffPane, FileListBridge, LogDialog, log};
 use slint::{ComponentHandle, Model};
-
-/// Runs the event loop until `done` holds (or a few seconds pass).
-fn spin_until(done: impl Fn() -> bool + 'static) -> bool {
-    let start = Instant::now();
-    let done = std::rc::Rc::new(done);
-    let timer = slint::Timer::default();
-    {
-        let done = done.clone();
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(5),
-            move || {
-                if done() || start.elapsed() > Duration::from_secs(10) {
-                    let _ = slint::quit_event_loop();
-                }
-            },
-        );
-    }
-    slint::run_event_loop().unwrap();
-    done()
-}
-
-/// Lets queued work finish for a while.
-fn settle(ms: u64) {
-    slint::Timer::single_shot(Duration::from_millis(ms), || {
-        let _ = slint::quit_event_loop();
-    });
-    slint::run_event_loop().unwrap();
-}
 
 fn commit(git: &Git, files: &[(&str, &str)], msg: &str) -> String {
     for (name, text) in files {
@@ -96,7 +65,7 @@ fn log_selection_loads_in_the_background() {
             })
         }
     }));
-    settle(150);
+    settle_for(150);
     assert_eq!(
         file_paths(&dlg),
         ["a.txt"],
@@ -173,7 +142,7 @@ fn log_selection_loads_in_the_background() {
                 .is_some_and(|d| file_paths(&d) == ["a.txt", "b.txt"] && d.get_current_row() == 2)
         }
     }));
-    settle(50);
+    settle_for(50);
     assert_eq!(first_title(&dlg), "Compare with base");
 
     // A file picked before the new selection's files arrive: the list and
@@ -202,7 +171,7 @@ fn log_selection_loads_in_the_background() {
                 .is_some_and(|d| files_now(&d, &["b.txt"], "b.txt", "b1", "b2"))
         }
     }));
-    settle(150);
+    settle_for(150);
     assert!(
         files_now(&dlg, &["b.txt"], "b.txt", "b1", "b2"),
         "the old pair's diff never lands later"
@@ -220,6 +189,6 @@ fn log_selection_loads_in_the_background() {
             })
         }
     }));
-    settle(150);
+    settle_for(150);
     assert!(files_now(&dlg, &["a.txt", "b.txt"], "b.txt", "", "b1"));
 }
