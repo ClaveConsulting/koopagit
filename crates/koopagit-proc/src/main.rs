@@ -162,6 +162,15 @@ fn main() -> ExitCode {
         // SAFETY: single-threaded at this point; no other thread reads the environment.
         unsafe { std::env::set_var(koopagit_core::git_cli::GIT_EXE_ENV, exe) };
     }
+    // Git and ssh ask for credentials through koopagit-askpass (TortoiseGit's
+    // SshAskPass.exe next to TortoiseGitProc.exe). Child launchers inherit it.
+    if let Some(helper) = askpass_to_set(
+        std::env::var_os(koopagit_core::git_cli::ASKPASS_ENV),
+        koopagit_dialogs::askpass::helper_path(),
+    ) {
+        // SAFETY: single-threaded at this point; no other thread reads the environment.
+        unsafe { std::env::set_var(koopagit_core::git_cli::ASKPASS_ENV, helper) };
+    }
 
     let result = match (needs, repo) {
         (Needs::WorkingTree, None) => {
@@ -302,5 +311,35 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
             );
             Ok(1)
         }
+    }
+}
+
+/// The value to give `KOOPAGIT_ASKPASS`: the helper found next to the launcher, unless
+/// the variable is already set. A value the user set, even an empty one (no prompt), is kept.
+fn askpass_to_set(current: Option<OsString>, helper: Option<PathBuf>) -> Option<PathBuf> {
+    match current {
+        Some(_) => None,
+        None => helper,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn askpass_is_filled_only_when_unset() {
+        let helper = PathBuf::from("/opt/koopagit/koopagit-askpass");
+        assert_eq!(
+            askpass_to_set(None, Some(helper.clone())),
+            Some(helper.clone())
+        );
+        assert_eq!(askpass_to_set(None, None), None);
+        // A value the user set, even an empty one, is kept.
+        assert_eq!(
+            askpass_to_set(Some("/usr/bin/ksshaskpass".into()), Some(helper.clone())),
+            None
+        );
+        assert_eq!(askpass_to_set(Some("".into()), Some(helper)), None);
     }
 }
