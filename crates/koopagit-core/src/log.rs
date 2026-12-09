@@ -1,6 +1,6 @@
 //! Commit history for the Log dialog (TortoiseGit's `CGitLogListBase`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use gix::bstr::ByteSlice;
 
@@ -94,20 +94,7 @@ impl Repo {
             && options.revs.is_empty()
             && options.until.is_none()
         {
-            // Walk everything, order topologically (TortoiseGit's default
-            // `--topo-order`), then apply the limits.
-            let walk = LogOptions {
-                limit: None,
-                ..options.clone()
-            };
-            let mut entries = topo_order(self.log_walk(&walk)?);
-            if let Some(since) = options.since {
-                entries.retain(|e| e.committer.time >= since);
-            }
-            if let Some(n) = options.limit {
-                entries.truncate(n);
-            }
-            return Ok(entries);
+            return self.log_plain(options);
         }
         let mut args = vec!["rev-list".to_owned(), "--topo-order".to_owned()];
         if options.all_branches {
@@ -196,9 +183,42 @@ impl Repo {
         }
         Ok(map)
     }
+}
 
-    /// Walks history newest-first (by commit time), like `git log`.
-    fn log_walk(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
+impl Repo {
+    /// The plain Log: [`Repo::topo_walk`] picks the commits, then their
+    /// details are read for those commits only.
+    fn log_plain(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
+        let (walked, _) = self.topo_walk(options)?;
+        if walked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let labels = self.ref_labels()?;
+        let repo = self.gix();
+        let mut entries = Vec::with_capacity(walked.len());
+        for w in walked {
+            let commit = repo.find_commit(w.id).map_err(Error::gix)?;
+            let decoded = commit.decode().map_err(Error::gix)?;
+            let id = w.id.to_string();
+            entries.push(LogEntry {
+                parents: w.parents.iter().map(|p| p.to_string()).collect(),
+                author: signature(decoded.author().map_err(Error::gix)?)?,
+                committer: signature(decoded.committer().map_err(Error::gix)?)?,
+                subject: decoded.message_summary().to_str_lossy().into_owned(),
+                message: decoded.message.to_str_lossy().into_owned(),
+                refs: labels.get(&id).cloned().unwrap_or_default(),
+                id,
+            });
+        }
+        Ok(entries)
+    }
+
+    /// The commits of the plain Log in `git log --topo-order` order (the
+    /// order [`topo_order`] gives over a newest-first walk), cut at the
+    /// limit. Walks incrementally on commit-graph generation numbers, as git
+    /// does for `--topo-order`, so with a commit-graph only the commits near
+    /// the returned ones are read.
+    pub(crate) fn topo_walk(&self, options: &LogOptions) -> Result<(Vec<Walked>, WalkStats)> {
         let repo = self.gix();
         let mut tips: Vec<gix::ObjectId> = Vec::new();
         if options.all_branches {
@@ -218,64 +238,213 @@ impl Repo {
         }
         tips.sort();
         tips.dedup();
-        if tips.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Path-limited history needs tree diffs with git's history simplification;
-        // ask git for the matching ids and fill in details from gix.
-        let path_filter: Option<HashSet<String>> = if options.paths.is_empty() {
-            None
-        } else {
-            let mut args = vec!["log".to_owned(), "--format=%H".to_owned()];
-            if options.all_branches {
-                args.push("--all".to_owned());
-            }
-            if options.first_parent {
-                args.push("--first-parent".to_owned());
-            }
-            args.push("--".to_owned());
-            args.extend(options.paths.iter().cloned());
-            let out = self.git().run(args)?;
-            Some(out.lines().map(str::to_owned).collect())
+        // An unreadable commit-graph is no commit-graph.
+        let graph = repo.commit_graph_if_enabled().ok().flatten();
+        let mut walk = TopoWalk {
+            repo,
+            graph: graph.as_ref(),
+            first_parent: options.first_parent,
+            since: options.since,
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            too_old: HashSet::new(),
+            explore: BinaryHeap::new(),
+            stats: WalkStats::default(),
         };
-
-        let labels = self.ref_labels()?;
-        let mut walk = repo
-            .rev_walk(tips)
-            .sorting(gix::revision::walk::Sorting::ByCommitTime(
-                gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-            ));
-        if options.first_parent {
-            walk = walk.first_parent_only();
-        }
-        let mut out = Vec::new();
-        for info in walk.all().map_err(Error::gix)? {
-            let info = info.map_err(Error::gix)?;
-            let id = info.id.to_string();
-            if let Some(filter) = &path_filter
-                && !filter.contains(&id)
-            {
-                continue;
+        let mut start = Vec::new();
+        for tip in tips {
+            if let Some(i) = walk.discover(tip)? {
+                start.push(i);
             }
-            let commit = info.object().map_err(Error::gix)?;
-            let decoded = commit.decode().map_err(Error::gix)?;
-            let message = decoded.message.to_str_lossy().into_owned();
-            let subject = decoded.message_summary().to_str_lossy().into_owned();
-            out.push(LogEntry {
-                parents: info.parent_ids.iter().map(|p| p.to_string()).collect(),
-                author: signature(decoded.author().map_err(Error::gix)?)?,
-                committer: signature(decoded.committer().map_err(Error::gix)?)?,
-                subject,
-                message,
-                refs: labels.get(&id).cloned().unwrap_or_default(),
-                id,
-            });
-            if options.limit.is_some_and(|l| out.len() >= l) {
+        }
+        let order = walk.run(start, options.limit)?;
+        let walked = order
+            .into_iter()
+            .map(|i| {
+                let n = &mut walk.nodes[i];
+                Walked {
+                    id: n.id,
+                    parents: std::mem::take(&mut n.parents),
+                }
+            })
+            .collect();
+        Ok((walked, walk.stats))
+    }
+}
+
+/// A commit chosen by [`Repo::topo_walk`] with the parents its entry lists.
+#[derive(Debug)]
+pub(crate) struct Walked {
+    pub id: gix::ObjectId,
+    pub parents: Vec<gix::ObjectId>,
+}
+
+/// What a walk cost.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct WalkStats {
+    /// Commits whose parent edges were recorded.
+    pub expanded: usize,
+}
+
+/// Generation of commits newer than the commit-graph, or without one.
+const INFINITE: u32 = u32::MAX;
+
+/// Per-commit walk state; no message or signature is kept.
+struct Node {
+    id: gix::ObjectId,
+    /// The parents the entry lists (only the first with `first_parent`).
+    parents: Vec<gix::ObjectId>,
+    /// Parents in the walk (not older than `since`), set when expanded.
+    edges: Vec<usize>,
+    generation: u32,
+    time: i64,
+    /// Children expanded and not yet emitted.
+    indegree: usize,
+    expanded: bool,
+    emitted: bool,
+}
+
+struct TopoWalk<'a> {
+    repo: &'a gix::Repository,
+    graph: Option<&'a gix::commitgraph::Graph>,
+    first_parent: bool,
+    since: Option<i64>,
+    nodes: Vec<Node>,
+    index: HashMap<gix::ObjectId, usize>,
+    /// Commits older than `since`: never part of the walk.
+    too_old: HashSet<gix::ObjectId>,
+    /// Discovered commits not yet expanded, highest generation on top.
+    explore: BinaryHeap<(u32, usize)>,
+    stats: WalkStats,
+}
+
+impl TopoWalk<'_> {
+    /// Parents, generation and committer time, from the commit-graph when it
+    /// has the commit, else from the commit object (without its message).
+    fn read(&self, id: gix::ObjectId) -> Result<(Vec<gix::ObjectId>, u32, i64)> {
+        if let Some(graph) = self.graph
+            && let Some(c) = graph.commit_by_id(id)
+        {
+            let generation = c.generation();
+            let time = c.committer_timestamp() as i64;
+            let parents = c
+                .iter_parents()
+                .map(|p| p.map(|pos| graph.id_at(pos).to_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Error::gix)?;
+            return Ok((parents, generation, time));
+        }
+        let commit = self.repo.find_commit(id).map_err(Error::gix)?;
+        let parents = commit.parent_ids().map(|p| p.detach()).collect();
+        let time = commit.time().map_err(Error::gix)?.seconds;
+        Ok((parents, INFINITE, time))
+    }
+
+    /// The walk index of `id`, adding it to the explore queue when new;
+    /// `None` when it is older than `since`.
+    fn discover(&mut self, id: gix::ObjectId) -> Result<Option<usize>> {
+        if let Some(&i) = self.index.get(&id) {
+            return Ok(Some(i));
+        }
+        if self.too_old.contains(&id) {
+            return Ok(None);
+        }
+        let (mut parents, generation, time) = self.read(id)?;
+        if self.since.is_some_and(|s| time < s) {
+            self.too_old.insert(id);
+            return Ok(None);
+        }
+        if self.first_parent {
+            parents.truncate(1);
+        }
+        let i = self.nodes.len();
+        self.nodes.push(Node {
+            id,
+            parents,
+            edges: Vec::new(),
+            generation,
+            time,
+            indegree: 0,
+            expanded: false,
+            emitted: false,
+        });
+        self.index.insert(id, i);
+        self.explore.push((generation, i));
+        Ok(Some(i))
+    }
+
+    /// Records `i`'s parent edges.
+    fn expand(&mut self, i: usize) -> Result<()> {
+        if self.nodes[i].expanded {
+            return Ok(());
+        }
+        self.nodes[i].expanded = true;
+        self.stats.expanded += 1;
+        for n in 0..self.nodes[i].parents.len() {
+            let p = self.nodes[i].parents[n];
+            if let Some(pi) = self.discover(p)? {
+                self.nodes[pi].indegree += 1;
+                self.nodes[i].edges.push(pi);
+            }
+        }
+        Ok(())
+    }
+
+    /// Expands until every child of `i` has been expanded: an unexpanded
+    /// commit is an ancestor of one in the queue, and children have a higher
+    /// generation than their parents.
+    fn finalise(&mut self, i: usize) -> Result<()> {
+        let generation = self.nodes[i].generation;
+        while let Some(&(g, top)) = self.explore.peek() {
+            if g != INFINITE && g <= generation {
                 break;
             }
+            self.explore.pop();
+            self.expand(top)?;
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Emits commits from `tips` in topological order: a LIFO of ready
+    /// commits, as [`topo_order`], cut at `limit`.
+    fn run(&mut self, mut tips: Vec<usize>, limit: Option<usize>) -> Result<Vec<usize>> {
+        let mut order = Vec::new();
+        if limit == Some(0) {
+            return Ok(order);
+        }
+        // Newest last so it is popped first; equal times by lowest id first.
+        tips.sort_by(|&a, &b| {
+            let (a, b) = (&self.nodes[a], &self.nodes[b]);
+            a.time.cmp(&b.time).then(b.id.cmp(&a.id))
+        });
+        let mut stack: Vec<(usize, bool)> = tips.into_iter().map(|i| (i, true)).collect();
+        while let Some((c, tip)) = stack.pop() {
+            if self.nodes[c].emitted {
+                continue;
+            }
+            if tip {
+                self.finalise(c)?;
+                if self.nodes[c].indegree > 0 {
+                    // A child pushes it once all children are out.
+                    continue;
+                }
+            }
+            self.nodes[c].emitted = true;
+            order.push(c);
+            if limit.is_some_and(|l| order.len() >= l) {
+                break;
+            }
+            self.expand(c)?;
+            for n in 0..self.nodes[c].edges.len() {
+                let p = self.nodes[c].edges[n];
+                self.finalise(p)?;
+                self.nodes[p].indegree -= 1;
+                if self.nodes[p].indegree == 0 {
+                    stack.push((p, false));
+                }
+            }
+        }
+        Ok(order)
     }
 }
 
@@ -389,5 +558,451 @@ mod tests {
             })
             .unwrap();
         assert_eq!(limited.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    use super::*;
+    use crate::git_cli::Git;
+
+    const T0: i64 = 1_700_000_000;
+
+    /// A commit for [`Hist::add`]: name, branch, minutes after `T0`, parents.
+    type Spec<'a> = (&'a str, &'a str, i64, &'a [&'a str]);
+
+    /// A repository whose history is built with `git fast-import`, with
+    /// commits addressed by name.
+    struct Hist {
+        dir: tempfile::TempDir,
+        ids: HashMap<String, String>,
+    }
+
+    impl Hist {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let git = Git::new(dir.path());
+            git.run(["init", "-q", "-b", "main"]).unwrap();
+            Hist {
+                dir,
+                ids: HashMap::new(),
+            }
+        }
+
+        fn git(&self) -> Git {
+            Git::new(self.dir.path())
+        }
+
+        fn repo(&self) -> Repo {
+            Repo::discover(self.dir.path()).unwrap()
+        }
+
+        /// Imports `commits` and lightweight `tags` (name, commit) and
+        /// `annotated` tags (name, commit).
+        fn add(&mut self, commits: &[Spec<'_>], tags: &[(&str, &str)], annotated: &[(&str, &str)]) {
+            let mut marks: HashMap<&str, usize> = HashMap::new();
+            let refer =
+                |marks: &HashMap<&str, usize>, ids: &HashMap<String, String>, name: &str| {
+                    marks
+                        .get(name)
+                        .map(|m| format!(":{m}"))
+                        .unwrap_or_else(|| ids[name].clone())
+                };
+            let mut s = String::new();
+            for (n, (name, branch, minutes, parents)) in commits.iter().enumerate() {
+                let mark = n + 1;
+                let time = T0 + minutes * 60;
+                s.push_str(&format!(
+                    "commit refs/heads/{branch}\nmark :{mark}\n\
+                     author T <t@example.com> {time} +0000\n\
+                     committer T <t@example.com> {time} +0000\n\
+                     data {}\n{name}\n",
+                    name.len() + 1
+                ));
+                for (i, p) in parents.iter().enumerate() {
+                    let kw = if i == 0 { "from" } else { "merge" };
+                    s.push_str(&format!("{kw} {}\n", refer(&marks, &self.ids, p)));
+                }
+                s.push('\n');
+                marks.insert(name, mark);
+            }
+            for (tag, target) in tags {
+                s.push_str(&format!(
+                    "reset refs/tags/{tag}\nfrom {}\n\n",
+                    refer(&marks, &self.ids, target)
+                ));
+            }
+            for (tag, target) in annotated {
+                s.push_str(&format!(
+                    "tag {tag}\nfrom {}\ntagger T <t@example.com> {T0} +0000\ndata 2\nt\n\n",
+                    refer(&marks, &self.ids, target)
+                ));
+            }
+            let marks_file = self.dir.path().join(".git/marks");
+            let mut child = self
+                .git()
+                .command([
+                    "fast-import".to_owned(),
+                    "--quiet".to_owned(),
+                    format!("--export-marks={}", marks_file.display()),
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success());
+            let exported = std::fs::read_to_string(&marks_file).unwrap();
+            let by_mark: HashMap<usize, String> = exported
+                .lines()
+                .filter_map(|l| {
+                    let (m, id) = l.split_once(' ')?;
+                    Some((m.trim_start_matches(':').parse().ok()?, id.to_owned()))
+                })
+                .collect();
+            for (name, mark) in marks {
+                self.ids.insert(name.to_owned(), by_mark[&mark].clone());
+            }
+        }
+
+        fn write_graph(&self) {
+            self.git()
+                .run(["commit-graph", "write", "--reachable"])
+                .unwrap();
+            assert!(
+                self.dir
+                    .path()
+                    .join(".git/objects/info/commit-graph")
+                    .exists()
+            );
+        }
+
+        fn name(&self, id: &str) -> String {
+            self.ids
+                .iter()
+                .find(|(_, v)| v.as_str() == id)
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| id.to_owned())
+        }
+    }
+
+    /// Today's order: every reachable commit newest-first by committer time
+    /// (ties by id), then [`topo_order`], then the `since` filter.
+    fn reference(repo: &Repo, options: &LogOptions) -> Vec<String> {
+        let g = repo.gix();
+        let mut tips: Vec<gix::ObjectId> = Vec::new();
+        if options.all_branches {
+            for r in g.references().unwrap().all().unwrap().flatten() {
+                let mut r = r;
+                if let Ok(id) = r.peel_to_id()
+                    && g.find_commit(id).is_ok()
+                {
+                    tips.push(id.detach());
+                }
+            }
+        }
+        if let Some(h) = repo.head_id().unwrap() {
+            tips.push(gix::ObjectId::from_hex(h.as_bytes()).unwrap());
+        }
+        let mut seen: HashSet<gix::ObjectId> = HashSet::new();
+        let mut todo = tips;
+        let mut commits = Vec::new();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let c = g.find_commit(id).unwrap();
+            let mut parents: Vec<gix::ObjectId> = c.parent_ids().map(|p| p.detach()).collect();
+            if options.first_parent {
+                parents.truncate(1);
+            }
+            let time = c.time().unwrap().seconds;
+            todo.extend(parents.iter().copied());
+            commits.push((time, id, parents));
+        }
+        commits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let sig = |time| Signature {
+            name: String::new(),
+            email: String::new(),
+            time,
+            offset: 0,
+        };
+        let entries = commits
+            .into_iter()
+            .map(|(time, id, parents)| LogEntry {
+                id: id.to_string(),
+                parents: parents.iter().map(|p| p.to_string()).collect(),
+                author: sig(time),
+                committer: sig(time),
+                subject: String::new(),
+                message: String::new(),
+                refs: Vec::new(),
+            })
+            .collect();
+        topo_order(entries)
+            .into_iter()
+            .filter(|e| options.since.is_none_or(|s| e.committer.time >= s))
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Every option combination and every limit gives today's order.
+    fn assert_same_order(h: &Hist, what: &str) {
+        let repo = h.repo();
+        for all_branches in [false, true] {
+            for first_parent in [false, true] {
+                let base = LogOptions {
+                    all_branches,
+                    first_parent,
+                    ..Default::default()
+                };
+                let want = reference(&repo, &base);
+                let names = |ids: &[String]| ids.iter().map(|i| h.name(i)).collect::<Vec<_>>();
+                let got: Vec<String> = repo.log(&base).unwrap().into_iter().map(|e| e.id).collect();
+                assert_eq!(
+                    names(&got),
+                    names(&want),
+                    "{what}: all={all_branches} first={first_parent}"
+                );
+                for n in 1..=want.len() + 1 {
+                    let got: Vec<String> = repo
+                        .log(&LogOptions {
+                            limit: Some(n),
+                            ..base.clone()
+                        })
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| e.id)
+                        .collect();
+                    assert_eq!(
+                        names(&got),
+                        names(&want[..n.min(want.len())]),
+                        "{what}: all={all_branches} first={first_parent} limit={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Without a commit-graph, with one, and with commits on top of one.
+    fn check(build: impl Fn(&mut Hist), on_top: &[Spec<'_>]) {
+        let mut h = Hist::new();
+        build(&mut h);
+        assert_same_order(&h, "no graph");
+        h.write_graph();
+        assert_same_order(&h, "graph");
+        h.add(on_top, &[], &[]);
+        assert_same_order(&h, "partly in graph");
+    }
+
+    #[test]
+    fn linear_history_keeps_its_order() {
+        check(
+            |h| {
+                h.add(
+                    &[
+                        ("c1", "main", 1, &[]),
+                        ("c2", "main", 2, &["c1"]),
+                        ("c3", "main", 3, &["c2"]),
+                        ("c4", "main", 4, &["c3"]),
+                        ("c5", "main", 5, &["c4"]),
+                    ],
+                    &[],
+                    &[],
+                )
+            },
+            &[("c6", "main", 6, &["c5"]), ("c7", "main", 7, &["c6"])],
+        );
+    }
+
+    #[test]
+    fn merged_side_branch_keeps_its_order() {
+        check(
+            |h| {
+                h.add(
+                    &[
+                        ("a1", "main", 1, &[]),
+                        ("s1", "side", 2, &["a1"]),
+                        ("a2", "main", 3, &["a1"]),
+                        ("s2", "side", 4, &["s1"]),
+                        ("a3", "main", 5, &["a2"]),
+                        ("m", "main", 6, &["a3", "s2"]),
+                        ("s3", "side", 7, &["s2"]),
+                        ("a4", "main", 8, &["m"]),
+                    ],
+                    &[],
+                    &[],
+                )
+            },
+            &[
+                ("a5", "main", 9, &["a4"]),
+                ("s4", "side", 10, &["s3"]),
+                ("m2", "main", 11, &["a5", "s4"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn criss_cross_merges_keep_their_order() {
+        check(
+            |h| {
+                h.add(
+                    &[
+                        ("b", "main", 1, &[]),
+                        ("x1", "main", 2, &["b"]),
+                        ("y1", "side", 3, &["b"]),
+                        ("x2", "main", 4, &["x1", "y1"]),
+                        ("y2", "side", 5, &["y1", "x1"]),
+                        ("x3", "main", 6, &["x2", "y2"]),
+                        ("y3", "side", 7, &["y2", "x2"]),
+                    ],
+                    &[],
+                    &[],
+                )
+            },
+            &[
+                ("x4", "main", 8, &["x3", "y3"]),
+                ("y4", "side", 9, &["y3", "x3"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn several_branches_and_tags_keep_their_order() {
+        check(
+            |h| {
+                h.add(
+                    &[
+                        ("r", "main", 1, &[]),
+                        ("m1", "main", 2, &["r"]),
+                        ("f1", "feature", 3, &["m1"]),
+                        ("t1", "topic", 4, &["r"]),
+                        ("m2", "main", 5, &["m1"]),
+                        ("f2", "feature", 6, &["f1"]),
+                        ("old", "dangling", 7, &["t1"]),
+                        ("t2", "topic", 8, &["t1"]),
+                        ("m3", "main", 9, &["m2", "t2"]),
+                        ("f3", "feature", 10, &["f2", "m2"]),
+                    ],
+                    &[("v1", "m1"), ("loose", "old")],
+                    &[("v2", "f2")],
+                );
+                h.git().run(["branch", "-D", "dangling"]).unwrap();
+            },
+            &[
+                ("m4", "main", 11, &["m3"]),
+                ("t3", "topic", 12, &["t2", "f3"]),
+                ("f4", "feature", 13, &["f3"]),
+            ],
+        );
+    }
+
+    fn linear(n: usize) -> Hist {
+        let names: Vec<String> = (1..=n).map(|i| format!("c{i}")).collect();
+        let parents: Vec<[&str; 1]> = (0..n)
+            .map(|i| [if i == 0 { "" } else { names[i - 1].as_str() }])
+            .collect();
+        let specs: Vec<Spec<'_>> = (0..n)
+            .map(|i| {
+                let p: &[&str] = if i == 0 { &[] } else { &parents[i] };
+                (names[i].as_str(), "main", i as i64, p)
+            })
+            .collect();
+        let mut h = Hist::new();
+        h.add(&specs, &[], &[]);
+        h
+    }
+
+    fn expanded(repo: &Repo, options: &LogOptions) -> usize {
+        repo.topo_walk(options).unwrap().1.expanded
+    }
+
+    #[test]
+    fn the_limit_stops_the_walk_with_a_commit_graph() {
+        let h = linear(300);
+        let options = LogOptions {
+            limit: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(expanded(&h.repo(), &options), 300, "no graph: walk all");
+        h.write_graph();
+        let repo = h.repo();
+        let n = expanded(&repo, &options);
+        assert!(n <= 20, "graph: expanded {n}");
+        let log = repo.log(&options).unwrap();
+        assert_eq!(log.len(), 10);
+        assert_eq!(log[0].subject, "c300");
+        assert_eq!(log[9].subject, "c291");
+    }
+
+    #[test]
+    fn since_keeps_newer_commits_in_order() {
+        let mut h = Hist::new();
+        h.add(
+            &[
+                ("a1", "main", 1, &[]),
+                ("s1", "side", 2, &["a1"]),
+                ("a2", "main", 3, &["a1"]),
+                ("s2", "side", 4, &["s1"]),
+                ("a3", "main", 5, &["a2"]),
+                ("m", "main", 6, &["a3", "s2"]),
+                ("a4", "main", 7, &["m"]),
+            ],
+            &[],
+            &[],
+        );
+        for graph in [false, true] {
+            if graph {
+                h.write_graph();
+            }
+            let repo = h.repo();
+            for all_branches in [false, true] {
+                let options = LogOptions {
+                    all_branches,
+                    since: Some(T0 + 3 * 60),
+                    ..Default::default()
+                };
+                let want = reference(&repo, &options);
+                let got: Vec<String> = repo
+                    .log(&options)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                assert_eq!(got, want, "graph={graph} all={all_branches}");
+                let names: Vec<String> = got.iter().map(|i| h.name(i)).collect();
+                assert_eq!(names, ["a4", "m", "s2", "a3", "a2"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_commit_older_than_since_stops_the_walk_below_it() {
+        let mut h = Hist::new();
+        // `skewed` claims a newer time than its child `old`.
+        h.add(
+            &[
+                ("root", "main", 1, &[]),
+                ("skewed", "main", 9, &["root"]),
+                ("old", "main", 2, &["skewed"]),
+                ("new", "main", 10, &["old"]),
+            ],
+            &[],
+            &[],
+        );
+        let repo = h.repo();
+        let got: Vec<String> = repo
+            .log(&LogOptions {
+                since: Some(T0 + 5 * 60),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|e| h.name(&e.id))
+            .collect();
+        assert_eq!(got, ["new"]);
     }
 }
