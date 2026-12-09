@@ -12,7 +12,7 @@ use koopagit_core::fileops;
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::CloseOnEnd;
 use koopagit_dialogs::listprogress::{self, ListJob, RowAction};
-use slint::{ComponentHandle, Model};
+use slint::Model;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -57,10 +57,12 @@ fn list_window_reports_rows() {
     // SAFETY: the only test in this binary; set before any thread reads it.
     unsafe { std::env::set_var("KOOPAGIT_SETTINGS", tmp.path().join("settings.ini")) };
     i_slint_backend_testing::init_integration_test_with_system_time();
-    add_reports_each_file(tmp.path());
+    // Each window stays open: hiding the last one would end the event loop.
+    let _add = add_reports_each_file(tmp.path());
+    let _resolve = resolve_skips_paths_that_are_not_unmerged(tmp.path());
 }
 
-fn add_reports_each_file(tmp: &Path) {
+fn add_reports_each_file(tmp: &Path) -> koopagit_dialogs::ListProgressDialog {
     let repo = tmp.join("add");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q"]);
@@ -99,5 +101,62 @@ fn add_reports_each_file(tmp: &Path) {
         git(&repo, &["status", "--porcelain"]),
         "A  a.txt\nA  b.txt\n"
     );
-    dlg.hide().unwrap();
+    dlg
+}
+
+fn resolve_skips_paths_that_are_not_unmerged(tmp: &Path) -> koopagit_dialogs::ListProgressDialog {
+    let repo = tmp.join("resolve");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+    std::fs::write(repo.join("c.txt"), "clean\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    git(&repo, &["checkout", "-qb", "other"]);
+    std::fs::write(repo.join("a.txt"), "other\n").unwrap();
+    git(&repo, &["commit", "-qam", "other"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("a.txt"), "main\n").unwrap();
+    git(&repo, &["commit", "-qam", "main"]);
+    git(&repo, &["merge", "other"]);
+    let unmerged: Vec<String> = git(&repo, &["diff", "--name-only", "--diff-filter=U"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(unmerged, ["a.txt"]);
+    let requested = vec!["a.txt".to_owned(), "c.txt".to_owned()];
+    let (paths, skipped) = koopagit_dialogs::fileops::split_resolve(&requested, &unmerged);
+    let job = ListJob {
+        name: "Resolve",
+        title_path: repo.clone(),
+        git: Git::new(&repo),
+        command_row: false,
+        action: RowAction::Resolved,
+        skipped,
+        steps: fileops::resolve_steps(&paths),
+        info_on_success: "You need commit your change after resolve conflict",
+        post_actions: Vec::new(),
+        close_on_end: CloseOnEnd::Manual,
+    };
+    let (dlg, ok) = run(job);
+    assert!(ok);
+    let got = rows(&dlg);
+    assert_eq!(
+        got[..2],
+        [
+            ("Skipped".to_owned(), "c.txt".to_owned()),
+            ("Resolved".to_owned(), "a.txt".to_owned()),
+        ]
+    );
+    assert_eq!(got[2].0, "Finished!");
+    assert_eq!(
+        dlg.get_info_text(),
+        "You need commit your change after resolve conflict"
+    );
+    assert!(
+        dlg.get_dialog_title()
+            .ends_with("Resolve Finished! - KoopaGit")
+    );
+    assert_eq!(git(&repo, &["diff", "--name-only", "--diff-filter=U"]), "");
+    dlg
 }

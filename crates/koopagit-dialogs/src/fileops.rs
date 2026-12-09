@@ -18,7 +18,8 @@ use crate::filelist::{self, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh};
 use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
-use crate::progress::{PostAction, Prepare, When};
+use crate::listprogress::{self, ListJob, RowAction};
+use crate::progress::{PostAction, Prepare, When, default_close_on_end};
 use crate::refs::run_job;
 use crate::{
     CleanDialog, Context, CreateRepoDialog, DialogResult, FileListBridge, FileListDialog,
@@ -437,7 +438,18 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
             ));
         }
     }
-    let ok = run_job(ctx, "Add", fileops::add(&paths), post)?;
+    let ok = listprogress::run(ListJob {
+        name: "Add",
+        title_path: ctx.title_path(),
+        git: ctx.repo.git(),
+        command_row: true,
+        action: RowAction::Added,
+        skipped: Vec::new(),
+        steps: fileops::add_steps(&paths),
+        info_on_success: "",
+        post_actions: post,
+        close_on_end: default_close_on_end(),
+    })?;
     Ok(if ok { 0 } else { 1 })
 }
 
@@ -566,7 +578,18 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
     let post: Vec<PostAction> = handle_submodules(ctx.repo.workdir(), "HEAD", &plan.submodules)
         .into_iter()
         .collect();
-    let ok = run_job(ctx, "Revert", plan.commands(), post)?;
+    let ok = listprogress::run(ListJob {
+        name: "Revert",
+        title_path: ctx.title_path(),
+        git: ctx.repo.git(),
+        command_row: true,
+        action: RowAction::Reverted,
+        skipped: Vec::new(),
+        steps: plan.steps,
+        info_on_success: "",
+        post_actions: post,
+        close_on_end: default_close_on_end(),
+    })?;
     Ok(if ok { 0 } else { 1 })
 }
 
@@ -621,7 +644,7 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
         .into_iter()
         .filter(|e| e.action() == Action::Unmerged && under(&e.path, &filters))
         .collect();
-    let paths: Vec<String> = if ctx.invocation.has("noquestion") {
+    let requested: Vec<String> = if ctx.invocation.has("noquestion") {
         if filters.is_empty() {
             conflicted.into_iter().map(|e| e.path).collect()
         } else {
@@ -654,12 +677,25 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
             })
         };
         let spec = RESOLVE_LIST;
-        let Some(entries) = pick_files(ctx, &spec, load, None)? else {
+        let note: ListNote = Some(Rc::new(|| {
+            "Reminder: Commit your change after resolve".to_owned()
+        }));
+        let Some(entries) = pick_files(ctx, &spec, load, note)? else {
             return Ok(1);
         };
         entries.into_iter().map(|e| e.path).collect()
     };
-    if paths.is_empty() {
+    // Only paths git still has as unmerged are resolved; the rest are
+    // reported as skipped (`ResolveProgressCommand`).
+    let unmerged: Vec<String> = ctx
+        .repo
+        .status(StatusOptions::default(), &[])?
+        .into_iter()
+        .filter(|e| e.action() == Action::Unmerged)
+        .map(|e| e.path)
+        .collect();
+    let (paths, skipped) = split_resolve(&requested, &unmerged);
+    if paths.is_empty() && skipped.is_empty() {
         return Ok(1);
     }
     if ctx.invocation.has("silent") {
@@ -674,16 +710,52 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
         remove_merge_temp_files(ctx.repo.workdir(), &paths);
         return Ok(if success { 0 } else { 1 });
     }
-    let ok = run_job(
-        ctx,
-        "Resolve",
-        fileops::resolve(&paths),
-        vec![PostAction::on_success("Commit...", ctx.launch("commit"))],
-    )?;
+    let ok = listprogress::run(ListJob {
+        name: "Resolve",
+        title_path: ctx.title_path(),
+        git: ctx.repo.git(),
+        command_row: false,
+        action: RowAction::Resolved,
+        skipped,
+        steps: fileops::resolve_steps(&paths),
+        info_on_success: "You need commit your change after resolve conflict",
+        post_actions: vec![PostAction::on_success("Commit...", ctx.launch("commit"))],
+        close_on_end: default_close_on_end(),
+    })?;
     if ok {
         remove_merge_temp_files(ctx.repo.workdir(), &paths);
     }
     Ok(if ok { 0 } else { 1 })
+}
+
+/// Splits the paths Resolve was asked for into `(to_resolve, skipped)`: an
+/// unmerged path is resolved, a folder is replaced by the unmerged files
+/// under it, and any other path is skipped. Duplicates are dropped and the
+/// order of `requested` is kept.
+pub fn split_resolve(requested: &[String], unmerged: &[String]) -> (Vec<String>, Vec<String>) {
+    fn add(v: &mut Vec<String>, p: &str) {
+        if !v.iter().any(|x| x == p) {
+            v.push(p.to_owned());
+        }
+    }
+    let (mut to_resolve, mut skipped) = (Vec::new(), Vec::new());
+    for r in requested {
+        if unmerged.contains(r) {
+            add(&mut to_resolve, r);
+            continue;
+        }
+        let inside: Vec<&String> = unmerged
+            .iter()
+            .filter(|u| under(u, std::slice::from_ref(r)))
+            .collect();
+        if inside.is_empty() {
+            add(&mut skipped, r);
+        }
+        for u in inside {
+            add(&mut to_resolve, u);
+        }
+    }
+    (to_resolve, skipped)
 }
 
 /// Deletes `<file>.BASE/.LOCAL/.REMOTE/.BACKUP` leftovers of merge tools.
@@ -1328,5 +1400,17 @@ mod tests {
         assert!(!under("ab/c", &["a".into()]));
         assert!(under("x", &[]));
         assert!(is_special_folder(Path::new("/")));
+    }
+
+    #[test]
+    fn resolve_splits_requested_paths_by_the_unmerged_list() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let unmerged = v(&["a.txt", "dir/x", "dir/y"]);
+        let (to, skipped) = split_resolve(&v(&["a.txt", "dir", "c.txt", "a.txt"]), &unmerged);
+        assert_eq!(to, v(&["a.txt", "dir/x", "dir/y"]));
+        assert_eq!(skipped, v(&["c.txt"]));
+        let (to, skipped) = split_resolve(&v(&["dir/x", "dir"]), &unmerged);
+        assert_eq!(to, v(&["dir/x", "dir/y"]));
+        assert!(skipped.is_empty());
     }
 }

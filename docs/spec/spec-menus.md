@@ -519,6 +519,8 @@ The Sync dialog (`TortoiseProc/SyncDlg.cpp`) adds no menu code of its own. Every
 | "Out Changelist" | `CGitStatusListCtrl m_OutChangeFileList` | Same mask as In Changelist (`"OutSyncDlg"`, COMPARETWOREVISIONS \| GNUDIFF2REVISIONS, bHasWC=false) | TortoiseProc/SyncDlg.cpp:1102-1104 |
 | "Log" | `CGitProgressList m_GitProgressList` | Progress-list menu (table below) | TortoiseProc/SyncDlg.cpp:1106-1112 |
 
+The "Log" progress-list tab is shown only for a libgit2 fetch (`g_Git.UsingLibGit2(CGit::GIT_CMD_FETCH)`). Pull, push and git CLI fetch write to the other "Log" tab, the text control `m_ctrlCmdOut`, which has no context menu. KoopaGit always runs git with the CLI, so its Sync "Log" tab is that text tab and has no menu. KoopaGit's Add, Revert and Resolve window (`CGitProgressDlg`) uses the menu below.
+
 **`CGitProgressList` menu** (TortoiseProc/GitProgressList.cpp:864-923)
 
 The menu is suppressed in dry-run mode, while the operation thread is still running, or when nothing is selected. With exactly one row selected, the row's own entries come first. Those are shown only for file notifications whose action is Add, Revert, Resolved, Checkout, LFS_Lock or LFS_Unlock (`:1142-1199`).
