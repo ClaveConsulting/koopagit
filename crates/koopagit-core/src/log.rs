@@ -88,13 +88,24 @@ impl Repo {
     /// path limits and "No merges" ask `git rev-list --topo-order` for the ids
     /// (it implements git's history simplification) and read details with gix.
     pub fn log(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
+        self.log_cancellable(options, &|| false)
+    }
+
+    /// [`Repo::log`] that gives up with [`Error::Cancelled`] as soon as
+    /// `cancelled` returns true (checked per commit, and about every 20 ms
+    /// while `git rev-list` runs).
+    pub fn log_cancellable(
+        &self,
+        options: &LogOptions,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<LogEntry>> {
         if options.paths.is_empty()
             && !options.no_merges
             && options.range.is_none()
             && options.revs.is_empty()
             && options.until.is_none()
         {
-            return self.log_plain(options);
+            return self.log_plain(options, cancelled);
         }
         let mut args = vec!["rev-list".to_owned(), "--topo-order".to_owned()];
         if options.all_branches {
@@ -126,11 +137,14 @@ impl Repo {
         }
         args.push("--".to_owned());
         args.extend(options.paths.iter().cloned());
-        let out = self.git().run(args)?;
+        let out = run_cancellable(&self.git(), &args, cancelled)?;
         let labels = self.ref_labels()?;
         let repo = self.gix();
         let mut entries = Vec::new();
         for id in out.lines().filter(|l| !l.is_empty()) {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let oid = gix::ObjectId::from_hex(id.as_bytes()).map_err(Error::gix)?;
             let commit = repo.find_commit(oid).map_err(Error::gix)?;
             let decoded = commit.decode().map_err(Error::gix)?;
@@ -188,8 +202,12 @@ impl Repo {
 impl Repo {
     /// The plain Log: [`Repo::topo_walk`] picks the commits, then their
     /// details are read for those commits only.
-    fn log_plain(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
-        let (walked, _) = self.topo_walk(options)?;
+    fn log_plain(
+        &self,
+        options: &LogOptions,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<LogEntry>> {
+        let (walked, _) = self.topo_walk(options, cancelled)?;
         if walked.is_empty() {
             return Ok(Vec::new());
         }
@@ -197,6 +215,9 @@ impl Repo {
         let repo = self.gix();
         let mut entries = Vec::with_capacity(walked.len());
         for w in walked {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let commit = repo.find_commit(w.id).map_err(Error::gix)?;
             let decoded = commit.decode().map_err(Error::gix)?;
             let id = w.id.to_string();
@@ -218,7 +239,11 @@ impl Repo {
     /// limit. Walks incrementally on commit-graph generation numbers, as git
     /// does for `--topo-order`, so with a commit-graph only the commits near
     /// the returned ones are read.
-    pub(crate) fn topo_walk(&self, options: &LogOptions) -> Result<(Vec<Walked>, WalkStats)> {
+    pub(crate) fn topo_walk(
+        &self,
+        options: &LogOptions,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<Walked>, WalkStats)> {
         let repo = self.gix();
         let mut tips: Vec<gix::ObjectId> = Vec::new();
         if options.all_branches {
@@ -245,6 +270,7 @@ impl Repo {
             graph: graph.as_ref(),
             first_parent: options.first_parent,
             since: options.since,
+            cancelled,
             nodes: Vec::new(),
             index: HashMap::new(),
             too_old: HashSet::new(),
@@ -309,6 +335,7 @@ struct TopoWalk<'a> {
     graph: Option<&'a gix::commitgraph::Graph>,
     first_parent: bool,
     since: Option<i64>,
+    cancelled: &'a dyn Fn() -> bool,
     nodes: Vec<Node>,
     index: HashMap<gix::ObjectId, usize>,
     /// Commits older than `since`: never part of the walk.
@@ -377,6 +404,9 @@ impl TopoWalk<'_> {
     fn expand(&mut self, i: usize) -> Result<()> {
         if self.nodes[i].expanded {
             return Ok(());
+        }
+        if (self.cancelled)() {
+            return Err(Error::Cancelled);
         }
         self.nodes[i].expanded = true;
         self.stats.expanded += 1;
@@ -484,6 +514,57 @@ pub fn topo_order(entries: Vec<LogEntry>) -> Vec<LogEntry> {
     }
     let mut slots: Vec<Option<LogEntry>> = entries.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// Runs `git <args>` and returns stdout like [`crate::git_cli::Git::run`],
+/// polling `cancelled` about every 20 ms; on cancel the child is killed and
+/// reaped.
+fn run_cancellable(
+    git: &crate::git_cli::Git,
+    args: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = git
+        .command(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let status = loop {
+        if cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    } else {
+        Err(Error::GitFailed {
+            args: args.join(" "),
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    }
 }
 
 fn signature(sig: gix::actor::SignatureRef<'_>) -> Result<Signature> {
@@ -917,7 +998,7 @@ mod walk_tests {
     }
 
     fn expanded(repo: &Repo, options: &LogOptions) -> usize {
-        repo.topo_walk(options).unwrap().1.expanded
+        repo.topo_walk(options, &|| false).unwrap().1.expanded
     }
 
     #[test]
@@ -1004,5 +1085,89 @@ mod walk_tests {
             .map(|e| h.name(&e.id))
             .collect();
         assert_eq!(got, ["new"]);
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::repo::tests::fixture;
+
+    /// A cancel check that turns true on its sixth call.
+    fn after_five() -> impl Fn() -> bool {
+        let calls = Cell::new(0);
+        move || {
+            calls.set(calls.get() + 1);
+            calls.get() > 5
+        }
+    }
+
+    fn history(commits: usize) -> (tempfile::TempDir, Repo) {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        for i in 0..commits {
+            std::fs::write(dir.path().join("a.txt"), format!("{i}\n")).unwrap();
+            git.run(["commit", "-qam", &format!("c{i}")]).unwrap();
+        }
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn plain_walk_stops_when_cancelled() {
+        let (_dir, repo) = history(10);
+        let r = repo.log_cancellable(&LogOptions::default(), &after_five());
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        assert_eq!(
+            repo.log_cancellable(&LogOptions::default(), &|| false)
+                .unwrap()
+                .len(),
+            11
+        );
+    }
+
+    #[test]
+    fn rev_list_stops_when_cancelled() {
+        let (_dir, repo) = history(10);
+        let options = LogOptions {
+            paths: vec!["a.txt".into()],
+            no_merges: true,
+            ..Default::default()
+        };
+        let r = repo.log_cancellable(&options, &after_five());
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        // Cancelled while git runs: the child is killed.
+        let r = repo.log_cancellable(&options, &|| true);
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        assert_eq!(repo.log_cancellable(&options, &|| false).unwrap().len(), 11);
+        let all = LogOptions {
+            no_merges: true,
+            ..Default::default()
+        };
+        let r = repo.log_cancellable(&all, &after_five());
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        assert_eq!(repo.log_cancellable(&all, &|| false).unwrap().len(), 11);
+    }
+
+    #[test]
+    fn rev_list_failure_keeps_the_git_error() {
+        let (_dir, repo) = history(1);
+        let r = repo.log_cancellable(
+            &LogOptions {
+                range: Some("no-such-ref".into()),
+                ..Default::default()
+            },
+            &|| false,
+        );
+        match r {
+            Err(Error::GitFailed { args, code, stderr }) => {
+                assert!(args.starts_with("rev-list --topo-order"), "{args}");
+                assert_ne!(code, Some(0));
+                assert!(!stderr.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

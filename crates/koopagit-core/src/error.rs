@@ -36,6 +36,9 @@ pub enum Error {
     NonUtf8Path(PathBuf),
     #[error("'{}' is not inside the working tree '{}'.", .0.display(), .1.display())]
     PathOutsideWorkTree(PathBuf, PathBuf),
+    /// The caller's cancel check turned true (a superseded load).
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl Error {
