@@ -180,6 +180,9 @@ export component CommitDialog inherits KoopaWindow {
                         blocks() => { return root.message-menu(); }
                         chosen(id) => { root.message-menu-action(id); }
                         msg := TextEdit {
+                            // A ContextMenuArea is not a layout: size the editor to it, or it collapses.
+                            width: parent.width;
+                            height: parent.height;
                             text <=> root.message;
                             wrap: word-wrap;
                             edited => { root.options-changed(); }

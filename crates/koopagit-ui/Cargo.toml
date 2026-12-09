@@ -13,6 +13,11 @@ repository.workspace = true
 test = false
 doctest = false
 
+# Slint debug info lets the tests' ElementHandle queries find elements. Off in
+# shipped binaries; koopagit-dialogs turns it on as a dev-dependency feature.
+[features]
+debug-info = []
+
 [dependencies]
 slint = "1.18"
 

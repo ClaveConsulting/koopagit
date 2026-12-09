@@ -6,6 +6,8 @@ fn main() {
     } else {
         "fluent"
     };
-    let config = slint_build::CompilerConfiguration::new().with_style(style.into());
+    let config = slint_build::CompilerConfiguration::new()
+        .with_style(style.into())
+        .with_debug_info(std::env::var_os("CARGO_FEATURE_DEBUG_INFO").is_some());
     slint_build::compile_with_config("ui/dialogs.slint", config).expect("compile Slint UI");
 }

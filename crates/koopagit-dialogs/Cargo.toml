@@ -25,6 +25,7 @@ trash = "5.2"
 zbus = { version = ">=5, <5.19", default-features = false }
 
 [dev-dependencies]
+koopagit-ui = { workspace = true, features = ["debug-info"] }
 i-slint-backend-testing = "1.18"
 i-slint-common = "1.18"
 tempfile.workspace = true
