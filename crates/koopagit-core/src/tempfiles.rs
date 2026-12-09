@@ -103,6 +103,40 @@ pub fn rev_for_name(rev: &str) -> String {
         .collect()
 }
 
+/// The session directory below `root` that holds `path`, both canonical; `None`
+/// when `path` does not exist or is not strictly inside `root`.
+fn top_entry(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    let first = path.strip_prefix(&root).ok()?.components().next()?;
+    Some(root.join(first))
+}
+
+/// Whether the existing file `path` lies inside `root` (not `root` itself).
+/// Both are resolved first, so `..` and symbolic links cannot lead outside.
+pub fn is_inside(root: &Path, path: &Path) -> bool {
+    top_entry(root, path).is_some()
+}
+
+/// A shared lock on a session's `.lock`, held until dropped: the session counts
+/// as in use, so Clear and the purge keep it.
+#[derive(Debug)]
+pub struct SessionClaim {
+    _lock: File,
+}
+
+/// Claims the session directory below `root` that holds `path`, so its files
+/// stay while the caller reads them. `None` when `path` is in no session.
+pub fn claim(root: &Path, path: &Path) -> Option<SessionClaim> {
+    let dir = top_entry(root, path)?;
+    if !dir.is_dir() || !is_session(&dir) {
+        return None;
+    }
+    let lock = File::open(dir.join(LOCK_FILE)).ok()?;
+    lock.lock_shared().ok()?;
+    Some(SessionClaim { _lock: lock })
+}
+
 /// How old an entry must be before the launcher purges it (`DeleteOldTempFiles`).
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -269,5 +303,29 @@ mod tests {
         assert_eq!(names(root.path()), ["s2-2"]);
         assert_eq!(clear_count(root.path()), 0);
         assert!(!in_use(&root.path().join("s1-1")));
+    }
+
+    #[test]
+    fn claims_hold_the_session_of_a_path() {
+        let (root, held) = sample_root();
+        drop(held);
+        let r = root.path();
+        assert!(!in_use(&r.join("s1-1")));
+        let claim = claim(r, &r.join("s1-1/f.000.txt")).unwrap();
+        assert!(in_use(&r.join("s1-1")));
+        assert_eq!(clear(r), 3);
+        assert_eq!(names(r), ["s1-1"]);
+        drop(claim);
+        assert!(!in_use(&r.join("s1-1")));
+        std::fs::write(r.join("loose.txt"), "").unwrap();
+        assert!(super::claim(r, &r.join("loose.txt")).is_none());
+
+        assert!(is_inside(r, &r.join("s1-1/f.000.txt")));
+        assert!(is_inside(r, &r.join("loose.txt")));
+        assert!(!is_inside(r, r), "the root itself");
+        assert!(!is_inside(r, &r.join("s1-1/../loose.txt/../../x")));
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        assert!(!is_inside(r, outside.path()));
+        assert!(!is_inside(r, &r.join("missing.txt")));
     }
 }

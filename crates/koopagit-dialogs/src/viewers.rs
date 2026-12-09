@@ -668,7 +668,7 @@ pub struct ConflictArgs {
     pub theirs_title: String,
     pub mine_title: String,
     pub merged_title: String,
-    /// Temp files to delete on close (`/deletebasetheirsmineonclose`).
+    /// Files to delete when the window closes, after a success or an error.
     pub cleanup: Vec<PathBuf>,
 }
 
@@ -1011,10 +1011,11 @@ pub fn run_conflict(args: ConflictArgs) -> DialogResult<i32> {
     if count > 0 {
         go(0);
     }
-    crate::window::run(&dlg, crate::window::names::MERGE_CONFLICT)?;
+    let res = crate::window::run(&dlg, crate::window::names::MERGE_CONFLICT);
     for f in &args.cleanup {
         let _ = std::fs::remove_file(f);
     }
+    res?;
     Ok(if saved.get() { 0 } else { 1 })
 }
 
