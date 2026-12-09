@@ -441,7 +441,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     {
         let ui = ui.clone();
         dlg.on_skip(move || {
-            let r = ui.with_seq(|seq, repo| seq.skip_current(repo));
+            let r = ui.with_seq(|seq, repo| seq.skip_current(repo, &mut |_| true));
             ui.after(r);
         });
     }
@@ -741,7 +741,8 @@ impl Ui {
                     .dlg()
                     .filter(|d| d.get_message_editable())
                     .map(|d| d.get_message_text().to_string());
-                let r = self.with_seq(|seq, repo| seq.continue_with(repo, msg.as_deref()));
+                let r = self
+                    .with_seq(|seq, repo| seq.continue_with(repo, msg.as_deref(), &mut |_| true));
                 self.after(r);
             }
             // Done closes like Close, so a stash still held is restored or asked about.
@@ -851,7 +852,7 @@ impl Ui {
                 drop(st);
                 d.set_editable(false);
                 d.set_continue_text("Continue".into());
-                let r = self.with_seq(|seq, repo| seq.run(repo));
+                let r = self.with_seq(|seq, repo| seq.run(repo, &mut |_| true));
                 self.after(r);
             }
             Err(e) => self.notice(
@@ -912,6 +913,8 @@ impl Ui {
                     Err(e) => d.set_status_text(format!("Error: {e}").into()),
                 }
             }
+            // Never produced: every `between` here returns `true`.
+            Ok(Progress::Interrupted) => {}
             Ok(Progress::Stopped(stop)) => {
                 d.set_skip_visible(true);
                 let subject = |i: usize| {
