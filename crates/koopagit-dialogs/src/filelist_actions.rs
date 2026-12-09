@@ -1616,7 +1616,7 @@ impl FileListMenu {
                     let post = crate::fileops::handle_submodules(&workdir, base, &plan.submodules)
                         .into_iter()
                         .collect();
-                    m.progress("Revert", plan.commands, post);
+                    m.progress("Revert", plan.commands(), post);
                 };
                 if modified {
                     self.confirm(

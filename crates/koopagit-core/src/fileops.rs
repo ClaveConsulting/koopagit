@@ -18,9 +18,49 @@ fn with_paths(prefix: &[&str], paths: &[String]) -> Vec<Vec<String>> {
     chunk_args(&prefix, paths)
 }
 
+/// One git command line and the paths whose row it completes when it succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedStep {
+    pub args: Vec<String>,
+    pub done: Vec<String>,
+}
+
+/// `<prefix> -- <paths>` in chunks, as [`with_paths`]; each item is the path
+/// on the command line and the path it reports done, if any.
+fn reported(prefix: &[&str], items: &[(String, Option<String>)]) -> Vec<ReportedStep> {
+    let paths: Vec<String> = items.iter().map(|(p, _)| p.clone()).collect();
+    let fixed = prefix.len() + 1;
+    let mut rest = items.iter();
+    with_paths(prefix, &paths)
+        .into_iter()
+        .map(|args| {
+            let done = rest
+                .by_ref()
+                .take(args.len() - fixed)
+                .filter_map(|(_, d)| d.clone())
+                .collect();
+            ReportedStep { args, done }
+        })
+        .collect()
+}
+
+/// Each path reports itself.
+fn each_done(paths: &[String]) -> Vec<(String, Option<String>)> {
+    paths.iter().map(|p| (p.clone(), Some(p.clone()))).collect()
+}
+
+fn just_args(steps: Vec<ReportedStep>) -> Vec<Vec<String>> {
+    steps.into_iter().map(|st| st.args).collect()
+}
+
 /// Add (`AddProgressCommand`, CLI path): `git add -f -- <paths>`.
 pub fn add(paths: &[String]) -> Vec<Vec<String>> {
-    with_paths(&["add", "-f"], paths)
+    just_args(add_steps(paths))
+}
+
+/// [`add`], with each chunk reporting its paths as added.
+pub fn add_steps(paths: &[String]) -> Vec<ReportedStep> {
+    reported(&["add", "-f"], &each_done(paths))
 }
 
 /// Remove: one call per path, `git rm -r -f [--cached] -- <p>`.
@@ -35,7 +75,12 @@ pub fn remove(path: &str, keep_local: bool) -> Vec<String> {
 
 /// Resolve (mark as resolved): `git add -f -- <paths>`.
 pub fn resolve(paths: &[String]) -> Vec<Vec<String>> {
-    with_paths(&["add", "-f"], paths)
+    just_args(resolve_steps(paths))
+}
+
+/// [`resolve`], with each chunk reporting its paths as resolved.
+pub fn resolve_steps(paths: &[String]) -> Vec<ReportedStep> {
+    reported(&["add", "-f"], &each_done(paths))
 }
 
 /// Resolve a conflict using one side: `git checkout-index -f --stage=2|3`.
@@ -80,10 +125,20 @@ pub struct RevertTarget {
 /// The command lines of a revert, and the submodules to diff afterwards.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RevertPlan {
-    pub commands: Vec<Vec<String>>,
+    /// The command lines, each with the listed paths it completes: an entry
+    /// is reported once under its listed path, by the last command line that
+    /// touches it. Unversioned and ignored entries have no command and no row.
+    pub steps: Vec<ReportedStep>,
     /// The submodule paths ("Handle submodules"): the old path of a rename,
     /// the path otherwise.
     pub submodules: Vec<String>,
+}
+
+impl RevertPlan {
+    /// The git command lines, in order.
+    pub fn commands(&self) -> Vec<Vec<String>> {
+        self.steps.iter().map(|st| st.args.clone()).collect()
+    }
 }
 
 /// The command lines of `RevertProgressCommand` (`CGit::Revert`) to restore
@@ -98,6 +153,7 @@ pub fn revert(rev: &str, targets: &[RevertTarget]) -> std::result::Result<Revert
     let mut readd = Vec::new();
     let mut moves = Vec::new();
     let mut submodules = Vec::new();
+    let me = |e: &StatusEntry| Some(e.path.clone());
     for t in targets {
         let e = &t.entry;
         let renamed = e.action() == Action::Renamed;
@@ -115,10 +171,13 @@ pub fn revert(rev: &str, targets: &[RevertTarget]) -> std::result::Result<Revert
                     mv.push(s("-f"));
                 }
                 mv.extend([s("--"), e.path.clone(), old.clone()]);
-                moves.push(mv);
-                moves.extend(with_paths(
+                moves.push(ReportedStep {
+                    args: mv,
+                    done: Vec::new(),
+                });
+                moves.extend(reported(
                     &["checkout", "-f", "--end-of-options", rev],
-                    std::slice::from_ref(old),
+                    &[(old.clone(), me(e))],
                 ));
                 submodules.push(old.clone());
                 continue;
@@ -127,34 +186,32 @@ pub fn revert(rev: &str, targets: &[RevertTarget]) -> std::result::Result<Revert
             submodules.push(e.path.clone());
         }
         match e.action() {
-            Action::Added | Action::Copied => unstage.push(e.path.clone()),
-            Action::Renamed => {
-                delete.push(e.path.clone());
-                if let Some(old) = &e.old_path {
-                    checkout.push(old.clone());
+            Action::Added | Action::Copied => unstage.push((e.path.clone(), me(e))),
+            Action::Renamed => match &e.old_path {
+                Some(old) => {
+                    delete.push((e.path.clone(), None));
+                    checkout.push((old.clone(), me(e)));
                 }
-            }
+                None => delete.push((e.path.clone(), me(e))),
+            },
             Action::Unversioned | Action::Ignored => {}
             Action::Deleted | Action::Missing => {
-                checkout.push(e.path.clone());
-                readd.push(e.path.clone());
+                checkout.push((e.path.clone(), None));
+                readd.push((e.path.clone(), me(e)));
             }
-            _ => checkout.push(e.path.clone()),
+            _ => checkout.push((e.path.clone(), me(e))),
         }
     }
-    let mut commands = Vec::new();
-    commands.extend(with_paths(&["rm", "-f", "--cached"], &unstage));
-    commands.extend(with_paths(&["rm", "-f", "--ignore-unmatch"], &delete));
-    commands.extend(with_paths(
+    let mut steps = Vec::new();
+    steps.extend(reported(&["rm", "-f", "--cached"], &unstage));
+    steps.extend(reported(&["rm", "-f", "--ignore-unmatch"], &delete));
+    steps.extend(reported(
         &["checkout", "-f", "--end-of-options", rev],
         &checkout,
     ));
-    commands.extend(with_paths(&["add", "-f"], &readd));
-    commands.extend(moves);
-    Ok(RevertPlan {
-        commands,
-        submodules,
-    })
+    steps.extend(reported(&["add", "-f"], &readd));
+    steps.extend(moves);
+    Ok(RevertPlan { steps, submodules })
 }
 
 /// Clean dialog "Clean Type" radios.
@@ -488,7 +545,7 @@ mod tests {
     }
 
     fn lines(plan: &RevertPlan) -> Vec<String> {
-        plan.commands.iter().map(|c| c.join(" ")).collect()
+        plan.commands().iter().map(|c| c.join(" ")).collect()
     }
 
     #[test]
@@ -647,10 +704,70 @@ mod tests {
             .collect();
         let plan = revert("HEAD", &targets).unwrap();
         assert_eq!(plan.submodules, ["sub"], "{:?}", lines(&plan));
-        repo.git().run_all(plan.commands).unwrap();
+        repo.git().run_all(plan.commands()).unwrap();
         assert!(sup.join("sub/f.txt").is_file());
         assert!(!sup.join("moved").exists());
         assert_eq!(git(&sup, &["status", "--porcelain"]), "");
+    }
+
+    fn args(steps: &[ReportedStep]) -> Vec<Vec<String>> {
+        steps.iter().map(|st| st.args.clone()).collect()
+    }
+
+    fn done(steps: &[ReportedStep]) -> Vec<Vec<String>> {
+        steps.iter().map(|st| st.done.clone()).collect()
+    }
+
+    #[test]
+    fn add_and_resolve_steps_report_each_path_once_in_chunk_order() {
+        // Long enough names to need several command lines.
+        let paths: Vec<String> = (0..400)
+            .map(|i| format!("{i:03}{}", "x".repeat(500)))
+            .collect();
+        for (steps, cmds) in [
+            (add_steps(&paths), add(&paths)),
+            (resolve_steps(&paths), resolve(&paths)),
+        ] {
+            assert!(steps.len() > 1);
+            assert_eq!(args(&steps), cmds);
+            assert_eq!(done(&steps).concat(), paths);
+        }
+    }
+
+    #[test]
+    fn revert_steps_report_each_entry_after_its_last_command() {
+        let targets = [
+            target(entry("new.txt", Some(Action::Added), None)),
+            target(renamed("new-name.txt", "old-name.txt")),
+            target(entry("gone.txt", Some(Action::Deleted), None)),
+            target(entry("mod.txt", None, Some(Action::Modified))),
+            RevertTarget {
+                entry: renamed("lib2", "lib"),
+                is_dir: true,
+                old_is_dir: false,
+            },
+        ];
+        let plan = revert("HEAD", &targets).unwrap();
+        let by_cmd: Vec<(String, Vec<String>)> = plan
+            .steps
+            .iter()
+            .map(|st| (st.args[..2].join(" "), st.done.clone()))
+            .collect();
+        assert_eq!(
+            by_cmd,
+            [
+                (s("rm -f"), vec![s("new.txt")]),
+                (s("rm -f"), vec![]),
+                (s("checkout -f"), vec![s("new-name.txt"), s("mod.txt")]),
+                (s("add -f"), vec![s("gone.txt")]),
+                (s("mv --"), vec![]),
+                (s("checkout -f"), vec![s("lib2")]),
+            ]
+        );
+        // A renamed entry without an old path is done by its `rm`.
+        let lone = [target(entry("moved.txt", Some(Action::Renamed), None))];
+        let plan = revert("HEAD", &lone).unwrap();
+        assert_eq!(done(&plan.steps), [vec![s("moved.txt")]]);
     }
 
     #[test]

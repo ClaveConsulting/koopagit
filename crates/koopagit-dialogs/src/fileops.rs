@@ -566,7 +566,7 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
     let post: Vec<PostAction> = handle_submodules(ctx.repo.workdir(), "HEAD", &plan.submodules)
         .into_iter()
         .collect();
-    let ok = run_job(ctx, "Revert", plan.commands, post)?;
+    let ok = run_job(ctx, "Revert", plan.commands(), post)?;
     Ok(if ok { 0 } else { 1 })
 }
 

@@ -567,7 +567,7 @@ mod tests {
                 old_is_dir: false,
             })
             .collect();
-        let cmds = crate::fileops::revert("HEAD", &targets).unwrap().commands;
+        let cmds = crate::fileops::revert("HEAD", &targets).unwrap().commands();
         assert!(cmds.len() > 1);
         git.run_all(cmds).unwrap();
         for n in &names {
