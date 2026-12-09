@@ -104,6 +104,26 @@ export component HeaderText inherits Text {
     overflow: elide;
 }
 
+// A header cell of a plain list that sorts on a click (Repository Browser,
+// Worktree List). `sort`: 0 not sorted, 1 ascending (" ▲"), 2 descending (" ▼").
+export component SortHeaderCell inherits Rectangle {
+    in property <string> text;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <int> sort;
+    callback clicked();
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+    HeaderText {
+        width: 100%;
+        height: 100%;
+        text: root.text + (root.sort == 1 ? " ▲" : root.sort == 2 ? " ▼" : "");
+        horizontal-alignment: root.horizontal-alignment;
+    }
+}
+
 // Selection/hover fill behind a list row: full width in Classic, inset and
 // rounded in the modern theme. `current` draws the focus outline.
 export component RowBackground {

@@ -8,7 +8,7 @@ import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
-import { HeaderText, ListHeader, RowBackground } from "common.slint";
+import { ListHeader, RowBackground, SortHeaderCell } from "common.slint";
 
 export component NewWorktreeDialog inherits KoopaWindow {
     in property <string> dialog-title: "New Worktree - KoopaGit";
@@ -141,7 +141,6 @@ export struct WorktreeRowData {
     selected: bool,
 }
 
-component HeaderCell inherits HeaderText {}
 
 component Cell inherits Text {
     vertical-alignment: center;
@@ -151,6 +150,13 @@ component Cell inherits Text {
 export component WorktreeListDialog inherits KoopaWindow {
     in property <string> dialog-title: "Worktree List - KoopaGit";
     in property <[WorktreeRowData]> rows;
+    // Header sort: the clicked column's index (-1 none) and the direction.
+    in property <int> sort-column: -1;
+    in property <bool> sort-ascending: true;
+    callback sort-clicked(int);
+    function sort-of(i: int) -> int {
+        return root.sort-column != i ? 0 : root.sort-ascending ? 1 : 2;
+    }
     in property <string> notice-text;
     in property <[string]> notice-buttons;
     in property <bool> notice-error;
@@ -197,11 +203,11 @@ export component WorktreeListDialog inherits KoopaWindow {
                         HorizontalLayout {
                             padding-left: 6px;
                             spacing: 6px;
-                            HeaderCell { text: "Path"; horizontal-stretch: 3; preferred-width: 0px; }
-                            HeaderCell { text: "SHA-1"; width: 90px; }
-                            HeaderCell { text: "Branch"; width: 120px; }
-                            HeaderCell { text: "Locked"; width: 70px; }
-                            HeaderCell { text: "Reason"; horizontal-stretch: 1; preferred-width: 0px; }
+                            SortHeaderCell { text: "Path"; horizontal-stretch: 3; preferred-width: 0px; sort: root.sort-of(0); clicked => { root.sort-clicked(0); } }
+                            SortHeaderCell { text: "SHA-1"; width: 90px; sort: root.sort-of(1); clicked => { root.sort-clicked(1); } }
+                            SortHeaderCell { text: "Branch"; width: 120px; sort: root.sort-of(2); clicked => { root.sort-clicked(2); } }
+                            SortHeaderCell { text: "Locked"; width: 70px; sort: root.sort-of(3); clicked => { root.sort-clicked(3); } }
+                            SortHeaderCell { text: "Reason"; horizontal-stretch: 1; preferred-width: 0px; sort: root.sort-of(4); clicked => { root.sort-clicked(4); } }
                         }
                     }
                     ListView {

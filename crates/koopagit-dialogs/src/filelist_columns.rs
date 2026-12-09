@@ -290,6 +290,30 @@ pub struct SortKey {
     pub ascending: bool,
 }
 
+/// The sort of a plain list (Repository Browser, Worktree List): the
+/// clicked column's index in the header and the direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListSort {
+    pub column: i32,
+    pub ascending: bool,
+}
+
+impl ListSort {
+    /// A header click, as `click`.
+    pub fn click(current: Option<ListSort>, column: i32) -> ListSort {
+        match current {
+            Some(k) if k.column == column => ListSort {
+                column,
+                ascending: !k.ascending,
+            },
+            _ => ListSort {
+                column,
+                ascending: true,
+            },
+        }
+    }
+}
+
 /// A header click: the same column flips, another column starts ascending.
 pub fn click(current: Option<SortKey>, column: Column) -> SortKey {
     match current {

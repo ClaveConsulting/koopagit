@@ -10,6 +10,7 @@ use koopagit_core::extras::{self, Worktree, WorktreeAdd};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use crate::filelist_columns::{ListSort, logical_cmp};
 use crate::menus::worktree::{WorktreeAction, WorktreeRow, menu};
 use crate::menus::{ActionId, MenuCache};
 use crate::progress::{PostAction, ProgressJob, When};
@@ -204,6 +205,58 @@ enum Ask {
 struct ListState {
     worktrees: Vec<Worktree>,
     selection: Selection,
+    /// The header sort; a refresh clears it, as upstream's `Refresh()`.
+    sort: Option<ListSort>,
+}
+
+impl ListState {
+    /// A header click: sorts the list and keeps the selected worktrees (and
+    /// the current one) selected by path.
+    fn sort_by_header(&mut self, column: i32) {
+        let key = ListSort::click(self.sort, column);
+        self.sort = Some(key);
+        let path = |r: usize| self.worktrees.get(r).map(|w| w.path.clone());
+        let selected: Vec<String> = self.selection.rows().filter_map(path).collect();
+        let current = self.selection.current().and_then(path);
+        sort_worktrees(&mut self.worktrees, key);
+        let row = |p: &String| self.worktrees.iter().position(|w| &w.path == p);
+        let rows: Vec<usize> = selected.iter().filter_map(row).collect();
+        let current = current.as_ref().and_then(row);
+        self.selection.set(rows, current);
+    }
+}
+
+/// `OnLvnColumnclickWorktreeList`: the clicked column first, then the
+/// others in the order Path, SHA-1, Branch, Locked, Reason. Path, Branch and
+/// Reason compare logically, SHA-1 as text, and Locked puts not-locked
+/// first. The direction reverses the whole result.
+pub fn sort_worktrees(rows: &mut [Worktree], key: ListSort) {
+    use std::cmp::Ordering;
+    let reason = |w: &Worktree| {
+        if w.locked {
+            w.lock_reason.clone()
+        } else {
+            String::new()
+        }
+    };
+    let by = |c: i32, a: &Worktree, b: &Worktree| -> Ordering {
+        match c {
+            0 => logical_cmp(&a.path, &b.path),
+            1 => a.head.cmp(&b.head),
+            2 => logical_cmp(&a.branch, &b.branch),
+            3 => a.locked.cmp(&b.locked),
+            4 => logical_cmp(&reason(a), &reason(b)),
+            _ => Ordering::Equal,
+        }
+    };
+    rows.sort_by(|a, b| {
+        let o = std::iter::once(key.column)
+            .chain((0..5).filter(|&c| c != key.column))
+            .map(|c| by(c, a, b))
+            .find(|o| o.is_ne())
+            .unwrap_or(Ordering::Equal);
+        if key.ascending { o } else { o.reverse() }
+    });
 }
 
 fn row_data(w: &Worktree, selected: bool) -> WorktreeRowData {
@@ -235,6 +288,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
     let state = Rc::new(RefCell::new(ListState {
         worktrees: Vec::new(),
         selection: Selection::default(),
+        sort: None,
     }));
     let cache = Rc::new(MenuCache::default());
     let ask = Rc::new(Cell::new(Ask::None));
@@ -289,6 +343,11 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
                     let mut st = state.borrow_mut();
                     st.selection.clamp(list.len());
                     st.worktrees = list;
+                    st.sort = None;
+                    if let Some(d) = weak.upgrade() {
+                        d.set_sort_column(-1);
+                        d.set_sort_ascending(true);
+                    }
                 }
                 Err(e) => {
                     if let Some(d) = weak.upgrade() {
@@ -524,6 +583,24 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_refresh(move || reload());
     }
     {
+        let state = state.clone();
+        let render = render.clone();
+        let weak = dlg.as_weak();
+        dlg.on_sort_clicked(move |column| {
+            let Some(d) = weak.upgrade() else { return };
+            let key = {
+                let mut st = state.borrow_mut();
+                st.sort_by_header(column);
+                st.sort
+            };
+            if let Some(k) = key {
+                d.set_sort_column(k.column);
+                d.set_sort_ascending(k.ascending);
+            }
+            render();
+        });
+    }
+    {
         let weak = dlg.as_weak();
         dlg.on_ok(move || {
             if let Some(d) = weak.upgrade() {
@@ -546,6 +623,52 @@ fn notice(d: &WorktreeListDialog, text: &str, buttons: &[&str], error: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktrees_sort_with_fall_through() {
+        let w = |path: &str, head: &str, branch: &str, locked: bool| Worktree {
+            path: path.into(),
+            head: head.into(),
+            branch: branch.into(),
+            locked,
+            ..Default::default()
+        };
+        let mut v = vec![
+            w("/w10", "bbb", "main", true),
+            w("/w2", "aaa", "main", false),
+            w("/w1", "ccc", "dev", false),
+        ];
+        let paths = |v: &[Worktree]| v.iter().map(|w| w.path.clone()).collect::<Vec<_>>();
+        let key = |column, ascending| ListSort { column, ascending };
+        // A header click keeps the selection on its worktrees.
+        let mut st = ListState {
+            worktrees: v.clone(),
+            selection: Selection::default(),
+            sort: None,
+        };
+        st.selection.set([0], Some(0));
+        st.sort_by_header(0);
+        assert_eq!(paths(&st.worktrees), ["/w1", "/w2", "/w10"]);
+        assert_eq!(
+            (st.selection.to_vec(), st.selection.current()),
+            (vec![2], Some(2))
+        );
+        // Branch first, then Path breaks the tie (logically).
+        sort_worktrees(&mut v, key(2, true));
+        assert_eq!(paths(&v), ["/w1", "/w2", "/w10"]);
+        // The direction reverses the whole result.
+        sort_worktrees(&mut v, key(2, false));
+        assert_eq!(paths(&v), ["/w10", "/w2", "/w1"]);
+        // Locked: not-locked first, then Path.
+        sort_worktrees(&mut v, key(3, true));
+        assert_eq!(paths(&v), ["/w1", "/w2", "/w10"]);
+        // SHA-1 compares the text.
+        sort_worktrees(&mut v, key(1, true));
+        assert_eq!(paths(&v), ["/w2", "/w10", "/w1"]);
+        // Path logically.
+        sort_worktrees(&mut v, key(0, false));
+        assert_eq!(paths(&v), ["/w10", "/w2", "/w1"]);
+    }
 
     #[test]
     fn row_texts() {

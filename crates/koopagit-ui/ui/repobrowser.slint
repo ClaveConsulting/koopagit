@@ -7,7 +7,7 @@ import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
-import { HeaderText, ListHeader, RowBackground } from "common.slint";
+import { ListHeader, RowBackground, SortHeaderCell } from "common.slint";
 
 export struct TreeNodeRow {
     name: string,
@@ -26,7 +26,6 @@ export struct RepoEntryRow {
     selected: bool,
 }
 
-component HeaderCell inherits HeaderText {}
 
 component Cell inherits Text {
     vertical-alignment: center;
@@ -40,6 +39,13 @@ export component RepoBrowserDialog inherits KoopaWindow {
     in property <[string]> refs;
     in property <[TreeNodeRow]> tree;
     in property <[RepoEntryRow]> entries;
+    // Header sort: the clicked column's index (-1 none) and the direction.
+    in property <int> sort-column: -1;
+    in property <bool> sort-ascending: true;
+    callback sort-clicked(int);
+    function sort-of(i: int) -> int {
+        return root.sort-column != i ? 0 : root.sort-ascending ? 1 : 2;
+    }
     in property <string> info;
     in property <string> notice-text;
     in property <[string]> notice-buttons;
@@ -146,9 +152,9 @@ export component RepoBrowserDialog inherits KoopaWindow {
                             HorizontalLayout {
                                 padding-left: 6px;
                                 spacing: 6px;
-                                HeaderCell { text: "Filename"; horizontal-stretch: 1; preferred-width: 0px; }
-                                HeaderCell { text: "Extension"; width: 80px; }
-                                HeaderCell { text: "Size"; width: 90px; horizontal-alignment: right; }
+                                SortHeaderCell { text: "Filename"; horizontal-stretch: 1; preferred-width: 0px; sort: root.sort-of(0); clicked => { root.sort-clicked(0); } }
+                                SortHeaderCell { text: "Extension"; width: 80px; sort: root.sort-of(1); clicked => { root.sort-clicked(1); } }
+                                SortHeaderCell { text: "Size"; width: 90px; horizontal-alignment: right; sort: root.sort-of(2); clicked => { root.sort-clicked(2); } }
                             }
                         }
                         // CRepositoryBrowser: Ctrl+A and Enter (open, stays open) in the file list.
