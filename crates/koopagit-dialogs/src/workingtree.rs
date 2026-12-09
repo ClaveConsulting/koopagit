@@ -1,6 +1,7 @@
 //! `/command:repostatus` — Check for modifications (`CChangedDlg`, "Working Tree").
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
@@ -12,6 +13,7 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use crate::filelist::{self, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu};
 use crate::filelist_menu::PopMask;
+use crate::worker::{Emit, LatestWorker};
 use crate::{Context, DialogResult, FileListBridge, WorkingTreeDialog, spawn_launcher};
 
 /// Summary line like the dialog's info labels.
@@ -26,6 +28,54 @@ fn summary(items: &[Item]) -> String {
         count(&|a| a == Action::Unversioned),
         count(&|a| a == Action::Ignored),
     )
+}
+
+/// One status load, read from the dialog when it is made.
+#[derive(Debug, Clone)]
+struct WorkingTreeRequest {
+    show_unversioned: bool,
+    show_ignored: bool,
+    show_staged: bool,
+    /// Repository-relative paths; empty for the whole project.
+    filters: Vec<String>,
+}
+
+/// What a load gives back to the UI thread.
+struct Loaded {
+    items: Vec<Item>,
+    numstat: HashMap<String, (u32, u32)>,
+    summary: String,
+}
+
+/// The status under the filters (plus every staged change when asked) and the
+/// line counts against HEAD. Runs on the dialog's worker thread.
+fn load(repo: &Repo, req: &WorkingTreeRequest) -> (Vec<Item>, HashMap<String, (u32, u32)>) {
+    let entries = repo
+        .status(
+            StatusOptions {
+                unversioned: req.show_unversioned,
+                ignored: req.show_ignored,
+            },
+            &[],
+        )
+        .unwrap_or_default();
+    let f = &req.filters;
+    let list: Vec<Item> = entries
+        .into_iter()
+        .filter(|e| {
+            f.is_empty()
+                || f.iter()
+                    .any(|p| e.path == *p || e.path.starts_with(&format!("{p}/")))
+                || (req.show_staged && e.staged.is_some())
+        })
+        .map(|entry| Item {
+            checked: false,
+            is_dir: repo.workdir().join(&entry.path).is_dir(),
+            entry,
+        })
+        .collect();
+    // No HEAD yet (or any git failure) leaves the line-count columns empty.
+    (list, repo.numstat("HEAD").unwrap_or_default())
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -92,54 +142,59 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         });
     }
 
-    let refresh = {
+    // Status and numstat run on one worker; the newest request wins.
+    let worker = {
         let weak = dlg.as_weak();
         let items = items.clone();
         let model = model.clone();
         let list_menu = list_menu.clone();
         let workdir = workdir.clone();
+        Rc::new(LatestWorker::spawn(
+            move || Repo::discover(&workdir).ok(),
+            |repo: &mut Option<Repo>, req: WorkingTreeRequest, emit: &Emit<Loaded>| {
+                let (items, numstat) = match repo {
+                    Some(r) => load(r, &req),
+                    None => (Vec::new(), HashMap::new()),
+                };
+                let summary = summary(&items);
+                emit.send(Loaded {
+                    items,
+                    numstat,
+                    summary,
+                });
+            },
+            move |loaded: Loaded| {
+                let Some(d) = weak.upgrade() else { return };
+                model.set_vec(
+                    loaded
+                        .items
+                        .iter()
+                        .map(|i| filelist::to_row(i, &loaded.numstat))
+                        .collect::<Vec<_>>(),
+                );
+                d.set_summary_text(loaded.summary.into());
+                *items.borrow_mut() = loaded.items;
+                d.set_loading(false);
+                list_menu.after_rebuild();
+            },
+        ))
+    };
+    let refresh = {
+        let weak = dlg.as_weak();
         let filters = filters.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
-            let Ok(repo) = Repo::discover(&workdir) else {
-                return;
-            };
-            let whole = d.get_whole_project();
-            let f: Vec<String> = if whole { vec![] } else { filters.clone() };
-            let entries = repo
-                .status(
-                    StatusOptions {
-                        unversioned: d.get_show_unversioned(),
-                        ignored: d.get_show_ignored(),
-                    },
-                    &[],
-                )
-                .unwrap_or_default();
-            let staged = d.get_show_staged();
-            let list: Vec<Item> = entries
-                .into_iter()
-                .filter(|e| {
-                    f.is_empty()
-                        || f.iter()
-                            .any(|p| e.path == *p || e.path.starts_with(&format!("{p}/")))
-                        || (staged && e.staged.is_some())
-                })
-                .map(|entry| Item {
-                    checked: false,
-                    is_dir: repo.workdir().join(&entry.path).is_dir(),
-                    entry,
-                })
-                .collect();
-            // No HEAD yet (or any git failure) leaves the line-count columns empty.
-            let numstat = repo.numstat("HEAD").unwrap_or_default();
-            model.set_vec(
-                list.iter()
-                    .map(|i| filelist::to_row(i, &numstat))
-                    .collect::<Vec<_>>(),
-            );
-            d.set_summary_text(summary(&list).into());
-            *items.borrow_mut() = list;
-            list_menu.after_rebuild();
+            d.set_loading(true);
+            worker.submit(WorkingTreeRequest {
+                show_unversioned: d.get_show_unversioned(),
+                show_ignored: d.get_show_ignored(),
+                show_staged: d.get_show_staged(),
+                filters: if d.get_whole_project() {
+                    vec![]
+                } else {
+                    filters.clone()
+                },
+            });
         })
     };
     refresh();
@@ -217,4 +272,44 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     ctx.settings.set_bool(&whole_key, dlg.get_whole_project());
     let _ = ctx.settings.save();
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_filters_and_keeps_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/in.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("staged.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("loose.txt"), "x").unwrap();
+        git.run(["add", "--", "staged.txt"]).unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = WorkingTreeRequest {
+            show_unversioned: true,
+            show_ignored: false,
+            show_staged: true,
+            filters: vec!["sub".into()],
+        };
+        let paths = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| i.entry.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let (items, _) = load(&repo, &req);
+        assert_eq!(paths(&items), ["staged.txt", "sub/in.txt"]);
+        let (items, _) = load(
+            &repo,
+            &WorkingTreeRequest {
+                show_staged: false,
+                ..req.clone()
+            },
+        );
+        assert_eq!(paths(&items), ["sub/in.txt"]);
+    }
 }

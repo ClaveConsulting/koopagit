@@ -327,6 +327,8 @@ export component WorkingTreeDialog inherits KoopaWindow {
     in-out property <bool> whole-project;
     in property <bool> filters-enabled: true;
     in property <string> summary-text;
+    // The status loads on a worker: "Please wait..." in the list.
+    in property <bool> loading;
     callback branch-clicked();
     callback row-activated(int);
     callback refresh();
@@ -404,10 +406,11 @@ export component WorkingTreeDialog inherits KoopaWindow {
                     rows <=> root.rows;
                     list-id: 0;
                     menu-enabled: true;
+                    busy: root.loading;
                     activated(i) => {
                         root.row-activated(i);
                     }
-                    if root.rows.length == 0: Text {
+                    if root.rows.length == 0 && !root.loading: Text {
                         text: "No files to show with the current setting.\nCheck one or more settings below to see unversioned, ignored and/or unmodified files.";
                         width: parent.width;
                         height: parent.height;
