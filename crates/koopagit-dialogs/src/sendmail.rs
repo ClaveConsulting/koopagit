@@ -9,7 +9,9 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use koopagit_core::misccmds::{self, MailPatch};
+use koopagit_core::misccmds::{
+    self, Mail, MailKind, MailOptions, MailSource, SendEmail, SmtpEncryption, SmtpServer,
+};
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
@@ -41,29 +43,32 @@ impl Delivery {
 struct Request {
     to: Vec<String>,
     cc: Vec<String>,
-    subject: String,
-    attachment: bool,
-    combine: bool,
-    patches: Vec<PathBuf>,
+    opts: MailOptions,
+    files: Vec<PathBuf>,
 }
 
-/// `git send-email` options for the configured SMTP server.
-fn smtp_args(s: &Settings) -> Vec<String> {
-    let mut a = Vec::new();
-    let server = s.string(r"TortoiseProc\SendMail\Address", "");
-    if !server.is_empty() {
-        a.push(format!("--smtp-server={server}"));
-        a.push(format!(
-            "--smtp-server-port={}",
-            s.dword(r"TortoiseProc\SendMail\Port", 25)
-        ));
-        match s.dword(r"TortoiseProc\SendMail\Encryption", 0) {
-            1 => a.push("--smtp-encryption=tls".to_owned()),
-            2 => a.push("--smtp-encryption=ssl".to_owned()),
-            _ => {}
-        }
-    }
-    a
+/// The configured SMTP server, and the login when "SMTP Server requires
+/// authentication" is on.
+fn smtp_options(s: &Settings) -> (Option<SmtpServer>, Option<String>) {
+    let host = s.string(r"TortoiseProc\SendMail\Address", "");
+    let server = (!host.is_empty()).then(|| SmtpServer {
+        host,
+        port: s.dword(r"TortoiseProc\SendMail\Port", 25),
+        encryption: match s.dword(r"TortoiseProc\SendMail\Encryption", 0) {
+            1 => SmtpEncryption::StartTls,
+            2 => SmtpEncryption::Ssl,
+            _ => SmtpEncryption::None,
+        },
+    });
+    let user = s
+        .bool(r"TortoiseProc\SendMail\AuthenticationRequired", false)
+        .then(|| {
+            s.string(r"TortoiseProc\SendMail\Login", "")
+                .trim()
+                .to_owned()
+        })
+        .filter(|l| !l.is_empty());
+    (server, user)
 }
 
 fn has_send_email(ctx: &Context) -> bool {
@@ -84,44 +89,52 @@ fn open_url(url: &str) -> bool {
     koopagit_core::process::spawn_detached(std::process::Command::new(opener).arg(url)).is_ok()
 }
 
-/// Mail bodies for the `mailto:` route (`CSendMailPatch::SendAsSingleMail` /
-/// `SendAsCombinedMail`): `(subject, body)` per message.
-fn mailto_messages(req: &Request) -> Vec<(String, String)> {
-    let parsed: Vec<(PathBuf, MailPatch)> = req
-        .patches
+/// The checked files with their text; `Err` names a file that cannot be read.
+fn read_sources(files: &[PathBuf]) -> Result<Vec<MailSource>, String> {
+    files
         .iter()
-        .filter_map(|p| {
-            std::fs::read_to_string(p)
-                .ok()
-                .map(|t| (p.clone(), misccmds::parse_patch(&t)))
+        .map(|p| match std::fs::read(p) {
+            Ok(bytes) => Ok(MailSource {
+                path: p.clone(),
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+            }),
+            Err(e) => Err(format!("{}: {e}", p.display())),
         })
-        .collect();
-    let attach_note = |p: &PathBuf| format!("(attach: {})\n", p.display());
-    if req.combine {
-        let body: String = parsed
-            .iter()
-            .map(|(p, m)| {
-                if req.attachment {
-                    format!("{}\n{}", m.subject, attach_note(p))
-                } else {
-                    m.body.clone()
-                }
-            })
-            .collect();
-        vec![(req.subject.clone(), body)]
-    } else {
-        parsed
-            .into_iter()
-            .map(|(p, m)| {
-                let body = if req.attachment {
-                    attach_note(&p)
-                } else {
-                    m.body
-                };
-                (m.subject, body)
-            })
-            .collect()
+        .collect()
+}
+
+/// The `mailto:` route: the body, then one `(attach: <path>)` line per attachment.
+fn mailto_body(mail: &Mail) -> String {
+    let mut body = mail.body.clone();
+    for a in &mail.attachments {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&format!("(attach: {})\n", a.display()));
     }
+    body
+}
+
+/// The message files for the SMTP route, in mail order.
+fn write_messages(mails: &[Mail], sources: &[MailSource]) -> std::io::Result<Vec<PathBuf>> {
+    use std::io::Write;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let boundary = format!("koopagit-{nanos:x}");
+    let mut files = Vec::new();
+    for mail in mails {
+        let attachments: Vec<MailSource> = mail
+            .attachments
+            .iter()
+            .filter_map(|p| sources.iter().find(|s| &s.path == p).cloned())
+            .collect();
+        let (path, mut f) = koopagit_core::tempfiles::new_file("mail", ".eml")?;
+        f.write_all(misccmds::render_message(mail, &attachments, &boundary).as_bytes())?;
+        files.push(path);
+    }
+    Ok(files)
 }
 
 /// `/command:sendmail /path:<patch>*<patch>...`.
@@ -204,22 +217,25 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 d.set_notice_text("Email Address To and CC can't empty at the same time.".into());
                 return;
             }
-            let patches: Vec<PathBuf> = model
+            let files: Vec<PathBuf> = model
                 .iter()
                 .filter(|r| r.checked)
                 .map(|r| PathBuf::from(r.path.as_str()))
                 .collect();
-            if patches.is_empty() {
+            if files.is_empty() {
                 d.set_notice_text("Select at least one patch.".into());
                 return;
             }
             *request.borrow_mut() = Some(Request {
                 to,
                 cc,
-                subject: d.get_subject().to_string(),
-                attachment: d.get_attachment(),
-                combine: d.get_combine(),
-                patches,
+                opts: MailOptions {
+                    subject: d.get_subject().to_string(),
+                    attachment: d.get_attachment(),
+                    combine: d.get_combine(),
+                    kind: MailKind::Patch,
+                },
+                files,
             });
             let _ = d.hide();
         });
@@ -243,26 +259,44 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
     let _ = ctx.settings.save();
 
+    let sources = match read_sources(&req.files) {
+        Ok(s) => s,
+        Err(e) => {
+            msgbox::error("Send Patch", &e);
+            return Ok(1);
+        }
+    };
+    let mails = misccmds::plan_mails(&sources, &req.opts);
     if via_mailto {
-        for (subject, body) in mailto_messages(&req) {
-            if !open_url(&misccmds::mailto(&req.to, &req.cc, &subject, &body)) {
+        for mail in &mails {
+            let url = misccmds::mailto(&req.to, &req.cc, &mail.subject, &mailto_body(mail));
+            if !open_url(&url) {
                 msgbox::error("Send Patch", "Could not open the default mail client.");
                 return Ok(1);
             }
         }
         return Ok(0);
     }
-    let mut args = misccmds::send_email_args(
-        &req.to,
-        &req.cc,
-        req.combine.then_some(req.subject.as_str()),
-        &req.patches,
+    let files = if misccmds::send_as_is(&req.opts) {
+        req.files.clone()
+    } else {
+        write_messages(&mails, &sources)?
+    };
+    let (server, user) = smtp_options(&ctx.settings);
+    let from = misccmds::sender(
+        ctx.repo.config_get("user.name").as_deref(),
+        ctx.repo.config_get("user.email").as_deref(),
     );
-    // Server options go right after `send-email`, ahead of the patch files.
-    args.splice(1..1, smtp_args(&ctx.settings));
-    if req.attachment {
-        args.insert(1, "--attach".to_owned());
-    }
+    let args = misccmds::send_email_args(&SendEmail {
+        to: req.to,
+        cc: req.cc,
+        from,
+        server,
+        user,
+        files,
+    });
+    // `--smtp-user` makes git ask `git credential fill` for the password, which
+    // asks through GIT_ASKPASS (koopagit-askpass). KoopaGit stores nothing.
     let ok = run_job(ctx, "Send Patch", vec![args], vec![])?;
     Ok(if ok { 0 } else { 1 })
 }
@@ -272,39 +306,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mailto_bodies() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("0001.patch");
-        std::fs::write(&p, "From x\nSubject: [PATCH] One\n\nbody\n").unwrap();
-        let mut req = Request {
-            to: vec!["a@b".into()],
-            cc: vec![],
-            subject: "Series".into(),
-            attachment: false,
-            combine: false,
-            patches: vec![p.clone()],
+    fn mailto_body_lists_attachments() {
+        let m = Mail {
+            subject: "S".into(),
+            body: "a".into(),
+            attachments: vec![PathBuf::from("/p/1.patch"), PathBuf::from("/p/2.patch")],
         };
         assert_eq!(
-            mailto_messages(&req),
-            [("[PATCH] One".to_owned(), "body\n".to_owned())]
+            mailto_body(&m),
+            "a\n(attach: /p/1.patch)\n(attach: /p/2.patch)\n"
         );
-        req.combine = true;
-        req.attachment = true;
-        let m = mailto_messages(&req);
-        assert_eq!(m[0].0, "Series");
-        assert!(m[0].1.starts_with("[PATCH] One\n(attach: "));
+    }
+
+    #[test]
+    fn smtp_options_from_settings() {
         let mut s = Settings::default();
-        assert!(smtp_args(&s).is_empty());
+        assert_eq!(smtp_options(&s), (None, None));
         s.set(r"TortoiseProc\SendMail\Address", "smtp.x");
-        s.set(r"TortoiseProc\SendMail\Encryption", 1);
-        assert_eq!(
-            smtp_args(&s),
-            [
-                "--smtp-server=smtp.x",
-                "--smtp-server-port=25",
-                "--smtp-encryption=tls"
-            ]
-        );
+        for (code, enc) in [
+            (0, SmtpEncryption::None),
+            (1, SmtpEncryption::StartTls),
+            (2, SmtpEncryption::Ssl),
+        ] {
+            s.set(r"TortoiseProc\SendMail\Encryption", code);
+            assert_eq!(
+                smtp_options(&s).0,
+                Some(SmtpServer {
+                    host: "smtp.x".into(),
+                    port: 25,
+                    encryption: enc
+                })
+            );
+        }
+        s.set(r"TortoiseProc\SendMail\Port", 587);
+        assert_eq!(smtp_options(&s).0.unwrap().port, 587);
+        // Authentication off: the login is not sent.
+        s.set(r"TortoiseProc\SendMail\Login", "me");
+        assert_eq!(smtp_options(&s).1, None);
+        s.set(r"TortoiseProc\SendMail\AuthenticationRequired", 1);
+        assert_eq!(smtp_options(&s).1.as_deref(), Some("me"));
+        s.set(r"TortoiseProc\SendMail\Login", "  ");
+        assert_eq!(smtp_options(&s).1, None);
         assert_eq!(Delivery::from_settings(&s), Delivery::SmtpDirect);
+    }
+
+    #[test]
+    fn message_files_are_written_in_mail_order() {
+        let src = vec![MailSource {
+            path: PathBuf::from("/p/1.patch"),
+            text: "x".into(),
+        }];
+        let mails = vec![
+            Mail {
+                subject: "one".into(),
+                body: "b".into(),
+                attachments: vec![],
+            },
+            Mail {
+                subject: "two".into(),
+                body: String::new(),
+                attachments: vec![PathBuf::from("/p/1.patch")],
+            },
+        ];
+        let files = write_messages(&mails, &src).unwrap();
+        let texts: Vec<String> = files
+            .iter()
+            .map(|f| std::fs::read_to_string(f).unwrap())
+            .collect();
+        assert!(texts[0].starts_with("Subject: one\n"));
+        assert!(texts[1].starts_with("Subject: two\n"));
+        assert!(texts[1].contains("filename=\"1.patch\""));
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
