@@ -77,16 +77,20 @@ pub fn pgpfp() -> DialogResult<i32> {
     Ok(0)
 }
 
-/// `/command:updatecheck`: there is no koopagit update server.
+/// `/command:updatecheck`: there is no KoopaGit update server, so it points to
+/// `koopagit update`.
 pub fn updatecheck() -> DialogResult<i32> {
     msgbox::info(
         "Check for Updates",
-        &format!(
-            "koopagit {}\n\nAutomatic update checks are not available in koopagit. Update it the way you installed it.",
-            env!("CARGO_PKG_VERSION")
-        ),
+        &updatecheck_message(env!("CARGO_PKG_VERSION")),
     );
     Ok(0)
+}
+
+fn updatecheck_message(version: &str) -> String {
+    format!(
+        "KoopaGit {version}\n\nKoopaGit has no update server, so it cannot check for updates.\nTo update, run this in a terminal:\n\n    koopagit update"
+    )
 }
 
 // ---------------------------------------------------------------- commitisonrefs
@@ -664,6 +668,14 @@ pub fn dropcopyadd(ctx: &mut Context) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updatecheck_points_to_koopagit_update() {
+        assert_eq!(
+            updatecheck_message("0.1.0"),
+            "KoopaGit 0.1.0\n\nKoopaGit has no update server, so it cannot check for updates.\nTo update, run this in a terminal:\n\n    koopagit update"
+        );
+    }
 
     #[test]
     fn refs_lookup_reports_bad_revisions() {
