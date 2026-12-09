@@ -338,19 +338,26 @@ impl Repo {
         paths: &[std::path::PathBuf],
         unversioned_as_modified: bool,
     ) -> Result<Vec<PathState>> {
-        // (relative path, is folder) for every path this run answers.
-        let targets: Vec<Option<(String, bool)>> = paths
+        // (relative path, pathspec, is folder) for every path this run answers.
+        // The pathspec is the relative path, or for a name that is not UTF-8
+        // its nearest UTF-8 ancestor folder; empty is the root.
+        let targets: Vec<Option<(String, String, bool)>> = paths
             .iter()
             .map(|path| {
-                let rel = self.relative_path(path).ok()?;
-                (rel != ".git" && !rel.starts_with(".git/")).then(|| (rel, path.is_dir()))
+                let (rel, pathspec) = match self.relative_path(path) {
+                    Ok(rel) => (rel.clone(), rel),
+                    Err(Error::NonUtf8Path(_)) => self.lossy_lookup(path)?,
+                    Err(_) => return None,
+                };
+                (rel != ".git" && !rel.starts_with(".git/"))
+                    .then(|| (rel, pathspec, crate::repo::is_tree_dir(path)))
             })
             .collect();
         if targets.iter().all(Option::is_none) {
             return Ok(vec![PathState::default(); paths.len()]);
         }
         let index = self.gix().index_or_empty().map_err(Error::gix)?;
-        let patterns = if targets.iter().flatten().any(|(rel, _)| rel.is_empty()) {
+        let patterns = if targets.iter().flatten().any(|(_, spec, _)| spec.is_empty()) {
             Vec::new()
         } else {
             // `top`: relative to the root, never to the current folder.
@@ -358,7 +365,7 @@ impl Repo {
             targets
                 .iter()
                 .flatten()
-                .map(|(rel, _)| format!(":(top,literal){rel}").into())
+                .map(|(_, spec, _)| format!(":(top,literal){spec}").into())
                 .collect()
         };
         let all = StatusOptions {
@@ -370,7 +377,7 @@ impl Repo {
         Ok(targets
             .iter()
             .map(|target| {
-                let Some((rel, is_dir)) = target else {
+                let Some((rel, _, is_dir)) = target else {
                     return PathState::default();
                 };
                 let tracked_under = *is_dir && has_tracked_under(&index, rel);
@@ -454,6 +461,29 @@ impl Repo {
         let states = self.path_states(&[path.as_ref().to_owned()], unversioned_as_modified)?;
         Ok(states[0].status)
     }
+
+    /// For a name that is not UTF-8: the lossy relative path to match status
+    /// entries against, and the relative path of the nearest ancestor folder
+    /// that is UTF-8, as the pathspec. The lossy path is only a lookup key; it
+    /// never reaches git or gix as a pathspec.
+    fn lossy_lookup(&self, path: &std::path::Path) -> Option<(String, String)> {
+        let (ancestor, anc_rel) = path
+            .ancestors()
+            .skip(1)
+            .find_map(|a| self.relative_path(a).ok().map(|r| (a, r)))?;
+        let rest: Vec<_> = path
+            .strip_prefix(ancestor)
+            .ok()?
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let rest = rest.join("/");
+        Some(if anc_rel.is_empty() {
+            (rest, anc_rel)
+        } else {
+            (format!("{anc_rel}/{rest}"), anc_rel)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -487,7 +517,8 @@ mod tests {
                 .entries()
                 .iter()
                 .any(|e| e.path(&index).to_str_lossy().starts_with(&prefix));
-        let uam = uam && path.is_dir() && tracked;
+        let is_dir = crate::repo::is_tree_dir(path);
+        let uam = uam && is_dir && tracked;
         let folded = entries
             .iter()
             .filter(|e| e.path == rel || rel.is_empty() || e.path.starts_with(&prefix))
@@ -496,7 +527,7 @@ mod tests {
                 st => st,
             })
             .max();
-        if path.is_dir() {
+        if is_dir {
             return match folded {
                 Some(s) if s > WcStatus::Normal => s,
                 Some(s @ (WcStatus::Ignored | WcStatus::Unversioned)) if !tracked => s,
@@ -662,6 +693,37 @@ mod tests {
         // The overlay still finds the file's status.
         assert_eq!(repo.path_status(&file).unwrap(), WcStatus::Modified);
         assert_eq!(repo.index_flags(&file), (false, false));
+        // In a batch, and in a subfolder, where only that folder is walked.
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/t.txt"), "t\n").unwrap();
+        git.run(["add", "sub/t.txt"]).unwrap();
+        git.run(["commit", "-qm", "sub"]).unwrap();
+        let Some(new) = create_non_utf8(&dir.path().join("sub"), b"n\xe9.txt") else {
+            return;
+        };
+        let states = repo
+            .path_states(
+                &[
+                    file.clone(),
+                    new.clone(),
+                    dir.path().join("sub/t.txt"),
+                    dir.path().join("sub"),
+                ],
+                true,
+            )
+            .unwrap();
+        let statuses: Vec<_> = states.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                WcStatus::Modified,
+                WcStatus::Unversioned,
+                WcStatus::Normal,
+                WcStatus::Modified,
+            ]
+        );
+        assert_eq!(repo.path_status(&new).unwrap(), WcStatus::Unversioned);
+        std::fs::remove_file(&new).unwrap();
         // The exact bytes still pass.
         git.run([std::ffi::OsStr::new("add"), file.as_os_str()])
             .unwrap();

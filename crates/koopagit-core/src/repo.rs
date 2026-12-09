@@ -108,7 +108,7 @@ impl Repo {
         let mut by_start: HashMap<PathBuf, Option<usize>> = HashMap::new();
         let mut by_work_tree: HashMap<PathBuf, Option<usize>> = HashMap::new();
         for (i, path) in paths.iter().enumerate() {
-            let start = search_start(path, path.is_dir());
+            let start = search_start(path, is_tree_dir(path));
             let group = match by_start.get(start) {
                 Some(group) => *group,
                 None => {
@@ -402,6 +402,38 @@ pub(crate) mod tests {
                 (repo_two.workdir(), &[0, 5][..]),
                 (repo_one.workdir(), &[1, 3, 6][..]),
                 (nested_root.as_path(), &[4, 7][..]),
+            ]
+        );
+    }
+
+    /// A symlink in one work tree that points into another belongs to the
+    /// tree it lies in, as with [`Repo::discover`]. A link from outside any
+    /// tree is followed.
+    #[cfg(unix)]
+    #[test]
+    fn discover_grouped_keeps_a_symlink_in_its_own_tree() {
+        use std::os::unix::fs::symlink;
+        let (one, repo_one) = fixture();
+        let (two, repo_two) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(two.path().join("sub")).unwrap();
+        let link = one.path().join("link");
+        symlink(two.path().join("sub"), &link).unwrap();
+        let followed = outside.path().join("proj");
+        symlink(two.path(), &followed).unwrap();
+        assert_eq!(Repo::discover(&link).unwrap().workdir(), repo_one.workdir());
+
+        let grouped = Repo::discover_grouped(&[link, followed]);
+        let groups: Vec<(&Path, &[usize])> = grouped
+            .repos
+            .iter()
+            .map(|(r, i)| (r.workdir(), i.as_slice()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (repo_one.workdir(), &[0][..]),
+                (repo_two.workdir(), &[1][..]),
             ]
         );
     }
