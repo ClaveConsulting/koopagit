@@ -13,6 +13,7 @@ use koopagit_core::status::{Action, StatusEntry, StatusOptions};
 use koopagit_core::{Repo, git_cli::Git};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
+use crate::commit::set_checked;
 use crate::filelist::{self, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu};
 use crate::filelist_menu::PopMask;
@@ -87,17 +88,11 @@ fn pick_files(
         std::slice::from_ref(&list_menu),
     );
     {
-        // Enter diffs every selected row; Space checks them (spec-keyboard §1.1).
+        // Enter diffs every selected row (spec-keyboard §1.1).
         let weak = dlg.as_weak();
         list_menu.set_on_activate(move |row| {
             if let Some(d) = weak.upgrade() {
                 d.invoke_row_activated(row as i32);
-            }
-        });
-        let weak = dlg.as_weak();
-        list_menu.set_on_toggle(move |row, checked| {
-            if let Some(d) = weak.upgrade() {
-                d.invoke_row_toggled(row as i32, checked);
             }
         });
     }
@@ -120,18 +115,27 @@ fn pick_files(
         })
     };
     sync();
-    {
+    // A checkbox click and Space (all selected rows at once) both end here;
+    // the stats text is updated once per batch.
+    let toggle_rows = {
         let items = items.clone();
         let weak = dlg.as_weak();
-        dlg.on_row_toggled(move |i, c| {
-            if let Some(it) = items.borrow_mut().get_mut(i as usize) {
-                it.checked = c;
-            }
+        Rc::new(move |rows: &[usize], c: bool| {
+            set_checked(&mut items.borrow_mut(), rows, c);
             if let Some(d) = weak.upgrade() {
                 d.set_stats_text(filelist::stats_text(&items.borrow()).into());
             }
+        })
+    };
+    {
+        let toggle_rows = toggle_rows.clone();
+        dlg.on_row_toggled(move |i, c| {
+            if let Ok(i) = usize::try_from(i) {
+                toggle_rows(&[i], c);
+            }
         });
     }
+    list_menu.set_on_toggle(move |rows, c| toggle_rows(rows, c));
     {
         let items = items.clone();
         let sync = sync.clone();

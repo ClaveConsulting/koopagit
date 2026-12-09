@@ -26,8 +26,7 @@
 ## File list
 
 - `crates/koopagit-dialogs/src/filelist_actions.rs`: batch toggle hook, diff-limit check.
-- `crates/koopagit-dialogs/src/filelist.rs`: `set_checked` helper shared by the dialogs.
-- `crates/koopagit-dialogs/src/commit.rs`: batched toggles, worker load, loading state.
+- `crates/koopagit-dialogs/src/commit.rs`: `set_checked` helper (also used by `fileops.rs`), batched toggles, worker load, loading state.
 - `crates/koopagit-dialogs/src/fileops.rs`: batched toggles in pick-files, symlink step at click time.
 - `crates/koopagit-dialogs/src/workingtree.rs`: status and numstat on a worker.
 - `crates/koopagit-dialogs/src/extras.rs`: "References commit is on" lookup on a worker.
@@ -45,8 +44,8 @@
 
 Space on a selection calls the dialog's toggle hook once with every row, and each dialog syncs once.
 Spec §1 and the `filelist_actions.rs` / `commit.rs` tests. Files: `filelist_actions.rs`,
-`filelist.rs`, `commit.rs`, `fileops.rs`, `tests/keyboard_lists.rs`. Produces
-`filelist::set_checked(items: &mut [Item], rows: &[usize], checked: bool)` (out-of-range rows
+`commit.rs`, `fileops.rs`, `tests/keyboard_lists.rs`. Produces
+`commit::set_checked(items: &mut [Item], rows: &[usize], checked: bool)` (out-of-range rows
 ignored) and `FileListMenu::set_on_toggle(impl Fn(&[usize], bool))`. In `commit.rs` a
 `toggle_rows` closure runs `set_checked` then `sync(false)` once; `on_row_toggled` uses it.
 

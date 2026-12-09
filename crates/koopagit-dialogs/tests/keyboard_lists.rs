@@ -70,7 +70,11 @@ fn file_list_keys_drive_selection_checks_and_activation() {
         let weak = dlg.as_weak();
         menu.set_on_activate(move |r| weak.unwrap().invoke_row_activated(r as i32));
         let weak = dlg.as_weak();
-        menu.set_on_toggle(move |r, c| weak.unwrap().invoke_row_toggled(r as i32, c));
+        menu.set_on_toggle(move |rows, c| {
+            for &r in rows {
+                weak.unwrap().invoke_row_toggled(r as i32, c);
+            }
+        });
     }
     let (cancel, on_cancel) = counter();
     dlg.on_cancel(on_cancel);

@@ -220,6 +220,16 @@ fn whole_project_key(ctx: &Context) -> String {
     )
 }
 
+/// Sets `checked` on every row of `rows` that is in range (Space on a
+/// selection, or one checkbox click).
+pub(crate) fn set_checked(items: &mut [Item], rows: &[usize], checked: bool) {
+    for &row in rows {
+        if let Some(item) = items.get_mut(row) {
+            item.checked = checked;
+        }
+    }
+}
+
 /// Loads the file list (`StatusThread`): changes under the selected paths plus
 /// every staged change, optionally unversioned files; in amend mode also the
 /// files of the last commit.
@@ -469,15 +479,26 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let sync = sync.clone();
         dlg.on_options_changed(move || sync(false));
     }
-    {
+    // A checkbox click and Space both end here: one sync per batch.
+    let toggle_rows = {
         let state = state.clone();
         let sync = sync.clone();
-        dlg.on_row_toggled(move |i, checked| {
-            if let Some(item) = state.borrow_mut().items.get_mut(i as usize) {
-                item.checked = checked;
-            }
+        Rc::new(move |rows: &[usize], checked: bool| {
+            set_checked(&mut state.borrow_mut().items, rows, checked);
             sync(false);
+        })
+    };
+    {
+        let toggle_rows = toggle_rows.clone();
+        dlg.on_row_toggled(move |i, checked| {
+            if let Ok(i) = usize::try_from(i) {
+                toggle_rows(&[i], checked);
+            }
         });
+    }
+    {
+        let toggle_rows = toggle_rows.clone();
+        list_menu.set_on_toggle(move |rows, checked| toggle_rows(rows, checked));
     }
     {
         let state = state.clone();
@@ -724,19 +745,13 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     Ok(decision)
 }
 
-/// Enter diffs every selected row and Space checks them, through the same
-/// callbacks as a double-click and a checkbox click.
+/// Enter diffs every selected row, through the same callback as a
+/// double-click. (Space is wired to the batch toggle in `show`.)
 fn wire_list_keys(dlg: &CommitDialog, list_menu: &FileListMenu) {
     let weak = dlg.as_weak();
     list_menu.set_on_activate(move |row| {
         if let Some(d) = weak.upgrade() {
             d.invoke_row_activated(row as i32);
-        }
-    });
-    let weak = dlg.as_weak();
-    list_menu.set_on_toggle(move |row, checked| {
-        if let Some(d) = weak.upgrade() {
-            d.invoke_row_toggled(row as i32, checked);
         }
     });
 }
@@ -1013,4 +1028,39 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
         message_file: file,
     });
     let _ = d.hide();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(path: &str) -> Item {
+        Item {
+            entry: StatusEntry {
+                path: path.into(),
+                old_path: None,
+                staged: None,
+                unstaged: Some(Action::Modified),
+            },
+            checked: false,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn set_checked_batch_matches_one_row_at_a_time() {
+        let base: Vec<Item> = ["a", "b", "c", "d"].iter().map(|p| item(p)).collect();
+        let rows = [2, 0, 9, 3];
+        let mut batch = base.clone();
+        set_checked(&mut batch, &rows, true);
+        let mut single = base.clone();
+        for r in rows {
+            set_checked(&mut single, &[r], true);
+        }
+        let flags = |v: &[Item]| v.iter().map(|i| i.checked).collect::<Vec<_>>();
+        assert_eq!(flags(&batch), flags(&single));
+        assert_eq!(flags(&batch), [true, false, true, true]);
+        set_checked(&mut batch, &[0, 3], false);
+        assert_eq!(flags(&batch), [false, false, true, false]);
+    }
 }
