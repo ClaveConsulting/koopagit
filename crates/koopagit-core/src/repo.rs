@@ -1,5 +1,6 @@
 //! Locating and describing a git working tree.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::git_cli::Git;
@@ -42,6 +43,25 @@ impl std::fmt::Debug for Repo {
     }
 }
 
+/// Paths grouped by the work tree that contains them ([`Repo::discover_grouped`]).
+#[derive(Debug, Default)]
+pub struct Grouped {
+    /// Each repository with the indices of its input paths, in input order.
+    pub repos: Vec<(Repo, Vec<usize>)>,
+    /// Indices of the input paths that lie in no work tree, in input order.
+    pub outside: Vec<usize>,
+}
+
+/// The folder the search for `path`'s repository starts at: the path itself
+/// for a folder, its parent for anything else.
+fn search_start(path: &Path, is_dir: bool) -> &Path {
+    if is_dir {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    }
+}
+
 impl Repo {
     /// Finds the working tree containing `path` (a file or directory), like
     /// TortoiseGit's `GitAdminDir::HasAdminDir`.
@@ -59,11 +79,7 @@ impl Repo {
     }
 
     fn discover_with(path: &Path, is_dir: bool) -> Result<Self> {
-        let start = if is_dir {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
+        let start = search_start(path, is_dir);
         let gix = gix::discover(start).map_err(|_| Error::NotAWorkingTree(path.to_owned()))?;
         let workdir = gix
             .workdir()
@@ -71,6 +87,50 @@ impl Repo {
             .to_owned();
         let workdir = workdir.canonicalize().unwrap_or(workdir);
         Ok(Repo { gix, workdir })
+    }
+
+    /// The canonical work tree that a search upwards from the folder `dir`
+    /// finds, without opening the repository. `None` when there is no
+    /// repository, or only a bare one.
+    pub fn locate_work_tree(dir: &Path) -> Option<PathBuf> {
+        let (location, _trust) = gix::discover::upwards(dir).ok()?;
+        let (_, work_tree) = location.into_repository_and_work_tree_directories();
+        let work_tree = work_tree?;
+        Some(work_tree.canonicalize().unwrap_or(work_tree))
+    }
+
+    /// Groups `paths` by the work tree that contains them. Each path gets the
+    /// work tree [`Repo::discover`] gives it, but the search runs once per
+    /// distinct start folder and each repository is opened once.
+    pub fn discover_grouped(paths: &[PathBuf]) -> Grouped {
+        let mut grouped = Grouped::default();
+        // Start folder, then work tree, to the index of its group in `repos`.
+        let mut by_start: HashMap<PathBuf, Option<usize>> = HashMap::new();
+        let mut by_work_tree: HashMap<PathBuf, Option<usize>> = HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            let start = search_start(path, path.is_dir());
+            let group = match by_start.get(start) {
+                Some(group) => *group,
+                None => {
+                    let group = Repo::locate_work_tree(start).and_then(|work_tree| {
+                        *by_work_tree
+                            .entry(work_tree)
+                            .or_insert_with_key(|work_tree| {
+                                let repo = Repo::discover_with(work_tree, true).ok()?;
+                                grouped.repos.push((repo, Vec::new()));
+                                Some(grouped.repos.len() - 1)
+                            })
+                    });
+                    by_start.insert(start.to_owned(), group);
+                    group
+                }
+            };
+            match group {
+                Some(g) => grouped.repos[g].1.push(i),
+                None => grouped.outside.push(i),
+            }
+        }
+        grouped
     }
 
     /// Like [`Repo::discover`], but also accepts a bare repository (used by
@@ -82,11 +142,7 @@ impl Repo {
         if let Ok(repo) = Repo::discover(path) {
             return Ok(repo);
         }
-        let start = if is_tree_dir(path) {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
+        let start = search_start(path, is_tree_dir(path));
         let gix = gix::discover(start).map_err(|_| Error::NotAWorkingTree(path.to_owned()))?;
         if !gix.is_bare() {
             return Err(Error::NotAWorkingTree(path.to_owned()));
@@ -306,6 +362,48 @@ pub(crate) mod tests {
         let outer = Repo::discover_as_file(&sub).unwrap();
         assert_eq!(outer.workdir(), repo.workdir());
         assert_eq!(outer.relative_path(&sub).unwrap(), "sub");
+    }
+
+    #[test]
+    fn discover_grouped_by_work_tree() {
+        let (one, repo_one) = fixture();
+        let (two, repo_two) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(one.path().join("sub")).unwrap();
+        std::fs::write(one.path().join("sub/b.txt"), "b").unwrap();
+        let nested = one.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        Git::new(&nested).run(["init", "-q"]).unwrap();
+        std::fs::write(nested.join("n.txt"), "n").unwrap();
+        std::fs::write(outside.path().join("o.txt"), "o").unwrap();
+
+        let paths = vec![
+            two.path().join("a.txt"),     // 0: two
+            one.path().join("a.txt"),     // 1: one
+            outside.path().join("o.txt"), // 2: outside
+            one.path().join("sub"),       // 3: one
+            nested.join("n.txt"),         // 4: nested
+            two.path().to_owned(),        // 5: two
+            one.path().join("sub/b.txt"), // 6: one
+            nested.clone(),               // 7: nested
+            outside.path().to_owned(),    // 8: outside
+        ];
+        let grouped = Repo::discover_grouped(&paths);
+        assert_eq!(grouped.outside, [2, 8]);
+        let groups: Vec<(&Path, &[usize])> = grouped
+            .repos
+            .iter()
+            .map(|(r, i)| (r.workdir(), i.as_slice()))
+            .collect();
+        let nested_root = nested.canonicalize().unwrap();
+        assert_eq!(
+            groups,
+            [
+                (repo_two.workdir(), &[0, 5][..]),
+                (repo_one.workdir(), &[1, 3, 6][..]),
+                (nested_root.as_path(), &[4, 7][..]),
+            ]
+        );
     }
 
     #[test]
