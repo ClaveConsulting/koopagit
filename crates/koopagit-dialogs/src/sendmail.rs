@@ -81,7 +81,7 @@ fn open_url(url: &str) -> bool {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener).arg(url).spawn().is_ok()
+    koopagit_core::process::spawn_detached(std::process::Command::new(opener).arg(url)).is_ok()
 }
 
 /// Mail bodies for the `mailto:` route (`CSendMailPatch::SendAsSingleMail` /

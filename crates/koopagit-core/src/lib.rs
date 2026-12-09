@@ -24,6 +24,7 @@ pub mod listops;
 pub mod log;
 pub mod mergeview;
 pub mod misccmds;
+pub mod process;
 pub mod rebase;
 pub mod remote;
 pub mod repo;

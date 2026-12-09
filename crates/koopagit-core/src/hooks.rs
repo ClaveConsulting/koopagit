@@ -236,7 +236,7 @@ pub fn run(hook: &Hook, workdir: &Path, args: HookArgs<'_>) -> std::io::Result<H
     };
     c.current_dir(workdir);
     if !hook.wait {
-        c.spawn()?;
+        crate::process::spawn_detached(&mut c)?;
         return Ok(HookRun {
             exit_code: 0,
             error: String::new(),

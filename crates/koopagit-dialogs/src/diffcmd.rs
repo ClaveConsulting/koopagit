@@ -27,7 +27,9 @@ fn spawn(args: &[String]) {
     let Some((exe, rest)) = args.split_first() else {
         return;
     };
-    if let Err(e) = std::process::Command::new(exe).args(rest).spawn() {
+    if let Err(e) =
+        koopagit_core::process::spawn_detached(std::process::Command::new(exe).args(rest))
+    {
         msgbox::error(
             "KoopaGit",
             &format!("Could not start the diff/merge program:\n{exe}\n\n{e}"),

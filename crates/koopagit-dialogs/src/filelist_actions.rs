@@ -1323,14 +1323,15 @@ fn trash_copies(files: &[PathBuf]) {
 
 fn open_path(p: &Path) {
     let r = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(p).spawn()
+        koopagit_core::process::spawn_detached(std::process::Command::new("open").arg(p))
     } else if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(p)
-            .spawn()
+        koopagit_core::process::spawn_detached(
+            std::process::Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(p),
+        )
     } else {
-        std::process::Command::new("xdg-open").arg(p).spawn()
+        koopagit_core::process::spawn_detached(std::process::Command::new("xdg-open").arg(p))
     };
     if let Err(e) = r {
         eprintln!("koopagit: open {}: {e}", p.display());
@@ -1339,15 +1340,15 @@ fn open_path(p: &Path) {
 
 fn explore_to(p: &Path) {
     let r = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg("-R").arg(p).spawn()
+        koopagit_core::process::spawn_detached(std::process::Command::new("open").arg("-R").arg(p))
     } else if cfg!(windows) {
-        std::process::Command::new("explorer")
-            .arg(format!("/select,{}", p.display()))
-            .spawn()
+        koopagit_core::process::spawn_detached(
+            std::process::Command::new("explorer").arg(format!("/select,{}", p.display())),
+        )
     } else {
-        std::process::Command::new("xdg-open")
-            .arg(p.parent().unwrap_or(p))
-            .spawn()
+        koopagit_core::process::spawn_detached(
+            std::process::Command::new("xdg-open").arg(p.parent().unwrap_or(p)),
+        )
     };
     if let Err(e) = r {
         eprintln!("koopagit: explore {}: {e}", p.display());
@@ -1357,10 +1358,11 @@ fn explore_to(p: &Path) {
 /// "Open with...": the Windows "Open with" dialog; elsewhere an application picker.
 fn open_with(p: &Path) {
     if cfg!(windows) {
-        let _ = std::process::Command::new("rundll32")
-            .arg("shell32.dll,OpenAs_RunDLL")
-            .arg(p)
-            .spawn();
+        let _ = koopagit_core::process::spawn_detached(
+            std::process::Command::new("rundll32")
+                .arg("shell32.dll,OpenAs_RunDLL")
+                .arg(p),
+        );
         return;
     }
     let apps = if cfg!(target_os = "macos") {
@@ -1372,13 +1374,14 @@ fn open_with(p: &Path) {
         return;
     };
     let r = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-            .arg("-a")
-            .arg(&app)
-            .arg(p)
-            .spawn()
+        koopagit_core::process::spawn_detached(
+            std::process::Command::new("open")
+                .arg("-a")
+                .arg(&app)
+                .arg(p),
+        )
     } else {
-        std::process::Command::new(&app).arg(p).spawn()
+        koopagit_core::process::spawn_detached(std::process::Command::new(&app).arg(p))
     };
     if let Err(e) = r {
         eprintln!("koopagit: open with {}: {e}", app.display());
