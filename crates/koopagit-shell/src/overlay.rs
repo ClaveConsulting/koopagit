@@ -1,6 +1,6 @@
 //! Overlay icons / badges (`CShellExt::IsMemberOf`, `IconOverlay.cpp`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
 use koopagit_core::settings::{Settings, keys};
@@ -138,27 +138,44 @@ pub fn overlay_for(
 
 /// Full overlay lookup for one path, including the path filter and cache type.
 pub fn overlay_for_path(path: &Path, s: &OverlaySettings) -> Option<Overlay> {
-    if path.components().any(|c| c.as_os_str() == ".git") {
-        return None;
+    overlays_for_paths(&[path.to_owned()], s).pop().flatten()
+}
+
+/// Full overlay lookup for many paths, one result per path in input order.
+/// Each repository involved runs one status, for the paths that need it.
+pub fn overlays_for_paths(paths: &[PathBuf], s: &OverlaySettings) -> Vec<Option<Overlay>> {
+    let mut result = vec![None; paths.len()];
+    // Paths inside `.git` get no overlay and need no repository.
+    let candidates: Vec<usize> = (0..paths.len())
+        .filter(|&i| !paths[i].components().any(|c| c.as_os_str() == ".git"))
+        .collect();
+    let candidate_paths: Vec<PathBuf> = candidates.iter().map(|&i| paths[i].clone()).collect();
+    for (repo, members) in Repo::discover_grouped(&candidate_paths).repos {
+        let mut pending: Vec<(usize, bool)> = Vec::new();
+        for i in members.into_iter().map(|m| candidates[m]) {
+            let path = &paths[i];
+            let is_dir = koopagit_core::repo::is_tree_dir(path);
+            if !s.filter.is_allowed(path) {
+                result[i] = (s.show_excluded_as_normal && is_dir).then_some(Overlay::Normal);
+            } else if s.cache_type == 0 {
+                // "None": only versioned folders get an overlay.
+                result[i] = is_dir.then_some(Overlay::Normal);
+            } else {
+                pending.push((i, is_dir));
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        let pending_paths: Vec<PathBuf> = pending.iter().map(|&(i, _)| paths[i].clone()).collect();
+        let Ok(states) = repo.path_states(&pending_paths, s.unversioned_as_modified) else {
+            continue;
+        };
+        for ((i, is_dir), st) in pending.into_iter().zip(states) {
+            result[i] = overlay_for(st.status, is_dir, st.assume_valid, st.skip_worktree, s);
+        }
     }
-    let repo = Repo::discover(path).ok()?;
-    let is_dir = koopagit_core::repo::is_tree_dir(path);
-    if !s.filter.is_allowed(path) {
-        return (s.show_excluded_as_normal && is_dir).then_some(Overlay::Normal);
-    }
-    if s.cache_type == 0 {
-        // "None": only versioned folders get an overlay.
-        return is_dir.then_some(Overlay::Normal);
-    }
-    let status = repo
-        .path_status_with(path, s.unversioned_as_modified)
-        .ok()?;
-    let (assume_valid, skip_worktree) = if is_dir {
-        (false, false)
-    } else {
-        repo.index_flags(path)
-    };
-    overlay_for(status, is_dir, assume_valid, skip_worktree, s)
+    result
 }
 
 #[cfg(test)]
