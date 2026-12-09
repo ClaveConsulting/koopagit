@@ -75,6 +75,8 @@ export component EditCombo inherits FocusScope {
         y: edit.height;
         width: edit.width;
         height: Math.min(root.items.length, 12) * 22px + 4px;
+        // Like ComboBox: a click inside, e.g. on the scroll bar, keeps it open.
+        close-policy: close-on-click-outside;
         forward-focus: popup-keys;
         popup-keys := FocusScope {
             // Scrolls the list so row `i` is visible.
@@ -111,7 +113,12 @@ export component EditCombo inherits FocusScope {
                     init => { popup-keys.reveal(root.highlight); }
                     for item[i] in root.items: Rectangle {
                         height: 22px;
-                        ta := TouchArea { clicked => { root.pick(i); } }
+                        ta := TouchArea {
+                            clicked => {
+                                root.pick(i);
+                                popup.close();
+                            }
+                        }
                         background: ta.has-hover || i == root.highlight ? Palette.selection-background : transparent;
                         Text {
                             x: 6px;
@@ -214,6 +221,8 @@ export component ListCombo inherits FocusScope {
         y: root.height;
         width: root.width;
         height: root.rows * 22px + 4px;
+        // Like ComboBox: a click inside, e.g. on the scroll bar, keeps it open.
+        close-policy: close-on-click-outside;
         forward-focus: popup-keys;
         popup-keys := FocusScope {
             // Scrolls the list so row `i` is visible.
