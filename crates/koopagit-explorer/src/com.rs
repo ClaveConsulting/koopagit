@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::registry;
+use crate::registry::{self, Key, Removal, Root, Scope};
 use crate::text::{copy_utf8, copy_utf16};
 use koopagit_core::Repo;
 use koopagit_core::settings::Settings;
@@ -18,7 +18,7 @@ use koopagit_shell::menu::{Action, ContextMenu, Node, SUBMENU_LABEL, strip_accel
 use koopagit_shell::overlay::{Overlay, OverlaySet, OverlaySettings, overlay_for_path};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
-    E_UNEXPECTED, HINSTANCE, S_FALSE, S_OK,
+    E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HINSTANCE, S_FALSE, S_OK, WIN32_ERROR,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC,
@@ -26,15 +26,18 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
-use windows::Win32::System::Registry::HKEY;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
+};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMF_VERBSONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     DragQueryFileW, GCS_HELPTEXTA, GCS_HELPTEXTW, GCS_VERBA, GCS_VERBW, HDROP, IContextMenu,
     IContextMenu_Impl, ISIOI_ICONFILE, ISIOI_ICONINDEX, IShellExtInit, IShellExtInit_Impl,
-    IShellIconOverlayIdentifier, IShellIconOverlayIdentifier_Impl, IShellLinkW,
-    SHGetNameFromIDList, SIGDN_FILESYSPATH, ShellLink,
+    IShellIconOverlayIdentifier, IShellIconOverlayIdentifier_Impl, IShellLinkW, SHCNE_ASSOCCHANGED,
+    SHCNF_IDLIST, SHChangeNotify, SHGetNameFromIDList, SIGDN_FILESYSPATH, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, InsertMenuItemW,
@@ -61,12 +64,28 @@ const CLSID_OVERLAYS: [GUID; 9] = {
 
 static DLL_INSTANCE: AtomicIsize = AtomicIsize::new(0);
 
+/// The full path of this DLL. The buffer doubles until the path fits.
+fn module_path() -> Option<OsString> {
+    let module = HINSTANCE(DLL_INSTANCE.load(Ordering::Relaxed) as *mut c_void);
+    let mut buf = vec![0u16; 260];
+    loop {
+        let len = unsafe { GetModuleFileNameW(Some(module.into()), &mut buf) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            return Some(OsString::from_wide(&buf[..len]));
+        }
+        if buf.len() >= 1 << 16 {
+            return None;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
 /// The directory containing this DLL (where `koopagit-proc.exe` and the icons live).
 fn module_dir() -> PathBuf {
-    let mut buf = [0u16; 1024];
-    let module = HINSTANCE(DLL_INSTANCE.load(Ordering::Relaxed) as *mut c_void);
-    let len = unsafe { GetModuleFileNameW(Some(module.into()), &mut buf) } as usize;
-    let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    let path = PathBuf::from(module_path().unwrap_or_default());
     path.parent().map(Path::to_owned).unwrap_or_default()
 }
 
@@ -636,6 +655,142 @@ pub unsafe extern "system" fn DllGetClassObject(
         };
         let factory: IClassFactory = Factory { kind }.into();
         unsafe { factory.query(riid, ppv) }
+    })
+}
+
+// ---- self-registration ------------------------------------------------------
+
+fn hkey(root: Root) -> HKEY {
+    match root {
+        Root::LocalMachine => HKEY_LOCAL_MACHINE,
+        Root::CurrentUser => HKEY_CURRENT_USER,
+    }
+}
+
+/// Creates `key` and writes its values as `REG_SZ`.
+fn write_key(key: &Key) -> Result<(), WIN32_ERROR> {
+    let path = wide(&key.path);
+    let mut handle = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            hkey(key.root),
+            PCWSTR(path.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut handle,
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(err);
+    }
+    let mut result = Ok(());
+    for (name, data) in &key.values {
+        let name = wide(name);
+        let data = wide(data);
+        let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let err =
+            unsafe { RegSetValueExW(handle, PCWSTR(name.as_ptr()), None, REG_SZ, Some(&bytes)) };
+        if err != ERROR_SUCCESS {
+            result = Err(err);
+            break;
+        }
+    }
+    let _ = unsafe { RegCloseKey(handle) };
+    result
+}
+
+/// Removes everything `unregister_keys(scope)` names. A key or value that
+/// does not exist counts as removed. Returns the first other error, after
+/// every removal was tried.
+fn remove_keys(scope: Scope) -> Result<(), WIN32_ERROR> {
+    let mut first = Ok(());
+    for removal in registry::unregister_keys(scope) {
+        let err = match &removal {
+            Removal::Tree { root, path } => {
+                let path = wide(path);
+                unsafe { RegDeleteTreeW(hkey(*root), PCWSTR(path.as_ptr())) }
+            }
+            Removal::Value { root, path, name } => {
+                let path = wide(path);
+                let name = wide(name);
+                unsafe {
+                    RegDeleteKeyValueW(hkey(*root), PCWSTR(path.as_ptr()), PCWSTR(name.as_ptr()))
+                }
+            }
+        };
+        if err != ERROR_SUCCESS && err != ERROR_FILE_NOT_FOUND && first.is_ok() {
+            first = Err(err);
+        }
+    }
+    first
+}
+
+/// Writes every key for `scope`, with this DLL as the server. On the first
+/// failure the keys written so far are removed again.
+fn register(scope: Scope) -> HRESULT {
+    let Some(dll) = module_path().and_then(|p| p.into_string().ok()) else {
+        return E_FAIL;
+    };
+    for key in registry::register_keys(scope, &dll) {
+        if let Err(err) = write_key(&key) {
+            let _ = remove_keys(scope);
+            return err.to_hresult();
+        }
+    }
+    notify_association_change();
+    S_OK
+}
+
+fn unregister(scope: Scope) -> HRESULT {
+    match remove_keys(scope) {
+        Ok(()) => {
+            notify_association_change();
+            S_OK
+        }
+        Err(err) => err.to_hresult(),
+    }
+}
+
+/// Tells Explorer that the shell extensions changed.
+fn notify_association_change() {
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+}
+
+/// `regsvr32 koopagit_explorer.dll`: registers for every user (HKLM, admin).
+#[unsafe(no_mangle)]
+pub extern "system" fn DllRegisterServer() -> HRESULT {
+    guard_hresult(|| register(Scope::Machine))
+}
+
+/// `regsvr32 /u koopagit_explorer.dll`: removes the every-user registration.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllUnregisterServer() -> HRESULT {
+    guard_hresult(|| unregister(Scope::Machine))
+}
+
+/// `regsvr32 /n /i:user koopagit_explorer.dll` registers for the current user
+/// only (HKCU, no admin); `/u /n /i:user` removes it. An empty command line
+/// or `machine` works on every user's registration.
+///
+/// # Safety
+/// `cmdline` is null or a NUL-terminated UTF-16 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DllInstall(install: BOOL, cmdline: PCWSTR) -> HRESULT {
+    guard_hresult(|| {
+        let cmdline =
+            (!cmdline.is_null()).then(|| String::from_utf16_lossy(unsafe { cmdline.as_wide() }));
+        let Some(scope) = registry::install_scope(cmdline.as_deref().map(str::trim)) else {
+            return E_INVALIDARG;
+        };
+        if install.as_bool() {
+            register(scope)
+        } else {
+            unregister(scope)
+        }
     })
 }
 

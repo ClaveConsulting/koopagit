@@ -22,9 +22,21 @@ icons\<Name>Icon.ico     Conflict, Modified, Deleted, ReadOnly, Locked, Added, N
 
 ## Register
 
-Edit the DLL path in `register.reg`, import it as administrator, then restart
-Explorer. The CLSIDs are KoopaGit's own (`{5e1a8f0X-...}`), so it can coexist
-with TortoiseGit. `unregister.reg` removes the same keys.
+The DLL writes and removes its own keys, with the path it was loaded from:
+
+- `regsvr32 koopagit_explorer.dll` registers it for every user (HKLM, as
+  administrator); `regsvr32 /u koopagit_explorer.dll` removes it.
+- `regsvr32 /n /i:user koopagit_explorer.dll` registers it for the current
+  user only (HKCU, no administrator rights);
+  `regsvr32 /u /n /i:user koopagit_explorer.dll` removes it.
+
+Restart Explorer afterwards (`install.ps1` does both). The keys are listed in
+`src/registry.rs`: the ten COM classes, the context menu for `*`, `Directory`,
+`Directory\Background`, `Drive`, `Folder`, `lnkfile`, `InternetShortcut`,
+`LibraryFolder` and `LibraryFolder\background`, the nine overlay identifiers
+and the `Shell Extensions\Approved` values. Overlay identifiers under HKCU are
+not confirmed to work: Microsoft documents them only under HKLM. The CLSIDs
+are KoopaGit's own (`{5e1a8f0X-...}`), so it can coexist with TortoiseGit.
 
 ## Behaviour
 
@@ -51,5 +63,10 @@ with TortoiseGit. `unregister.reg` removes the same keys.
 - A shortcut's verbs-only menu (`CMF_VERBSONLY`, one `.lnk`) shows entries
   only when the shortcut's target is inside a working tree.
 - The folder-background path has no 260-character limit.
+- When Explorer did not load an overlay handler (it loads only 15 in all),
+  that slot falls back one step as upstream: Added, Deleted and Conflict show
+  Modified, Modified shows Normal, Locked shows ReadOnly, ReadOnly shows
+  Normal. A handler counts as loaded once Explorer called its
+  `GetOverlayInfo`.
 - Not implemented yet: Windows 11 `IExplorerCommand` menu, right-drag menu,
   menu icons.

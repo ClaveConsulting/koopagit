@@ -74,6 +74,18 @@ pub enum Removal {
     },
 }
 
+/// The scope a `DllInstall` command line asks for (`regsvr32 /n /i:<cmdline>`):
+/// `user` (any case) is [`Scope::User`]; nothing, empty or `machine` is
+/// [`Scope::Machine`]; anything else is `None`.
+pub fn install_scope(cmdline: Option<&str>) -> Option<Scope> {
+    match cmdline.unwrap_or_default() {
+        "" => Some(Scope::Machine),
+        c if c.eq_ignore_ascii_case("machine") => Some(Scope::Machine),
+        c if c.eq_ignore_ascii_case("user") => Some(Scope::User),
+        _ => None,
+    }
+}
+
 /// `{5e1a8f00-6b4c-4d1f-9a2e-7c0d3b1e4a00}`: the registry form of a CLSID.
 pub fn clsid_string(clsid: u128) -> String {
     let h = format!("{clsid:032x}");
@@ -204,6 +216,16 @@ mod tests {
         keys.iter()
             .find(|k| k.path == path)
             .unwrap_or_else(|| panic!("no key {path}"))
+    }
+
+    #[test]
+    fn install_scope_reads_the_command_line() {
+        assert_eq!(install_scope(None), Some(Scope::Machine));
+        assert_eq!(install_scope(Some("")), Some(Scope::Machine));
+        assert_eq!(install_scope(Some("machine")), Some(Scope::Machine));
+        assert_eq!(install_scope(Some("user")), Some(Scope::User));
+        assert_eq!(install_scope(Some("USER")), Some(Scope::User));
+        assert_eq!(install_scope(Some("everyone")), None);
     }
 
     #[test]
