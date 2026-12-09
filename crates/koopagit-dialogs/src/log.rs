@@ -604,6 +604,8 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
 struct State {
     /// Loaded rows; index 0 is the working-tree row when present.
     entries: Vec<LogEntry>,
+    /// The graph over all of `entries`, computed by the loader.
+    graph: Vec<GraphRow>,
     /// Indices into `entries` currently shown (after the filter).
     visible: Vec<usize>,
     head: Option<String>,
@@ -816,6 +818,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
 
     let state = Rc::new(RefCell::new(State {
         entries: Vec::new(),
+        graph: Vec::new(),
         visible: Vec::new(),
         head: repo.head_id()?,
         files: Vec::new(),
@@ -1217,17 +1220,11 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 })
                 .map(|(i, _)| i)
                 .collect();
+            // Without filter text every entry is visible, so the loaded
+            // graph fits; a filtered list draws no graph.
             let filtering = !filter.text.is_empty();
-            let graph = if filtering {
-                Vec::new()
-            } else {
-                history::graph(
-                    visible
-                        .iter()
-                        .map(|&i| (st.entries[i].id.as_str(), st.entries[i].parents.as_slice())),
-                )
-            };
-            d.set_graph_width(graph_width(&graph));
+            let graph: &[GraphRow] = if filtering { &[] } else { &st.graph };
+            d.set_graph_width(graph_width(graph));
             let row_height = d.global::<crate::Theme>().get_row_height();
             let rows: Vec<LogRow> = visible
                 .iter()
@@ -1372,11 +1369,70 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     };
     *files_refresh.borrow_mut() = Some(show_selection.clone());
 
-    // (Re)loads history in a background thread.
-    let reload: Rc<dyn Fn()> = {
+    // History loads on its own worker thread. A newer reload makes the
+    // running walk stop at its next cancel check, and only the newest
+    // load's result is applied.
+    let history_worker: Rc<LatestWorker<HistoryReq>> = {
         let state = state.clone();
         let apply_filter = apply_filter.clone();
         let show_selection = show_selection.clone();
+        let weak = dlg.as_weak();
+        Rc::new(LatestWorker::spawn(
+            || (),
+            |_: &mut (), req: HistoryReq, emit: &Emit<HistoryMsg>| match load_history(req, &|| {
+                emit.is_stale()
+            }) {
+                Ok(msg) => emit.send(msg),
+                Err(koopagit_core::Error::Cancelled) => {}
+                Err(e) => emit.send(HistoryMsg::Failed(e.to_string())),
+            },
+            move |msg: HistoryMsg| {
+                let Some(d) = weak.upgrade() else { return };
+                d.set_loading(false);
+                match msg {
+                    HistoryMsg::Loaded {
+                        entries,
+                        head,
+                        repo_state,
+                        graph,
+                    } => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.entries = entries;
+                            st.graph = graph;
+                            st.head = head;
+                            st.repo_state = repo_state;
+                        }
+                        apply_filter();
+                        let row = {
+                            let st = state.borrow();
+                            let target = st.highlight.clone().or(st.head.clone());
+                            target
+                                .and_then(|t| {
+                                    st.visible.iter().position(|&i| {
+                                        !st.entries[i].id.is_empty()
+                                            && st.entries[i].id.starts_with(&t)
+                                    })
+                                })
+                                .unwrap_or(0)
+                        };
+                        if !state.borrow().visible.is_empty() {
+                            state.borrow_mut().sel.select_only(row);
+                        }
+                        show_selection();
+                    }
+                    HistoryMsg::Failed(e) => {
+                        d.set_notice_error(true);
+                        d.set_notice_text(e.into());
+                    }
+                }
+            },
+        ))
+    };
+
+    // (Re)loads history on the history worker.
+    let reload: Rc<dyn Fn()> = {
+        let state = state.clone();
         let weak = dlg.as_weak();
         let setup = setup.clone();
         Rc::new(move || {
@@ -1420,62 +1476,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 && (setup.range.is_none() || matches!(mode, RefMode::All))
                 && until.is_none();
             d.set_loading(true);
-            let weak = weak.clone();
-            let state = state.clone();
-            let apply_filter = apply_filter.clone();
-            let show_selection = show_selection.clone();
-            let workdir = setup.workdir.clone();
-            let token = LoadToken::register(move |result: LoadResult| {
-                let Some(d) = weak.upgrade() else { return };
-                d.set_loading(false);
-                match result {
-                    Ok((mut entries, head, repo_state, user)) => {
-                        if with_wc && let Some(h) = &head {
-                            entries.insert(0, wc_entry(h, &user.0, &user.1));
-                        }
-                        {
-                            let mut st = state.borrow_mut();
-                            st.entries = entries;
-                            st.head = head;
-                            st.repo_state = repo_state;
-                        }
-                        apply_filter();
-                        let row = {
-                            let st = state.borrow();
-                            let target = st.highlight.clone().or(st.head.clone());
-                            target
-                                .and_then(|t| {
-                                    st.visible.iter().position(|&i| {
-                                        !st.entries[i].id.is_empty()
-                                            && st.entries[i].id.starts_with(&t)
-                                    })
-                                })
-                                .unwrap_or(0)
-                        };
-                        if !state.borrow().visible.is_empty() {
-                            state.borrow_mut().sel.select_only(row);
-                        }
-                        show_selection();
-                    }
-                    Err(e) => {
-                        d.set_notice_error(true);
-                        d.set_notice_text(e.into());
-                    }
-                }
-            });
-            let weak_thread = d.as_weak();
-            std::thread::spawn(move || {
-                let result = Repo::discover_including_bare(&workdir)
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| {
-                        let head = r.head_id().ok().flatten();
-                        let state = r.state();
-                        let user = r.user_identity();
-                        r.log(&options)
-                            .map(|l| (l, head, state, user))
-                            .map_err(|e| e.to_string())
-                    });
-                let _ = weak_thread.upgrade_in_event_loop(move |_| token.complete(result));
+            history_worker.submit(HistoryReq {
+                workdir: setup.workdir.clone(),
+                options,
+                with_wc,
             });
         })
     };
@@ -2223,29 +2227,51 @@ fn show_statistics(workdir: &std::path::Path, s: &logtools::Statistics) -> Dialo
     Ok(())
 }
 
-/// Routes a background result back to UI-thread-only closures.
-struct LoadToken(u64);
-
-type LoadResult = Result<(Vec<LogEntry>, Option<String>, RepoState, (String, String)), String>;
-type LoadCallbacks = HashMap<u64, Box<dyn FnOnce(LoadResult)>>;
-
-thread_local! {
-    static LOAD_CALLBACKS: RefCell<LoadCallbacks> = RefCell::new(HashMap::new());
+/// One history load: what `reload` read from the controls.
+struct HistoryReq {
+    workdir: PathBuf,
+    options: LogOptions,
+    with_wc: bool,
 }
 
-impl LoadToken {
-    fn register(cb: impl FnOnce(LoadResult) + 'static) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        LOAD_CALLBACKS.with(|m| m.borrow_mut().insert(id, Box::new(cb)));
-        LoadToken(id)
-    }
+/// A finished history load.
+enum HistoryMsg {
+    Loaded {
+        entries: Vec<LogEntry>,
+        head: Option<String>,
+        repo_state: RepoState,
+        graph: Vec<GraphRow>,
+    },
+    Failed(String),
+}
 
-    fn complete(self, result: LoadResult) {
-        if let Some(cb) = LOAD_CALLBACKS.with(|m| m.borrow_mut().remove(&self.0)) {
-            cb(result);
-        }
+/// Reads history for `req` on the worker thread, with the working-tree row
+/// and the graph over every entry.
+fn load_history(
+    req: HistoryReq,
+    cancelled: &dyn Fn() -> bool,
+) -> koopagit_core::Result<HistoryMsg> {
+    let repo = Repo::discover_including_bare(&req.workdir)?;
+    let head = repo.head_id().ok().flatten();
+    let repo_state = repo.state();
+    let (name, email) = repo.user_identity();
+    let mut entries = repo.log_cancellable(&req.options, cancelled)?;
+    if req.with_wc
+        && let Some(h) = &head
+    {
+        entries.insert(0, wc_entry(h, &name, &email));
     }
+    let graph = history::graph(
+        entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.parents.as_slice())),
+    );
+    Ok(HistoryMsg::Loaded {
+        entries,
+        head,
+        repo_state,
+        graph,
+    })
 }
 
 #[cfg(test)]
