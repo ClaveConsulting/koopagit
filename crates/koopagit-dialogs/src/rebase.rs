@@ -7,7 +7,7 @@
 //! row is the oldest commit, which "Squash (with commit below)" can't target.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
@@ -155,6 +155,90 @@ enum Stashed {
     Asked,
 }
 
+/// What `start` does about local changes before the hook and the rebase.
+enum StashGate {
+    /// Go on, holding this stash state.
+    Go(Stashed),
+    /// Ask the user whether to stash.
+    Ask,
+    /// `rebase.autostash` is set and `git stash` failed: do not start.
+    Failed(String),
+}
+
+/// What closing the dialog does about a held stash (`CheckRestoreStash`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseStash {
+    Close,
+    PopThenClose,
+    AskThenClose,
+}
+
+/// Shown with every notice that stops the start while a stash is held.
+const STASH_HELD: &str =
+    "Your local changes are stashed. They are restored when you close this dialog.";
+
+fn close_stash(stashed: Stashed) -> CloseStash {
+    match stashed {
+        Stashed::Auto => CloseStash::PopThenClose,
+        Stashed::Asked => CloseStash::AskThenClose,
+        Stashed::No => CloseStash::Close,
+    }
+}
+
+/// Runs `git <args>` in `workdir`; Err holds git's output, or the error that kept git from starting.
+fn git_text(workdir: &Path, args: &[&str]) -> Result<(), String> {
+    match Git::new(workdir).output(args.iter().copied()) {
+        Err(e) => Err(e.to_string()),
+        Ok(o) if o.success() => Ok(()),
+        Ok(o) => {
+            let text = format!("{}\n{}", o.stdout.trim(), o.stderr.trim());
+            let text = text.trim();
+            Err(if text.is_empty() {
+                format!("git {} failed", args.join(" "))
+            } else {
+                text.to_owned()
+            })
+        }
+    }
+}
+
+/// `git stash` in `workdir`; Err holds git's output, or the error that kept git from starting.
+fn stash(workdir: &Path) -> Result<(), String> {
+    git_text(workdir, &["stash"])
+}
+
+/// `git stash pop` in `workdir`; Err holds git's output, or the error that kept git from starting.
+fn stash_pop(workdir: &Path) -> Result<(), String> {
+    git_text(workdir, &["stash", "pop"])
+}
+
+/// `CheckRebaseCondition`: a dirty working tree is stashed first, without
+/// asking when `rebase.autostash` is set (rebase mode only).
+fn stash_gate(repo: &Repo, cherry_pick: bool, stashed: Stashed) -> StashGate {
+    if stashed != Stashed::No {
+        return StashGate::Go(stashed);
+    }
+    let git = repo.git();
+    let dirty = git
+        .run(["status", "--porcelain", "--untracked-files=no"])
+        .map(|o| !o.trim().is_empty())
+        .unwrap_or(false);
+    if !dirty {
+        return StashGate::Go(Stashed::No);
+    }
+    let autostash = !cherry_pick
+        && git
+            .run(["config", "--bool", "--get", "rebase.autostash"])
+            .is_ok_and(|v| v.trim() == "true");
+    if !autostash {
+        return StashGate::Ask;
+    }
+    match stash(repo.workdir()) {
+        Ok(()) => StashGate::Go(Stashed::Auto),
+        Err(text) => StashGate::Failed(text),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
     None,
@@ -162,6 +246,8 @@ enum Pending {
     /// The pre-rebase hook failed: Abort / Proceed anyway.
     HookFailed,
     PopAfter,
+    /// Closing the dialog with a stash the user agreed to: Yes / No.
+    PopOnClose,
     Finished,
     Conflict,
 }
@@ -365,6 +451,14 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     {
         let ui = ui.clone();
         dlg.on_notice_clicked(move |i| ui.notice_clicked(i));
+    }
+    {
+        // The title-bar close button is Cancel (`OnCancel`), like Escape.
+        let ui = ui.clone();
+        dlg.window().on_close_requested(move || {
+            ui.abort();
+            slint::CloseRequestResponse::KeepWindowShown
+        });
     }
     crate::window::run(&dlg, crate::window::names::REBASE)?;
     let finished = state.borrow().stage == Stage::Finished;
@@ -649,11 +743,8 @@ impl Ui {
                 let r = self.with_seq(|seq, repo| seq.continue_with(repo, msg.as_deref()));
                 self.after(r);
             }
-            Stage::Finished => {
-                if let Some(d) = self.dlg() {
-                    let _ = d.hide();
-                }
-            }
+            // Done closes like Close, so a stash still held is restored or asked about.
+            Stage::Finished => self.abort(),
         }
     }
 
@@ -665,20 +756,14 @@ impl Ui {
         // `CheckRebaseCondition` (RebaseDlg.cpp:946): a dirty working tree
         // is stashed first, then the pre-rebase hook runs, and only then the
         // fast-forward or the rebase itself.
-        let dirty = git
-            .run(["status", "--porcelain", "--untracked-files=no"])
-            .map(|o| !o.trim().is_empty())
-            .unwrap_or(false);
-        if dirty && self.state.borrow().stashed == Stashed::No {
-            let autostash = !cherry_pick
-                && git
-                    .run(["config", "--bool", "--get", "rebase.autostash"])
-                    .is_ok_and(|v| v.trim() == "true");
-            if autostash {
-                if git.run(["stash"]).is_ok() {
-                    self.state.borrow_mut().stashed = Stashed::Auto;
-                }
-            } else {
+        let held = self.state.borrow().stashed;
+        match stash_gate(&repo, cherry_pick, held) {
+            StashGate::Go(s) => self.state.borrow_mut().stashed = s,
+            StashGate::Failed(text) => {
+                self.notice(Pending::None, &text, &[], true);
+                return;
+            }
+            StashGate::Ask => {
                 self.notice(
                     Pending::StashBeforeStart,
                     "The current working tree is not clean. Do you want to stash the changes?",
@@ -698,7 +783,7 @@ impl Ui {
                 // IDS_HOOKFAILED_TASK2..4; "Abort" is the default.
                 self.notice(
                     Pending::HookFailed,
-                    &format!("Hook script failed\n{e}"),
+                    &self.with_stash_note(&format!("Hook script failed\n{e}")),
                     &["Abort", "Proceed anyway"],
                     true,
                 );
@@ -725,7 +810,12 @@ impl Ui {
                     });
                 match r {
                     Ok(_) => self.finished("Fast-forwarded."),
-                    Err(e) => self.notice(Pending::None, &e.to_string(), &[], true),
+                    Err(e) => self.notice(
+                        Pending::None,
+                        &self.with_stash_note(&e.to_string()),
+                        &[],
+                        true,
+                    ),
                 }
                 return;
             }
@@ -763,7 +853,21 @@ impl Ui {
                 let r = self.with_seq(|seq, repo| seq.run(repo));
                 self.after(r);
             }
-            Err(e) => self.notice(Pending::None, &e.to_string(), &[], true),
+            Err(e) => self.notice(
+                Pending::None,
+                &self.with_stash_note(&e.to_string()),
+                &[],
+                true,
+            ),
+        }
+    }
+
+    /// `text`, with a line that says so when a stash is held.
+    fn with_stash_note(&self, text: &str) -> String {
+        if self.state.borrow().stashed == Stashed::No {
+            text.to_owned()
+        } else {
+            format!("{text}\n{STASH_HELD}")
         }
     }
 
@@ -877,7 +981,9 @@ impl Ui {
         d.set_skip_visible(false);
         d.set_status_text(text.into());
         match stashed {
-            Stashed::Auto => self.stash_pop(),
+            Stashed::Auto => {
+                self.stash_pop();
+            }
             Stashed::Asked => self.notice(
                 Pending::PopAfter,
                 "Do you want to stash pop now?",
@@ -888,21 +994,31 @@ impl Ui {
         }
     }
 
-    fn stash_pop(&self) {
+    /// Pops the held stash. On failure the error is shown, and the stash stays
+    /// in the stash list. Either way the dialog no longer holds it.
+    fn stash_pop(&self) -> bool {
         let workdir = self.state.borrow().workdir.clone();
-        let out = Git::new(&workdir).output(["stash", "pop"]);
+        let r = stash_pop(&workdir);
         self.state.borrow_mut().stashed = Stashed::No;
-        if let Ok(o) = out
-            && !o.success()
-        {
-            self.notice(Pending::None, o.stderr.trim(), &[], true);
+        match r {
+            Ok(()) => true,
+            Err(text) => {
+                self.notice(
+                    Pending::None,
+                    &format!("{text}\nThe stash is kept in the stash list."),
+                    &[],
+                    true,
+                );
+                false
+            }
         }
     }
 
+    /// Abort, Close, Escape and the title-bar close button (`OnCancel`).
     fn abort(&self) {
-        let (stage, has_seq, stashed) = {
+        let (stage, has_seq) = {
             let st = self.state.borrow();
-            (st.stage, st.seq.is_some(), st.stashed)
+            (st.stage, st.seq.is_some())
         };
         if stage == Stage::Stopped && has_seq {
             let r = {
@@ -917,10 +1033,28 @@ impl Ui {
                 self.notice(Pending::None, &e.to_string(), &[], true);
                 return;
             }
-            if stashed != Stashed::No {
-                self.stash_pop();
-            }
+            // Aborted: a second close must not reset the working tree again.
+            self.state.borrow_mut().seq = None;
         }
+        let stashed = self.state.borrow().stashed;
+        match close_stash(stashed) {
+            CloseStash::Close => self.hide(),
+            CloseStash::PopThenClose => {
+                // On a failure the window stays open to show the error.
+                if self.stash_pop() {
+                    self.hide();
+                }
+            }
+            CloseStash::AskThenClose => self.notice(
+                Pending::PopOnClose,
+                "Do you want to stash pop now?",
+                &["Yes", "No"],
+                false,
+            ),
+        }
+    }
+
+    fn hide(&self) {
         if let Some(d) = self.dlg() {
             let _ = d.hide();
         }
@@ -932,19 +1066,40 @@ impl Ui {
         match (pending, i) {
             (Pending::StashBeforeStart, 0) => {
                 let workdir = self.state.borrow().workdir.clone();
-                match Git::new(&workdir).run(["stash"]) {
-                    Ok(_) => {
+                match stash(&workdir) {
+                    Ok(()) => {
                         self.state.borrow_mut().stashed = Stashed::Asked;
                         self.start();
                     }
-                    Err(e) => self.notice(Pending::None, &e.to_string(), &[], true),
+                    Err(text) => self.notice(Pending::None, &text, &[], true),
+                }
+            }
+            (Pending::HookFailed, 0) => {
+                // The notice closes, so the status line says that a stash is held.
+                if let Some(d) = self.dlg()
+                    && self.state.borrow().stashed != Stashed::No
+                {
+                    d.set_status_text(STASH_HELD.into());
                 }
             }
             (Pending::HookFailed, 1) => {
                 self.state.borrow_mut().hook_overridden = true;
                 self.start();
             }
-            (Pending::PopAfter, 0) => self.stash_pop(),
+            (Pending::PopAfter, 0) => {
+                self.stash_pop();
+            }
+            (Pending::PopAfter, 1) => self.state.borrow_mut().stashed = Stashed::No,
+            (Pending::PopOnClose, 0) => {
+                if self.stash_pop() {
+                    self.hide();
+                }
+            }
+            (Pending::PopOnClose, 1) => {
+                // No leaves the stash in the stash list.
+                self.state.borrow_mut().stashed = Stashed::No;
+                self.hide();
+            }
             (Pending::Finished, 0) => spawn_launcher(&self.launch("log")),
             (Pending::Finished, 1) => spawn_launcher(&self.launch("push")),
             (Pending::Conflict, 0) => spawn_launcher(&self.launch("resolve")),
@@ -1002,6 +1157,109 @@ mod tests {
         assert_eq!(move_rows(&mut s, &[3], -1, true), [0]);
         assert_eq!(ids(&s), "abcd");
         assert_eq!(move_rows(&mut s, &[0], -1, false), [0]);
+    }
+
+    /// A repo with two commits on `main` and `f.txt` modified in the working tree.
+    fn dirty_repo() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        for (text, msg) in [("1\n", "one"), ("2\n", "two")] {
+            std::fs::write(dir.path().join("f.txt"), text).unwrap();
+            git.run(["add", "f.txt"]).unwrap();
+            git.run(["commit", "-qm", msg]).unwrap();
+        }
+        std::fs::write(dir.path().join("f.txt"), "changed\n").unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn autostash_failure_stops_the_start() {
+        let (dir, repo) = dirty_repo();
+        let git = repo.git();
+        git.run(["config", "rebase.autostash", "true"]).unwrap();
+        let head = repo.rev_parse("HEAD").unwrap();
+        // A held index lock makes `git stash` fail.
+        std::fs::write(repo.git_dir().join("index.lock"), "").unwrap();
+        assert!(matches!(
+            stash_gate(&repo, false, Stashed::No),
+            StashGate::Failed(_)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("f.txt")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), head);
+        std::fs::remove_file(repo.git_dir().join("index.lock")).unwrap();
+        assert_eq!(git.run(["stash", "list"]).unwrap().trim(), "");
+    }
+
+    #[test]
+    fn stash_gate_decides_before_the_hook() {
+        let (_d, repo) = dirty_repo();
+        // Not autostash: the user is asked, and nothing is stashed yet.
+        assert!(matches!(
+            stash_gate(&repo, false, Stashed::No),
+            StashGate::Ask
+        ));
+        // A stash already held is kept, whatever the tree looks like.
+        assert!(matches!(
+            stash_gate(&repo, false, Stashed::Asked),
+            StashGate::Go(Stashed::Asked)
+        ));
+        repo.git()
+            .run(["config", "rebase.autostash", "true"])
+            .unwrap();
+        // Autostash does not apply to cherry-pick mode.
+        assert!(matches!(
+            stash_gate(&repo, true, Stashed::No),
+            StashGate::Ask
+        ));
+        assert!(matches!(
+            stash_gate(&repo, false, Stashed::No),
+            StashGate::Go(Stashed::Auto)
+        ));
+        assert_eq!(
+            repo.git().run(["stash", "list"]).unwrap().lines().count(),
+            1
+        );
+        // The tree is clean now.
+        assert!(matches!(
+            stash_gate(&repo, false, Stashed::No),
+            StashGate::Go(Stashed::No)
+        ));
+    }
+
+    #[test]
+    fn stash_pop_reports_a_git_that_cannot_start() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(stash_pop(&dir.path().join("does-not-exist")).is_err());
+    }
+
+    #[test]
+    fn stash_pop_reports_a_conflict() {
+        let (dir, repo) = dirty_repo();
+        let git = repo.git();
+        stash(dir.path()).unwrap();
+        std::fs::write(dir.path().join("f.txt"), "other\n").unwrap();
+        git.run(["commit", "-qam", "other"]).unwrap();
+        assert!(stash_pop(dir.path()).is_err());
+        assert_eq!(git.run(["stash", "list"]).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn close_restores_the_stash() {
+        assert_eq!(close_stash(Stashed::Auto), CloseStash::PopThenClose);
+        assert_eq!(close_stash(Stashed::Asked), CloseStash::AskThenClose);
+        assert_eq!(close_stash(Stashed::No), CloseStash::Close);
     }
 
     #[test]
