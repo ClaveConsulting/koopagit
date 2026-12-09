@@ -11,6 +11,7 @@ repository.workspace = true
 gix = { version = "0.89", default-features = false, features = ["sha1", "status", "revision", "max-performance-safe"] }
 thiserror.workspace = true
 regex = "1"
+encoding_rs = "0.8"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"], optional = true }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"], optional = true }
 
