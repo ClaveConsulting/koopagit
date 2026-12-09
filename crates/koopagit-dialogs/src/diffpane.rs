@@ -14,6 +14,7 @@ use koopagit_core::compare::RevPair;
 use koopagit_core::diff::{self, RowKind};
 use koopagit_core::diffload::{FileDiff, ViewRow, fold, locate, ruler_marks};
 use koopagit_core::highlight::{Span, highlight_until};
+use koopagit_core::linecols::{LONG_LINE_COLS, Line};
 use koopagit_core::settings::Settings;
 use slint::platform::Key;
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
@@ -143,52 +144,109 @@ pub fn change_text(blocks: &[usize], rows: &[diff::AlignedRow], current: Option<
     }
 }
 
-/// One side's spans: coloured runs when `hl` has them for this line, else a
-/// single plain span; none for padding and empty lines.
-fn line_spans(
-    lines: &[String],
-    i: Option<usize>,
-    hl: Option<&Vec<Vec<Span>>>,
-) -> ModelRc<TextSpan> {
-    let Some((i, line)) = i.and_then(|i| lines.get(i).map(|l| (i, l))) else {
+/// Columns sent to the view for one side of a row: `[start, end)`.
+type Cols = (usize, usize);
+
+/// Columns per step of the column window.
+pub const WINDOW_CHUNK: usize = 512;
+
+/// The column window for a view scrolled `h_offset` sideways, `text_width`
+/// wide, `char_width` per column: the visible columns widened to 512-column
+/// chunks, with one chunk of margin each side. Before the view is laid out
+/// (`text_width` 0) the visible width is one chunk.
+pub fn column_window(h_offset: f32, text_width: f32, char_width: f32) -> Cols {
+    let cw = if char_width > 0.0 { char_width } else { 1.0 };
+    let first = (h_offset.max(0.0) / cw).floor() as usize;
+    let last = if text_width > 0.0 {
+        ((h_offset.max(0.0) + text_width) / cw).ceil() as usize
+    } else {
+        first + WINDOW_CHUNK
+    };
+    let start = (first / WINDOW_CHUNK).saturating_sub(1) * WINDOW_CHUNK;
+    let end = (last.div_ceil(WINDOW_CHUNK) + 1) * WINDOW_CHUNK;
+    (start, end)
+}
+
+/// The columns of `line` (`len` chars) the view gets: all of a line of up
+/// to `LONG_LINE_COLS`, only `window` of a longer one.
+fn shown_cols(len: usize, window: Cols) -> Cols {
+    if len > LONG_LINE_COLS {
+        (window.0.min(len), window.1.min(len))
+    } else {
+        (0, len)
+    }
+}
+
+/// Byte offsets of chars of one line, walking forward from the last one
+/// asked for (and from the line's index when asked for an earlier one).
+struct ByteCursor<'a> {
+    line: Line<'a>,
+    ch: usize,
+    byte: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(line: Line<'a>, ch: usize) -> Self {
+        ByteCursor {
+            line,
+            ch,
+            byte: line.byte_of(ch),
+        }
+    }
+
+    fn byte(&mut self, ch: usize) -> usize {
+        if ch < self.ch {
+            *self = ByteCursor::new(self.line, ch);
+        }
+        for c in self.line.text[self.byte..].chars().take(ch - self.ch) {
+            self.byte += c.len_utf8();
+        }
+        self.ch = ch;
+        self.byte
+    }
+}
+
+/// One side's spans within its shown columns (`shown_cols`): coloured runs
+/// when `hl` has them for this line, else a single plain span; none for
+/// padding and empty lines. Spans keep their absolute column; one that
+/// crosses the window's edge is cut there.
+fn line_spans(line: Option<Line>, hl: Option<&[Span]>, window: Cols) -> ModelRc<TextSpan> {
+    let Some(line) = line.filter(|l| !l.is_empty()) else {
         return ModelRc::new(VecModel::default());
     };
-    if line.is_empty() {
-        return ModelRc::new(VecModel::default());
-    }
+    let (ws, we) = shown_cols(line.len(), window);
+    let mut at = ByteCursor::new(line, ws);
     let mut out = Vec::new();
-    match hl.and_then(|h| h.get(i)).filter(|s| !s.is_empty()) {
-        None => out.push(TextSpan {
-            text: line.as_str().into(),
-            col: 0,
-            cls: 0,
-        }),
+    let mut push = |col: usize, len: usize, cls: i32| {
+        let (a, b) = (col.max(ws), (col + len).min(we));
+        if a >= b {
+            return;
+        }
+        let (ba, bb) = (at.byte(a), at.byte(b));
+        out.push(TextSpan {
+            text: line.text[ba..bb].into(),
+            col: a as i32,
+            cls,
+        });
+    };
+    match hl.filter(|s| !s.is_empty()) {
+        None => push(ws, we - ws, 0),
         Some(spans) => {
-            // Byte offset of every char column, plus the end.
-            let mut at: Vec<usize> = line.char_indices().map(|(b, _)| b).collect();
-            let chars = at.len();
-            at.push(line.len());
-            let mut push = |col: usize, len: usize, cls: i32| {
-                let end = (col + len).min(chars);
-                if col >= end {
-                    return;
+            // The first span that ends after the window's start.
+            let k = spans.partition_point(|s| s.col + s.len <= ws);
+            let mut col = ws;
+            for s in &spans[k..] {
+                if s.col >= we {
+                    break;
                 }
-                out.push(TextSpan {
-                    text: line[at[col]..at[end]].into(),
-                    col: col as i32,
-                    cls,
-                });
-            };
-            let mut col = 0;
-            for s in spans {
                 if s.col > col {
                     push(col, s.col - col, 0);
                 }
                 push(s.col, s.len, s.class as i32);
                 col = col.max(s.col + s.len);
             }
-            if col < chars {
-                push(col, chars - col, 0);
+            if col < we {
+                push(col, we - col, 0);
             }
         }
     }
@@ -226,11 +284,13 @@ impl HighlightJob {
     }
 }
 
-/// Every row of `diff`, nothing folded.
+/// Every row of `diff`, nothing folded, no colouring, the column window at
+/// its start.
 pub fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
     let hl = Highlight::default();
+    let window = column_window(0.0, 0.0, 1.0);
     (0..diff.rows.len())
-        .map(|k| data_row(diff, &hl, k))
+        .map(|k| data_row(diff, &hl, k, window))
         .collect()
 }
 
@@ -243,38 +303,66 @@ fn kind_code(kind: RowKind) -> i32 {
     }
 }
 
-/// Row `k` of `diff`, coloured from `hl`.
-fn data_row(diff: &FileDiff, hl: &Highlight, k: usize) -> DiffRow {
+/// Row `k` of `diff`, coloured from `hl`, long lines cut to `window`.
+fn data_row(diff: &FileDiff, hl: &Highlight, k: usize, window: Cols) -> DiffRow {
     let number = |i: Option<usize>| i.map(|i| (i + 1).to_string()).unwrap_or_default().into();
-    let segs = |v: Option<&Vec<std::ops::Range<usize>>>| {
-        let v: Vec<Seg> = v
-            .into_iter()
-            .flatten()
-            .map(|r| Seg {
-                col: r.start as i32,
-                len: (r.end - r.start) as i32,
-            })
-            .collect();
-        ModelRc::new(VecModel::from(v))
-    };
     let r = &diff.rows[k];
     let seg = diff.segments.get(k).and_then(|s| s.as_ref());
+    let side = |side: usize, idx: Option<usize>, hl: &Option<Vec<Vec<Span>>>, segs| {
+        let line = idx.and_then(|i| diff.shown_line_at(side, i));
+        let spans = idx.and_then(|i| hl.as_ref()?.get(i)).map(Vec::as_slice);
+        let cols = line.map_or((0, 0), |l| shown_cols(l.len(), window));
+        (
+            line_spans(line, spans, window),
+            seg_model(segs, line.is_some_and(|l| l.len() > LONG_LINE_COLS), cols),
+        )
+    };
+    let (lspans, lsegs) = side(0, r.left, &hl.left, seg.map(|s| &s.0));
+    let (rspans, rsegs) = side(1, r.right, &hl.right, seg.map(|s| &s.1));
     DiffRow {
         lno: number(r.left),
         rno: number(r.right),
         kind: kind_code(r.kind),
-        lspans: line_spans(&diff.left, r.left, hl.left.as_ref()),
-        rspans: line_spans(&diff.right, r.right, hl.right.as_ref()),
-        lsegs: segs(seg.map(|s| &s.0)),
-        rsegs: segs(seg.map(|s| &s.1)),
+        lspans,
+        rspans,
+        lsegs,
+        rsegs,
         fold: 0,
     }
 }
 
+/// Changed-character ranges for the view; those of a long line (`cut`)
+/// are cut to its shown columns `cols`.
+fn seg_model(v: Option<&Vec<std::ops::Range<usize>>>, cut: bool, cols: Cols) -> ModelRc<Seg> {
+    let v = v.map_or(&[][..], Vec::as_slice);
+    let v = if cut {
+        &v[v.partition_point(|r| r.end <= cols.0)..]
+    } else {
+        v
+    };
+    let out: Vec<Seg> = v
+        .iter()
+        .map(|r| {
+            if cut {
+                r.start.max(cols.0)..r.end.min(cols.1)
+            } else {
+                r.clone()
+            }
+        })
+        .take_while(|r| !cut || r.start < cols.1)
+        .filter(|r| !cut || r.start < r.end)
+        .map(|r| Seg {
+            col: r.start as i32,
+            len: (r.end - r.start) as i32,
+        })
+        .collect();
+    ModelRc::new(VecModel::from(out))
+}
+
 /// The pane row for `v`: a diff row or a fold bar.
-fn view_row(diff: &FileDiff, hl: &Highlight, v: ViewRow) -> DiffRow {
+fn view_row(diff: &FileDiff, hl: &Highlight, v: ViewRow, window: Cols) -> DiffRow {
     match v {
-        ViewRow::Row(k) => data_row(diff, hl, k),
+        ViewRow::Row(k) => data_row(diff, hl, k, window),
         ViewRow::Fold { count, .. } => DiffRow {
             kind: 4,
             fold: count as i32,
@@ -284,13 +372,43 @@ fn view_row(diff: &FileDiff, hl: &Highlight, v: ViewRow) -> DiffRow {
 }
 
 /// What the list's rows are built from.
-#[derive(Default)]
 struct RowsState {
     diff: Arc<FileDiff>,
     /// The colouring of `diff`.
     hl: Highlight,
     /// The diff's rows with long unchanged runs folded into bars.
     view: Vec<ViewRow>,
+    /// The columns of long lines sent to the view.
+    window: Cols,
+    /// The diff rows with a long line on either side, sorted.
+    long_rows: Vec<usize>,
+}
+
+impl Default for RowsState {
+    fn default() -> Self {
+        RowsState {
+            diff: Arc::default(),
+            hl: Highlight::default(),
+            view: Vec::new(),
+            window: column_window(0.0, 0.0, 1.0),
+            long_rows: Vec::new(),
+        }
+    }
+}
+
+/// The diff rows of `diff` with a display line over `LONG_LINE_COLS`
+/// chars on either side, sorted.
+fn long_rows(diff: &FileDiff) -> Vec<usize> {
+    let long = |side: usize, idx: Option<usize>| {
+        idx.and_then(|i| diff.long_lines.get(side, i))
+            .is_some_and(|l| l.display.len() > LONG_LINE_COLS)
+    };
+    if diff.long_lines.left.is_empty() && diff.long_lines.right.is_empty() {
+        return Vec::new();
+    }
+    (0..diff.rows.len())
+        .filter(|&k| long(0, diff.rows[k].left) || long(1, diff.rows[k].right))
+        .collect()
 }
 
 /// A notification `DiffRows` sent (kept for the tests).
@@ -327,7 +445,7 @@ impl Model for DiffRows {
         let v = *s.view.get(i)?;
         #[cfg(test)]
         self.built.set(self.built.get() + 1);
-        Some(view_row(&s.diff, &s.hl, v))
+        Some(view_row(&s.diff, &s.hl, v, s.window))
     }
 
     /// The view never writes the pane's rows.
@@ -365,6 +483,7 @@ impl DiffRows {
     pub fn set_diff(&self, diff: Arc<FileDiff>, view: Vec<ViewRow>) {
         {
             let mut s = self.state.borrow_mut();
+            s.long_rows = long_rows(&diff);
             s.diff = diff;
             s.hl = Highlight::default();
             s.view = view;
@@ -422,6 +541,25 @@ impl DiffRows {
             self.changed(i);
         }
         true
+    }
+
+    /// Sends long lines' columns `window` from now on; notifies the shown
+    /// rows of long lines when it moved.
+    pub fn set_window(&self, window: Cols) {
+        let moved: Vec<usize> = {
+            let mut s = self.state.borrow_mut();
+            if s.window == window {
+                return;
+            }
+            s.window = window;
+            s.long_rows
+                .iter()
+                .filter_map(|&k| locate(&s.view, k)?.ok())
+                .collect()
+        };
+        for i in moved {
+            self.changed(i);
+        }
     }
 
     /// The diff shown.
@@ -793,6 +931,12 @@ impl DiffPaneModel {
             }
         });
         let weak = Rc::downgrade(&pane);
+        g.on_columns_changed(move || {
+            if let Some(p) = weak.upgrade() {
+                p.update_columns();
+            }
+        });
+        let weak = Rc::downgrade(&pane);
         g.on_key_released(move || {
             if let Some(p) = weak.upgrade() {
                 p.key_released();
@@ -854,6 +998,7 @@ impl DiffPaneModel {
         *self.carets.borrow_mut() = [at; 2];
         self.show(diff);
         self.window.set_h_offset(0.0);
+        self.update_columns();
         match first {
             Some(row) => self.jump(row),
             None => self.window.set_scroll_y(0.0),
@@ -1129,7 +1274,17 @@ impl DiffPaneModel {
             let cw = self.window.char_width();
             self.window
                 .set_h_offset(diffcaret::h_offset_to_col(col, cw, text_w, max, x));
+            self.update_columns();
         }
+    }
+
+    /// Moves the column window of long lines to the visible columns.
+    fn update_columns(&self) {
+        self.rows.set_window(column_window(
+            self.window.h_offset(),
+            self.window.text_width(),
+            self.window.char_width(),
+        ));
     }
 
     /// Scrolls the list by `rows` rows (negative: up), within its range.
@@ -1616,10 +1771,144 @@ mod tests {
         assert_eq!(rows.row_count(), 41);
     }
 
+    /// Rows: 0 changed, a 20,000-char line each side (changed chars 1000 to
+    /// 1100 on the left); 1 a line of exactly 4096 chars; 2 "short"; 3 an
+    /// equal 20,000-char line.
+    fn long_diff() -> Arc<FileDiff> {
+        use koopagit_core::diff::{AlignedRow, RowKind};
+        use koopagit_core::diffload::LongLines;
+        let long: String = (0..20_000).map(|i| ['a', 'é', 'b'][i % 3]).collect();
+        let long2 = long.replace('b', "c");
+        let edge = "e".repeat(LONG_LINE_COLS);
+        let left = vec![long.clone(), edge.clone(), "short".into(), long.clone()];
+        let right = vec![long2, edge, "short".into(), long];
+        let row = |i, kind| AlignedRow {
+            left: Some(i),
+            right: Some(i),
+            kind,
+        };
+        Arc::new(FileDiff {
+            long_lines: LongLines::build(&left, &right, &left, &right),
+            raw_left: left.clone(),
+            raw_right: right.clone(),
+            left,
+            right,
+            rows: vec![
+                row(0, RowKind::Changed),
+                row(1, RowKind::Equal),
+                row(2, RowKind::Equal),
+                row(3, RowKind::Equal),
+            ],
+            segments: vec![
+                Some((vec![1000..1100, 3000..3001], vec![])),
+                None,
+                None,
+                None,
+            ],
+            blocks: vec![0],
+            placeholder: None,
+        })
+    }
+
+    #[test]
+    fn the_column_window_moves_in_chunks() {
+        assert_eq!(column_window(0.0, 0.0, 7.0), (0, 1024));
+        // 40 columns visible from column 600, then 650: one chunk each side.
+        assert_eq!(column_window(6000.0, 400.0, 10.0), (0, 1536));
+        assert_eq!(column_window(6500.0, 400.0, 10.0), (0, 1536));
+        assert_eq!(column_window(10_300.0, 400.0, 10.0), (512, 2048));
+    }
+
+    #[test]
+    fn long_lines_send_only_the_window() {
+        let d = long_diff();
+        let rows = DiffRows::default();
+        rows.set_diff(d.clone(), (0..4).map(ViewRow::Row).collect());
+        // Colouring spans every 3 columns: [3j, 3j + 2).
+        let every3: Vec<Span> = (0..20_000 / 3 + 1)
+            .map(|j| Span {
+                col: 3 * j,
+                len: 2,
+                class: TokenClass::Keyword,
+            })
+            .collect();
+        let short = |n: usize| vec![vec![]; n];
+        let mut lhl = short(4);
+        lhl[0] = every3.clone();
+        lhl[3] = every3;
+        assert!(rows.set_highlight(Highlight {
+            left: Some(lhl),
+            right: Some(short(4)),
+        }));
+        rows.notes.take();
+        let w = column_window(10_300.0, 400.0, 10.0);
+        assert_eq!(w, (512, 2048));
+        rows.set_window(w);
+        // Only the rows of long lines change.
+        assert_eq!(rows.notes.take(), [Note::Changed(0), Note::Changed(3)]);
+        let r = rows.row_data(0).unwrap();
+        let got = spans(&r.lspans);
+        let chars: Vec<char> = d.left[0].chars().collect();
+        // The spans cover exactly [512, 2048), cut at the ends, absolute
+        // columns, alternately coloured and plain.
+        // [510, 512) ends at the window's start: a plain char, then [513, 515).
+        assert_eq!((got[0].1, got[0].2, got[0].0.chars().count()), (512, 0, 1));
+        assert_eq!((got[1].1, got[1].2, got[1].0.chars().count()), (513, 1, 2));
+        let mut col = 512;
+        for (text, c, _) in &got {
+            assert_eq!(*c as usize, col);
+            let n = text.chars().count();
+            assert_eq!(*text, chars[col..col + n].iter().collect::<String>());
+            col += n;
+        }
+        assert_eq!(col, 2048);
+        // The right side is one plain span over the window.
+        let right = spans(&r.rspans);
+        assert_eq!(right.len(), 1);
+        assert_eq!((right[0].1, right[0].0.chars().count()), (512, 1536));
+        // Changed chars inside the window only.
+        let segs: Vec<(i32, i32)> = r.lsegs.iter().map(|s| (s.col, s.len)).collect();
+        assert_eq!(segs, [(1000, 100)]);
+        // A window starting inside the changed range cuts it.
+        rows.set_window((1024, 2560));
+        let r = rows.row_data(0).unwrap();
+        let segs: Vec<(i32, i32)> = r.lsegs.iter().map(|s| (s.col, s.len)).collect();
+        assert_eq!(segs, [(1024, 76)]);
+        // The span [1023, 1025) crosses the start and is cut to one char.
+        let got = spans(&r.lspans);
+        assert_eq!((got[0].1, got[0].2, got[0].0.chars().count()), (1024, 1, 1));
+        assert_eq!(
+            got.last().map(|s| s.1 as usize + s.0.chars().count()),
+            Some(2560)
+        );
+        // A line of 4096 columns goes whole, whatever the scroll.
+        let edge = spans(&rows.row_data(1).unwrap().lspans);
+        assert_eq!(edge.len(), 1);
+        assert_eq!((edge[0].1, edge[0].0.len()), (0, LONG_LINE_COLS));
+        assert_eq!(spans(&rows.row_data(2).unwrap().lspans).len(), 1);
+        // Scrolling within the window's chunk does not move it.
+        rows.notes.take();
+        rows.set_window(column_window(10_300.0, 400.0, 10.0));
+        rows.notes.take();
+        rows.set_window(column_window(10_500.0, 400.0, 10.0));
+        assert!(rows.notes.take().is_empty());
+        // A folded long row is not notified.
+        let view = vec![
+            ViewRow::Fold { first: 0, count: 1 },
+            ViewRow::Row(1),
+            ViewRow::Row(2),
+            ViewRow::Row(3),
+        ];
+        rows.set_view(view);
+        rows.notes.take();
+        rows.set_window((0, 1024));
+        assert_eq!(rows.notes.take(), [Note::Changed(3)]);
+    }
+
     #[test]
     fn coloured_spans_cover_the_line_with_plain_gaps() {
-        let lines = vec!["let æ = 1;".to_string()];
-        let hl = vec![vec![
+        let lines = ["let æ = 1;".to_string()];
+        let hl = [vec![
             Span {
                 col: 0,
                 len: 3,
@@ -1631,7 +1920,9 @@ mod tests {
                 class: TokenClass::Number,
             },
         ]];
-        let got = spans(&line_spans(&lines, Some(0), Some(&hl)));
+        let line = Some(Line::plain(&lines[0]));
+        let w = column_window(0.0, 0.0, 1.0);
+        let got = spans(&line_spans(line, Some(&hl[0]), w));
         assert_eq!(
             got,
             [
@@ -1642,7 +1933,7 @@ mod tests {
             ]
         );
         // Without colouring: one plain span; padding and empty lines: none.
-        assert_eq!(spans(&line_spans(&lines, Some(0), None)).len(), 1);
-        assert!(line_spans(&lines, None, None).row_count() == 0);
+        assert_eq!(spans(&line_spans(line, None, w)).len(), 1);
+        assert!(line_spans(None, None, w).row_count() == 0);
     }
 }
