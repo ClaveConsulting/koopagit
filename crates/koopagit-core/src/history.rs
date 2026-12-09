@@ -777,6 +777,21 @@ impl Repo {
         Ok(parse_name_status_z(&out))
     }
 
+    /// The commit a submodule at `path` is recorded at in `rev`
+    /// (`git rev-parse --verify <rev>:<path>`).
+    pub fn submodule_commit(&self, rev: &str, path: &str) -> Result<String> {
+        Ok(self
+            .git()
+            .run([
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{rev}:{path}"),
+            ])?
+            .trim()
+            .to_owned())
+    }
+
     /// `--numstat` of `commit` against its first parent.
     pub fn commit_numstat(
         &self,

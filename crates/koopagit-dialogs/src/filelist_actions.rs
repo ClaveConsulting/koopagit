@@ -182,6 +182,54 @@ fn collect_unified(git: &Git, commands: &[Vec<String>]) -> (String, Option<Strin
     (text, None)
 }
 
+/// The command line of "Show log", "Show log before rename/copy" and "Show
+/// log of submodule" for `row` (`GitStatusListCtrl.cpp`). `submodule_rev` is
+/// the commit the shown revision records for a submodule. `None` when the
+/// action is not a log entry or a rename has no old path.
+pub fn log_invocation(
+    action: A,
+    row: &RowInfo,
+    env: &FileListEnv,
+    submodule_rev: Option<&str>,
+) -> Option<Invocation> {
+    let full = |rel: &str| env.workdir.join(rel);
+    let with_range = |inv: Invocation| match &env.displayed_range {
+        Some(r) => inv.with("range", r.clone()),
+        None => inv,
+    };
+    let folder = |inv: Invocation| {
+        if row.is_dir {
+            inv.with_switch("submodule")
+        } else {
+            inv
+        }
+    };
+    match action {
+        A::Log => {
+            let inv = folder(Invocation::new("log").with_paths([full(&row.path)]));
+            Some(match (&env.displayed_range, &env.current_version) {
+                (Some(_), _) => with_range(inv),
+                (None, Some(cv)) => inv.with("endrev", cv.clone()).with("rev", cv.clone()),
+                (None, None) => inv,
+            })
+        }
+        A::LogOldName => {
+            let old = row.old_path.as_deref()?;
+            Some(with_range(folder(
+                Invocation::new("log").with_paths([full(old)]),
+            )))
+        }
+        A::LogSubmodule => {
+            let inv = Invocation::new("log").with_paths([full(&row.path)]);
+            Some(match submodule_rev {
+                Some(h) => inv.with("endrev", h).with("rev", h),
+                None => inv,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Runs a [`CompareStep`] that does not start the launcher: extracts the
 /// files and opens the diff or merge tool.
 fn run_compare_step(step: CompareStep, workdir: &Path, alternative: bool) -> crate::DialogResult {
@@ -371,6 +419,8 @@ pub struct FileListEnv {
     pub revisions: Option<(String, String)>,
     /// Window title used for progress dialogs started from the menu.
     pub title: String,
+    /// The range the Log shows (`m_sDisplayedBranch`); `None` elsewhere.
+    pub displayed_range: Option<String>,
 }
 
 impl FileListEnv {
@@ -384,6 +434,7 @@ impl FileListEnv {
             current_version: None,
             revisions: None,
             title: title.to_owned(),
+            displayed_range: None,
         }
     }
 }
@@ -828,6 +879,11 @@ impl FileListMenu {
         *self.selection.borrow_mut() = Selection::default();
         self.cache.invalidate();
         self.notify_current();
+    }
+
+    /// The range the Log loaded its history with, for the log entries' `/range:`.
+    pub fn set_displayed_range(&self, range: Option<String>) {
+        self.env.borrow_mut().displayed_range = range;
     }
 
     /// SyncDlg's two revisions for "Compare revisions".
@@ -1606,23 +1662,24 @@ impl FileListMenu {
                 );
             }
             A::Log | A::LogSubmodule | A::LogOldName => {
-                let path = match action {
-                    A::LogOldName => match &first.entry.old_path {
-                        Some(old) => self.full(old),
-                        None => return Ok(()),
-                    },
-                    _ => first_full,
-                };
-                let mut inv = Invocation::new("log").with_paths([path]);
-                if action == A::Log {
-                    if first.is_dir {
-                        inv = inv.with_switch("submodule");
-                    }
-                    if let Some(cv) = &env.current_version {
-                        inv = inv.with("endrev", cv.clone()).with("rev", cv.clone());
+                let repo = Repo::discover_including_bare(&env.workdir).ok();
+                let row = self.row_info(repo.as_ref(), first);
+                let mut submodule_rev = None;
+                if action == A::LogSubmodule
+                    && let Some(cv) = &env.current_version
+                    && let Some(r) = &repo
+                    && row.flags & st::DEL == 0
+                    && Settings::load_default().dword("LogSubmoduleShowRevision", 1) != 0
+                {
+                    match r.submodule_commit(cv, &first.entry.path) {
+                        Ok(hash) => submodule_rev = Some(hash),
+                        // As upstream: show git's error, then open the log anyway.
+                        Err(e) => tell(&e.to_string()),
                     }
                 }
-                spawn_launcher(&inv);
+                if let Some(inv) = log_invocation(action, &row, &env, submodule_rev.as_deref()) {
+                    spawn_launcher(&inv);
+                }
             }
             A::Blame => {
                 let mut inv = Invocation::new("blame").with_paths([first_full]);
@@ -2621,6 +2678,59 @@ mod tests {
         let (text, err) = collect_unified(&git, &[ok.clone(), bad, ok]);
         assert_eq!(text.matches("git version").count(), 1);
         assert!(err.is_some());
+    }
+
+    #[test]
+    fn log_invocations() {
+        let args = |inv: Option<Invocation>| {
+            let mut a: Vec<String> = inv
+                .unwrap()
+                .to_args()
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            a.sort();
+            a.join(" ")
+        };
+        let p = |rel: &str| format!("/path:{}", Path::new("/w").join(rel).display());
+        let mut env = FileListEnv::working_tree(0, Path::new("/w"), PopMask::LOG_DLG, "Log");
+        env.current_version = Some("abc".into());
+        let file = crow("a.txt", st::MODIFIED);
+        let mut sub = crow("sub", st::MODIFIED);
+        sub.is_dir = true;
+        // Show log without a range: the current version.
+        assert_eq!(
+            args(log_invocation(A::Log, &file, &env, None)),
+            format!("/command:log /endrev:abc {} /rev:abc", p("a.txt"))
+        );
+        assert_eq!(
+            args(log_invocation(A::Log, &sub, &env, None)),
+            format!("/command:log /endrev:abc {} /rev:abc /submodule", p("sub"))
+        );
+        // With a displayed range: the range and no revisions.
+        env.displayed_range = Some("main..dev".into());
+        assert_eq!(
+            args(log_invocation(A::Log, &file, &env, None)),
+            format!("/command:log {} /range:main..dev", p("a.txt"))
+        );
+        // Before rename/copy: the old path and the range.
+        let mut renamed = crow("new.txt", st::REPLACED);
+        renamed.old_path = Some("old.txt".into());
+        assert_eq!(
+            args(log_invocation(A::LogOldName, &renamed, &env, None)),
+            format!("/command:log {} /range:main..dev", p("old.txt"))
+        );
+        assert!(log_invocation(A::LogOldName, &file, &env, None).is_none());
+        // Show log of submodule: no /submodule, no range, the recorded hash.
+        assert_eq!(
+            args(log_invocation(A::LogSubmodule, &sub, &env, Some("f00d"))),
+            format!("/command:log /endrev:f00d {} /rev:f00d", p("sub"))
+        );
+        // Without a hash (setting off, deleted row, lookup failed): no revisions.
+        assert_eq!(
+            args(log_invocation(A::LogSubmodule, &sub, &env, None)),
+            format!("/command:log {}", p("sub"))
+        );
     }
 
     #[test]

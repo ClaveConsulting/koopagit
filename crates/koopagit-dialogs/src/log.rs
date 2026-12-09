@@ -2177,6 +2177,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let state = state.clone();
         let weak = dlg.as_weak();
         let setup = setup.clone();
+        let files_menu = files_menu.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             let mode = state.borrow().mode.clone();
@@ -2190,6 +2191,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             // `--follow` needs the file's path: not with "Show Whole Project".
             let follow =
                 d.get_follow_renames() && setup.file_log.is_some() && !d.get_whole_project();
+            // The file list's log entries pass the range the history shows.
+            files_menu.set_displayed_range(range.clone());
             let options = LogOptions {
                 all_branches: mode == RefMode::All,
                 first_parent: d.get_first_parent(),
