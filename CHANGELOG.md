@@ -27,4 +27,11 @@ building from source; see the [README](README.md).
   from the index instead of a full recursive status, so a folder with only
   added files gets the same entries as any versioned folder.
 
+### Fixed
+
+- Nautilus loads emblems in the background, one helper run per folder, so a
+  slow status no longer freezes the window. Its status cache is bounded, and a
+  failed or timed-out status is not retried for 30 seconds. Folders and
+  selections of any size get emblems and menus.
+
 [Unreleased]: https://github.com/ClaveConsulting/koopagit/commits/main
