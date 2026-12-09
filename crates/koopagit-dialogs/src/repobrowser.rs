@@ -2,11 +2,11 @@
 //! of a revision.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::extras::{EntryKind, TreeEntry, children, format_size};
+use koopagit_core::extras::{EntryKind, TreeEntry, format_size};
 use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -24,47 +24,51 @@ pub struct Node {
     pub has_children: bool,
 }
 
+/// The folders listed so far, by folder path (`""` is the root), each
+/// sorted folders first.
+pub type Levels = HashMap<String, Vec<TreeEntry>>;
+
 /// Folders visible in the tree: the root, then children of expanded folders.
-pub fn visible_nodes(entries: &[TreeEntry], expanded: &BTreeSet<String>) -> Vec<Node> {
+/// Only listed folders are walked, so the cost is the number of rows.
+pub fn visible_nodes(levels: &Levels, expanded: &BTreeSet<String>) -> Vec<Node> {
+    fn folders<'a>(levels: &'a Levels, dir: &str) -> impl Iterator<Item = &'a TreeEntry> {
+        levels
+            .get(dir)
+            .into_iter()
+            .flatten()
+            .take_while(|e| e.kind == EntryKind::Folder)
+    }
     fn walk(
-        entries: &[TreeEntry],
+        levels: &Levels,
         expanded: &BTreeSet<String>,
         dir: &str,
         depth: usize,
         out: &mut Vec<Node>,
     ) {
-        for e in children(entries, dir) {
-            if e.kind != EntryKind::Folder {
-                continue;
-            }
-            let has_children = children(entries, &e.path)
-                .iter()
-                .any(|c| c.kind == EntryKind::Folder);
+        for e in folders(levels, dir) {
             out.push(Node {
                 path: e.path.clone(),
                 depth,
-                has_children,
+                has_children: e.has_subfolders,
             });
             if expanded.contains(&e.path) {
-                walk(entries, expanded, &e.path, depth + 1, out);
+                walk(levels, expanded, &e.path, depth + 1, out);
             }
         }
     }
     let mut out = vec![Node {
         path: String::new(),
         depth: 0,
-        has_children: entries
-            .iter()
-            .any(|e| e.kind == EntryKind::Folder && !e.path.contains('/')),
+        has_children: folders(levels, "").next().is_some(),
     }];
     if expanded.contains("") {
-        walk(entries, expanded, "", 1, &mut out);
+        walk(levels, expanded, "", 1, &mut out);
     }
     out
 }
 
 /// The info label (`UpdateInfoLabel`).
-pub fn info_text(dir: &str, items: &[&TreeEntry], selected: &[&TreeEntry]) -> String {
+pub fn info_text(dir: &str, items: &[TreeEntry], selected: &[&TreeEntry]) -> String {
     match selected {
         [] => {
             let files = items.iter().filter(|e| e.kind == EntryKind::File).count();
@@ -121,50 +125,59 @@ fn entry_row(e: &TreeEntry, selected: bool) -> RepoEntryRow {
 
 struct State {
     rev: String,
-    entries: Vec<TreeEntry>,
+    /// Root tree id of `rev`, resolved when the revision was loaded.
+    tree: String,
+    levels: Levels,
     expanded: BTreeSet<String>,
     nodes: Vec<Node>,
     dir: String,
-    /// Indexes into `entries` of the current folder's children, as listed.
-    items: Vec<usize>,
     selection: Selection,
     marked: Option<(String, String)>,
 }
 
 impl State {
-    fn listed(&self) -> Vec<&TreeEntry> {
-        self.items.iter().map(|&i| &self.entries[i]).collect()
+    /// The shown folder's children, as listed.
+    fn listed(&self) -> &[TreeEntry] {
+        self.levels.get(&self.dir).map_or(&[], Vec::as_slice)
     }
 
     fn selected(&self) -> Vec<&TreeEntry> {
+        let listed = self.listed();
         self.selection
             .rows()
-            .filter_map(|r| self.items.get(r).map(|&i| &self.entries[i]))
+            .filter_map(|r| listed.get(r))
             .collect()
     }
 
-    fn enter(&mut self, dir: &str) {
-        self.dir = dir.to_owned();
-        // Expand the path to the folder, like selecting it in the tree.
+    /// Lists `dir` from the loaded tree unless it is listed already.
+    fn list(&mut self, repo: &Repo, dir: &str) -> koopagit_core::Result<()> {
+        if !self.levels.contains_key(dir) {
+            let level = repo.tree_level(&self.tree, dir)?;
+            self.levels.insert(dir.to_owned(), level);
+        }
+        Ok(())
+    }
+
+    /// Shows `dir`: lists it and its ancestors, and expands the path to it,
+    /// like selecting it in the tree. Nothing changes when listing fails.
+    fn enter(&mut self, repo: &Repo, dir: &str) -> koopagit_core::Result<()> {
+        let mut paths = vec![String::new()];
         let mut p = String::new();
-        self.expanded.insert(String::new());
         for part in dir.split('/').filter(|p| !p.is_empty()) {
             if !p.is_empty() {
                 p.push('/');
             }
             p.push_str(part);
-            self.expanded.insert(p.clone());
+            paths.push(p.clone());
         }
-        let wanted: Vec<String> = children(&self.entries, dir)
-            .iter()
-            .map(|e| e.path.clone())
-            .collect();
-        self.items = wanted
-            .iter()
-            .filter_map(|p| self.entries.iter().position(|e| &e.path == p))
-            .collect();
+        for path in &paths {
+            self.list(repo, path)?;
+        }
+        self.dir = dir.to_owned();
+        self.expanded.extend(paths);
         self.selection = Selection::default();
-        self.nodes = visible_nodes(&self.entries, &self.expanded);
+        self.nodes = visible_nodes(&self.levels, &self.expanded);
+        Ok(())
     }
 }
 
@@ -202,11 +215,11 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
 
     let state = Rc::new(RefCell::new(State {
         rev,
-        entries: Vec::new(),
+        tree: String::new(),
+        levels: Levels::new(),
         expanded: BTreeSet::new(),
         nodes: Vec::new(),
         dir: String::new(),
-        items: Vec::new(),
         selection: Selection::default(),
         marked: None,
     }));
@@ -247,13 +260,13 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                     .collect::<Vec<_>>(),
             );
             entry_model.set_vec(
-                st.items
+                st.listed()
                     .iter()
                     .enumerate()
-                    .map(|(r, &i)| entry_row(&st.entries[i], st.selection.contains(r)))
+                    .map(|(r, e)| entry_row(e, st.selection.contains(r)))
                     .collect::<Vec<_>>(),
             );
-            d.set_info(info_text(&st.dir, &st.listed(), &st.selected()).into());
+            d.set_info(info_text(&st.dir, st.listed(), &st.selected()).into());
             cache.invalidate();
             tree_cache.invalidate();
         })
@@ -275,7 +288,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                     }
                 }
             }
-            d.set_info(info_text(&st.dir, &st.listed(), &st.selected()).into());
+            d.set_info(info_text(&st.dir, st.listed(), &st.selected()).into());
             cache.invalidate();
         })
     };
@@ -286,14 +299,17 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         let weak = dlg.as_weak();
         Rc::new(move |rev: &str| {
             let Some(d) = weak.upgrade() else { return };
-            match repo.tree_entries(rev) {
-                Ok(entries) => {
+            match repo.tree_id(rev) {
+                Ok(tree) => {
                     let mut st = state.borrow_mut();
                     st.rev = rev.to_owned();
-                    st.entries = entries;
+                    st.tree = tree;
+                    st.levels.clear();
                     st.expanded = BTreeSet::from([String::new()]);
-                    st.enter("");
-                    d.set_notice_text(SharedString::new());
+                    match st.enter(&repo, "") {
+                        Ok(()) => d.set_notice_text(SharedString::new()),
+                        Err(e) => notice(&d, &e.to_string(), &[], true),
+                    }
                 }
                 Err(e) => {
                     notice(&d, &format!("\"{rev}\" is invalid.\n{e}"), &[], true);
@@ -320,10 +336,15 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     {
         let state = state.clone();
         let render = render.clone();
+        let repo = repo.clone();
+        let weak = dlg.as_weak();
         dlg.on_tree_clicked(move |i| {
             let path = state.borrow().nodes.get(i as usize).map(|n| n.path.clone());
             if let Some(p) = path {
-                state.borrow_mut().enter(&p);
+                let res = state.borrow_mut().enter(&repo, &p);
+                if let (Err(e), Some(d)) = (res, weak.upgrade()) {
+                    notice(&d, &e.to_string(), &[], true);
+                }
                 render();
             }
         });
@@ -331,15 +352,25 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     {
         let state = state.clone();
         let render = render.clone();
+        let repo = repo.clone();
+        let weak = dlg.as_weak();
         dlg.on_tree_toggled(move |i| {
             let mut st = state.borrow_mut();
             let Some(n) = st.nodes.get(i as usize).cloned() else {
                 return;
             };
             if !st.expanded.remove(&n.path) {
+                // Expanding lists the folder the first time.
+                if let Err(e) = st.list(&repo, &n.path) {
+                    drop(st);
+                    if let Some(d) = weak.upgrade() {
+                        notice(&d, &e.to_string(), &[], true);
+                    }
+                    return;
+                }
                 st.expanded.insert(n.path.clone());
             }
-            st.nodes = visible_nodes(&st.entries, &st.expanded);
+            st.nodes = visible_nodes(&st.levels, &st.expanded);
             drop(st);
             render();
         });
@@ -376,7 +407,10 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                     let Some(e) = first else { return };
                     match e.kind {
                         EntryKind::Folder => {
-                            state.borrow_mut().enter(&e.path);
+                            let res = state.borrow_mut().enter(&repo, &e.path);
+                            if let Err(err) = res {
+                                notice(&d, &err.to_string(), &[], true);
+                            }
                             render();
                         }
                         EntryKind::Submodule => {
@@ -570,7 +604,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_entry_activated(move |i| {
             let e = {
                 let st = state.borrow();
-                st.items.get(i as usize).map(|&x| st.entries[x].clone())
+                st.listed().get(i as usize).cloned()
             };
             if let Some(e) = e {
                 perform(RepoBrowserAction::Open, vec![e]);
@@ -583,7 +617,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_entry_key(move |delta, extend| {
             {
                 let mut st = state.borrow_mut();
-                let len = st.items.len();
+                let len = st.listed().len();
                 if delta == 0 {
                     st.selection.select_all(len);
                 } else {
@@ -610,20 +644,15 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         let state = state.clone();
         let load = load.clone();
         let render = render.clone();
+        let repo = repo.clone();
         dlg.on_refresh(move || {
             let (rev, dir) = {
                 let st = state.borrow();
                 (st.rev.clone(), st.dir.clone())
             };
             load(&rev);
-            let mut st = state.borrow_mut();
-            if st
-                .entries
-                .iter()
-                .any(|e| e.path == dir && e.kind == EntryKind::Folder)
-            {
-                st.enter(&dir);
-                drop(st);
+            // Back to the folder that was shown, when the new tree still has it.
+            if !dir.is_empty() && state.borrow_mut().enter(&repo, &dir).is_ok() {
                 render();
             }
         });
@@ -713,9 +742,11 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             let target = {
                 let st = state.borrow();
                 st.nodes.get(node as usize).map(|n| {
-                    st.entries
-                        .iter()
-                        .find(|e| e.path == n.path)
+                    // The folder's entry is in its parent's level.
+                    let parent = n.path.rsplit_once('/').map_or("", |(p, _)| p);
+                    st.levels
+                        .get(parent)
+                        .and_then(|level| level.iter().find(|e| e.path == n.path))
                         .cloned()
                         .unwrap_or(TreeEntry {
                             path: String::new(),
@@ -725,6 +756,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                             size: None,
                             executable: false,
                             symlink: false,
+                            has_subfolders: false,
                         })
                 })
             };
@@ -780,7 +812,7 @@ fn notice(d: &RepoBrowserDialog, text: &str, buttons: &[&str], error: bool) {
 mod tests {
     use super::*;
 
-    fn e(path: &str, kind: EntryKind) -> TreeEntry {
+    fn e(path: &str, kind: EntryKind, has_subfolders: bool) -> TreeEntry {
         TreeEntry {
             path: path.into(),
             name: path.rsplit('/').next().unwrap().into(),
@@ -789,45 +821,93 @@ mod tests {
             size: (kind == EntryKind::File).then_some(10),
             executable: false,
             symlink: false,
+            has_subfolders,
         }
     }
 
-    #[test]
-    fn tree_nodes_and_info() {
-        let entries = vec![
-            e("a.txt", EntryKind::File),
-            e("src", EntryKind::Folder),
-            e("src/lib", EntryKind::Folder),
-            e("src/lib/x.rs", EntryKind::File),
-            e("vendor", EntryKind::Submodule),
-        ];
-        let mut expanded = BTreeSet::from([String::new()]);
-        let nodes = visible_nodes(&entries, &expanded);
-        assert_eq!(
-            nodes
-                .iter()
-                .map(|n| (n.path.as_str(), n.depth, n.has_children))
-                .collect::<Vec<_>>(),
-            [("", 0, true), ("src", 1, true)]
-        );
-        expanded.insert("src".into());
-        assert_eq!(visible_nodes(&entries, &expanded).len(), 3);
+    fn rows(levels: &Levels, expanded: &[&str]) -> Vec<(String, usize, bool)> {
+        let expanded = expanded.iter().map(|p| (*p).to_owned()).collect();
+        visible_nodes(levels, &expanded)
+            .into_iter()
+            .map(|n| (n.path, n.depth, n.has_children))
+            .collect()
+    }
 
-        let items = children(&entries, "");
+    fn row(path: &str, depth: usize, has_children: bool) -> (String, usize, bool) {
+        (path.to_owned(), depth, has_children)
+    }
+
+    #[test]
+    fn tree_nodes_over_levels() {
+        let levels: Levels = [
+            (
+                "",
+                vec![
+                    e("src", EntryKind::Folder, true),
+                    e("a.txt", EntryKind::File, false),
+                    e("vendor", EntryKind::Submodule, false),
+                ],
+            ),
+            (
+                "src",
+                vec![
+                    e("src/lib", EntryKind::Folder, true),
+                    e("src/main.rs", EntryKind::File, false),
+                ],
+            ),
+            (
+                "src/lib",
+                vec![
+                    e("src/lib/deep", EntryKind::Folder, false),
+                    e("src/lib/x.rs", EntryKind::File, false),
+                ],
+            ),
+            (
+                "src/lib/deep",
+                vec![e("src/lib/deep/y.rs", EntryKind::File, false)],
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        assert_eq!(rows(&levels, &[]), [row("", 0, true)]);
         assert_eq!(
-            info_text("", &items, &[]),
+            rows(&levels, &[""]),
+            [row("", 0, true), row("src", 1, true)]
+        );
+        assert_eq!(
+            rows(&levels, &["", "src"]),
+            [
+                row("", 0, true),
+                row("src", 1, true),
+                row("src/lib", 2, true)
+            ]
+        );
+        assert_eq!(
+            rows(&levels, &["", "src", "src/lib"]),
+            [
+                row("", 0, true),
+                row("src", 1, true),
+                row("src/lib", 2, true),
+                row("src/lib/deep", 3, false)
+            ]
+        );
+        // A root without folders has no expander.
+        let flat: Levels = [(String::new(), vec![e("a.txt", EntryKind::File, false)])].into();
+        assert_eq!(rows(&flat, &[""]), [row("", 0, false)]);
+
+        let items = &levels[""];
+        assert_eq!(
+            info_text("", items, &[]),
             "/\nShowing 1 files, 1 submodules and 1 folders, 3 items in total"
         );
+        assert_eq!(info_text("", items, &[&items[1]]), "a.txt\nSize 10 bytes");
         assert_eq!(
-            info_text("", &items, &[&entries[0]]),
-            "a.txt\nSize 10 bytes"
-        );
-        assert_eq!(
-            info_text("", &items, &[&entries[4]]),
+            info_text("", items, &[&items[2]]),
             "Submodule \"vendor\"\nRevision abc"
         );
         assert_eq!(
-            info_text("", &items, &[&entries[0], &entries[1]]),
+            info_text("", items, &[&items[1], &items[0]]),
             "2 items selected"
         );
     }
