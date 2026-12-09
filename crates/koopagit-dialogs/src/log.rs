@@ -574,17 +574,6 @@ impl FileListHandler for LogFilesRoute {
     }
 }
 
-/// Rows whose selected flag differs between two selections.
-fn changed_rows(old: &Selection, new: &Selection) -> Vec<usize> {
-    let mut rows: Vec<usize> = old
-        .rows()
-        .filter(|r| !new.contains(*r))
-        .chain(new.rows().filter(|r| !old.contains(*r)))
-        .collect();
-    rows.sort_unstable();
-    rows
-}
-
 /// The selected commits whose files and diff to show.
 struct LogReq {
     picked: Vec<Picked>,
@@ -1513,7 +1502,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let trace = Trace::start("log select");
             let changed = {
                 let mut st = state.borrow_mut();
-                let changed = changed_rows(&st.shown, &st.sel);
+                let changed = st.shown.changed_rows(&st.sel);
                 st.shown = st.sel.clone();
                 changed
             };
@@ -2788,25 +2777,6 @@ mod tests {
         assert_eq!(r.sha, "aaaaaaaa");
         assert_eq!(r.graph.row_count(), 0);
         assert_eq!(r.lanes, 0);
-    }
-
-    #[test]
-    fn changed_rows_is_the_symmetric_difference() {
-        let sel = |rows: &[usize]| {
-            let mut s = Selection::default();
-            for &r in rows {
-                s.click(
-                    r,
-                    Mods {
-                        toggle: true,
-                        range: false,
-                    },
-                );
-            }
-            s
-        };
-        assert_eq!(changed_rows(&sel(&[1, 2, 3]), &sel(&[2, 3, 4])), [1, 4]);
-        assert!(changed_rows(&sel(&[5]), &sel(&[5])).is_empty());
     }
 
     #[test]
