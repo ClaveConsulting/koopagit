@@ -166,6 +166,13 @@ pub struct LabelFilter {
 }
 
 impl LabelFilter {
+    pub const ALL: LabelFilter = LabelFilter {
+        tags: true,
+        local: true,
+        remote: true,
+        other: true,
+    };
+
     pub fn shows(self, k: RefKind) -> bool {
         match k {
             RefKind::Tag => self.tags,
@@ -601,9 +608,98 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
     }
 }
 
+/// The Log's rows, built when Slint asks for them (about one screen at a
+/// time) from the loaded entries, the visible list and the loaded graph.
+struct LogRows {
+    state: Rc<RefCell<State>>,
+    relative: bool,
+    row_height: std::cell::Cell<f32>,
+    notify: slint::ModelNotify,
+}
+
+impl LogRows {
+    /// The visible list changed.
+    fn reset(&self) {
+        self.notify.reset();
+    }
+
+    /// Row `r` changed (its selection flag).
+    fn row_changed(&self, r: usize) {
+        self.notify.row_changed(r);
+    }
+}
+
+impl Model for LogRows {
+    type Data = LogRow;
+
+    fn row_count(&self) -> usize {
+        self.state.borrow().visible.len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<LogRow> {
+        let st = self.state.borrow();
+        let e = st.entry(row)?;
+        let g = if st.draw_graph {
+            st.graph.get(row).cloned().unwrap_or_default()
+        } else {
+            GraphRow::default()
+        };
+        Some(LogRow {
+            graph: ModelRc::new(VecModel::from(
+                graph_paths(&g, self.row_height.get())
+                    .into_iter()
+                    .map(|(color, commands)| GraphPath {
+                        commands: commands.into(),
+                        color: color as i32,
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            lanes: g.width as i32,
+            node: g.node as i32,
+            merge: e.parents.len() > 1,
+            refs: ModelRc::new(VecModel::from(
+                e.refs
+                    .iter()
+                    .filter(|r| st.labels.shows(r.kind))
+                    .map(|r| RefChip {
+                        name: r.name.clone().into(),
+                        kind: chip_kind(r.kind),
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            message: e.subject.clone().into(),
+            // The working-tree row has no author or date.
+            author: if is_wc(e) {
+                SharedString::default()
+            } else {
+                e.author.name.clone().into()
+            },
+            date: if is_wc(e) {
+                SharedString::default()
+            } else {
+                format_date(e.author.time, e.author.offset, self.relative).into()
+            },
+            sha: e.id[..e.id.len().min(8)].to_string().into(),
+            is_head: st.head.as_deref() == Some(e.id.as_str()),
+            selected: st.sel.contains(row),
+            wc: is_wc(e),
+        })
+    }
+
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &self.notify
+    }
+}
+
 struct State {
     /// Loaded rows; index 0 is the working-tree row when present.
     entries: Vec<LogEntry>,
+    /// The graph over all of `entries`, computed by the loader.
+    graph: Vec<GraphRow>,
+    /// Whether rows draw `graph` (no filter text, so every entry is shown).
+    draw_graph: bool,
+    /// The ref labels the rows show (View ▸ Labels).
+    labels: LabelFilter,
     /// Indices into `entries` currently shown (after the filter).
     visible: Vec<usize>,
     head: Option<String>,
@@ -816,6 +912,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
 
     let state = Rc::new(RefCell::new(State {
         entries: Vec::new(),
+        graph: Vec::new(),
+        draw_graph: true,
+        labels: LabelFilter::ALL,
         visible: Vec::new(),
         head: repo.head_id()?,
         files: Vec::new(),
@@ -842,7 +941,12 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         shift: false,
     }));
     let menu_cache = Rc::new(MenuCache::default());
-    let rows_model = Rc::new(VecModel::<LogRow>::default());
+    let rows_model = Rc::new(LogRows {
+        state: state.clone(),
+        relative,
+        row_height: std::cell::Cell::new(dlg.global::<crate::Theme>().get_row_height()),
+        notify: Default::default(),
+    });
     dlg.set_rows(ModelRc::from(rows_model.clone()));
     let files_model = Rc::new(VecModel::<crate::FileRow>::default());
     dlg.set_files(ModelRc::from(files_model.clone()));
@@ -1217,67 +1321,16 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 })
                 .map(|(i, _)| i)
                 .collect();
+            // Without filter text every entry is visible, so the loaded
+            // graph fits; a filtered list draws no graph.
             let filtering = !filter.text.is_empty();
-            let graph = if filtering {
-                Vec::new()
-            } else {
-                history::graph(
-                    visible
-                        .iter()
-                        .map(|&i| (st.entries[i].id.as_str(), st.entries[i].parents.as_slice())),
-                )
-            };
-            d.set_graph_width(graph_width(&graph));
-            let row_height = d.global::<crate::Theme>().get_row_height();
-            let rows: Vec<LogRow> = visible
-                .iter()
-                .enumerate()
-                .map(|(n, &i)| {
-                    let e = &st.entries[i];
-                    let g = graph.get(n).cloned().unwrap_or_default();
-                    LogRow {
-                        graph: ModelRc::new(VecModel::from(
-                            graph_paths(&g, row_height)
-                                .into_iter()
-                                .map(|(color, commands)| GraphPath {
-                                    commands: commands.into(),
-                                    color: color as i32,
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                        lanes: g.width as i32,
-                        node: g.node as i32,
-                        merge: e.parents.len() > 1,
-                        refs: ModelRc::new(VecModel::from(
-                            e.refs
-                                .iter()
-                                .filter(|r| labels.shows(r.kind))
-                                .map(|r| RefChip {
-                                    name: r.name.clone().into(),
-                                    kind: chip_kind(r.kind),
-                                })
-                                .collect::<Vec<_>>(),
-                        )),
-                        message: e.subject.clone().into(),
-                        // The working-tree row has no author or date.
-                        author: if is_wc(e) {
-                            SharedString::default()
-                        } else {
-                            e.author.name.clone().into()
-                        },
-                        date: if is_wc(e) {
-                            SharedString::default()
-                        } else {
-                            format_date(e.author.time, e.author.offset, relative).into()
-                        },
-                        sha: e.id[..e.id.len().min(8)].to_string().into(),
-                        is_head: st.head.as_deref() == Some(e.id.as_str()),
-                        selected: false,
-                        wc: is_wc(e),
-                    }
-                })
-                .collect();
-            rows_model.set_vec(rows);
+            let graph: &[GraphRow] = if filtering { &[] } else { &st.graph };
+            d.set_graph_width(graph_width(graph));
+            rows_model
+                .row_height
+                .set(d.global::<crate::Theme>().get_row_height());
+            st.draw_graph = !filtering;
+            st.labels = labels;
             st.visible = visible;
             st.sel = Selection::default();
             st.shown = Selection::default();
@@ -1289,6 +1342,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 }
                 .into(),
             );
+            // The model reads the state; release it first.
+            drop(st);
+            rows_model.reset();
         })
     };
 
@@ -1308,14 +1364,17 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
             let trace = Trace::start("log select");
-            let mut st = state.borrow_mut();
-            for r in changed_rows(&st.shown, &st.sel) {
-                if let Some(mut row) = rows_model.row_data(r) {
-                    row.selected = st.sel.contains(r);
-                    rows_model.set_row_data(r, row);
-                }
+            let changed = {
+                let mut st = state.borrow_mut();
+                let changed = changed_rows(&st.shown, &st.sel);
+                st.shown = st.sel.clone();
+                changed
+            };
+            // The model reads the state, so it is not borrowed here.
+            for r in changed {
+                rows_model.row_changed(r);
             }
-            st.shown = st.sel.clone();
+            let mut st = state.borrow_mut();
             let current = st.sel.current();
             d.set_current_row(current.map_or(-1, |c| c as i32));
             if let Some(c) = current
@@ -1372,11 +1431,70 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     };
     *files_refresh.borrow_mut() = Some(show_selection.clone());
 
-    // (Re)loads history in a background thread.
-    let reload: Rc<dyn Fn()> = {
+    // History loads on its own worker thread. A newer reload makes the
+    // running walk stop at its next cancel check, and only the newest
+    // load's result is applied.
+    let history_worker: Rc<LatestWorker<HistoryReq>> = {
         let state = state.clone();
         let apply_filter = apply_filter.clone();
         let show_selection = show_selection.clone();
+        let weak = dlg.as_weak();
+        Rc::new(LatestWorker::spawn(
+            || (),
+            |_: &mut (), req: HistoryReq, emit: &Emit<HistoryMsg>| match load_history(req, &|| {
+                emit.is_stale()
+            }) {
+                Ok(msg) => emit.send(msg),
+                Err(koopagit_core::Error::Cancelled) => {}
+                Err(e) => emit.send(HistoryMsg::Failed(e.to_string())),
+            },
+            move |msg: HistoryMsg| {
+                let Some(d) = weak.upgrade() else { return };
+                d.set_loading(false);
+                match msg {
+                    HistoryMsg::Loaded {
+                        entries,
+                        head,
+                        repo_state,
+                        graph,
+                    } => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.entries = entries;
+                            st.graph = graph;
+                            st.head = head;
+                            st.repo_state = repo_state;
+                        }
+                        apply_filter();
+                        let row = {
+                            let st = state.borrow();
+                            let target = st.highlight.clone().or(st.head.clone());
+                            target
+                                .and_then(|t| {
+                                    st.visible.iter().position(|&i| {
+                                        !st.entries[i].id.is_empty()
+                                            && st.entries[i].id.starts_with(&t)
+                                    })
+                                })
+                                .unwrap_or(0)
+                        };
+                        if !state.borrow().visible.is_empty() {
+                            state.borrow_mut().sel.select_only(row);
+                        }
+                        show_selection();
+                    }
+                    HistoryMsg::Failed(e) => {
+                        d.set_notice_error(true);
+                        d.set_notice_text(e.into());
+                    }
+                }
+            },
+        ))
+    };
+
+    // (Re)loads history on the history worker.
+    let reload: Rc<dyn Fn()> = {
+        let state = state.clone();
         let weak = dlg.as_weak();
         let setup = setup.clone();
         Rc::new(move || {
@@ -1420,62 +1538,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 && (setup.range.is_none() || matches!(mode, RefMode::All))
                 && until.is_none();
             d.set_loading(true);
-            let weak = weak.clone();
-            let state = state.clone();
-            let apply_filter = apply_filter.clone();
-            let show_selection = show_selection.clone();
-            let workdir = setup.workdir.clone();
-            let token = LoadToken::register(move |result: LoadResult| {
-                let Some(d) = weak.upgrade() else { return };
-                d.set_loading(false);
-                match result {
-                    Ok((mut entries, head, repo_state, user)) => {
-                        if with_wc && let Some(h) = &head {
-                            entries.insert(0, wc_entry(h, &user.0, &user.1));
-                        }
-                        {
-                            let mut st = state.borrow_mut();
-                            st.entries = entries;
-                            st.head = head;
-                            st.repo_state = repo_state;
-                        }
-                        apply_filter();
-                        let row = {
-                            let st = state.borrow();
-                            let target = st.highlight.clone().or(st.head.clone());
-                            target
-                                .and_then(|t| {
-                                    st.visible.iter().position(|&i| {
-                                        !st.entries[i].id.is_empty()
-                                            && st.entries[i].id.starts_with(&t)
-                                    })
-                                })
-                                .unwrap_or(0)
-                        };
-                        if !state.borrow().visible.is_empty() {
-                            state.borrow_mut().sel.select_only(row);
-                        }
-                        show_selection();
-                    }
-                    Err(e) => {
-                        d.set_notice_error(true);
-                        d.set_notice_text(e.into());
-                    }
-                }
-            });
-            let weak_thread = d.as_weak();
-            std::thread::spawn(move || {
-                let result = Repo::discover_including_bare(&workdir)
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| {
-                        let head = r.head_id().ok().flatten();
-                        let state = r.state();
-                        let user = r.user_identity();
-                        r.log(&options)
-                            .map(|l| (l, head, state, user))
-                            .map_err(|e| e.to_string())
-                    });
-                let _ = weak_thread.upgrade_in_event_loop(move |_| token.complete(result));
+            history_worker.submit(HistoryReq {
+                workdir: setup.workdir.clone(),
+                options,
+                with_wc,
             });
         })
     };
@@ -2223,29 +2289,51 @@ fn show_statistics(workdir: &std::path::Path, s: &logtools::Statistics) -> Dialo
     Ok(())
 }
 
-/// Routes a background result back to UI-thread-only closures.
-struct LoadToken(u64);
-
-type LoadResult = Result<(Vec<LogEntry>, Option<String>, RepoState, (String, String)), String>;
-type LoadCallbacks = HashMap<u64, Box<dyn FnOnce(LoadResult)>>;
-
-thread_local! {
-    static LOAD_CALLBACKS: RefCell<LoadCallbacks> = RefCell::new(HashMap::new());
+/// One history load: what `reload` read from the controls.
+struct HistoryReq {
+    workdir: PathBuf,
+    options: LogOptions,
+    with_wc: bool,
 }
 
-impl LoadToken {
-    fn register(cb: impl FnOnce(LoadResult) + 'static) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        LOAD_CALLBACKS.with(|m| m.borrow_mut().insert(id, Box::new(cb)));
-        LoadToken(id)
-    }
+/// A finished history load.
+enum HistoryMsg {
+    Loaded {
+        entries: Vec<LogEntry>,
+        head: Option<String>,
+        repo_state: RepoState,
+        graph: Vec<GraphRow>,
+    },
+    Failed(String),
+}
 
-    fn complete(self, result: LoadResult) {
-        if let Some(cb) = LOAD_CALLBACKS.with(|m| m.borrow_mut().remove(&self.0)) {
-            cb(result);
-        }
+/// Reads history for `req` on the worker thread, with the working-tree row
+/// and the graph over every entry.
+fn load_history(
+    req: HistoryReq,
+    cancelled: &dyn Fn() -> bool,
+) -> koopagit_core::Result<HistoryMsg> {
+    let repo = Repo::discover_including_bare(&req.workdir)?;
+    let head = repo.head_id().ok().flatten();
+    let repo_state = repo.state();
+    let (name, email) = repo.user_identity();
+    let mut entries = repo.log_cancellable(&req.options, cancelled)?;
+    if req.with_wc
+        && let Some(h) = &head
+    {
+        entries.insert(0, wc_entry(h, &name, &email));
     }
+    let graph = history::graph(
+        entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.parents.as_slice())),
+    );
+    Ok(HistoryMsg::Loaded {
+        entries,
+        head,
+        repo_state,
+        graph,
+    })
 }
 
 #[cfg(test)]
@@ -2253,6 +2341,120 @@ mod tests {
     use super::*;
     use koopagit_core::history::GraphLine;
     use koopagit_core::log::RefLabel;
+
+    fn commit(id: &str, parents: &[&str], refs: Vec<RefLabel>) -> LogEntry {
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@example.com".into(),
+            time: 1_700_000_000,
+            offset: 0,
+        };
+        LogEntry {
+            id: id.into(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+            author: sig.clone(),
+            committer: sig,
+            subject: format!("subject {id}"),
+            message: String::new(),
+            refs,
+        }
+    }
+
+    #[test]
+    fn log_rows_are_built_on_demand_from_the_state() {
+        let head = "b".repeat(40);
+        let root = "a".repeat(40);
+        let entries = vec![
+            wc_entry(&head, "Me", "me@example.com"),
+            commit(
+                &head,
+                &[&root],
+                vec![
+                    RefLabel {
+                        kind: RefKind::CurrentBranch,
+                        name: "main".into(),
+                    },
+                    RefLabel {
+                        kind: RefKind::Tag,
+                        name: "v1".into(),
+                    },
+                ],
+            ),
+            commit(&root, &[], Vec::new()),
+        ];
+        let graph = history::graph(
+            entries
+                .iter()
+                .map(|e| (e.id.as_str(), e.parents.as_slice())),
+        );
+        let state = Rc::new(RefCell::new(State {
+            visible: vec![0, 1, 2],
+            graph,
+            draw_graph: true,
+            labels: LabelFilter {
+                tags: false,
+                ..LabelFilter::ALL
+            },
+            entries,
+            head: Some(head.clone()),
+            files: Vec::new(),
+            pair: None,
+            changes: None,
+            sel: Selection::default(),
+            shown: Selection::default(),
+            history: Vec::new(),
+            mode: RefMode::Head,
+            extra: Extra::new(),
+            repo_state: RepoState::default(),
+            highlight: None,
+            shift: false,
+        }));
+        let rows = LogRows {
+            state: state.clone(),
+            relative: false,
+            row_height: std::cell::Cell::new(ROW),
+            notify: Default::default(),
+        };
+        assert_eq!(rows.row_count(), 3);
+        assert!(rows.row_data(3).is_none());
+
+        let wc = rows.row_data(0).unwrap();
+        assert!(wc.wc);
+        assert_eq!(wc.author, "");
+        assert_eq!(wc.date, "");
+
+        let r = rows.row_data(1).unwrap();
+        assert_eq!(r.sha, "bbbbbbbb");
+        assert_eq!(r.message, format!("subject {head}"));
+        assert_eq!(r.author, "A");
+        assert!(r.is_head && !r.wc && !r.merge && !r.selected);
+        assert_eq!(
+            r.refs
+                .iter()
+                .map(|c| c.name.to_string())
+                .collect::<Vec<_>>(),
+            ["main"],
+            "tags hidden"
+        );
+        assert!(r.graph.row_count() > 0);
+        assert_eq!(r.lanes, state.borrow().graph[1].width as i32);
+
+        state.borrow_mut().sel.select_only(2);
+        assert!(rows.row_data(2).unwrap().selected);
+        assert!(!rows.row_data(1).unwrap().selected);
+
+        // A filtered list draws no graph.
+        {
+            let mut st = state.borrow_mut();
+            st.draw_graph = false;
+            st.visible = vec![2];
+        }
+        assert_eq!(rows.row_count(), 1);
+        let r = rows.row_data(0).unwrap();
+        assert_eq!(r.sha, "aaaaaaaa");
+        assert_eq!(r.graph.row_count(), 0);
+        assert_eq!(r.lanes, 0);
+    }
 
     #[test]
     fn changed_rows_is_the_symmetric_difference() {
