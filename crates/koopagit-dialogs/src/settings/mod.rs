@@ -92,6 +92,8 @@ struct State {
     /// Proxy / SSH values changed: rewrite `http.proxy` / `core.sshCommand` on apply.
     proxy_dirty: bool,
     ssh_dirty: bool,
+    /// The Email page's "From": `<user.name> <<user.email>>`, or empty.
+    sender: String,
 }
 
 fn new_hook() -> Hook {
@@ -141,6 +143,13 @@ impl State {
             xdg_config_exists: gitconfig::xdg_config_file().is_some_and(|f| f.exists()),
             is_windows: cfg!(windows),
         };
+        let sender = koopagit_core::misccmds::sender(
+            cfg.get(ConfigScope::Effective, "user.name", false)
+                .as_deref(),
+            cfg.get(ConfigScope::Effective, "user.email", false)
+                .as_deref(),
+        )
+        .unwrap_or_default();
         let pages = pages::pages(&env);
         let current = pages::default_page(&pages, requested, in_repo);
         let mut st = State {
@@ -163,6 +172,7 @@ impl State {
             hook_edit: new_hook(),
             proxy_dirty: false,
             ssh_dirty: false,
+            sender,
         };
         st.hooks = hooks::parse(&st.settings.string(hooks::SETTINGS_KEY, ""));
         for i in 0..st.pages.len() {
@@ -409,6 +419,10 @@ impl State {
         }
         match &opt.store {
             Store::None => {}
+            Store::Sender => {
+                row.text = self.sender.as_str().into();
+                row.enabled = false;
+            }
             Store::Reg(key, default) => {
                 let v = self.reg(key, default);
                 if matches!(*key, "UnversionedAsModified" | "TGitCacheRecurseSubmodules") {
@@ -1661,6 +1675,16 @@ mod tests {
             .iter()
             .position(|o| o.label == label)
             .unwrap_or_else(|| panic!("{label}"))
+    }
+
+    #[test]
+    fn email_from_shows_the_git_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "smtp");
+        let from = &st.rows()[row_index(&st, "From")];
+        assert_eq!(from.text.as_str(), "G <g@x>");
+        assert!(!from.enabled);
     }
 
     #[test]
