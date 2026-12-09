@@ -351,6 +351,25 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
     }
 }
 
+/// Whether the first load's "No files were changed" notice is shown:
+/// `loaded` is (first load, unversioned files exist). The load can finish
+/// after the user opened another question (Cancel, Restore); that one stays.
+fn wants_unversioned_notice(
+    loaded: &(bool, bool),
+    list_empty: bool,
+    merge_active: bool,
+    show_unversioned: bool,
+    pending: Pending,
+) -> bool {
+    let (first, has_unversioned) = *loaded;
+    first
+        && has_unversioned
+        && list_empty
+        && !merge_active
+        && !show_unversioned
+        && pending == Pending::None
+}
+
 /// Gives the freshly loaded items the check marks they have now, by path.
 fn keep_checks(items: &mut [Item], current: &[Item]) {
     let old: HashMap<&str, bool> = current
@@ -538,6 +557,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
             },
             move |loaded: Loaded| {
                 let Some(d) = weak.upgrade() else { return };
+                let loaded_flags = (loaded.first, loaded.has_unversioned);
                 let mut items = loaded.items;
                 {
                     let mut st = state.borrow_mut();
@@ -550,12 +570,16 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 }
                 d.set_loading(false);
                 sync(true);
-                if loaded.first
-                    && loaded.has_unversioned
-                    && state.borrow().items.is_empty()
-                    && !merge_active
-                    && !d.get_show_unversioned()
-                {
+                let st = state.borrow();
+                let ask = wants_unversioned_notice(
+                    &loaded_flags,
+                    st.items.is_empty(),
+                    merge_active,
+                    d.get_show_unversioned(),
+                    st.pending,
+                );
+                drop(st);
+                if ask {
                     notice(
                         &d,
                         &state,
@@ -1221,5 +1245,27 @@ mod tests {
         keep_checks(&mut fresh, &now);
         let flags: Vec<bool> = fresh.iter().map(|i| i.checked).collect();
         assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn unversioned_notice_keeps_an_open_question() {
+        let ok = |pending| wants_unversioned_notice(&(true, true), true, false, false, pending);
+        assert!(ok(Pending::None));
+        assert!(!ok(Pending::Cancel));
+        assert!(!ok(Pending::Restore));
+        assert!(!wants_unversioned_notice(
+            &(false, true),
+            true,
+            false,
+            false,
+            Pending::None
+        ));
+        assert!(!wants_unversioned_notice(
+            &(true, true),
+            true,
+            false,
+            true,
+            Pending::None
+        ));
     }
 }
