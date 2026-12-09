@@ -139,7 +139,20 @@ fn write_messages(mails: &[Mail], sources: &[MailSource]) -> std::io::Result<Vec
 
 /// `/command:sendmail /path:<patch>*<patch>...`.
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
-    let patches: Vec<PathBuf> = ctx.paths.iter().filter(|p| p.is_file()).cloned().collect();
+    let files: Vec<PathBuf> = ctx.paths.iter().filter(|p| p.is_file()).cloned().collect();
+    send(ctx, files, MailKind::Patch)
+}
+
+/// The arguments that open `patch` in KoopaGitUDiff (`koopagit-merge /diff:`),
+/// as Apply Patches does.
+fn preview_args(patch: &str) -> Vec<String> {
+    vec![format!("/diff:{patch}")]
+}
+
+/// The Send Patch dialog for `files`, then the mails (`CAppUtils::SendPatchMail`
+/// with `CSendMailPatch`, or `CSendMailCombineable` for `MailKind::Text`).
+/// Returns 0 when the mails went out, 1 on Cancel or a failure.
+pub fn send(ctx: &mut Context, patches: Vec<PathBuf>, kind: MailKind) -> DialogResult<i32> {
     let delivery = Delivery::from_settings(&ctx.settings);
     let dlg = SendMailDialog::new()?;
     dlg.set_dialog_title(ctx.window_title("Send Patch").into());
@@ -152,7 +165,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         .collect();
     let model = Rc::new(VecModel::from(rows));
     dlg.set_patches(ModelRc::from(model.clone()));
-    if let [only] = patches.as_slice()
+    dlg.set_custom_subject(kind == MailKind::Text);
+    if kind == MailKind::Patch
+        && let [only] = patches.as_slice()
         && let Ok(t) = std::fs::read_to_string(only)
     {
         dlg.set_subject(misccmds::parse_patch(&t).subject.into());
@@ -170,6 +185,12 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     if let Some(last) = history.first() {
         dlg.set_to(last.as_str().into());
     }
+    dlg.set_address_history(ModelRc::new(VecModel::from(
+        history
+            .iter()
+            .map(|h| slint::SharedString::from(h.as_str()))
+            .collect::<Vec<_>>(),
+    )));
 
     let request: Rc<RefCell<Option<Request>>> = Rc::default();
     {
@@ -185,12 +206,12 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         let model = model.clone();
         dlg.on_patch_activated(move |i| {
             if let Some(r) = model.row_data(i as usize) {
-                // Opens the patch in the unified-diff viewer.
-                spawn_launcher(
-                    &koopagit_core::launcher::Invocation::new("diff")
-                        .with("path", r.path.as_str())
-                        .with_switch("unified"),
-                );
+                let exe = crate::diffcmd::sibling_exe("koopagit-merge");
+                if let Err(e) = koopagit_core::process::spawn_detached(
+                    std::process::Command::new(exe).args(preview_args(r.path.as_str())),
+                ) {
+                    eprintln!("koopagit: {e}");
+                }
             }
         });
     }
@@ -233,7 +254,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                     subject: d.get_subject().to_string(),
                     attachment: d.get_attachment(),
                     combine: d.get_combine(),
-                    kind: MailKind::Patch,
+                    kind,
                 },
                 files,
             });
@@ -304,6 +325,11 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_opens_as_a_file_in_udiff() {
+        assert_eq!(preview_args("/p/0001 x.patch"), ["/diff:/p/0001 x.patch"]);
+    }
 
     #[test]
     fn mailto_body_lists_attachments() {

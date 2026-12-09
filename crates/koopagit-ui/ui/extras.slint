@@ -6,6 +6,7 @@ import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys, SpaceActivate } from "keys.slint";
+import { EditCombo } from "remote_widgets.slint";
 import { Theme } from "theme.slint";
 
 // IDD_SVNDCOMMITTYPE: caption "SVN Commit Type".
@@ -102,6 +103,11 @@ export component SendMailDialog inherits KoopaWindow {
     in-out property <bool> attachment;
     in-out property <bool> combine;
     in-out property <[MailPatchRow]> patches;
+    // `TortoiseProc\EmailAddress\email*`, most recent first.
+    in property <[string]> address-history;
+    // `m_bCustomSubject` (Request Pull): "Subject:" is enabled whatever
+    // "Combine One Mail" says.
+    in property <bool> custom-subject;
     in property <string> delivery-note;
     in property <string> notice-text;
     callback combine-toggled();
@@ -127,17 +133,19 @@ export component SendMailDialog inherits KoopaWindow {
                     HorizontalLayout {
                         spacing: 8px;
                         Text { text: "To:"; width: 70px; vertical-alignment: center; }
-                        LineEdit {
+                        EditCombo {
                             text <=> root.to;
-                            placeholder-text: "address; address";
+                            items: root.address-history;
+                            placeholder: "address; address";
                             accepted => { root.send(); }
                         }
                     }
                     HorizontalLayout {
                         spacing: 8px;
                         Text { text: "CC:"; width: 70px; vertical-alignment: center; }
-                        LineEdit {
+                        EditCombo {
                             text <=> root.cc;
+                            items: root.address-history;
                             accepted => { root.send(); }
                         }
                     }
@@ -146,7 +154,7 @@ export component SendMailDialog inherits KoopaWindow {
                         Text { text: "Subject:"; width: 70px; vertical-alignment: center; }
                         LineEdit {
                             text <=> root.subject;
-                            enabled: root.combine;
+                            enabled: root.custom-subject || root.combine;
                             accepted => { root.send(); }
                         }
                     }
