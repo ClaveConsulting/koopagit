@@ -505,6 +505,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
             when: When::FailureWith("! [rejected]"),
             invocation: launch("pull"),
             git: Vec::new(),
+            more: Vec::new(),
         },
         PostAction {
             prepare: None,
@@ -512,6 +513,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
             when: When::FailureWith("! [rejected]"),
             invocation: launch("fetch"),
             git: Vec::new(),
+            more: Vec::new(),
         },
         PostAction::on_failure("Push...", launch("push")),
         PostAction::on_success("Request pull...", launch("requestpull")),

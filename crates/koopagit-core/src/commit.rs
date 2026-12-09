@@ -559,7 +559,15 @@ mod tests {
         }
         let modified = repo.status(StatusOptions::default(), &[]).unwrap();
         assert_eq!(modified.len(), names.len());
-        let cmds = crate::fileops::revert(&modified);
+        let targets: Vec<_> = modified
+            .into_iter()
+            .map(|entry| crate::fileops::RevertTarget {
+                entry,
+                is_dir: false,
+                old_is_dir: false,
+            })
+            .collect();
+        let cmds = crate::fileops::revert("HEAD", &targets).unwrap().commands;
         assert!(cmds.len() > 1);
         git.run_all(cmds).unwrap();
         for n in &names {

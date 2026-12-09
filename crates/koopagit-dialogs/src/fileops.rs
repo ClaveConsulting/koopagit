@@ -508,8 +508,58 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
             );
         }
     }
-    let ok = run_job(ctx, "Revert", fileops::revert(&entries), vec![])?;
+    let plan = match fileops::revert("HEAD", &revert_targets(ctx.repo.workdir(), entries)) {
+        Ok(plan) => plan,
+        Err(e) => {
+            msgbox::error("KoopaGit", &e);
+            return Ok(1);
+        }
+    };
+    let post: Vec<PostAction> = handle_submodules(ctx.repo.workdir(), "HEAD", &plan.submodules)
+        .into_iter()
+        .collect();
+    let ok = run_job(ctx, "Revert", plan.commands, post)?;
     Ok(if ok { 0 } else { 1 })
+}
+
+/// The rows to revert with what the working tree holds now: whether the
+/// path, and the old path of a rename, is a folder.
+pub(crate) fn revert_targets(
+    workdir: &Path,
+    entries: Vec<StatusEntry>,
+) -> Vec<fileops::RevertTarget> {
+    entries
+        .into_iter()
+        .map(|entry| fileops::RevertTarget {
+            is_dir: workdir.join(&entry.path).is_dir(),
+            old_is_dir: entry
+                .old_path
+                .as_ref()
+                .is_some_and(|o| workdir.join(o).is_dir()),
+            entry,
+        })
+        .collect()
+}
+
+/// `RevertProgressCommand`'s "Handle submodules" button: one Submodule Diff
+/// from `rev` to the working tree per reverted submodule. `None` when the
+/// revert touched none.
+pub(crate) fn handle_submodules(
+    workdir: &Path,
+    rev: &str,
+    submodules: &[String],
+) -> Option<PostAction> {
+    let mut invocations = submodules.iter().map(|rel| {
+        Invocation::new("diff")
+            .with_switch("submodule")
+            .with("startrev", rev)
+            .with("endrev", crate::subdiff::ZERO_REV)
+            .with_paths([workdir.join(rel)])
+    });
+    let first = invocations.next()?;
+    let mut action = PostAction::on_success("Handle submodules", first);
+    action.more = invocations.collect();
+    Some(action)
 }
 
 // ---------------------------------------------------------------- Resolve
@@ -1142,6 +1192,39 @@ pub fn inaccessible(inv: &Invocation) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(inv: &Invocation) -> Vec<String> {
+        inv.to_args()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn handle_submodules_opens_one_submodule_diff_each() {
+        assert!(handle_submodules(Path::new("/r"), "HEAD", &[]).is_none());
+        let zero = "0".repeat(40);
+        let a = handle_submodules(
+            Path::new("/r"),
+            "HEAD~1",
+            &["lib/a".to_owned(), "b".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(a.label, "Handle submodules");
+        assert!(matches!(a.when, When::Success));
+        assert_eq!(
+            args(&a.invocation),
+            [
+                "/command:diff".to_owned(),
+                format!("/endrev:{zero}"),
+                "/path:/r/lib/a".to_owned(),
+                "/startrev:HEAD~1".to_owned(),
+                "/submodule".to_owned(),
+            ]
+        );
+        assert_eq!(a.more.len(), 1);
+        assert!(args(&a.more[0]).contains(&"/path:/r/b".to_owned()));
+    }
 
     #[test]
     fn file_lists_send_their_help_topic() {

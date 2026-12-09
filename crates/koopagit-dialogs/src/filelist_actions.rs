@@ -1566,24 +1566,19 @@ impl FileListMenu {
                         trash_copies(&backup);
                     }
                     // Amending reverts to the amended commit's parent.
-                    let cmds = if base == "HEAD" {
-                        fileops::revert(&entries)
-                    } else {
-                        let (added, other): (Vec<_>, Vec<_>) = entries
-                            .iter()
-                            .partition(|e| e.action() == StatusAction::Added);
-                        let added: Vec<String> = added.iter().map(|e| e.path.clone()).collect();
-                        let other: Vec<String> = other.iter().map(|e| e.path.clone()).collect();
-                        let mut c = Vec::new();
-                        if !added.is_empty() {
-                            c.extend(listops::unstage_if_present(&added));
+                    let workdir = m.env.borrow().workdir.clone();
+                    let targets = crate::fileops::revert_targets(&workdir, entries.clone());
+                    let plan = match fileops::revert(base, &targets) {
+                        Ok(plan) => plan,
+                        Err(e) => {
+                            crate::msgbox::error("KoopaGit", &e);
+                            return;
                         }
-                        if !other.is_empty() {
-                            c.extend(listops::checkout_from(base, &other));
-                        }
-                        c
                     };
-                    m.progress("Revert", cmds, vec![]);
+                    let post = crate::fileops::handle_submodules(&workdir, base, &plan.submodules)
+                        .into_iter()
+                        .collect();
+                    m.progress("Revert", plan.commands, post);
                 };
                 if modified {
                     self.confirm(

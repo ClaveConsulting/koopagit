@@ -67,14 +67,65 @@ pub fn init(folder: &str, bare: bool) -> Vec<String> {
     a
 }
 
-/// The command lines of `RevertProgressCommand`, in its order: unstage added
-/// files, drop renamed paths, check out from HEAD, re-add deleted files.
-pub fn revert(entries: &[StatusEntry]) -> Vec<Vec<String>> {
+/// One path to revert, with what the working tree holds now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevertTarget {
+    pub entry: StatusEntry,
+    /// The path (the new path of a rename) is a folder now.
+    pub is_dir: bool,
+    /// The old path of a rename is a folder now.
+    pub old_is_dir: bool,
+}
+
+/// The command lines of a revert, and the submodules to diff afterwards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevertPlan {
+    pub commands: Vec<Vec<String>>,
+    /// The submodule paths ("Handle submodules"): the old path of a rename,
+    /// the path otherwise.
+    pub submodules: Vec<String>,
+}
+
+/// The command lines of `RevertProgressCommand` (`CGit::Revert`) to restore
+/// `targets` from `rev`, in its order: unstage added files, drop renamed
+/// paths, check out from `rev`, re-add deleted files; renamed submodules are
+/// moved back with `git mv` last. A rename whose old name is now a folder
+/// stops the whole revert with TortoiseGit's message.
+pub fn revert(rev: &str, targets: &[RevertTarget]) -> std::result::Result<RevertPlan, String> {
     let mut unstage = Vec::new();
     let mut delete = Vec::new();
     let mut checkout = Vec::new();
     let mut readd = Vec::new();
-    for e in entries {
+    let mut moves = Vec::new();
+    let mut submodules = Vec::new();
+    for t in targets {
+        let e = &t.entry;
+        let renamed = e.action() == Action::Renamed;
+        if let (true, Some(old)) = (renamed, &e.old_path) {
+            if t.old_is_dir {
+                return Err(format!(
+                    "Revert failed:\nCannot revert renaming of \"{}\". A directory with the old name \"{old}\" exists.",
+                    e.path
+                ));
+            }
+            if t.is_dir {
+                // A renamed submodule.
+                let mut mv = vec![s("mv")];
+                if e.path.to_lowercase() == old.to_lowercase() {
+                    mv.push(s("-f"));
+                }
+                mv.extend([s("--"), e.path.clone(), old.clone()]);
+                moves.push(mv);
+                moves.extend(with_paths(
+                    &["checkout", "-f", "--end-of-options", rev],
+                    std::slice::from_ref(old),
+                ));
+                submodules.push(old.clone());
+                continue;
+            }
+        } else if t.is_dir {
+            submodules.push(e.path.clone());
+        }
         match e.action() {
             Action::Added | Action::Copied => unstage.push(e.path.clone()),
             Action::Renamed => {
@@ -91,15 +142,19 @@ pub fn revert(entries: &[StatusEntry]) -> Vec<Vec<String>> {
             _ => checkout.push(e.path.clone()),
         }
     }
-    let mut cmds = Vec::new();
-    cmds.extend(with_paths(&["rm", "-f", "--cached"], &unstage));
-    cmds.extend(with_paths(&["rm", "-f", "--ignore-unmatch"], &delete));
-    cmds.extend(with_paths(
-        &["checkout", "-f", "--end-of-options", "HEAD"],
+    let mut commands = Vec::new();
+    commands.extend(with_paths(&["rm", "-f", "--cached"], &unstage));
+    commands.extend(with_paths(&["rm", "-f", "--ignore-unmatch"], &delete));
+    commands.extend(with_paths(
+        &["checkout", "-f", "--end-of-options", rev],
         &checkout,
     ));
-    cmds.extend(with_paths(&["add", "-f"], &readd));
-    cmds
+    commands.extend(with_paths(&["add", "-f"], &readd));
+    commands.extend(moves);
+    Ok(RevertPlan {
+        commands,
+        submodules,
+    })
 }
 
 /// Clean dialog "Clean Type" radios.
@@ -415,22 +470,187 @@ mod tests {
         assert_eq!(clean(&c).join(" "), "clean -fX");
     }
 
+    fn target(e: StatusEntry) -> RevertTarget {
+        RevertTarget {
+            entry: e,
+            is_dir: false,
+            old_is_dir: false,
+        }
+    }
+
+    fn renamed(new: &str, old: &str) -> StatusEntry {
+        StatusEntry {
+            path: new.into(),
+            old_path: Some(old.into()),
+            staged: Some(Action::Renamed),
+            unstaged: None,
+        }
+    }
+
+    fn lines(plan: &RevertPlan) -> Vec<String> {
+        plan.commands.iter().map(|c| c.join(" ")).collect()
+    }
+
     #[test]
     fn revert_order() {
-        let entries = [
-            entry("new.txt", Some(Action::Added), None),
-            entry("mod.txt", None, Some(Action::Modified)),
-            entry("gone.txt", Some(Action::Deleted), None),
+        let targets = [
+            target(entry("new.txt", Some(Action::Added), None)),
+            target(entry("mod.txt", None, Some(Action::Modified))),
+            target(entry("gone.txt", Some(Action::Deleted), None)),
         ];
-        let lines: Vec<String> = revert(&entries).iter().map(|c| c.join(" ")).collect();
+        let plan = revert("HEAD", &targets).unwrap();
         assert_eq!(
-            lines,
+            lines(&plan),
             [
                 "rm -f --cached -- new.txt",
                 "checkout -f --end-of-options HEAD -- mod.txt gone.txt",
                 "add -f -- gone.txt",
             ]
         );
+        assert!(plan.submodules.is_empty());
+        // Amending reverts to the amended commit's parent.
+        let plan = revert("HEAD~1", &targets[1..2]).unwrap();
+        assert_eq!(
+            lines(&plan),
+            ["checkout -f --end-of-options HEAD~1 -- mod.txt"]
+        );
+    }
+
+    #[test]
+    fn revert_moves_a_renamed_submodule_back_last() {
+        let targets = [
+            RevertTarget {
+                entry: renamed("lib/sub2", "lib/sub"),
+                is_dir: true,
+                old_is_dir: false,
+            },
+            target(renamed("b.txt", "a.txt")),
+            target(entry("mod.txt", None, Some(Action::Modified))),
+        ];
+        let plan = revert("HEAD", &targets).unwrap();
+        assert_eq!(
+            lines(&plan),
+            [
+                "rm -f --ignore-unmatch -- b.txt",
+                "checkout -f --end-of-options HEAD -- a.txt mod.txt",
+                "mv -- lib/sub2 lib/sub",
+                "checkout -f --end-of-options HEAD -- lib/sub",
+            ]
+        );
+        assert_eq!(plan.submodules, ["lib/sub"]);
+    }
+
+    #[test]
+    fn revert_of_a_case_only_rename_forces_the_move() {
+        let targets = [RevertTarget {
+            entry: renamed("Sub", "sub"),
+            is_dir: true,
+            old_is_dir: false,
+        }];
+        let plan = revert("HEAD", &targets).unwrap();
+        assert_eq!(
+            lines(&plan),
+            [
+                "mv -f -- Sub sub",
+                "checkout -f --end-of-options HEAD -- sub"
+            ]
+        );
+    }
+
+    #[test]
+    fn revert_refuses_a_rename_whose_old_name_is_a_folder() {
+        let targets = [
+            target(entry("mod.txt", None, Some(Action::Modified))),
+            RevertTarget {
+                entry: renamed("new", "old"),
+                is_dir: false,
+                old_is_dir: true,
+            },
+        ];
+        assert_eq!(
+            revert("HEAD", &targets).unwrap_err(),
+            "Revert failed:\nCannot revert renaming of \"new\". A directory with the old name \"old\" exists."
+        );
+    }
+
+    #[test]
+    fn revert_lists_submodules_to_diff_afterwards() {
+        let targets = [
+            RevertTarget {
+                entry: entry("vendor", None, Some(Action::Modified)),
+                is_dir: true,
+                old_is_dir: false,
+            },
+            target(entry("a.txt", None, Some(Action::Modified))),
+            RevertTarget {
+                entry: renamed("lib2", "lib"),
+                is_dir: true,
+                old_is_dir: false,
+            },
+        ];
+        let plan = revert("HEAD", &targets).unwrap();
+        assert_eq!(plan.submodules, ["vendor", "lib"]);
+        assert_eq!(
+            lines(&plan),
+            [
+                "checkout -f --end-of-options HEAD -- vendor a.txt",
+                "mv -- lib2 lib",
+                "checkout -f --end-of-options HEAD -- lib",
+            ]
+        );
+    }
+
+    #[test]
+    fn live_revert_of_a_renamed_submodule() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| crate::git_cli::Git::new(dir).run(args).unwrap();
+        let init = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["config", "user.name", "Test"]);
+            git(dir, &["config", "user.email", "test@example.com"]);
+            git(dir, &["config", "commit.gpgsign", "false"]);
+        };
+        let upstream = root.path().join("upstream");
+        init(&upstream);
+        std::fs::write(upstream.join("f.txt"), "1\n").unwrap();
+        git(&upstream, &["add", "-A"]);
+        git(&upstream, &["commit", "-q", "-m", "first"]);
+        let sup = root.path().join("super");
+        init(&sup);
+        git(
+            &sup,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                upstream.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        git(&sup, &["commit", "-q", "-m", "add sub"]);
+        git(&sup, &["mv", "sub", "moved"]);
+
+        let repo = Repo::discover(&sup).unwrap();
+        let status = repo
+            .status(crate::status::StatusOptions::default(), &[])
+            .unwrap();
+        let targets: Vec<RevertTarget> = status
+            .into_iter()
+            .map(|e| RevertTarget {
+                is_dir: sup.join(&e.path).is_dir(),
+                old_is_dir: e.old_path.as_ref().is_some_and(|o| sup.join(o).is_dir()),
+                entry: e,
+            })
+            .collect();
+        let plan = revert("HEAD", &targets).unwrap();
+        assert_eq!(plan.submodules, ["sub"], "{:?}", lines(&plan));
+        repo.git().run_all(plan.commands).unwrap();
+        assert!(sup.join("sub/f.txt").is_file());
+        assert!(!sup.join("moved").exists());
+        assert_eq!(git(&sup, &["status", "--porcelain"]), "");
     }
 
     #[test]
