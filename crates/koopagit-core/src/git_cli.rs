@@ -106,6 +106,15 @@ impl Git {
         }
     }
 
+    /// A [`Git`] that runs `exe` instead of the configured git, for tests that need a
+    /// stand-in without setting the process-wide [`GIT_EXE_ENV`].
+    pub fn with_exe(exe: impl Into<PathBuf>, workdir: impl Into<PathBuf>) -> Self {
+        Git {
+            exe: exe.into(),
+            workdir: workdir.into(),
+        }
+    }
+
     pub fn workdir(&self) -> &Path {
         &self.workdir
     }
@@ -397,6 +406,17 @@ fn parse_version(s: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn with_exe_runs_the_given_program_with_the_arguments_unchanged() {
+        let dir = std::env::temp_dir();
+        let git = Git::with_exe("/bin/sh", &dir);
+        let out = git.output(["-c", "echo hi; pwd"]).unwrap();
+        assert!(out.success());
+        assert!(out.stdout.starts_with("hi\n"), "{}", out.stdout);
+        assert_eq!(git.command_line(&["-c", "x"]), "git -c x");
+    }
 
     fn adapt(args: &str, version: (u32, u32)) -> String {
         let args = args.split(' ').map(OsString::from).collect();

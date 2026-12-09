@@ -43,6 +43,7 @@ platform forces a change.
 - **Sync In/Out ChangeList tabs**: filled when the dialog opens or the refs change, from the merge base of the local and remote branch (In: merge base → remote; Out: merge base → local). Upstream fills In ChangeList only after a pull/fetch, from the old and new remote hash. The Conflicts tab is not implemented.
 - **Pull "Merge unrelated histories" and "Reset" post-buttons**: not offered. The post-command buttons launch `/command:` invocations, and TortoiseGit has no command-line form for these two actions.
 - **Fetch/Pull "Launch Rebase After Fetch"** opens `/command:rebase /upstream:<ref>` after the fetch, instead of opening the Rebase dialog in-process.
+- **Abort in the progress and Sync dialogs**: upstream sends Ctrl+C, waits up to 10 s, then terminates the process tree. KoopaGit on Unix sends SIGTERM to git's process group, waits up to 10 s, then sends SIGKILL. On Windows it terminates git's Job Object at once. Reason: KoopaGit's dialogs have no console to send Ctrl+C through, and on Unix SIGTERM is the signal git cleans up its lock files on.
 
 ## Settings dialog
 

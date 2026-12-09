@@ -20,6 +20,7 @@ pub mod filelist_menu;
 pub mod fileops;
 pub mod format;
 pub mod geometry;
+pub mod gitrun;
 pub mod msgbox;
 pub mod osopen;
 pub mod output;
