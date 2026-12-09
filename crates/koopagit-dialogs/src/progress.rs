@@ -8,6 +8,7 @@ use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::output::{OutputBuffer, spawn_reader};
 use crate::{ProgressDialog, spawn_launcher};
 
 /// When a post-command button is offered.
@@ -103,54 +104,6 @@ pub struct ProgressJob {
     pub commands: Vec<Vec<String>>,
     pub post_actions: Vec<PostAction>,
     pub close_on_end: CloseOnEnd,
-}
-
-/// Accumulates git output, honouring `\r` progress updates the way the
-/// TortoiseGit progress log does (the line is overwritten in place).
-#[derive(Debug, Default, Clone)]
-pub struct OutputBuffer {
-    lines: Vec<String>,
-    overwrite_last: bool,
-}
-
-impl OutputBuffer {
-    pub fn push_str(&mut self, chunk: &str) {
-        for (i, segment) in chunk.split('\n').enumerate() {
-            if i > 0 {
-                self.overwrite_last = false;
-                self.lines.push(String::new());
-            }
-            for (j, part) in segment.split('\r').enumerate() {
-                if j > 0 {
-                    self.overwrite_last = true;
-                    if !part.is_empty()
-                        && let Some(last) = self.lines.last_mut()
-                    {
-                        last.clear();
-                    }
-                }
-                if part.is_empty() {
-                    continue;
-                }
-                match self.lines.last_mut() {
-                    Some(last) => last.push_str(part),
-                    None => self.lines.push(part.to_owned()),
-                }
-            }
-        }
-    }
-
-    pub fn push_line(&mut self, line: &str) {
-        if self.lines.last().is_some_and(|l| !l.is_empty()) {
-            self.lines.push(String::new());
-        }
-        self.push_str(line);
-        self.lines.push(String::new());
-    }
-
-    pub fn text(&self) -> String {
-        self.lines.join("\n")
-    }
 }
 
 struct Shared {
@@ -349,23 +302,9 @@ fn run_commands(
         ]
         .into_iter()
         .flatten()
-        .map(|mut r| {
+        .map(|r| {
             let shared = shared.clone();
-            let weak = weak.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = r.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let text = {
-                        let mut s = shared.lock().unwrap();
-                        s.out.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        s.out.text()
-                    };
-                    let _ = weak.upgrade_in_event_loop(move |d| d.set_output(text.into()));
-                }
-            })
+            spawn_reader(r, move |text| shared.lock().unwrap().out.push_str(text))
         })
         .collect();
         shared.lock().unwrap().child = Some(child);
@@ -410,17 +349,5 @@ mod tests {
         assert_eq!(post_caption("Retry"), "&Retry");
         assert_eq!(post_caption("&Commit..."), "&Commit...");
         assert_eq!(post_caption("Pulled Diff"), "Pulled Diff");
-    }
-
-    #[test]
-    fn carriage_returns_overwrite_progress_lines() {
-        let mut b = OutputBuffer::default();
-        b.push_line("git fetch");
-        b.push_str("Receiving objects:  10%\rReceiving objects:  50%");
-        b.push_str("\rReceiving objects: 100%, done.\nFrom x\n");
-        assert_eq!(
-            b.text(),
-            "git fetch\nReceiving objects: 100%, done.\nFrom x\n"
-        );
     }
 }

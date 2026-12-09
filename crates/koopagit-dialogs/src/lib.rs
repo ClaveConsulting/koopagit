@@ -22,6 +22,7 @@ pub mod format;
 pub mod geometry;
 pub mod msgbox;
 pub mod osopen;
+pub mod output;
 pub mod pick;
 pub mod platform;
 pub mod progress;

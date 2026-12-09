@@ -28,7 +28,7 @@ use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogMask};
 use crate::logactions::LogActions;
 use crate::menus::MenuCache;
-use crate::progress::OutputBuffer;
+use crate::output::{OutputBuffer, spawn_reader};
 use crate::remote_util::{merged, remote_branches_of, save, strings, wd_key};
 use crate::selection::{Mods, Selection};
 use crate::{Context, DialogResult, FileListBridge, SyncCommit, SyncDialog, spawn_launcher};
@@ -747,21 +747,12 @@ impl Controller {
                 ]
                 .into_iter()
                 .flatten()
-                .map(|mut r| {
+                .map(|r| {
                     let output = output.clone();
                     let weak = weak.clone();
-                    std::thread::spawn(move || {
-                        let mut buf = [0u8; 4096];
-                        while let Ok(n) = r.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            output
-                                .lock()
-                                .unwrap()
-                                .push_str(&String::from_utf8_lossy(&buf[..n]));
-                            push_text(&weak, &output);
-                        }
+                    spawn_reader(r, move |text| {
+                        output.lock().unwrap().push_str(text);
+                        push_text(&weak, &output);
                     })
                 })
                 .collect();
