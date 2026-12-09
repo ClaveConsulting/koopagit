@@ -34,7 +34,12 @@ with TortoiseGit. `unregister.reg` removes the same keys.
 - Multiple selected paths are passed to `koopagit-proc` through a UTF-16LE
   `/pathfile:` like upstream.
 - Overlays share a one-entry status cache, like TortoiseGit's
-  `g_filepath`/`g_filestatus`; status is computed in-process (no TGitCache
-  equivalent yet; see `docs/divergences.md`).
+  `g_filepath`/`g_filestatus`. The entry expires after one second, so a changed
+  file shows its new overlay after F5. The overlay settings are re-read at most
+  every two seconds. Status is computed in-process (no TGitCache equivalent
+  yet; see `docs/divergences.md`), with no lock held while it runs.
+- A panic in any COM method or DLL export returns `E_UNEXPECTED` (`DllMain`
+  fails the load) instead of unwinding into Explorer. Programs started from
+  the menu get `CREATE_NO_WINDOW`, so no console window opens.
 - Not implemented yet: Windows 11 `IExplorerCommand` menu, right-drag menu,
   menu icons, `GetCommandString` help text.
