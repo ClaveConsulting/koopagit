@@ -146,15 +146,20 @@ fn sync_enter_and_escape_close_unless_running() {
     init();
     let dlg = sync_dialog();
     let (closed, on_close) = counter();
+    let (aborted, on_abort) = counter();
     dlg.on_close_dialog(on_close);
+    dlg.on_abort(on_abort);
     dlg.show().unwrap();
     press(dlg.window(), K::Return);
     press(dlg.window(), K::Escape);
     assert_eq!(closed.get(), 2);
+    assert_eq!(aborted.get(), 0);
+    // While git runs, Escape aborts (`CSyncDlg::OnCancel`); Enter does nothing.
     dlg.set_running(true);
     press(dlg.window(), K::Return);
     press(dlg.window(), K::Escape);
     assert_eq!(closed.get(), 2);
+    assert_eq!(aborted.get(), 1);
 }
 
 #[test]
