@@ -8,6 +8,8 @@
 
 - `FileListMenu::row_info` already reads the index flags of each working-tree row with `Repo::index_flags`. Flagged rows from the new check box therefore get `ASSUMEVALID` / `SKIPWORKTREE` both from `status_flags` and from that lookup. No menu change is needed, as spec §8 says.
 - Add, Revert and Resolve read the numstat once when the dialog opens. With the column chooser, Lines added / Lines removed can become visible later, so `pick_files` keeps the numstat in a cell and reads it on the reload that a chooser change starts.
+- Slint cannot leave Path out of a `for` over `columns`, so `FileList` gets a second model, `chooser` (every allowed column but Path), filled by `FileListMenu` and set by each dialog with `chooser_model()`. The chooser menu sits outside the list's layout as a zero-size `ContextMenuArea`; wrapping the header in it broke the Log's divider drag.
+- `IDS_STATUSLIST_RESETCOLUMNORDER` and `IDS_CONFIRMRESETCOLUMNORDER` are not in upstream's `TortoiseProcENG.rc`, so the spec's stand-in texts are used and recorded in `docs/divergences.md`.
 - `format::short_datetime(time, offset)` takes the offset in seconds. The spec's jiff offset is passed in seconds.
 
 ## Global constraints
