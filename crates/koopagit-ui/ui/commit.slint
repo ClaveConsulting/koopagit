@@ -32,6 +32,8 @@ export component CommitDialog inherits KoopaWindow {
     in-out property <bool> message-only;
     in property <string> stats-text;
     in property <bool> ok-enabled;
+    // The file list is (re)loading on a worker: "Please wait..." in the list.
+    in property <bool> loading;
     in property <[bool]> link-enabled: [true, true, true, true, true, true, true, true, true];
     // 0 Commit, 1 ReCommit, 2 Commit & Push (CommitLastAction)
     in-out property <int> commit-action;
@@ -231,6 +233,7 @@ export component CommitDialog inherits KoopaWindow {
                     list-id: 0;
                     menu-enabled: true;
                     enabled: !root.message-only;
+                    busy: root.loading;
                     toggled(i, c) => { root.row-toggled(i, c); }
                     activated(i) => { root.row-activated(i); }
                 }
