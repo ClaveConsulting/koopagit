@@ -148,19 +148,8 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
 }
 
 /// `/command:help` / `/command:rtfm`: opens the TortoiseGit manual (the
-/// behaviour KoopaGit clones) in the default browser.
+/// behaviour KoopaGit clones) in the default browser, at its front page.
 pub fn help() -> DialogResult<i32> {
-    let url = "https://tortoisegit.org/docs/tortoisegit/";
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    if koopagit_core::process::spawn_detached(std::process::Command::new(opener).arg(url)).is_err()
-    {
-        msgbox::info("KoopaGit", url);
-    }
+    crate::help::open("");
     Ok(0)
 }
