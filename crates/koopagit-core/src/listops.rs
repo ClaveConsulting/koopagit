@@ -1,7 +1,7 @@
 //! Git command lines behind the file-list context menu
 //! (`CGitStatusListCtrl` actions, spec-menus §1.6).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::compare::TreeBlob;
 use crate::git_cli::Git;
@@ -98,18 +98,33 @@ pub fn resolve_side(theirs: bool, paths: &[String]) -> Vec<Vec<String>> {
     ]
 }
 
-/// The contents of `path` at `rev` (`git show <rev>:<path>`).
-pub fn blob_at(git: &Git, rev: &str, path: &str) -> Result<Vec<u8>> {
-    let out = git.command(["show", &format!("{rev}:{path}")]).output()?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(crate::Error::GitFailed {
-            args: format!("show {rev}:{path}"),
+/// Saves `path` at `rev` to `dest` ("Save revision to"): streams `git show
+/// <rev>:<path>` into `<dest>.koopagit-tmp`, then renames it over `dest`. On
+/// failure the temporary file is removed and `dest` is left as it was.
+pub fn save_blob(git: &Git, rev: &str, path: &str, dest: &Path) -> Result<()> {
+    let mut tmp = dest.as_os_str().to_owned();
+    tmp.push(".koopagit-tmp");
+    let tmp = PathBuf::from(tmp);
+    let file = std::fs::File::create(&tmp)?;
+    let spec = format!("{rev}:{path}");
+    let res = git
+        .command(["show", &spec])
+        .stdout(file)
+        .stderr(std::process::Stdio::piped())
+        .output();
+    let res = match res {
+        Ok(out) if out.status.success() => std::fs::rename(&tmp, dest).map_err(Into::into),
+        Ok(out) => Err(crate::Error::GitFailed {
+            args: format!("show {spec}"),
             code: out.status.code(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        }),
+        Err(e) => Err(e.into()),
+    };
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    res
 }
 
 /// The most characters of paths one batched command line carries. Windows
@@ -343,7 +358,9 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "a\n"
         );
-        assert_eq!(blob_at(&git, "HEAD", "a.txt").unwrap(), b"a\n");
+        let out = dir.path().join("saved.txt");
+        save_blob(&git, "HEAD", "a.txt", &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"a\n");
         git.run(unstage_if_present(&[s("nope.txt")])).unwrap();
 
         // A conflict resolved with "theirs".
@@ -539,5 +556,19 @@ mod tests {
             "edited\n"
         );
         assert!(!wt.path().join("sub").exists(), "folders are skipped");
+    }
+
+    #[test]
+    fn failed_save_keeps_the_destination() {
+        let (dir, repo) = fixture();
+        let dest = dir.path().join("keep.txt");
+        std::fs::write(&dest, "old\n").unwrap();
+        let err = save_blob(&repo.git(), "no-such-rev", "a.txt", &dest).unwrap_err();
+        assert!(matches!(err, crate::Error::GitFailed { .. }), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old\n");
+        assert!(!dir.path().join("keep.txt.koopagit-tmp").exists());
+        save_blob(&repo.git(), "HEAD", "a.txt", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "a\n");
+        assert!(!dir.path().join("keep.txt.koopagit-tmp").exists());
     }
 }
