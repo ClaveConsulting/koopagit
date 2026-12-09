@@ -188,6 +188,7 @@ pub fn export(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     };
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Export"),
         git: Git::new(&job.cwd),
         commands: vec![extras::export_args(&job.file, &job.version)],
@@ -433,6 +434,7 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
     let _ = ctx.settings.save();
 
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Format Patch"),
         git: ctx.repo.git(),
         commands: vec![args],

@@ -500,12 +500,14 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
     let launch = |c: &str| Invocation::new(c).with_paths([snap.workdir.clone()]);
     let mut post = vec![
         PostAction {
+            prepare: None,
             label: "Pull...".into(),
             when: When::FailureWith("! [rejected]"),
             invocation: launch("pull"),
             git: Vec::new(),
         },
         PostAction {
+            prepare: None,
             label: "Fetch...".into(),
             when: When::FailureWith("! [rejected]"),
             invocation: launch("fetch"),
@@ -525,6 +527,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
         ));
     }
     state.borrow_mut().job = Some(ProgressJob {
+        prepare: None,
         title: snap.title.clone(),
         git: repo.git(),
         commands: commands_list,

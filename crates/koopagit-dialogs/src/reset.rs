@@ -119,6 +119,7 @@ pub fn show(
                 }
             }
             let job = ProgressJob {
+                prepare: None,
                 title: crate::window_title(&workdir, "Reset"),
                 git,
                 commands: vec![commands::reset(kind, &rev)],

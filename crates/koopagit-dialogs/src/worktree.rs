@@ -170,6 +170,7 @@ pub fn new_worktree(ctx: &mut Context, target: Option<String>) -> DialogResult<i
         ));
     }
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("New Worktree"),
         git: ctx.repo.git(),
         commands: vec![extras::worktree_add_args(&add)],
@@ -468,6 +469,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
             };
             let reload = reload.clone();
             let job = ProgressJob {
+                prepare: None,
                 title: "Remove worktree".to_owned(),
                 git: koopagit_core::git_cli::Git::new(&workdir),
                 commands,
@@ -486,6 +488,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_prune(move || {
             let reload = reload.clone();
             let job = ProgressJob {
+                prepare: None,
                 title: "Prune worktrees".to_owned(),
                 git: koopagit_core::git_cli::Git::new(&workdir),
                 commands: vec![vec!["worktree".to_owned(), "prune".to_owned()]],

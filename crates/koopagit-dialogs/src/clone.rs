@@ -159,6 +159,7 @@ pub fn run(cwd: &Path, inv: &Invocation, settings: &Settings) -> DialogResult<i3
         .with("url", o.url.clone())
         .with_switch("exactpath");
     let job = ProgressJob {
+        prepare: None,
         title: crate::window_title(&target, "Clone"),
         git: Git::new(existing_ancestor(&target)),
         commands: vec![commands::clone(&o)],

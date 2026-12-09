@@ -1,10 +1,11 @@
 //! `/command:commit` — `CCommitDlg` and `CAppUtils::Commit`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use koopagit_core::Repo;
 use koopagit_core::commit::{self, AuthorDate, CommitOptions, CommitRow};
 use koopagit_core::launcher::CloseOnEnd;
 use koopagit_core::settings::{keys, workdir_key};
@@ -15,6 +16,7 @@ use crate::filelist::{self, CheckLink, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, restore_all};
 use crate::filelist_menu::PopMask;
 use crate::progress::{PostAction, ProgressJob};
+use crate::worker::{Emit, LatestWorker};
 use crate::{CommitDialog, Context, DialogResult, FileListBridge, msgbox, spawn_launcher};
 
 /// The split-button entries (`CommitLastAction`).
@@ -194,6 +196,7 @@ fn push_after_commit(ctx: &Context, amend: bool) -> DialogResult {
         ..Default::default()
     });
     crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Push"),
         git: ctx.repo.git(),
         commands: cmd,
@@ -220,16 +223,53 @@ fn whole_project_key(ctx: &Context) -> String {
     )
 }
 
+/// Sets `checked` on every row of `rows` that is in range (Space on a
+/// selection, or one checkbox click).
+pub(crate) fn set_checked(items: &mut [Item], rows: &[usize], checked: bool) {
+    for &row in rows {
+        if let Some(item) = items.get_mut(row) {
+            item.checked = checked;
+        }
+    }
+}
+
+/// One file-list load, made of plain values read on the UI thread.
+#[derive(Debug, Clone, Default)]
+struct LoadRequest {
+    /// Repository-relative paths; empty for the whole project.
+    filters: Vec<String>,
+    show_unversioned: bool,
+    amend: bool,
+    has_head: bool,
+    /// `SelectFilesForCommit`.
+    select_files: bool,
+    /// `AutoSelectMissingFiles`.
+    skip_missing: bool,
+    /// Find out whether unversioned files exist when the list comes back empty
+    /// (the first load's "No files were changed" notice).
+    check_unversioned: bool,
+    /// The dialog's first load: the default check marks are kept as loaded.
+    first: bool,
+}
+
+/// What a load gives back to the UI thread.
+#[derive(Debug, Default)]
+struct Loaded {
+    items: Vec<Item>,
+    numstat: HashMap<String, (u32, u32)>,
+    has_unversioned: bool,
+    first: bool,
+}
+
 /// Loads the file list (`StatusThread`): changes under the selected paths plus
 /// every staged change, optionally unversioned files; in amend mode also the
-/// files of the last commit.
-fn load_items(ctx: &Context, show_unversioned: bool, whole: bool, amend: bool) -> Vec<Item> {
-    let filters = if whole { vec![] } else { selected(ctx) };
-    let entries = ctx
-        .repo
+/// files of the last commit. Runs on the dialog's worker thread.
+fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
+    let filters = &req.filters;
+    let entries = repo
         .status(
             StatusOptions {
-                unversioned: show_unversioned,
+                unversioned: req.show_unversioned,
                 ignored: false,
             },
             &[],
@@ -245,8 +285,8 @@ fn load_items(ctx: &Context, show_unversioned: bool, whole: bool, amend: bool) -
         .into_iter()
         .filter(|e| in_filter(&e.path) || e.staged.is_some())
         .collect();
-    if amend
-        && let Ok(out) = ctx.repo.git().run([
+    if req.amend
+        && let Ok(out) = repo.git().run([
             "diff-tree",
             "--no-commit-id",
             "--name-status",
@@ -255,9 +295,10 @@ fn load_items(ctx: &Context, show_unversioned: bool, whole: bool, amend: bool) -
             "HEAD",
         ])
     {
+        let mut seen: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
         let mut it = out.split('\0');
         while let (Some(st), Some(path)) = (it.next(), it.next()) {
-            if path.is_empty() || entries.iter().any(|e| e.path == path) {
+            if path.is_empty() || !seen.insert(path.to_owned()) {
                 continue;
             }
             let action = match st.chars().next() {
@@ -274,23 +315,72 @@ fn load_items(ctx: &Context, show_unversioned: bool, whole: bool, amend: bool) -
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let select = ctx.settings.bool(keys::SELECT_FILES_FOR_COMMIT, true);
-    let skip_missing = ctx.settings.bool(keys::AUTOSELECT_MISSING_FILES, false);
-    entries
+    let items: Vec<Item> = entries
         .into_iter()
         .map(|entry| {
             let action = entry.action();
-            let is_dir = ctx.repo.workdir().join(&entry.path).is_dir();
-            let checked = select
+            let is_dir = repo.workdir().join(&entry.path).is_dir();
+            let checked = req.select_files
                 && action != Action::Unversioned
-                && !(skip_missing && action == Action::Missing);
+                && !(req.skip_missing && action == Action::Missing);
             Item {
                 entry,
                 checked,
                 is_dir,
             }
         })
-        .collect()
+        .collect();
+    let numstat = if req.has_head {
+        // A git failure leaves the line-count columns empty.
+        repo.numstat(if req.amend { "HEAD~1" } else { "HEAD" })
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let has_unversioned = req.check_unversioned
+        && items.is_empty()
+        && !repo
+            .status(StatusOptions::with_unversioned(), filters)
+            .unwrap_or_default()
+            .is_empty();
+    Loaded {
+        items,
+        numstat,
+        has_unversioned,
+        first: req.first,
+    }
+}
+
+/// Whether the first load's "No files were changed" notice is shown:
+/// `loaded` is (first load, unversioned files exist). The load can finish
+/// after the user opened another question (Cancel, Restore); that one stays.
+fn wants_unversioned_notice(
+    loaded: &(bool, bool),
+    list_empty: bool,
+    merge_active: bool,
+    show_unversioned: bool,
+    pending: Pending,
+) -> bool {
+    let (first, has_unversioned) = *loaded;
+    first
+        && has_unversioned
+        && list_empty
+        && !merge_active
+        && !show_unversioned
+        && pending == Pending::None
+}
+
+/// Gives the freshly loaded items the check marks they have now, by path.
+fn keep_checks(items: &mut [Item], current: &[Item]) {
+    let old: HashMap<&str, bool> = current
+        .iter()
+        .map(|i| (i.entry.path.as_str(), i.checked))
+        .collect();
+    for item in items {
+        if let Some(c) = old.get(item.entry.path.as_str()) {
+            item.checked = *c;
+        }
+    }
 }
 
 fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
@@ -335,13 +425,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     dlg.set_message(initial.clone().into());
 
     let state = Rc::new(RefCell::new(State {
-        items: load_items(ctx, show_unversioned, whole, false),
-        numstat: if has_head {
-            // A git failure leaves the line-count columns empty.
-            repo.numstat("HEAD").unwrap_or_default()
-        } else {
-            HashMap::new()
-        },
+        items: Vec::new(),
+        numstat: HashMap::new(),
         amend_message: String::new(),
         no_amend_message: String::new(),
         template,
@@ -420,6 +505,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         Rc::new(move |rebuild: bool| {
             let Some(d) = weak.upgrade() else { return };
             let st = state.borrow();
+            // While the list loads nothing can be committed or checked by link.
+            let loading = d.get_loading();
             if rebuild {
                 let rows: Vec<crate::FileRow> = st
                     .items
@@ -432,57 +519,142 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
             d.set_stats_text(filelist::stats_text(&st.items).into());
             let enabled: Vec<bool> = CheckLink::ALL
                 .iter()
-                .map(|l| st.items.iter().any(|i| l.matches(i)))
+                .map(|l| !loading && st.items.iter().any(|i| l.matches(i)))
                 .collect();
             d.set_link_enabled(ModelRc::new(VecModel::from(enabled)));
             let any_checked = st.items.iter().any(|i| i.checked);
-            d.set_ok_enabled(commit::can_commit(
-                d.get_message().as_str(),
-                min_size,
-                d.get_message_only(),
-                any_checked,
-                false,
-                merge_active,
-            ));
+            d.set_ok_enabled(
+                !loading
+                    && commit::can_commit(
+                        d.get_message().as_str(),
+                        min_size,
+                        d.get_message_only(),
+                        any_checked,
+                        false,
+                        merge_active,
+                    ),
+            );
         })
     };
     sync(true);
 
-    if state.borrow().items.is_empty() && !merge_active && !show_unversioned {
-        let has_unversioned = !repo
-            .status(StatusOptions::with_unversioned(), &selected(ctx))
-            .unwrap_or_default()
-            .is_empty();
-        if has_unversioned {
-            notice(
-                &dlg,
-                &state,
-                Pending::None,
-                "No files were changed or added since\nthe last commit.\nDo you want to see the unversioned files?",
-                &[],
-                false,
-            );
-        }
-    }
+    // The list loads on one worker (`StatusThread`); the newest request wins.
+    let worker = {
+        let state = state.clone();
+        let sync = sync.clone();
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        Rc::new(LatestWorker::spawn(
+            move || Repo::discover(&workdir).ok(),
+            |repo: &mut Option<Repo>, req: LoadRequest, emit: &Emit<Loaded>| {
+                emit.send(match repo {
+                    Some(r) => load_items(r, &req),
+                    None => Loaded {
+                        first: req.first,
+                        ..Loaded::default()
+                    },
+                });
+            },
+            move |loaded: Loaded| {
+                let Some(d) = weak.upgrade() else { return };
+                let loaded_flags = (loaded.first, loaded.has_unversioned);
+                let mut items = loaded.items;
+                {
+                    let mut st = state.borrow_mut();
+                    if !loaded.first {
+                        // The marks as they are now: a click during the load is kept.
+                        keep_checks(&mut items, &st.items);
+                    }
+                    st.items = items;
+                    st.numstat = loaded.numstat;
+                }
+                d.set_loading(false);
+                sync(true);
+                let st = state.borrow();
+                let ask = wants_unversioned_notice(
+                    &loaded_flags,
+                    st.items.is_empty(),
+                    merge_active,
+                    d.get_show_unversioned(),
+                    st.pending,
+                );
+                drop(st);
+                if ask {
+                    notice(
+                        &d,
+                        &state,
+                        Pending::None,
+                        "No files were changed or added since\nthe last commit.\nDo you want to see the unversioned files?",
+                        &[],
+                        false,
+                    );
+                }
+            },
+        ))
+    };
+    let request = {
+        let weak = dlg.as_weak();
+        let sync = sync.clone();
+        let rel_paths = selected(ctx);
+        let select_files = ctx.settings.bool(keys::SELECT_FILES_FOR_COMMIT, true);
+        let skip_missing = ctx.settings.bool(keys::AUTOSELECT_MISSING_FILES, false);
+        Rc::new(move |first: bool| {
+            let Some(d) = weak.upgrade() else { return };
+            let show_unversioned = d.get_show_unversioned();
+            let req = LoadRequest {
+                filters: if d.get_whole_project() {
+                    vec![]
+                } else {
+                    rel_paths.clone()
+                },
+                show_unversioned,
+                amend: d.get_amend(),
+                has_head,
+                select_files,
+                skip_missing,
+                check_unversioned: first && !merge_active && !show_unversioned,
+                first,
+            };
+            d.set_loading(true);
+            sync(false);
+            worker.submit(req);
+        })
+    };
+    request(true);
 
     {
         let sync = sync.clone();
         dlg.on_options_changed(move || sync(false));
     }
-    {
+    // A checkbox click and Space both end here: one sync per batch.
+    let toggle_rows = {
         let state = state.clone();
         let sync = sync.clone();
-        dlg.on_row_toggled(move |i, checked| {
-            if let Some(item) = state.borrow_mut().items.get_mut(i as usize) {
-                item.checked = checked;
-            }
+        Rc::new(move |rows: &[usize], checked: bool| {
+            set_checked(&mut state.borrow_mut().items, rows, checked);
             sync(false);
+        })
+    };
+    {
+        let toggle_rows = toggle_rows.clone();
+        dlg.on_row_toggled(move |i, checked| {
+            if let Ok(i) = usize::try_from(i) {
+                toggle_rows(&[i], checked);
+            }
         });
+    }
+    {
+        let toggle_rows = toggle_rows.clone();
+        list_menu.set_on_toggle(move |rows, checked| toggle_rows(rows, checked));
     }
     {
         let state = state.clone();
         let sync = sync.clone();
+        let weak = dlg.as_weak();
         dlg.on_check_links(move |i, shift| {
+            if weak.upgrade().is_none_or(|d| d.get_loading()) {
+                return;
+            }
             if let Some(link) = CheckLink::ALL.get(i as usize) {
                 link.apply(&mut state.borrow_mut().items, shift);
             }
@@ -502,48 +674,10 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         });
     }
     {
-        let state = state.clone();
-        let sync = sync.clone();
-        let weak = dlg.as_weak();
-        let ctx_paths = ctx.paths.clone();
-        let repo_dir = repo.workdir().to_owned();
-        let settings = ctx.settings.clone();
-        dlg.on_refresh(move || {
-            let Some(d) = weak.upgrade() else { return };
-            let Ok(repo) = koopagit_core::Repo::discover(&repo_dir) else {
-                return;
-            };
-            let tmp = Context {
-                repo,
-                settings: settings.clone(),
-                invocation: koopagit_core::launcher::Invocation::new("commit"),
-                paths: ctx_paths.clone(),
-            };
-            let old: HashMap<String, bool> = state
-                .borrow()
-                .items
-                .iter()
-                .map(|i| (i.entry.path.clone(), i.checked))
-                .collect();
-            let mut items = load_items(
-                &tmp,
-                d.get_show_unversioned(),
-                d.get_whole_project(),
-                d.get_amend(),
-            );
-            for item in &mut items {
-                if let Some(c) = old.get(&item.entry.path) {
-                    item.checked = *c;
-                }
-            }
-            let base = if d.get_amend() { "HEAD~1" } else { "HEAD" };
-            let mut st = state.borrow_mut();
-            st.items = items;
-            // A git failure leaves the line-count columns empty.
-            st.numstat = tmp.repo.numstat(base).unwrap_or_default();
-            drop(st);
-            sync(true);
-        });
+        // F5, the check boxes, the amend toggle and the reload after each
+        // list action: all on the worker.
+        let request = request.clone();
+        dlg.on_refresh(move || request(false));
     }
     {
         let state = state.clone();
@@ -724,19 +858,13 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     Ok(decision)
 }
 
-/// Enter diffs every selected row and Space checks them, through the same
-/// callbacks as a double-click and a checkbox click.
+/// Enter diffs every selected row, through the same callback as a
+/// double-click. (Space is wired to the batch toggle in `show`.)
 fn wire_list_keys(dlg: &CommitDialog, list_menu: &FileListMenu) {
     let weak = dlg.as_weak();
     list_menu.set_on_activate(move |row| {
         if let Some(d) = weak.upgrade() {
             d.invoke_row_activated(row as i32);
-        }
-    });
-    let weak = dlg.as_weak();
-    list_menu.set_on_toggle(move |row, checked| {
-        if let Some(d) = weak.upgrade() {
-            d.invoke_row_toggled(row as i32, checked);
         }
     });
 }
@@ -793,6 +921,10 @@ fn clear_notice(d: &CommitDialog, state: &Rc<RefCell<State>>) {
 
 /// `CCommitDlg::OnOK`: validation in upstream order, then build the job.
 fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
+    // A keyboard shortcut must not commit a half-loaded list.
+    if d.get_loading() {
+        return;
+    }
     let confirmed = state.borrow().confirmed.clone();
     let items = state.borrow().items.clone();
     let message_only = d.get_message_only();
@@ -998,6 +1130,7 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
     state.borrow_mut().decision = Some(Decision {
         action,
         job: ProgressJob {
+            prepare: None,
             title: ci.title.clone(),
             git: koopagit_core::git_cli::Git::new(&ci.workdir),
             commands,
@@ -1013,4 +1146,126 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
         message_file: file,
     });
     let _ = d.hide();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(path: &str) -> Item {
+        Item {
+            entry: StatusEntry {
+                path: path.into(),
+                old_path: None,
+                staged: None,
+                unstaged: Some(Action::Modified),
+            },
+            checked: false,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn set_checked_batch_matches_one_row_at_a_time() {
+        let base: Vec<Item> = ["a", "b", "c", "d"].iter().map(|p| item(p)).collect();
+        let rows = [2, 0, 9, 3];
+        let mut batch = base.clone();
+        set_checked(&mut batch, &rows, true);
+        let mut single = base.clone();
+        for r in rows {
+            set_checked(&mut single, &[r], true);
+        }
+        let flags = |v: &[Item]| v.iter().map(|i| i.checked).collect::<Vec<_>>();
+        assert_eq!(flags(&batch), flags(&single));
+        assert_eq!(flags(&batch), [true, false, true, true]);
+        set_checked(&mut batch, &[0, 3], false);
+        assert_eq!(flags(&batch), [false, false, true, false]);
+    }
+
+    #[test]
+    fn amend_load_adds_head_files_once_and_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        let commit = |msg: &str| {
+            git.run([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                msg,
+            ])
+            .unwrap();
+        };
+        // `diff-tree HEAD` lists the last commit's files against its parent.
+        commit("root");
+        for f in ["b.txt", "a.txt", "c.txt"] {
+            std::fs::write(dir.path().join(f), "one\n").unwrap();
+        }
+        git.run(["add", "--", "."]).unwrap();
+        commit("first");
+        // a.txt is also changed in the working tree; z.txt is new and staged.
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        std::fs::write(dir.path().join("z.txt"), "new\n").unwrap();
+        git.run(["add", "--", "z.txt"]).unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = LoadRequest {
+            amend: true,
+            has_head: true,
+            select_files: true,
+            ..LoadRequest::default()
+        };
+        let loaded = load_items(&repo, &req);
+        let paths: Vec<&str> = loaded.items.iter().map(|i| i.entry.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt", "c.txt", "z.txt"]);
+        assert!(loaded.items.iter().all(|i| i.checked));
+        // Without amend only the status is listed.
+        let plain = load_items(
+            &repo,
+            &LoadRequest {
+                amend: false,
+                ..req
+            },
+        );
+        let paths: Vec<&str> = plain.items.iter().map(|i| i.entry.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "z.txt"]);
+        assert!(!plain.has_unversioned);
+    }
+
+    #[test]
+    fn reload_keeps_current_check_marks() {
+        let mut fresh: Vec<Item> = ["a", "b", "c"].iter().map(|p| item(p)).collect();
+        let mut now: Vec<Item> = ["a", "b"].iter().map(|p| item(p)).collect();
+        now[1].checked = true;
+        fresh[0].checked = true;
+        keep_checks(&mut fresh, &now);
+        let flags: Vec<bool> = fresh.iter().map(|i| i.checked).collect();
+        assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn unversioned_notice_keeps_an_open_question() {
+        let ok = |pending| wants_unversioned_notice(&(true, true), true, false, false, pending);
+        assert!(ok(Pending::None));
+        assert!(!ok(Pending::Cancel));
+        assert!(!ok(Pending::Restore));
+        assert!(!wants_unversioned_notice(
+            &(false, true),
+            true,
+            false,
+            false,
+            Pending::None
+        ));
+        assert!(!wants_unversioned_notice(
+            &(true, true),
+            true,
+            false,
+            true,
+            Pending::None
+        ));
+    }
 }

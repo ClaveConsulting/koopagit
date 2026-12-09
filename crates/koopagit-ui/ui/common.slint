@@ -176,6 +176,10 @@ export component FileList inherits Rectangle {
     // Column captions (FileDiffDlg uses "File" / "Action").
     in property <string> path-header: "Path";
     in property <string> status-header: "Status";
+    // While the status loads (IDS_STATUSLIST_BUSYMSG): the rows are hidden and
+    // keep their selection; clicks, Enter, Space and the context menu do nothing.
+    in property <bool> busy: false;
+    in property <string> busy-text: "Please wait...";
     in-out property <int> current: -1;
     callback toggled(int, bool);
     callback activated(int);
@@ -233,20 +237,21 @@ export component FileList inherits Rectangle {
                     return reject;
                 }
                 if (e.text == Key.Return) {
-                    if (!FileListBridge.activate(root.list-id) && root.current >= 0) { root.activated(root.current); }
+                    if (!root.busy && !FileListBridge.activate(root.list-id) && root.current >= 0) { root.activated(root.current); }
                     return accept;
                 }
                 if (e.text == " " && root.checkable) {
-                    if (root.enabled) { FileListBridge.space(root.list-id); }
+                    if (root.enabled && !root.busy) { FileListBridge.space(root.list-id); }
                     return accept;
                 }
                 if (e.text == Key.Delete) {
-                    FileListBridge.delete(root.list-id, e.modifiers.shift);
+                    if (!root.busy) { FileListBridge.delete(root.list-id, e.modifiers.shift); }
                     return accept;
                 }
                 reject
             }
             ListView {
+                visible: !root.busy;
                 for row[i] in root.rows: Rectangle {
                     height: Theme.row-height;
                     RowBackground {
@@ -304,5 +309,14 @@ export component FileList inherits Rectangle {
                 }
             }
         }
+    }
+    if root.busy: Text {
+        text: root.busy-text;
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        color: Theme.faint;
     }
 }

@@ -659,6 +659,7 @@ impl Actions {
 
     fn job(&self, title: &str, commands: Vec<Vec<String>>) {
         let job = ProgressJob {
+            prepare: None,
             title: crate::window_title(&self.workdir, title),
             git: self.git(),
             commands,
@@ -1075,6 +1076,7 @@ fn delete_remote_tags(workdir: PathBuf, remote: &str) {
             }
             if !cmds.is_empty() {
                 let job = ProgressJob {
+                    prepare: None,
                     title: crate::window_title(&workdir, "Delete remote tags"),
                     git: Git::new(&workdir),
                     commands: cmds,

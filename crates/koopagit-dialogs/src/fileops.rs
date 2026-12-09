@@ -13,10 +13,11 @@ use koopagit_core::status::{Action, StatusEntry, StatusOptions};
 use koopagit_core::{Repo, git_cli::Git};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
+use crate::commit::set_checked;
 use crate::filelist::{self, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu};
 use crate::filelist_menu::PopMask;
-use crate::progress::{PostAction, When};
+use crate::progress::{PostAction, Prepare, When};
 use crate::refs::run_job;
 use crate::{
     CleanDialog, Context, CreateRepoDialog, DialogResult, FileListBridge, FileListDialog,
@@ -87,17 +88,11 @@ fn pick_files(
         std::slice::from_ref(&list_menu),
     );
     {
-        // Enter diffs every selected row; Space checks them (spec-keyboard §1.1).
+        // Enter diffs every selected row (spec-keyboard §1.1).
         let weak = dlg.as_weak();
         list_menu.set_on_activate(move |row| {
             if let Some(d) = weak.upgrade() {
                 d.invoke_row_activated(row as i32);
-            }
-        });
-        let weak = dlg.as_weak();
-        list_menu.set_on_toggle(move |row, checked| {
-            if let Some(d) = weak.upgrade() {
-                d.invoke_row_toggled(row as i32, checked);
             }
         });
     }
@@ -120,18 +115,27 @@ fn pick_files(
         })
     };
     sync();
-    {
+    // A checkbox click and Space (all selected rows at once) both end here;
+    // the stats text is updated once per batch.
+    let toggle_rows = {
         let items = items.clone();
         let weak = dlg.as_weak();
-        dlg.on_row_toggled(move |i, c| {
-            if let Some(it) = items.borrow_mut().get_mut(i as usize) {
-                it.checked = c;
-            }
+        Rc::new(move |rows: &[usize], c: bool| {
+            set_checked(&mut items.borrow_mut(), rows, c);
             if let Some(d) = weak.upgrade() {
                 d.set_stats_text(filelist::stats_text(&items.borrow()).into());
             }
+        })
+    };
+    {
+        let toggle_rows = toggle_rows.clone();
+        dlg.on_row_toggled(move |i, c| {
+            if let Ok(i) = usize::try_from(i) {
+                toggle_rows(&[i], c);
+            }
         });
     }
+    list_menu.set_on_toggle(move |rows, c| toggle_rows(rows, c));
     {
         let items = items.clone();
         let sync = sync.clone();
@@ -304,20 +308,36 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
             When::Success,
             koopagit_core::misccmds::add_executable_args(&files),
         ));
-        let symlinks: Vec<Vec<String>> = files
-            .iter()
-            .take(50)
-            .filter_map(|f| {
-                let blob = ctx.repo.git().run(["hash-object", "-w", "--", f]).ok()?;
-                Some(koopagit_core::misccmds::add_symlink_args(blob.trim(), f))
-            })
-            .collect();
-        if symlinks.len() == files.len() {
-            post.push(PostAction::git("Add as Symlink", When::Success, symlinks));
+        // The files are hashed when the button is clicked, on the follow-up
+        // window's thread (TortoiseGit's button handler does the work).
+        if files.len() <= 50 {
+            post.push(PostAction::prepared(
+                "Add as Symlink",
+                When::Success,
+                Prepare {
+                    build: symlink_commands,
+                    files,
+                },
+            ));
         }
     }
     let ok = run_job(ctx, "Add", fileops::add(&paths), post)?;
     Ok(if ok { 0 } else { 1 })
+}
+
+/// "Add as Symlink": `git hash-object -w` per file, then one
+/// `update-index --add --cacheinfo 120000,<blob>,<file>` per file. The first
+/// failing `hash-object` stops it, so no `update-index` runs.
+fn symlink_commands(git: &Git, files: &[String]) -> Result<Vec<Vec<String>>, String> {
+    files
+        .iter()
+        .map(|f| {
+            let blob = git
+                .run(["hash-object", "-w", "--", f])
+                .map_err(|e| e.to_string())?;
+            Ok(koopagit_core::misccmds::add_symlink_args(blob.trim(), f))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- Revert
@@ -1037,6 +1057,22 @@ pub fn inaccessible(inv: &Invocation) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlink_commands_hash_each_file_or_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join("l"), "target").unwrap();
+        let cmds = symlink_commands(&git, &["l".to_owned()]).unwrap();
+        assert_eq!(cmds.len(), 1);
+        let blob = git.run(["hash-object", "--", "l"]).unwrap();
+        assert_eq!(
+            cmds[0],
+            koopagit_core::misccmds::add_symlink_args(blob.trim(), "l")
+        );
+        assert!(symlink_commands(&git, &["l".to_owned(), "missing".to_owned()]).is_err());
+    }
 
     #[test]
     fn path_filters_and_special_folders() {

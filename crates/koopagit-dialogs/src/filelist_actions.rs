@@ -33,6 +33,19 @@ use crate::progress::{PostAction, ProgressJob};
 use crate::selection::{Mods, Selection};
 use crate::{FileListBridge, FileRow, MenuBlock, keep_alive, msgbox, spawn_launcher};
 
+/// Whether opening `count` diff viewers needs a question first
+/// (`CheckMultipleDiffs`: more than `max(3, NumDiffWarning)`).
+pub fn exceeds_diff_limit(count: usize, setting: u32) -> bool {
+    count > setting.max(3) as usize
+}
+
+/// `IDS_STATUSLIST_WARN_MAXDIFF`.
+pub fn max_diff_text(count: usize) -> String {
+    format!(
+        "You have selected {count} items to show the diff for.\nFor every of these items a new instance of the diff viewer will be started.\nDo you really want to show the diff for so many items at once?"
+    )
+}
+
 /// Copies a "Restore after commit" backup back over `dest`, touches it so the
 /// change is noticed (`CopyFile` + `CPathUtils::Touch`) and removes the backup.
 pub fn restore_backup(backup: &Path, dest: &Path) -> std::io::Result<()> {
@@ -106,9 +119,9 @@ struct Marked {
     rev: Option<String>,
 }
 
-/// A dialog's handler for a row (Enter) and for a row's new check state (Space).
+/// A dialog's handler for a row (Enter) and for the rows' new check state (Space).
 type RowHook = Rc<dyn Fn(usize)>;
-type ToggleHook = Rc<dyn Fn(usize, bool)>;
+type ToggleHook = Rc<dyn Fn(&[usize], bool)>;
 /// A dialog's handler for a new current row (`None`: no current row).
 pub(crate) type CurrentHook = Rc<dyn Fn(Option<usize>)>;
 
@@ -288,9 +301,10 @@ impl FileListMenu {
         *self.on_activate.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// Space changes check marks through `f` (row, checked), as a click on the
-    /// row's checkbox does. Without it Space does nothing.
-    pub fn set_on_toggle(&self, f: impl Fn(usize, bool) + 'static) {
+    /// Space changes check marks through `f` (rows, checked), called once with
+    /// every affected row, as clicks on the rows' checkboxes would. Without it
+    /// Space does nothing.
+    pub fn set_on_toggle(&self, f: impl Fn(&[usize], bool) + 'static) {
         *self.on_toggle.borrow_mut() = Some(Rc::new(f));
     }
 
@@ -379,10 +393,23 @@ impl FileListMenu {
             return false;
         };
         let rows = self.selection.borrow().to_vec();
-        for row in rows {
-            f(row);
-        }
+        self.check_multiple_diffs(rows.len(), move |_| {
+            for row in rows {
+                f(row);
+            }
+        });
         true
+    }
+
+    /// `CGitStatusListCtrl::CheckMultipleDiffs`: runs `then` at once for a few
+    /// diffs, and asks first when `count` exceeds `max(3, NumDiffWarning)`.
+    pub fn check_multiple_diffs(&self, count: usize, then: impl FnOnce(&FileListMenu) + 'static) {
+        let setting = Settings::load_default().dword("NumDiffWarning", 10);
+        if exceeds_diff_limit(count, setting) {
+            self.confirm(&max_diff_text(count), then);
+        } else {
+            then(self);
+        }
     }
 
     /// Space: flips the current row's check mark and gives every selected row
@@ -405,15 +432,20 @@ impl FileListMenu {
         let Some(checked) = model.row_data(current).map(|r| !r.checked) else {
             return;
         };
-        for row in rows {
-            if let Some(mut data) = model.row_data(row) {
-                if data.checked != checked {
-                    data.checked = checked;
-                    model.set_row_data(row, data);
+        let rows: Vec<usize> = rows
+            .into_iter()
+            .filter(|&row| match model.row_data(row) {
+                Some(mut data) => {
+                    if data.checked != checked {
+                        data.checked = checked;
+                        model.set_row_data(row, data);
+                    }
+                    true
                 }
-                f(row, checked);
-            }
-        }
+                None => false,
+            })
+            .collect();
+        f(&rows, checked);
     }
 
     /// Ctrl+C copies the selected relative paths; Ctrl+Shift+C adds the status column.
@@ -668,6 +700,7 @@ impl FileListMenu {
     /// Runs git command lines in a progress window, refreshing the list after.
     fn progress(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
         let job = ProgressJob {
+            prepare: None,
             title: format!("{} - {title}", self.env.borrow().title),
             git: self.git(),
             commands,
@@ -747,17 +780,20 @@ impl FileListMenu {
             }
             A::Commit => spawn_launcher(&Invocation::new("commit").with_paths(fulls)),
             A::Compare => {
-                for full in &fulls {
-                    let inv = Invocation::new("diff").with_paths([full.clone()]);
-                    let inv = match &env.current_version {
-                        None if env.amend => inv.with("startrev", "HEAD~1"),
-                        None => inv,
-                        Some(cv) => inv
-                            .with("startrev", format!("{cv}~1"))
-                            .with("endrev", cv.clone()),
-                    };
-                    spawn_launcher(&inv);
-                }
+                let fulls = fulls.clone();
+                self.check_multiple_diffs(fulls.len(), move |_| {
+                    for full in &fulls {
+                        let inv = Invocation::new("diff").with_paths([full.clone()]);
+                        let inv = match &env.current_version {
+                            None if env.amend => inv.with("startrev", "HEAD~1"),
+                            None => inv,
+                            Some(cv) => inv
+                                .with("startrev", format!("{cv}~1"))
+                                .with("endrev", cv.clone()),
+                        };
+                        spawn_launcher(&inv);
+                    }
+                });
             }
             A::GnuDiff1 => {
                 for full in &fulls {
@@ -781,27 +817,40 @@ impl FileListMenu {
                     } else {
                         cv.clone()
                     };
-                    for full in &fulls {
-                        spawn_launcher(
-                            &Invocation::new("diff")
-                                .with_paths([full.clone()])
-                                .with("startrev", rev.clone()),
-                        );
-                    }
+                    let fulls = fulls.clone();
+                    self.check_multiple_diffs(fulls.len(), move |_| {
+                        for full in &fulls {
+                            spawn_launcher(
+                                &Invocation::new("diff")
+                                    .with_paths([full.clone()])
+                                    .with("startrev", rev.clone()),
+                            );
+                        }
+                    });
                 }
             }
             A::CompareTwoRevisions | A::GnuDiff2Revisions => {
-                if let Some((r1, r2)) = &env.revisions {
-                    for full in &fulls {
-                        let mut inv = Invocation::new("diff").with_paths([full.clone()]);
-                        inv = if action == A::GnuDiff2Revisions {
-                            inv.with("startrev", r2.clone())
-                                .with("endrev", r1.clone())
-                                .with_switch("unified")
-                        } else {
-                            inv.with("startrev", r1.clone()).with("endrev", r2.clone())
-                        };
-                        spawn_launcher(&inv);
+                if let Some((r1, r2)) = env.revisions.clone() {
+                    let count = fulls.len();
+                    let fulls = fulls.clone();
+                    let launch = move |_: &FileListMenu| {
+                        for full in &fulls {
+                            let mut inv = Invocation::new("diff").with_paths([full.clone()]);
+                            inv = if action == A::GnuDiff2Revisions {
+                                inv.with("startrev", r2.clone())
+                                    .with("endrev", r1.clone())
+                                    .with_switch("unified")
+                            } else {
+                                inv.with("startrev", r1.clone()).with("endrev", r2.clone())
+                            };
+                            spawn_launcher(&inv);
+                        }
+                    };
+                    // The unified diff opens no viewer per file and never asks.
+                    if action == A::GnuDiff2Revisions {
+                        launch(self);
+                    } else {
+                        self.check_multiple_diffs(count, launch);
                     }
                 }
             }
@@ -1533,7 +1582,7 @@ mod tests {
             let a = activated.clone();
             menu.set_on_activate(move |r| a.borrow_mut().push(r));
             let t = toggled.clone();
-            menu.set_on_toggle(move |r, c| t.borrow_mut().push((r, c)));
+            menu.set_on_toggle(move |r, c| t.borrow_mut().push((r.to_vec(), c)));
         }
         // Down from nothing focuses the first row; Shift+End extends to the last.
         assert_eq!(menu.key(1, false), 0);
@@ -1541,9 +1590,10 @@ mod tests {
         assert_eq!(menu.selected_rows(), [0, 1, 2]);
         assert!(menu.activate());
         assert_eq!(*activated.borrow(), [0, 1, 2]);
-        // Space on a selected row applies its new state to the whole selection.
+        // Space on a selected row applies its new state to the whole selection,
+        // in one call to the dialog.
         menu.space();
-        assert_eq!(*toggled.borrow(), [(0, true), (1, true), (2, true)]);
+        assert_eq!(*toggled.borrow(), [(vec![0, 1, 2], true)]);
         assert!((0..3).all(|i| model.row_data(i).unwrap().checked));
         assert_eq!(menu.copy_text(false), "a.txt\r\nb.txt\r\nc.txt");
         assert_eq!(
@@ -1567,6 +1617,87 @@ mod tests {
         std::fs::write(dir.path().join("b.txt"), "b").unwrap();
         menu.delete_files(&items[1..2], true).unwrap();
         assert!(!dir.path().join("b.txt").exists());
+    }
+
+    /// What the old per-row Space gave: the current row's state flipped, applied
+    /// to every selected row (or to the current row alone).
+    fn per_row_space(checked: &[bool], selected: &[usize], current: usize) -> Vec<bool> {
+        let mut out = checked.to_vec();
+        let new = !checked[current];
+        let rows = if selected.contains(&current) {
+            selected.to_vec()
+        } else {
+            vec![current]
+        };
+        for r in rows {
+            out[r] = new;
+        }
+        out
+    }
+
+    #[test]
+    fn space_batch_matches_per_row_toggles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut items: Vec<Item> = (0..5)
+            .map(|i| item(&format!("f{i}.txt"), StatusAction::Modified))
+            .collect();
+        for i in [1, 3] {
+            items[i].checked = true;
+        }
+        let before: Vec<bool> = items.iter().map(|i| i.checked).collect();
+        let model = Rc::new(VecModel::from(
+            items
+                .iter()
+                .map(|i| crate::filelist::to_row(i, &HashMap::new()))
+                .collect::<Vec<_>>(),
+        ));
+        let it2 = items.clone();
+        let menu = FileListMenu::new(
+            FileListEnv::working_tree(0, dir.path(), PopMask::COMMIT_DLG, "Commit"),
+            FileListHost {
+                items: Box::new(move || it2.clone()),
+                model: model.clone(),
+                refresh: Box::new(|| {}),
+            },
+        );
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        {
+            let c = calls.clone();
+            menu.set_on_toggle(move |r, v| c.borrow_mut().push((r.to_vec(), v)));
+        }
+        // Space with no current row does nothing.
+        menu.space();
+        assert!(calls.borrow().is_empty());
+        // Select rows 0..=3 with row 0 current (unchecked): all become checked.
+        menu.click(0, Mods::default());
+        menu.click(
+            3,
+            Mods {
+                toggle: false,
+                range: true,
+            },
+        );
+        let current = menu.selection.borrow().current().unwrap();
+        let selected = menu.selected_rows();
+        menu.space();
+        let expect = per_row_space(&before, &selected, current);
+        let got: Vec<bool> = (0..5).map(|i| model.row_data(i).unwrap().checked).collect();
+        assert_eq!(got, expect);
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(calls.borrow()[0], (selected, expect[current]));
+    }
+
+    #[test]
+    fn diff_limit_follows_num_diff_warning() {
+        assert!(!exceeds_diff_limit(10, 10));
+        assert!(exceeds_diff_limit(11, 10));
+        assert!(!exceeds_diff_limit(3, 1));
+        assert!(exceeds_diff_limit(4, 1));
+        assert!(!exceeds_diff_limit(1, 0));
+        assert_eq!(
+            max_diff_text(11),
+            "You have selected 11 items to show the diff for.\nFor every of these items a new instance of the diff viewer will be started.\nDo you really want to show the diff for so many items at once?"
+        );
     }
 
     #[test]

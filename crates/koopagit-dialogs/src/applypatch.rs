@@ -1,14 +1,14 @@
 //! `/command:importpatch` — `CImportPatchDlg` ("Apply Patches"): applies a
 //! series of patch files with `git am`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use koopagit_core::extras::{self, AmControl, AmOptions};
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{ApplyPatchDialog, Context, DialogResult, PatchRow, spawn_launcher};
 
@@ -35,6 +35,10 @@ struct Shared {
     current: usize,
     running: bool,
     log: String,
+    /// Increased by every `log_line`, so a refresh sets the log only when it changed.
+    log_version: u64,
+    /// The `log_version` the dialog last showed.
+    shown_log: Option<u64>,
 }
 
 impl Shared {
@@ -43,6 +47,7 @@ impl Shared {
     }
 
     fn log_line(&mut self, line: &str) {
+        self.log_version += 1;
         self.log.push_str(line);
         if !line.ends_with('\n') {
             self.log.push('\n');
@@ -58,7 +63,38 @@ enum Ask {
     AmActiveOnCancel,
 }
 
-fn refresh(d: &ApplyPatchDialog, sh: &Shared) {
+/// Brings `model` in line with `rows`: only rows that differ are written, and a
+/// changed count replaces them all. Returns the rows written.
+fn sync_rows(model: &VecModel<PatchRow>, rows: &[PatchRow]) -> Vec<usize> {
+    if model.row_count() != rows.len() {
+        model.set_vec(rows.to_vec());
+        return (0..rows.len()).collect();
+    }
+    let mut written = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(row) {
+            model.set_row_data(i, row.clone());
+            written.push(i);
+        }
+    }
+    written
+}
+
+/// `IDS_ERR_FILE_TOOBIG`: patches above 2 MiB are not loaded into the view.
+const MAX_PATCH_VIEW: u64 = 2 * 1024 * 1024;
+
+/// The text the patch view shows for `path`; the size is checked before reading.
+fn patch_text(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_PATCH_VIEW => "The file is too big to be shown.".to_owned(),
+        Ok(_) => std::fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|e| e.to_string()),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn refresh(d: &ApplyPatchDialog, sh: &mut Shared) {
     let rows: Vec<PatchRow> = sh
         .rows
         .iter()
@@ -68,10 +104,20 @@ fn refresh(d: &ApplyPatchDialog, sh: &Shared) {
             state: r.state as i32,
         })
         .collect();
-    d.set_rows(ModelRc::new(VecModel::from(rows)));
+    // The dialog's one model, set at start (`run`).
+    let model = d.get_rows();
+    match model.as_any().downcast_ref::<VecModel<PatchRow>>() {
+        Some(m) => {
+            sync_rows(m, &rows);
+        }
+        None => d.set_rows(ModelRc::new(VecModel::from(rows))),
+    }
     d.set_running(sh.running);
     d.set_finished(sh.finished());
-    d.set_log_text(sh.log.clone().into());
+    if sh.shown_log != Some(sh.log_version) {
+        d.set_log_text(sh.log.as_str().into());
+        sh.shown_log = Some(sh.log_version);
+    }
 }
 
 fn notice(d: &ApplyPatchDialog, text: &str, buttons: &[&str], error: bool) {
@@ -142,7 +188,10 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }));
     let exit = Arc::new(AtomicBool::new(false));
     let ask = Arc::new(Mutex::new(Ask::None));
-    refresh(&dlg, &shared.lock().unwrap());
+    dlg.set_rows(ModelRc::from(std::rc::Rc::new(
+        VecModel::<PatchRow>::default(),
+    )));
+    refresh(&dlg, &mut shared.lock().unwrap());
     let (name, email) = ctx.repo.user_identity();
     let has_identity = !name.is_empty() && !email.is_empty();
 
@@ -154,7 +203,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 r.checked = c;
             }
             if let Some(d) = weak.upgrade() {
-                refresh(&d, &shared.lock().unwrap());
+                refresh(&d, &mut shared.lock().unwrap());
             }
         });
     }
@@ -222,16 +271,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 .get(i as usize)
                 .map(|r| r.path.clone());
             if let Some(p) = path {
-                let text = std::fs::read(&p)
-                    .map(|b| {
-                        // IDS_ERR_FILE_TOOBIG: don't load huge patches into the view.
-                        if b.len() > 2 * 1024 * 1024 {
-                            "The file is too big to be shown.".to_owned()
-                        } else {
-                            String::from_utf8_lossy(&b).into_owned()
-                        }
-                    })
-                    .unwrap_or_else(|e| e.to_string());
+                let text = patch_text(&p);
                 d.set_patch_text(text.into());
                 d.set_tab(0);
             }
@@ -261,7 +301,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 }
             }
             if let Some(d) = weak.upgrade() {
-                refresh(&d, &sh);
+                refresh(&d, &mut sh);
             }
         });
     }
@@ -278,7 +318,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             if let Some(j) = move_row(&mut sh.rows, cur as usize, delta) {
                 d.set_current_row(j as i32);
             }
-            refresh(&d, &sh);
+            refresh(&d, &mut sh);
         };
         if up {
             dlg.on_up(handler);
@@ -300,7 +340,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 }
                 d.set_current_row(-1);
             }
-            refresh(&d, &sh);
+            refresh(&d, &mut sh);
         });
     }
 
@@ -327,8 +367,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 let git = Git::new(&workdir);
                 let push = |shared: &Arc<Mutex<Shared>>| {
                     let shared = shared.clone();
-                    let _ =
-                        weak.upgrade_in_event_loop(move |d| refresh(&d, &shared.lock().unwrap()));
+                    let _ = weak
+                        .upgrade_in_event_loop(move |d| refresh(&d, &mut shared.lock().unwrap()));
                 };
                 loop {
                     let (i, row) = {
@@ -426,7 +466,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 }
             }
             start_thread(opts_of(&d));
-            refresh(&d, &shared.lock().unwrap());
+            refresh(&d, &mut shared.lock().unwrap());
         });
     }
     {
@@ -464,7 +504,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                         }
                         sh.current += 1;
                     }
-                    refresh(&d, &sh);
+                    refresh(&d, &mut sh);
                 }
                 Ask::AmActiveOnCancel => match i {
                     0 => {
@@ -519,6 +559,56 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(name: &str, state: i32) -> PatchRow {
+        PatchRow {
+            checked: true,
+            name: name.into(),
+            state,
+        }
+    }
+
+    #[test]
+    fn rows_update_in_place() {
+        let model = VecModel::from(vec![row("a", 0), row("b", 0), row("c", 0)]);
+        // Only the changed row is written.
+        let written = sync_rows(&model, &[row("a", 0), row("b", 2), row("c", 0)]);
+        assert_eq!(written, [1]);
+        assert_eq!(model.row_data(1).unwrap().state, 2);
+        assert!(sync_rows(&model, &[row("a", 0), row("b", 2), row("c", 0)]).is_empty());
+        // A new count replaces the rows.
+        let written = sync_rows(&model, &[row("a", 0)]);
+        assert_eq!(written, [0]);
+        assert_eq!(model.row_count(), 1);
+    }
+
+    #[test]
+    fn log_is_counted() {
+        let mut sh = Shared::default();
+        let v = sh.log_version;
+        sh.log_line("x");
+        assert_eq!(sh.log_version, v + 1);
+    }
+
+    #[test]
+    fn big_patch_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.patch");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(2 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        // Unreadable: the text can only come from the size check.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        assert_eq!(patch_text(&big), "The file is too big to be shown.");
+        let small = dir.path().join("small.patch");
+        std::fs::write(&small, "diff").unwrap();
+        assert_eq!(patch_text(&small), "diff");
+        assert!(!patch_text(&dir.path().join("none")).is_empty());
+    }
 
     #[test]
     fn moving_rows() {

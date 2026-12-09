@@ -144,6 +144,7 @@ pub fn submodule_add(ctx: &mut Context) -> DialogResult<i32> {
         .push_history(PATH_HISTORY.0, PATH_HISTORY.1, &path, max);
     let _ = ctx.settings.save();
     let ok = crate::progress::run(ProgressJob {
+        prepare: None,
         title: ctx.window_title("Submodule Add"),
         git: ctx.repo.git(),
         commands: vec![extras::submodule_add_args(
