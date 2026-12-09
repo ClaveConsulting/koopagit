@@ -1,6 +1,7 @@
 //! Remote-related queries and command lines used by the Push, Pull/Fetch,
 //! Sync and Clone dialogs (`CPushDlg`, `CPullFetchDlg`, `CSyncDlg`, `CCloneDlg`).
 
+use crate::gitconfig::ConfigMap;
 use crate::{Error, Repo, Result};
 
 /// One row of the Sync dialog's "In Commits" / "Out Commits" lists.
@@ -24,10 +25,10 @@ impl Repo {
     }
 
     /// The effective configuration in one `git config --list -z`.
-    pub fn config_list(&self) -> crate::gitconfig::ConfigMap {
+    pub fn config_list(&self) -> ConfigMap {
         self.git()
             .run(["config", "--list", "-z"])
-            .map(|out| crate::gitconfig::ConfigMap::parse(&out))
+            .map(|out| ConfigMap::parse(&out))
             .unwrap_or_default()
     }
 
@@ -54,26 +55,21 @@ impl Repo {
     /// The tracked `(remote, branch)` of a local branch
     /// (`branch.<b>.remote` / `branch.<b>.merge`, `refs/heads/` stripped).
     pub fn tracking_branch(&self, local: &str) -> Option<(String, String)> {
-        let remote = self.config_get(&format!("branch.{local}.remote"))?;
-        let merge = self.config_get(&format!("branch.{local}.merge"))?;
-        let merge = merge
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&merge)
-            .to_owned();
-        Some((remote, merge))
+        tracking_branch_in(&self.config_list(), local)
     }
 
     /// `GetRemotePushBranch`: `branch.<b>.pushremote`/`pushbranch`, falling back
     /// to the tracked remote/branch. Either part may be empty.
     pub fn push_target(&self, local: &str) -> (String, String) {
-        let tracked = self.tracking_branch(local);
-        let remote = self
-            .config_get(&format!("branch.{local}.pushremote"))
-            .or_else(|| self.config_get("remote.pushdefault"))
+        let cfg = self.config_list();
+        let tracked = tracking_branch_in(&cfg, local);
+        let remote = cfg
+            .non_empty(&format!("branch.{local}.pushremote"))
+            .or_else(|| cfg.non_empty("remote.pushdefault"))
             .or_else(|| tracked.as_ref().map(|t| t.0.clone()))
             .unwrap_or_default();
-        let branch = self
-            .config_get(&format!("branch.{local}.pushbranch"))
+        let branch = cfg
+            .non_empty(&format!("branch.{local}.pushbranch"))
             .or_else(|| tracked.map(|t| t.1))
             .unwrap_or_default();
         (remote, branch)
@@ -127,6 +123,18 @@ impl Repo {
             })
             .collect())
     }
+}
+
+/// The tracked `(remote, branch)` of `local` in an already read config;
+/// missing and empty values count as unset.
+pub fn tracking_branch_in(cfg: &ConfigMap, local: &str) -> Option<(String, String)> {
+    let remote = cfg.non_empty(&format!("branch.{local}.remote"))?;
+    let merge = cfg.non_empty(&format!("branch.{local}.merge"))?;
+    let merge = merge
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&merge)
+        .to_owned();
+    Some((remote, merge))
 }
 
 /// The remote combo's "- all -" entry (`IDS_PROC_PUSHFETCH_ALLREMOTES`).
@@ -403,6 +411,33 @@ mod tests {
             w.run(["config", k, v]).unwrap();
         }
         (dir, seed, work)
+    }
+
+    #[test]
+    fn push_target_follows_pushremote_pushdefault_then_tracking() {
+        let (_dir, repo) = crate::repo::tests::fixture();
+        let git = repo.git();
+        assert_eq!(repo.tracking_branch("main"), None);
+        assert_eq!(repo.push_target("main"), (s(""), s("")));
+        git.run(["config", "branch.main.remote", "origin"]).unwrap();
+        git.run(["config", "branch.main.merge", "refs/heads/trunk"])
+            .unwrap();
+        assert_eq!(
+            repo.tracking_branch("main"),
+            Some((s("origin"), s("trunk")))
+        );
+        assert_eq!(repo.push_target("main"), (s("origin"), s("trunk")));
+        git.run(["config", "remote.pushDefault", "fork"]).unwrap();
+        assert_eq!(repo.push_target("main"), (s("fork"), s("trunk")));
+        git.run(["config", "branch.main.pushRemote", "mine"])
+            .unwrap();
+        git.run(["config", "branch.main.pushbranch", "topic"])
+            .unwrap();
+        assert_eq!(repo.push_target("main"), (s("mine"), s("topic")));
+        git.run(["config", "branch.main.pushremote", ""]).unwrap();
+        assert_eq!(repo.push_target("main"), (s("fork"), s("topic")));
+        git.run(["config", "branch.main.merge", ""]).unwrap();
+        assert_eq!(repo.tracking_branch("main"), None);
     }
 
     #[test]

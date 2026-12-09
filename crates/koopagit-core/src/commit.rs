@@ -202,12 +202,8 @@ pub fn can_commit(
 impl Repo {
     /// `user.name` / `user.email` as git resolves them (`git var`-like via config).
     pub fn user_identity(&self) -> (String, String) {
-        let git = self.git();
-        let get = |k: &str| {
-            git.run(["config", "--get", k])
-                .map(|v| v.trim().to_owned())
-                .unwrap_or_default()
-        };
+        let cfg = self.config_list();
+        let get = |k: &str| cfg.get(k).map(str::trim).unwrap_or_default().to_owned();
         (get("user.name"), get("user.email"))
     }
 
@@ -295,6 +291,19 @@ mod tests {
             checked,
             is_dir: false,
         }
+    }
+
+    #[test]
+    fn user_identity_reads_name_and_email() {
+        let (_dir, repo) = fixture();
+        assert_eq!(
+            repo.user_identity(),
+            ("Test".to_owned(), "test@example.com".to_owned())
+        );
+        repo.git()
+            .run(["config", "user.Name", " Other Name "])
+            .unwrap();
+        assert_eq!(repo.user_identity().0, "Other Name");
     }
 
     #[test]
