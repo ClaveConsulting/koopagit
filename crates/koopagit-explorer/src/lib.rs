@@ -12,11 +12,10 @@
 //! real Explorer (see README.md).
 #![cfg(windows)]
 
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
@@ -164,7 +163,15 @@ struct MenuState {
 #[implement(IShellExtInit, IContextMenu)]
 #[derive(Default)]
 struct ContextMenuHandler {
-    state: RefCell<MenuState>,
+    state: Mutex<MenuState>,
+}
+
+impl ContextMenuHandler_Impl {
+    /// Locks the menu state. A lock poisoned by an earlier panic is recovered,
+    /// so one panic does not cause a second one inside Explorer.
+    fn state(&self) -> MutexGuard<'_, MenuState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl IShellExtInit_Impl for ContextMenuHandler_Impl {
@@ -174,7 +181,7 @@ impl IShellExtInit_Impl for ContextMenuHandler_Impl {
         pdtobj: Ref<IDataObject>,
         _hkeyprogid: HKEY,
     ) -> windows::core::Result<()> {
-        let mut state = self.state.borrow_mut();
+        let mut state = self.state();
         *state = MenuState::default();
         if !pidlfolder.is_null() {
             let mut buf = [0u16; 260];
@@ -278,7 +285,7 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
         }
         let settings = Settings::load_default();
         let (items, background) = {
-            let s = self.state.borrow();
+            let s = self.state();
             (s.items.clone(), s.background.clone())
         };
         let extended = uflags & CMF_EXTENDEDVERBS != 0;
@@ -299,7 +306,7 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
         nodes.push(Node::Separator);
         self.insert_nodes(hmenu, indexmenu, &nodes, idcmdfirst, idcmdlast, &mut acts);
         let count = acts.len() as u32;
-        self.state.borrow_mut().actions = acts;
+        self.state().actions = acts;
         // MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_NULL, count)
         HRESULT(count as i32)
     }
@@ -312,8 +319,7 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
             return Err(E_INVALIDARG.into());
         }
         let action = self
-            .state
-            .borrow()
+            .state()
             .actions
             .get(verb)
             .cloned()
