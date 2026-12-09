@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::git_cli::chunk_args;
 use crate::{Repo, Result};
 
 fn s(v: &str) -> String {
@@ -233,10 +234,9 @@ pub fn proxy_url(enabled: bool, host: &str, port: &str, user: &str, pass: &str) 
 // ----- Add / Clean -----------------------------------------------------------
 
 /// "Add as Executable (+x)": `git update-index --add --chmod=+x -- <paths>`.
-pub fn add_executable_args(paths: &[String]) -> Vec<String> {
-    let mut a = vec![s("update-index"), s("--add"), s("--chmod=+x"), s("--")];
-    a.extend(paths.iter().cloned());
-    a
+pub fn add_executable_args(paths: &[String]) -> Vec<Vec<String>> {
+    let prefix = [s("update-index"), s("--add"), s("--chmod=+x"), s("--")];
+    chunk_args(&prefix, paths)
 }
 
 /// "Add as Symlink": index mode 120000 for a file whose content is the link
@@ -375,8 +375,8 @@ mod tests {
         let out = "Would remove a.log\nWould remove dir/\nEntering 'sub'\nWould remove x\n";
         assert_eq!(parse_clean_dry_run(out), ["a.log", "dir", "sub/x"]);
         assert_eq!(
-            add_executable_args(&["run.sh".into()]).join(" "),
-            "update-index --add --chmod=+x -- run.sh"
+            add_executable_args(&["run.sh".into()]),
+            [["update-index", "--add", "--chmod=+x", "--", "run.sh"]]
         );
         assert_eq!(add_symlink_args("abc", "l")[3], "120000,abc,l");
     }

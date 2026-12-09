@@ -621,7 +621,7 @@ pub fn dropcopyadd(ctx: &mut Context) -> DialogResult<i32> {
     if rel.is_empty() {
         return Ok(0);
     }
-    let ok = run_job(ctx, "Add", vec![koopagit_core::fileops::add(&rel)], vec![])?;
+    let ok = run_job(ctx, "Add", koopagit_core::fileops::add(&rel), vec![])?;
     Ok(if ok { 0 } else { 1 })
 }
 
