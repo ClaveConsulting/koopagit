@@ -15,7 +15,7 @@
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
 use koopagit_shell::expiring::Expiring;
 use koopagit_shell::menu::{Action, ContextMenu, Node, SUBMENU_LABEL};
-use koopagit_shell::overlay::{Overlay, OverlaySettings, overlay_for_path};
+use koopagit_shell::overlay::{Overlay, OverlaySet, OverlaySettings, overlay_for_path};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
     E_UNEXPECTED, HINSTANCE, S_FALSE, S_OK,
@@ -130,6 +130,11 @@ fn overlay_settings() -> OverlaySettings {
     settings
 }
 
+/// The overlay slots whose handler Explorer loaded (bit i = `Overlay::ALL[i]`).
+/// Explorer calls `GetOverlayInfo` only on the handlers it loaded (at most 15
+/// in all), so each handler sets its bit there.
+static LOADED: AtomicU16 = AtomicU16::new(0);
+
 /// The overlay for `path`. No lock is held while the status is computed, so
 /// two threads that miss at the same time each compute it once.
 fn cached_overlay(path: PathBuf) -> Option<Overlay> {
@@ -137,7 +142,9 @@ fn cached_overlay(path: PathBuf) -> Option<Overlay> {
     if let Some(overlay) = hit {
         return overlay;
     }
-    let overlay = overlay_for_path(&path, &overlay_settings());
+    let mut settings = overlay_settings();
+    settings.loaded = OverlaySet::from_bits(LOADED.load(Ordering::Relaxed));
+    let overlay = overlay_for_path(&path, &settings);
     lock(&LAST_STATUS).put(path, overlay, Instant::now());
     overlay
 }
@@ -182,6 +189,7 @@ impl IShellIconOverlayIdentifier_Impl for OverlayHandler_Impl {
                 *pindex = 0;
                 *pdwflags = ISIOI_ICONFILE | ISIOI_ICONINDEX;
             }
+            LOADED.fetch_or(OverlaySet::bit(self.overlay), Ordering::Relaxed);
             Ok(())
         })
     }
