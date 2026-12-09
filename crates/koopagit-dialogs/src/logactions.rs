@@ -1196,21 +1196,7 @@ pub fn show_combined_diff(workdir: &Path, id: &str, k: u32) {
 /// Shows a patch in the unified-diff viewer (`koopagit-merge /diff:<file>`),
 /// in its own process so the calling dialog keeps running.
 fn show_patch_text(id: &str, text: &str) {
-    use std::io::Write;
-    let Ok((file, mut f)) = koopagit_core::tempfiles::new_file(&id[..id.len().min(8)], ".diff")
-    else {
-        return;
-    };
-    if f.write_all(text.as_bytes()).is_err() {
-        return;
-    }
-    drop(f);
-    let exe = crate::diffcmd::sibling_exe("koopagit-merge");
-    if let Err(e) = koopagit_core::process::spawn_detached(
-        std::process::Command::new(exe).arg(format!("/diff:{}", file.to_string_lossy())),
-    ) {
-        eprintln!("koopagit: {e}");
-    }
+    crate::diffcmd::show_patch(&id[..id.len().min(8)], text, None);
 }
 
 /// The git command that deletes a ref (`CAppUtils::DeleteRef`).

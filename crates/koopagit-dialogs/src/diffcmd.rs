@@ -143,6 +143,27 @@ pub fn start_merge(
     }
 }
 
+/// Writes `text` to a temp `.diff` file and opens it in its own
+/// `koopagit-merge /diff:<file> [/title:<title>]` process.
+pub(crate) fn show_patch(stem: &str, text: &str, title: Option<&str>) {
+    use std::io::Write;
+    let Ok((file, mut f)) = koopagit_core::tempfiles::new_file(stem, ".diff") else {
+        return;
+    };
+    if f.write_all(text.as_bytes()).is_err() {
+        return;
+    }
+    drop(f);
+    let mut cmd = std::process::Command::new(sibling_exe("koopagit-merge"));
+    cmd.arg(format!("/diff:{}", file.to_string_lossy()));
+    if let Some(t) = title {
+        cmd.arg(format!("/title:{t}"));
+    }
+    if let Err(e) = koopagit_core::process::spawn_detached(&mut cmd) {
+        eprintln!("koopagit: {e}");
+    }
+}
+
 /// `<path>: <shorthash>` title of a revision.
 pub(crate) fn rev_title(repo: &Repo, rel: &str, rev: &str) -> String {
     format!(
@@ -515,9 +536,14 @@ pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
         }
     };
     if let Some(patch) = patch {
+        let title = inv
+            .get("title")
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| patch.display().to_string());
         let res = std::fs::read_to_string(&patch)
             .map_err(Into::into)
-            .and_then(|text| viewers::run_udiff(&patch.display().to_string(), &text));
+            .and_then(|text| viewers::run_udiff(&title, &text));
         remove(&cleanup);
         res?;
         return Ok(0);

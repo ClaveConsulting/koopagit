@@ -126,6 +126,62 @@ pub fn compare_step(row: &RowInfo, env: &CompareEnv) -> CompareStep {
     CompareStep::Launch(inv.with("startrev", parent).with("endrev", cv.clone()))
 }
 
+/// The git command whose output "Show changes as unified diff" appends for
+/// `row` (`CGitStatusListCtrl`'s `IDGITLC_GNUDIFF1` loop).
+pub fn unified_command(row: &RowInfo, env: &CompareEnv) -> Vec<String> {
+    let s = |v: &str| v.to_owned();
+    let mut args = match &env.current_version {
+        None => vec![
+            s("diff"),
+            s("--no-color"),
+            s("--end-of-options"),
+            s(if env.amend { "HEAD~1" } else { "HEAD" }),
+        ],
+        Some(cv) if row.parent_no & fm::MERGE_MASK != 0 => vec![
+            s("diff-tree"),
+            s("-p"),
+            s("-m"),
+            s("--no-color"),
+            s("--no-commit-id"),
+            s("-r"),
+            s("--end-of-options"),
+            cv.clone(),
+        ],
+        Some(cv) if row.flags & st::ADD != 0 && !env.has_parent => vec![
+            s("diff-tree"),
+            s("-p"),
+            s("--root"),
+            s("--no-color"),
+            s("--no-commit-id"),
+            s("-r"),
+            s("--end-of-options"),
+            cv.clone(),
+        ],
+        Some(cv) => vec![
+            s("diff"),
+            s("--no-color"),
+            s("--end-of-options"),
+            fm::parent_rev(cv, row.parent_no),
+            cv.clone(),
+        ],
+    };
+    args.extend([s("--"), row.path.clone()]);
+    args
+}
+
+/// Runs `commands` in order and joins their output. The first failure stops
+/// the loop; the text so far comes back with git's error.
+fn collect_unified(git: &Git, commands: &[Vec<String>]) -> (String, Option<String>) {
+    let mut text = String::new();
+    for c in commands {
+        match git.run(c) {
+            Ok(out) => text.push_str(&out),
+            Err(e) => return (text, Some(e.to_string())),
+        }
+    }
+    (text, None)
+}
+
 /// Runs a [`CompareStep`] that does not start the launcher: extracts the
 /// files and opens the diff or merge tool.
 fn run_compare_step(step: CompareStep, workdir: &Path, alternative: bool) -> crate::DialogResult {
@@ -1284,19 +1340,47 @@ impl FileListMenu {
                 });
             }
             A::GnuDiff1 => {
-                for full in &fulls {
-                    let inv = Invocation::new("diff")
-                        .with_paths([full.clone()])
-                        .with_switch("unified");
-                    let inv = match &env.current_version {
-                        None if env.amend => inv.with("startrev", "HEAD~1"),
-                        None => inv,
-                        Some(cv) => inv
-                            .with("startrev", format!("{cv}~1"))
-                            .with("endrev", cv.clone()),
-                    };
-                    spawn_launcher(&inv);
-                }
+                // One text from one git command per row, in one window.
+                let repo = Repo::discover_including_bare(&env.workdir).ok();
+                let has_parent = env.current_version.as_ref().is_some_and(|cv| {
+                    repo.as_ref().is_some_and(|r| {
+                        r.git()
+                            .output([
+                                "rev-parse",
+                                "--verify",
+                                "-q",
+                                "--end-of-options",
+                                &format!("{cv}~1"),
+                            ])
+                            .is_ok_and(|o| o.success())
+                    })
+                });
+                let cenv = CompareEnv {
+                    workdir: env.workdir.clone(),
+                    current_version: env.current_version.clone(),
+                    amend: env.amend,
+                    has_commits: true,
+                    has_parent,
+                };
+                let commands: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|i| unified_command(&self.row_info(repo.as_ref(), i), &cenv))
+                    .collect();
+                let title = env
+                    .current_version
+                    .clone()
+                    .unwrap_or_else(|| base.to_owned());
+                let workdir = env.workdir.clone();
+                crate::worker::background(
+                    move || collect_unified(&Git::new(&workdir), &commands),
+                    move |(text, error): (String, Option<String>)| {
+                        let stem: String = title.chars().take(8).collect();
+                        crate::diffcmd::show_patch(&stem, &text, Some(&title));
+                        if let Some(e) = error {
+                            tell(&e);
+                        }
+                    },
+                );
             }
             A::CompareWc | A::CompareParentWc => {
                 if let Some(cv) = &env.current_version {
@@ -2474,6 +2558,69 @@ mod tests {
                 "/endrev:abc".into()
             ])
         );
+    }
+
+    #[test]
+    fn unified_commands_per_row() {
+        let line = |row: &RowInfo, env: &CompareEnv| unified_command(row, env).join(" ");
+        let modified = crow("a b.txt", st::MODIFIED);
+        assert_eq!(
+            line(&modified, &cenv(None)),
+            "diff --no-color --end-of-options HEAD -- a b.txt"
+        );
+        let amend = CompareEnv {
+            amend: true,
+            ..cenv(None)
+        };
+        assert_eq!(
+            line(&modified, &amend),
+            "diff --no-color --end-of-options HEAD~1 -- a b.txt"
+        );
+        let c = cenv(Some("abc"));
+        assert_eq!(
+            line(&modified, &c),
+            "diff --no-color --end-of-options abc^1 abc -- a b.txt"
+        );
+        let second = RowInfo {
+            parent_no: 1,
+            ..modified.clone()
+        };
+        assert_eq!(
+            line(&second, &c),
+            "diff --no-color --end-of-options abc^2 abc -- a b.txt"
+        );
+        let merged = RowInfo {
+            parent_no: fm::MERGE_MASK,
+            ..modified.clone()
+        };
+        assert_eq!(
+            line(&merged, &c),
+            "diff-tree -p -m --no-color --no-commit-id -r --end-of-options abc -- a b.txt"
+        );
+        let root = CompareEnv {
+            has_parent: false,
+            ..cenv(Some("abc"))
+        };
+        let added = crow("n.txt", st::ADD);
+        assert_eq!(
+            line(&added, &root),
+            "diff-tree -p --root --no-color --no-commit-id -r --end-of-options abc -- n.txt"
+        );
+    }
+
+    #[test]
+    fn unified_text_stops_at_the_first_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        let ok = vec!["--version".to_owned()];
+        let bad = vec!["no-such-command".to_owned()];
+        let (text, err) = collect_unified(&git, &[ok.clone(), ok.clone()]);
+        assert_eq!(text.matches("git version").count(), 2);
+        assert!(err.is_none());
+        let (text, err) = collect_unified(&git, &[ok.clone(), bad, ok]);
+        assert_eq!(text.matches("git version").count(), 1);
+        assert!(err.is_some());
     }
 
     #[test]
