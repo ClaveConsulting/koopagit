@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -242,12 +242,35 @@ fn wc_entry(head: &str, name: &str, email: &str) -> LogEntry {
     }
 }
 
-/// Per-commit changed paths and notes, fetched for the Paths/Notes filters.
-type Extra = HashMap<String, (Vec<String>, String)>;
+/// One commit's changed paths and notes, fetched for the Paths/Notes filters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Extra {
+    /// The changed paths, one per line.
+    paths: Box<str>,
+    notes: Box<str>,
+}
 
-/// Loads changed paths and notes for `ids` with one `git log --no-walk --stdin`.
-fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
-    let mut out = Extra::new();
+/// Commits per paths/notes `git` run: the most output held at once.
+const EXTRA_CHUNK: usize = 1000;
+
+/// Loads changed paths and notes for `ids`, [`EXTRA_CHUNK`] commits per run.
+fn load_extra(workdir: &Path, ids: &[String]) -> HashMap<String, Extra> {
+    load_extra_in(workdir, ids, EXTRA_CHUNK)
+}
+
+fn load_extra_in(workdir: &Path, ids: &[String], chunk: usize) -> HashMap<String, Extra> {
+    let mut out = HashMap::new();
+    for part in ids.chunks(chunk) {
+        let part: Vec<&str> = part.iter().map(String::as_str).collect();
+        out.extend(load_extra_chunk(workdir, &part));
+    }
+    out
+}
+
+/// Loads changed paths and notes for `ids` with one `git log --no-walk --stdin`;
+/// a failed run gives an empty map.
+fn load_extra_chunk(workdir: &Path, ids: &[&str]) -> HashMap<String, Extra> {
+    let mut out = HashMap::new();
     if ids.is_empty() {
         return out;
     }
@@ -280,9 +303,15 @@ fn load_extra(workdir: &PathBuf, ids: &[String]) -> Extra {
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect();
-        out.insert(id.trim().to_owned(), (paths, notes.trim().to_owned()));
+            .collect::<Vec<_>>()
+            .join("\n");
+        out.insert(
+            id.trim().to_owned(),
+            Extra {
+                paths: paths.into(),
+                notes: notes.trim().into(),
+            },
+        );
     }
     out
 }
@@ -715,7 +744,7 @@ struct State {
     /// Visible rows visited, for "Selection History" jumps.
     history: Vec<usize>,
     mode: RefMode,
-    extra: Extra,
+    extra: HashMap<String, Extra>,
     repo_state: RepoState,
     highlight: Option<String>,
     /// Row whose menu was built with Shift held (not observable; always false).
@@ -925,7 +954,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         shown: Selection::default(),
         history: Vec::new(),
         mode,
-        extra: Extra::new(),
+        extra: HashMap::new(),
         repo_state: repo.state(),
         // `/rev` may be any revision expression; select the commit it names.
         highlight: inv.get("rev").and_then(|r| {
@@ -1286,8 +1315,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 case_sensitive: d.get_filter_case(),
                 regex: d.get_filter_regex(),
             };
-            let filter_error = filter.compile().err();
-            d.set_filter_error(filter_error.is_some());
+            let matcher = filter.matcher();
+            d.set_filter_error(matcher.is_err());
             let labels = LabelFilter {
                 tags: d.get_show_tags(),
                 local: d.get_show_local_branches(),
@@ -1295,7 +1324,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 other: d.get_show_other_refs(),
             };
             let mut st = state.borrow_mut();
-            if !filter.text.is_empty() && (filter.fields.paths || filter.fields.notes) {
+            if matcher
+                .as_ref()
+                .is_ok_and(|m| m.as_ref().is_some_and(|m| m.needs_extra()))
+            {
                 let missing: Vec<String> = st
                     .entries
                     .iter()
@@ -1313,15 +1345,18 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     if is_wc(e) {
                         return true;
                     }
-                    let extra = st.extra.get(&e.id);
-                    filter.matches_with(
-                        e,
-                        extra.map(|x| x.0.as_slice()),
-                        extra.map(|x| x.1.as_str()),
-                    )
+                    match &matcher {
+                        Ok(None) => true,
+                        Ok(Some(m)) => {
+                            let extra = st.extra.get(&e.id);
+                            m.matches(e, extra.map(|x| &*x.paths), extra.map(|x| &*x.notes))
+                        }
+                        Err(_) => false,
+                    }
                 })
                 .map(|(i, _)| i)
                 .collect();
+            let filter_error = matcher.err();
             // Without filter text every entry is visible, so the loaded
             // graph fits; a filtered list draws no graph.
             let filtering = !filter.text.is_empty();
@@ -2077,7 +2112,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 (entries, ids)
             };
             let extra = load_extra(&workdir, &ids);
-            let files: HashSet<&String> = extra.values().flat_map(|x| x.0.iter()).collect();
+            let files: HashSet<&str> = extra.values().flat_map(|x| x.paths.lines()).collect();
             let refs: Vec<&LogEntry> = entries.iter().collect();
             let s = logtools::statistics(&refs, files.len());
             if let Err(e) = show_statistics(&workdir, &s) {
@@ -2405,7 +2440,7 @@ mod tests {
             shown: Selection::default(),
             history: Vec::new(),
             mode: RefMode::Head,
-            extra: Extra::new(),
+            extra: HashMap::new(),
             repo_state: RepoState::default(),
             highlight: None,
             shift: false,
@@ -2547,22 +2582,46 @@ mod tests {
         assert!(f.shows(RefKind::CurrentBranch));
     }
 
-    #[test]
-    fn extra_loader_reads_paths_and_notes() {
+    /// A repository with `n` commits, each adding `f<i>.txt`; returns it
+    /// with the ids, newest first.
+    fn repo_with_commits(n: usize) -> (tempfile::TempDir, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let git = Git::new(dir.path());
         git.run(["init", "-q", "-b", "main"]).unwrap();
         git.run(["config", "user.name", "T"]).unwrap();
         git.run(["config", "user.email", "t@x"]).unwrap();
-        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
-        git.run(["add", "."]).unwrap();
-        git.run(["commit", "-qm", "one"]).unwrap();
-        git.run(["notes", "add", "-m", "Reviewed-by: X", "HEAD"])
+        let mut ids = Vec::new();
+        for i in 0..n {
+            std::fs::write(dir.path().join(format!("f{i}.txt")), "a").unwrap();
+            git.run(["add", "."]).unwrap();
+            git.run(["commit", "-qm", &format!("c{i}")]).unwrap();
+            ids.insert(0, git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned());
+        }
+        (dir, ids)
+    }
+
+    #[test]
+    fn extra_loader_reads_paths_and_notes() {
+        let (dir, ids) = repo_with_commits(2);
+        let git = Git::new(dir.path());
+        git.run(["notes", "add", "-m", "Reviewed-by: X", &ids[0]])
             .unwrap();
-        let id = git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned();
-        let extra = load_extra(&dir.path().to_owned(), std::slice::from_ref(&id));
-        let (paths, notes) = &extra[&id];
-        assert_eq!(paths, &["a.txt"]);
-        assert_eq!(notes, "Reviewed-by: X");
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let extra = load_extra_chunk(dir.path(), &refs);
+        assert_eq!(&*extra[&ids[0]].paths, "f1.txt");
+        assert_eq!(&*extra[&ids[0]].notes, "Reviewed-by: X");
+        assert_eq!(&*extra[&ids[1]].paths, "f0.txt");
+        assert_eq!(&*extra[&ids[1]].notes, "");
+    }
+
+    #[test]
+    fn extra_loader_covers_every_chunk() {
+        let (dir, ids) = repo_with_commits(5);
+        let extra = load_extra_in(dir.path(), &ids, 2);
+        assert_eq!(extra.len(), 5);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(&*extra[id].paths, format!("f{}.txt", 4 - i));
+        }
+        assert_eq!(load_extra(dir.path(), &ids).len(), 5);
     }
 }
