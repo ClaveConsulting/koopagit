@@ -185,20 +185,31 @@ impl Collected {
     }
 }
 
+/// Whether an index path equals `rel` or lies under `rel/`, with non-UTF-8
+/// names compared by their lossy form, which is what `rel` holds for them.
+fn lossy_index_has(index: &gix::index::State, rel: &str, under_only: bool) -> bool {
+    let prefix = format!("{rel}/");
+    index.entries().iter().any(|e| {
+        let path = e.path(index).to_str_lossy();
+        path.starts_with(&prefix) || (!under_only && path == rel)
+    })
+}
+
 /// Whether the index tracks a file under the folder `rel` (empty: the root).
 fn has_tracked_under(index: &gix::index::State, rel: &str) -> bool {
     rel.is_empty()
         || index
             .prefixed_entries(format!("{rel}/").as_str().into())
             .is_some()
+        || (rel.contains('\u{FFFD}') && lossy_index_has(index, rel, true))
 }
 
-/// Whether the index has an entry at `rel` or under `rel/`.
+/// Whether the index has an entry at `rel` (a file, or a submodule's folder)
+/// or under `rel/`.
 fn index_knows(index: &gix::index::State, rel: &str) -> bool {
     index.entry_by_path(rel.into()).is_some()
-        || index
-            .prefixed_entries(format!("{rel}/").as_str().into())
-            .is_some()
+        || has_tracked_under(index, rel)
+        || (rel.contains('\u{FFFD}') && lossy_index_has(index, rel, false))
 }
 
 impl Repo {
@@ -450,7 +461,9 @@ impl Repo {
                 // cache shows it.
                 let status = match folded {
                     Some(s) if s > WcStatus::Normal => s,
-                    _ if tracked_under => WcStatus::Normal,
+                    // An index entry at the folder (a submodule that is not
+                    // checked out) makes it versioned too.
+                    _ if tracked_under || index_knows(&index, rel) => WcStatus::Normal,
                     _ if self.folder_is_ignored(&index, &mut excludes, rel)? => WcStatus::Ignored,
                     _ => WcStatus::Unversioned,
                 };
@@ -462,10 +475,7 @@ impl Repo {
             }
             // A name that is not on disk, and that the index does not know,
             // has no status.
-            if std::fs::symlink_metadata(path).is_err()
-                && !index_knows(&index, rel)
-                && folded != Some(WcStatus::Deleted)
-            {
+            if std::fs::symlink_metadata(path).is_err() && !index_knows(&index, rel) {
                 states.push(PathState::default());
                 continue;
             }
@@ -584,6 +594,7 @@ mod tests {
                 .iter()
                 .any(|e| e.path(&index).to_str_lossy().starts_with(&prefix));
         let is_dir = crate::repo::is_tree_dir(path);
+        let in_index = index.entry_by_path(rel.as_str().into()).is_some();
         let uam = uam && is_dir && tracked;
         let folded = entries
             .iter()
@@ -596,7 +607,7 @@ mod tests {
         if is_dir {
             return match folded {
                 Some(s) if s > WcStatus::Normal => s,
-                _ if tracked => WcStatus::Normal,
+                _ if tracked || in_index => WcStatus::Normal,
                 // `git check-ignore` looks at the folder and every folder above it.
                 _ if repo
                     .git()
@@ -609,7 +620,6 @@ mod tests {
                 _ => WcStatus::Unversioned,
             };
         }
-        let in_index = index.entry_by_path(rel.as_str().into()).is_some();
         if std::fs::symlink_metadata(path).is_err() && !in_index && !tracked {
             return WcStatus::None;
         }
@@ -1109,6 +1119,10 @@ mod tests {
         assert_eq!(repo.path_status(p("tracked/f")).unwrap(), WcStatus::Deleted);
         std::fs::remove_dir(p("tracked")).unwrap();
         assert_eq!(repo.path_status(p("tracked")).unwrap(), WcStatus::Deleted);
+        // A file staged as deleted has no index entry and is not on disk.
+        git.run(["rm", "-q", "--cached", "a.txt"]).unwrap();
+        assert_eq!(repo.path_status(p("a.txt")).unwrap(), WcStatus::None);
+        git.run(["reset", "-q", "--", "a.txt"]).unwrap();
         let skip = repo.path_states(&[p("skip.txt")], false).unwrap();
         assert_eq!(skip[0].status, WcStatus::Normal);
         assert!(skip[0].skip_worktree);
@@ -1116,5 +1130,52 @@ mod tests {
         let mut rels: Vec<&str> = missing.to_vec();
         rels.extend(["a.txt", "tracked/f", "tracked", "skip.txt"]);
         assert_matches_reference(&repo, dir.path(), &rels);
+    }
+
+    #[test]
+    fn a_submodule_folder_that_is_not_checked_out_stays_normal() {
+        let (dir, repo) = unknown_paths_fixture();
+        let git = repo.git();
+        let p = |s: &str| dir.path().join(s);
+        let sha = "1".repeat(40);
+        git.run([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},sm"),
+        ])
+        .unwrap();
+        git.run(["commit", "-qm", "gitlink"]).unwrap();
+        std::fs::create_dir(p("sm")).unwrap();
+        for uam in [false, true] {
+            assert_eq!(
+                repo.path_status_with(p("sm"), uam).unwrap(),
+                WcStatus::Normal
+            );
+        }
+        assert_eq!(repo.folder_status(p("sm")).unwrap(), WcStatus::Normal);
+        assert_matches_reference(&repo, dir.path(), &["sm"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_folder_with_a_non_utf8_name_stays_normal() {
+        let (dir, repo) = unknown_paths_fixture();
+        let git = repo.git();
+        use std::os::unix::ffi::OsStrExt;
+        let folder = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        if let Err(e) = std::fs::create_dir(&folder) {
+            eprintln!("skipped: this file system refuses a non-UTF-8 name ({e})");
+            return;
+        }
+        std::fs::write(folder.join("f"), "f").unwrap();
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "cafe"]).unwrap();
+        assert_eq!(repo.path_status(&folder).unwrap(), WcStatus::Normal);
+        std::fs::create_dir(folder.join("empty")).unwrap();
+        assert_eq!(
+            repo.path_status(folder.join("empty")).unwrap(),
+            WcStatus::Unversioned
+        );
     }
 }
