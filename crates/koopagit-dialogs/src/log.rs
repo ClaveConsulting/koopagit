@@ -454,9 +454,12 @@ impl LogWorker {
                     LogFiles::Status(
                         repo.status(StatusOptions::default(), &[])
                             .unwrap_or_default(),
-                        repo.numstat("HEAD"),
+                        // A git failure leaves the line-count columns empty.
+                        repo.numstat("HEAD").unwrap_or_default(),
                     )
                 } else {
+                    // An error (a bad ref, or a working-tree side whose index refresh failed
+                    // because `index.lock` is held) leaves the file list empty.
                     LogFiles::Changes(repo.pair_changes(&pair).unwrap_or_default())
                 };
                 let notes = match r.picked.as_slice() {

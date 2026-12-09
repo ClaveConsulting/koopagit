@@ -2,6 +2,8 @@
 //! revision graph lanes, log filters and limits, range parameters, reflog and
 //! ref listings, and the files changed by a commit.
 
+use std::collections::HashSet;
+
 use crate::log::LogEntry;
 use crate::status::{Action, StatusEntry};
 use crate::{Repo, Result};
@@ -289,7 +291,10 @@ const US: char = '\u{1f}';
 const RS: char = '\u{1e}';
 
 /// `git log -g` format consumed by [`parse_reflog`] (with `--date=raw`).
-pub const REFLOG_FORMAT: &str = "--format=%H%x1f%gD%x1f%gs%x1f%cd%x1e";
+///
+/// The subject comes last and [`parse_reflog`] splits with a limit, so a `\x1f` inside it
+/// cannot shift text into the date field.
+pub const REFLOG_FORMAT: &str = "--format=%H%x1f%gD%x1f%cd%x1f%gs%x1e";
 
 /// Parses git's raw date `1700000000 +0200` into seconds and offset seconds.
 pub fn parse_raw_date(s: &str) -> (i64, i32) {
@@ -300,8 +305,9 @@ pub fn parse_raw_date(s: &str) -> (i64, i32) {
         .filter(|z| z.len() == 5)
         .and_then(|z| {
             let sign = if z.starts_with('-') { -1 } else { 1 };
-            let h: i32 = z[1..3].parse().ok()?;
-            let m: i32 = z[3..5].parse().ok()?;
+            // Checked slicing: a non-ASCII token can have a char boundary inside `1..3`.
+            let h: i32 = z.get(1..3)?.parse().ok()?;
+            let m: i32 = z.get(3..5)?.parse().ok()?;
             Some(sign * (h * 3600 + m * 60))
         })
         .unwrap_or(0);
@@ -312,14 +318,15 @@ pub fn parse_reflog(out: &str) -> Vec<ReflogEntry> {
     out.split(RS)
         .filter_map(|rec| {
             let rec = rec.trim_start_matches('\n');
-            let mut f = rec.split(US);
+            let mut f = rec.splitn(4, US);
             let id = f.next()?.to_owned();
-            if id.is_empty() {
+            // A subject holding the record separator leaves a junk record behind.
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             let selector = f.next()?.to_owned();
-            let subject = f.next().unwrap_or_default();
             let (time, offset) = parse_raw_date(f.next().unwrap_or_default());
+            let subject = f.next().unwrap_or_default();
             let (action, message) = match subject.split_once(": ") {
                 Some((a, m)) => (a.to_owned(), m.to_owned()),
                 None => (String::new(), subject.to_owned()),
@@ -405,14 +412,17 @@ pub struct RefInfo {
     pub is_commit: bool,
 }
 
-pub const FOR_EACH_REF_FORMAT: &str = "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(contents:subject)%1f%(creatordate:raw)%1f%(authorname)%(taggername)%1f%(upstream:short)%1e";
+/// `git for-each-ref` format consumed by [`parse_for_each_ref`]. The subject is the last field
+/// and the parser splits with a limit, so a `\x1f` inside it cannot shift the other fields.
+pub const FOR_EACH_REF_FORMAT: &str = "--format=%(refname)%1f%(objectname)%1f%(*objectname)%1f%(creatordate:raw)%1f%(authorname)%(taggername)%1f%(upstream:short)%1f%(contents:subject)%1e";
 
 pub fn parse_for_each_ref(out: &str) -> Vec<RefInfo> {
     out.split(RS)
         .filter_map(|rec| {
             let rec = rec.trim_start_matches('\n');
-            let f: Vec<&str> = rec.split(US).collect();
-            if f.len() < 7 || f[0].is_empty() {
+            let f: Vec<&str> = rec.splitn(7, US).collect();
+            // A subject holding the record separator leaves a junk record behind.
+            if f.len() < 7 || !f[0].starts_with("refs/") {
                 return None;
             }
             let full = f[0].to_owned();
@@ -430,16 +440,16 @@ pub fn parse_for_each_ref(out: &str) -> Vec<RefInfo> {
             }
             // Annotated tags: `*objectname` is the tagged commit.
             let id = if f[2].is_empty() { f[1] } else { f[2] };
-            let (time, offset) = parse_raw_date(f[4]);
+            let (time, offset) = parse_raw_date(f[3]);
             Some(RefInfo {
                 short_name: short,
                 kind,
                 id: id.to_owned(),
-                subject: f[3].to_owned(),
+                subject: f[6].to_owned(),
                 time,
                 offset,
-                author: f[5].to_owned(),
-                upstream: f[6].trim().to_owned(),
+                author: f[4].to_owned(),
+                upstream: f[5].trim().to_owned(),
                 is_commit: f[2].is_empty(),
                 full_name: full,
             })
@@ -473,28 +483,31 @@ impl Repo {
             "--no-commit-id",
             "-m",
             "--first-parent",
+            "--end-of-options",
             commit,
         ])?;
         Ok(parse_name_status_z(&out))
     }
 
     /// `--numstat` of `commit` against its first parent.
-    pub fn commit_numstat(&self, commit: &str) -> std::collections::HashMap<String, (u32, u32)> {
-        self.git()
-            .run([
-                "diff-tree",
-                "-r",
-                "--root",
-                "--numstat",
-                "-M",
-                "-z",
-                "--no-commit-id",
-                "-m",
-                "--first-parent",
-                commit,
-            ])
-            .map(|o| crate::commit::parse_numstat_z(&o))
-            .unwrap_or_default()
+    pub fn commit_numstat(
+        &self,
+        commit: &str,
+    ) -> Result<std::collections::HashMap<String, (u32, u32)>> {
+        let out = self.git().run([
+            "diff-tree",
+            "-r",
+            "--root",
+            "--numstat",
+            "-M",
+            "-z",
+            "--no-commit-id",
+            "-m",
+            "--first-parent",
+            "--end-of-options",
+            commit,
+        ])?;
+        Ok(crate::commit::parse_numstat_z(&out))
     }
 }
 
@@ -502,6 +515,7 @@ impl Repo {
 pub fn parse_name_status_z(out: &str) -> Vec<StatusEntry> {
     let mut fields = out.split('\0').filter(|f| !f.is_empty());
     let mut entries = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     while let Some(status) = fields.next() {
         let Some(code) = status.chars().next() else {
             continue;
@@ -520,7 +534,8 @@ pub fn parse_name_status_z(out: &str) -> Vec<StatusEntry> {
             'U' => Action::Unmerged,
             _ => Action::Modified,
         };
-        if entries.iter().any(|e: &StatusEntry| e.path == path) {
+        // The first record for a path wins.
+        if !seen.insert(path.clone()) {
             continue;
         }
         entries.push(StatusEntry {
@@ -801,7 +816,7 @@ mod tests {
 
     #[test]
     fn parsers() {
-        let reflog = "aaa\u{1f}HEAD@{0}\u{1f}commit: second\u{1f}20\u{1e}\nbbb\u{1f}HEAD@{1}\u{1f}commit (initial): first\u{1f}10\u{1e}\n";
+        let reflog = "aaa\u{1f}HEAD@{0}\u{1f}20\u{1f}commit: second\u{1e}\nbbb\u{1f}HEAD@{1}\u{1f}10\u{1f}commit (initial): first\u{1e}\n";
         let r = parse_reflog(reflog);
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].action, "commit");
@@ -816,6 +831,71 @@ mod tests {
         assert_eq!(ns[1].old_path.as_deref(), Some("old.txt"));
         assert_eq!(ns[1].action(), Action::Renamed);
         assert_eq!(ns[2].action(), Action::Added);
+    }
+
+    #[test]
+    fn a_revision_that_looks_like_an_option_is_not_one() {
+        let (dir, repo) = fixture();
+        let out = dir.path().join("x");
+        let rev = format!("--output={}", out.display());
+        assert!(repo.commit_changes(&rev).is_err());
+        assert!(repo.commit_numstat(&rev).is_err());
+        assert!(!out.exists(), "git read the revision as --output");
+    }
+
+    #[test]
+    fn raw_date_with_a_non_ascii_zone_does_not_panic() {
+        assert_eq!(parse_raw_date("1700000000 +0é0"), (1_700_000_000, 0));
+        assert_eq!(parse_raw_date("1700000000 é0000"), (1_700_000_000, 0));
+    }
+
+    #[test]
+    fn reflog_subject_with_separators() {
+        let id = "a".repeat(40);
+        let rec =
+            format!("{id}\u{1f}HEAD@{{0}}\u{1f}1700000000 +0200\u{1f}commit: a\u{1f}b\u{1e}\n");
+        let r = parse_reflog(&rec);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].time, r[0].offset), (1_700_000_000, 7200));
+        assert_eq!(
+            (r[0].action.as_str(), r[0].message.as_str()),
+            ("commit", "a\u{1f}b")
+        );
+        // A subject holding the record separator leaves a junk record that is skipped.
+        let rec =
+            format!("{id}\u{1f}HEAD@{{0}}\u{1f}5 +0000\u{1f}commit: a\u{1e}rest of it\u{1e}\n");
+        assert_eq!(parse_reflog(&rec).len(), 1);
+    }
+
+    #[test]
+    fn for_each_ref_subject_with_separators() {
+        let id = "b".repeat(40);
+        let rec = format!(
+            "refs/heads/main\u{1f}{id}\u{1f}\u{1f}1700000000 -0130\u{1f}Ann\u{1f}origin/main\u{1f}fix a\u{1f}b\u{1e}\n"
+        );
+        let r = parse_for_each_ref(&rec);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].time, r[0].offset), (1_700_000_000, -5400));
+        assert_eq!(r[0].author, "Ann");
+        assert_eq!(r[0].upstream, "origin/main");
+        assert_eq!(r[0].subject, "fix a\u{1f}b");
+        let rec = format!(
+            "refs/heads/main\u{1f}{id}\u{1f}\u{1f}5 +0000\u{1f}Ann\u{1f}\u{1f}x\u{1e}y\u{1f}z\u{1e}\n"
+        );
+        assert_eq!(parse_for_each_ref(&rec).len(), 1);
+    }
+
+    #[test]
+    fn name_status_keeps_the_first_record_per_path() {
+        let ns = parse_name_status_z("M\0a\0D\0a\0A\0b\0");
+        let paths: Vec<_> = ns.iter().map(|e| (e.path.as_str(), e.action())).collect();
+        assert_eq!(paths, [("a", Action::Modified), ("b", Action::Added)]);
+    }
+
+    #[test]
+    fn name_status_handles_a_huge_commit() {
+        let out: String = (0..80_000).map(|i| format!("A\0dir/file{i}\0")).collect();
+        assert_eq!(parse_name_status_z(&out).len(), 80_000);
     }
 
     #[test]

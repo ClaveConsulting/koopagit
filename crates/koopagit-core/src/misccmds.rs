@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::git_cli::chunk_args;
+use crate::git_cli::{chunk_args, unquote_path};
 use crate::{Repo, Result};
 
 fn s(v: &str) -> String {
@@ -252,7 +252,8 @@ pub fn add_symlink_args(blob: &str, path: &str) -> Vec<String> {
 
 /// Paths from `git clean -n` output ("Would remove x"), resolved against
 /// `git submodule foreach` "Entering 'sub'" lines. Run with
-/// `-c core.quotepath=false` so names are not escaped.
+/// `-c core.quotepath=false` so non-ASCII names are not escaped; names with `"` or `\`
+/// still come C-style quoted and are unquoted here.
 pub fn parse_clean_dry_run(out: &str) -> Vec<String> {
     let mut prefix = String::new();
     let mut paths = Vec::new();
@@ -260,7 +261,7 @@ pub fn parse_clean_dry_run(out: &str) -> Vec<String> {
         if let Some(rest) = line.strip_prefix("Entering '") {
             prefix = format!("{}/", rest.trim_end_matches('\''));
         } else if let Some(p) = line.strip_prefix("Would remove ") {
-            paths.push(format!("{prefix}{}", p.trim_end_matches('/')));
+            paths.push(format!("{prefix}{}", unquote_path(p).trim_end_matches('/')));
         }
     }
     paths
@@ -361,7 +362,7 @@ mod tests {
         refs.sort();
         assert_eq!(refs, ["main", "side", "tags/v1"]);
         assert!(repo.is_clean());
-        assert!(repo.is_ancestor(&head, "HEAD"));
+        assert!(repo.is_ancestor(&head, "HEAD").unwrap());
         let src = dir.path().join("d");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/f"), "x").unwrap();
@@ -374,6 +375,8 @@ mod tests {
     fn clean_dry_run_and_add_modes() {
         let out = "Would remove a.log\nWould remove dir/\nEntering 'sub'\nWould remove x\n";
         assert_eq!(parse_clean_dry_run(out), ["a.log", "dir", "sub/x"]);
+        let quoted = "Would remove \"a\\\\b.txt\"\nWould remove \"q\\\"d/\"\n";
+        assert_eq!(parse_clean_dry_run(quoted), ["a\\b.txt", "q\"d"]);
         assert_eq!(
             add_executable_args(&["run.sh".into()]),
             [["update-index", "--add", "--chmod=+x", "--", "run.sh"]]

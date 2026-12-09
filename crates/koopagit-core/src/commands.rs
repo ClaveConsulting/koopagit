@@ -426,6 +426,7 @@ pub fn stash_apply(stash_ref: &str) -> Vec<String> {
     let mut a = vec![s("stash"), s("apply")];
     let r = stash_ref.strip_prefix("refs/").unwrap_or(stash_ref);
     if !r.is_empty() {
+        a.push(s("--end-of-options"));
         a.push(normalize_stash_ref(r));
     }
     a
@@ -596,7 +597,10 @@ mod tests {
             line(&stash_save("wip", StashUntracked::IncludeUntracked)),
             "stash push --include-untracked -m wip"
         );
-        assert_eq!(line(&stash_apply("refs/stash{1}")), "stash apply stash@{1}");
+        assert_eq!(
+            line(&stash_apply("refs/stash{1}")),
+            "stash apply --end-of-options stash@{1}"
+        );
         assert_eq!(line(&stash_apply("")), "stash apply");
         assert_eq!(line(&stash_drop("stash{0}")), "stash drop -- stash@{0}");
     }

@@ -1,7 +1,7 @@
 //! Remote-related queries and command lines used by the Push, Pull/Fetch,
 //! Sync and Clone dialogs (`CPushDlg`, `CPullFetchDlg`, `CSyncDlg`, `CCloneDlg`).
 
-use crate::{Repo, Result};
+use crate::{Error, Repo, Result};
 
 /// One row of the Sync dialog's "In Commits" / "Out Commits" lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +26,17 @@ impl Repo {
     /// Writes `key` to the local `.git/config`; an empty value unsets it.
     pub fn config_set_local(&self, key: &str, value: &str) -> Result<()> {
         if value.is_empty() {
-            // Unsetting a missing key exits 5; that is not an error here.
-            self.git().output(["config", "--local", "--unset", key])?;
+            // Unsetting a missing key exits 5; that is not an error here. Any other failure is
+            // (for example exit code 1 for a key without a section).
+            let args = ["config", "--local", "--unset", key];
+            let out = self.git().output(args)?;
+            if !matches!(out.code, Some(0 | 5)) {
+                return Err(Error::GitFailed {
+                    args: args.join(" "),
+                    code: out.code,
+                    stderr: out.stderr,
+                });
+            }
         } else {
             self.git().run(["config", "--local", key, value])?;
         }
@@ -85,16 +94,19 @@ impl Repo {
     }
 
     /// Commits reachable from `include` but not from `exclude`, newest first
-    /// (`git log exclude..include`). Missing refs yield an empty list.
-    pub fn commits_between(&self, exclude: &str, include: &str) -> Vec<CommitLine> {
+    /// (`git log exclude..include`). A missing ref is an error.
+    pub fn commits_between(&self, exclude: &str, include: &str) -> Result<Vec<CommitLine>> {
         let range = format!("{exclude}..{include}");
-        let Ok(out) =
-            self.git()
-                .run(["log", "-z", "--format=%H%x1f%s%x1f%an%x1f%at", &range, "--"])
-        else {
-            return Vec::new();
-        };
-        out.split('\0')
+        let out = self.git().run([
+            "log",
+            "-z",
+            "--format=%H%x1f%s%x1f%an%x1f%at",
+            "--end-of-options",
+            &range,
+            "--",
+        ])?;
+        Ok(out
+            .split('\0')
             .filter(|r| !r.trim().is_empty())
             .filter_map(|r| {
                 let mut f = r.trim_start_matches('\n').split('\x1f');
@@ -105,7 +117,7 @@ impl Repo {
                     time: f.next()?.trim().parse().unwrap_or(0),
                 })
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -284,6 +296,7 @@ mod tests {
     use super::*;
     use crate::commands::{self, CloneOptions, PullFetchOptions, PushOptions, TriState};
     use crate::git_cli::Git;
+    use crate::repo::tests::fixture;
 
     #[test]
     fn module_names_and_dirs() {
@@ -397,7 +410,10 @@ mod tests {
         let w = repo.git();
         w.run(["add", "."]).unwrap();
         w.run(["commit", "-qm", "b"]).unwrap();
-        assert_eq!(repo.commits_between("origin/main", "main").len(), 1);
+        assert_eq!(
+            repo.commits_between("origin/main", "main").unwrap().len(),
+            1
+        );
         let push = commands::push(&PushOptions {
             remote: s("origin"),
             local: s("main"),
@@ -429,7 +445,10 @@ mod tests {
             ..Default::default()
         });
         w.run(&fetch).unwrap();
-        assert_eq!(repo.commits_between("main", "origin/main").len(), 1);
+        assert_eq!(
+            repo.commits_between("main", "origin/main").unwrap().len(),
+            1
+        );
         assert!(repo.has_merge_base("main", "origin/main"));
 
         let pull = commands::pull(&PullFetchOptions {
@@ -439,7 +458,11 @@ mod tests {
         });
         w.run(&pull).unwrap();
         assert!(work.join("c.txt").exists());
-        assert!(repo.commits_between("main", "origin/main").is_empty());
+        assert!(
+            repo.commits_between("main", "origin/main")
+                .unwrap()
+                .is_empty()
+        );
 
         // Sync dialog fetch with an explicit tracking refspec.
         let sync = sync_pull(
@@ -460,5 +483,21 @@ mod tests {
         assert_eq!(repo.push_target("main").1, "other");
         repo.config_set_local("branch.main.pushbranch", "").unwrap();
         assert_eq!(repo.push_target("main").1, "main");
+    }
+
+    #[test]
+    fn unsetting_a_missing_key_is_ok_but_a_bad_key_is_not() {
+        let (_dir, repo) = fixture();
+        repo.config_set_local("branch.main.pushbranch", "").unwrap();
+        assert!(repo.config_set_local("nosection", "").is_err());
+    }
+
+    #[test]
+    fn missing_revisions_are_errors() {
+        let (_dir, repo) = fixture();
+        assert!(repo.commits_between("nope", "main").is_err());
+        assert!(repo.numstat("nope").is_err());
+        assert!(repo.commit_numstat("nope").is_err());
+        assert!(repo.is_ancestor("nope", "main").is_err());
     }
 }

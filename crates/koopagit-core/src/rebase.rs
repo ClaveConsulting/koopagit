@@ -823,7 +823,7 @@ mod tests {
         seq.finish(&repo).unwrap();
         let parents = git.run(["log", "-1", "--format=%P", "topic"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 2);
-        assert!(repo.is_ancestor("main", "topic"));
+        assert!(repo.is_ancestor("main", "topic").unwrap());
         assert!(dir.path().join("s.txt").exists());
     }
 }

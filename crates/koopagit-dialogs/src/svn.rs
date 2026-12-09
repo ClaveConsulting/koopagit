@@ -129,7 +129,8 @@ pub fn rebase(ctx: &mut Context) -> DialogResult<i32> {
     let head = ctx.repo.rev_parse("HEAD").unwrap_or_default();
     if new_hash == head {
         msgbox::info("KoopaGit", &format!("{workdir}\r\nEverything updated."));
-    } else if ctx.repo.is_ancestor("HEAD", &upstream) {
+    } else if ctx.repo.is_ancestor("HEAD", &upstream).unwrap_or(false) {
+        // (A git failure counts as "not an ancestor": no fast-forward.)
         job_ctx_ok = run_job(
             ctx,
             "Fast Forward",

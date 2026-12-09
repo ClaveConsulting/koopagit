@@ -328,7 +328,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     let state = Rc::new(RefCell::new(State {
         items: load_items(ctx, show_unversioned, whole, false),
         numstat: if has_head {
-            repo.numstat("HEAD")
+            // A git failure leaves the line-count columns empty.
+            repo.numstat("HEAD").unwrap_or_default()
         } else {
             HashMap::new()
         },
@@ -529,7 +530,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
             let base = if d.get_amend() { "HEAD~1" } else { "HEAD" };
             let mut st = state.borrow_mut();
             st.items = items;
-            st.numstat = tmp.repo.numstat(base);
+            // A git failure leaves the line-count columns empty.
+            st.numstat = tmp.repo.numstat(base).unwrap_or_default();
             drop(st);
             sync(true);
         });

@@ -239,7 +239,7 @@ impl Repo {
     pub fn head_message(&self) -> Result<String> {
         Ok(self
             .git()
-            .run(["log", "-1", "--format=%B", "HEAD"])?
+            .run(["log", "-1", "--format=%B", "HEAD", "--"])?
             .trim_end()
             .to_owned()
             + "\n")
@@ -247,11 +247,9 @@ impl Repo {
 
     /// Lines added/removed per path relative to `base` (`--numstat`), for the
     /// "Lines added" / "Lines removed" columns.
-    pub fn numstat(&self, base: &str) -> HashMap<String, (u32, u32)> {
-        let Ok(out) = self.git().run(["diff", "--numstat", "-z", base, "--"]) else {
-            return HashMap::new();
-        };
-        parse_numstat_z(&out)
+    pub fn numstat(&self, base: &str) -> Result<HashMap<String, (u32, u32)>> {
+        let out = self.git().run(["diff", "--numstat", "-z", base, "--"])?;
+        Ok(parse_numstat_z(&out))
     }
 }
 
@@ -382,7 +380,7 @@ mod tests {
         assert_eq!(files.lines().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
         let left = repo.status(StatusOptions::with_unversioned(), &[]).unwrap();
         assert_eq!(left.len(), 2, "{left:?}"); // c.txt and the msg file stay unversioned
-        assert_eq!(repo.numstat("HEAD~1").get("a.txt"), Some(&(1, 1)));
+        assert_eq!(repo.numstat("HEAD~1").unwrap().get("a.txt"), Some(&(1, 1)));
     }
 
     /// A path list far above every platform's command-line budget: the index steps, the
@@ -454,5 +452,12 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[test]
+    fn head_message_with_a_file_named_head() {
+        let (dir, repo) = fixture();
+        std::fs::write(dir.path().join("HEAD"), "x\n").unwrap();
+        assert_eq!(repo.head_message().unwrap(), "initial\n");
     }
 }

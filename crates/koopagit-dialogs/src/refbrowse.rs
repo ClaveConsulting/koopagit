@@ -691,8 +691,10 @@ impl Actions {
             return;
         }
         let leaves: Vec<RefLeaf> = refs.iter().map(Self::leaf_of).collect();
+        // A git failure counts as "not merged": deleting is the risky side, so the warning stays.
         let unmerged = leaves.len() == 1
-            && !Repo::discover(&self.workdir).is_ok_and(|r| r.is_ancestor(&leaves[0].full, "HEAD"));
+            && !Repo::discover(&self.workdir)
+                .is_ok_and(|r| r.is_ancestor(&leaves[0].full, "HEAD").unwrap_or(false));
         let text = menu::confirm_delete_text(&leaves, unmerged);
         self.confirm(
             &text,

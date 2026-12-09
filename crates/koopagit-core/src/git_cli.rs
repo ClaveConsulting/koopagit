@@ -144,6 +144,9 @@ impl Git {
             .env("GIT_EDITOR", "true")
             .env("GIT_PAGER", "cat")
             .env("LC_ALL", "C")
+            // KoopaGit's dialogs stay open for a long time. Git's opportunistic index refresh
+            // (a lock it takes only to be helpful) must not collide with the user's own commands.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .args(args);
         cmd
@@ -312,12 +315,68 @@ impl Git {
     }
 }
 
+/// Undoes git's C-style path quoting (`"a\"b.txt"`, `"\303\274.txt"`). Text that is not
+/// wrapped in double quotes is returned unchanged. Git quotes a path that holds `"`, `\` or a
+/// control character, and (unless `core.quotepath=false`) non-ASCII bytes as octal escapes.
+pub fn unquote_path(s: &str) -> String {
+    let Some(inner) = s
+        .len()
+        .checked_sub(2)
+        .and_then(|_| s.strip_prefix('"'))
+        .and_then(|r| r.strip_suffix('"'))
+    else {
+        return s.to_owned();
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let Some(&esc) = bytes.get(i) else {
+            out.push(b);
+            break;
+        };
+        i += 1;
+        match esc {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'v' => out.push(0x0b),
+            b'f' => out.push(0x0c),
+            b'r' => out.push(b'\r'),
+            b'"' | b'\\' => out.push(esc),
+            b'0'..=b'3' => {
+                let digits = bytes
+                    .get(i..i + 2)
+                    .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+                if let Some(d) = digits {
+                    out.push(((esc - b'0') << 6) | ((d[0] - b'0') << 3) | (d[1] - b'0'));
+                    i += 2;
+                } else {
+                    out.extend([b'\\', esc]);
+                }
+            }
+            other => out.extend([b'\\', other]),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 type Version = (u32, u32);
 
 /// Separators in TortoiseGit's command lines that older git rejects: the command words,
 /// the separator, and the first git release that accepts it there. Linux and WSL use the
 /// distribution's git (Ubuntu 22.04 ships 2.34, Debian 12 2.39, Ubuntu 24.04 2.43).
-/// Every other command KoopaGit passes `--` or `--end-of-options` to accepts it in 2.34.
+/// Every other command KoopaGit passes `--` or `--end-of-options` to accepts it in 2.34
+/// (checked in an `ubuntu:22.04` container). `git blame` has no form with
+/// `--end-of-options` before the revision and `--` before the path in any release, so
+/// [`Repo::blame`](crate::Repo::blame) refuses a revision that starts with `-` itself.
 const OLD_GIT_SEPARATORS: &[(&[&str], &str, Version)] = &[
     // Kept as an argument: "only one reference expected, 2 given" / "option
     // '--end-of-options' must come before non-option arguments" (2.44 release notes).
@@ -570,6 +629,28 @@ mod tests {
         assert_eq!(git.run(["config", "e.f"]).unwrap().trim(), "3");
         assert!(!git.output(["config", "g.h"]).unwrap().success());
         git.run_all(Vec::<Vec<String>>::new()).unwrap();
+    }
+
+    #[test]
+    fn commands_do_not_take_optional_locks() {
+        let cmd = Git::new(".").command(["status"]);
+        let lock = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_OPTIONAL_LOCKS")
+            .and_then(|(_, v)| v);
+        assert_eq!(lock, Some(std::ffi::OsStr::new("0")));
+    }
+
+    #[test]
+    fn unquotes_c_style_paths() {
+        assert_eq!(unquote_path("plain.txt"), "plain.txt");
+        assert_eq!(unquote_path(r#""a\"b.txt""#), "a\"b.txt");
+        assert_eq!(unquote_path(r#""a\\b.txt""#), "a\\b.txt");
+        assert_eq!(unquote_path(r#""\303\274.txt""#), "ü.txt");
+        assert_eq!(unquote_path(r#""a\tb\nc""#), "a\tb\nc");
+        assert_eq!(unquote_path("\""), "\"");
+        assert_eq!(unquote_path("\"\""), "");
+        assert_eq!(unquote_path("\"a"), "\"a");
     }
 
     #[test]
