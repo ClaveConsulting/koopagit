@@ -33,5 +33,8 @@ building from source; see the [README](README.md).
   slow status no longer freezes the window. Its status cache is bounded, and a
   failed or timed-out status is not retried for 30 seconds. Folders and
   selections of any size get emblems and menus.
+- Finder stops a hung helper after a deadline (5 seconds for the menu, 10 for
+  status), keeps a bounded status cache, sends folders and selections of any
+  size on standard input, and clears a badge whose file no longer has one.
 
 [Unreleased]: https://github.com/ClaveConsulting/koopagit/commits/main

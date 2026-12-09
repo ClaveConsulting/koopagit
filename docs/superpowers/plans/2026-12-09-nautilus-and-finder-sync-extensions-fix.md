@@ -7,8 +7,14 @@ stale badges; Nautilus loads emblems off its main thread.
 **Spec**: docs/superpowers/specs/2026-12-09-nautilus-and-finder-sync-extensions-fix--design.md
 
 **Drift**: none that changes the design. The tree matches the spec's line references at
-cd7a2e6. This machine has no Swift compiler, so the Finder Sync change is written but not
-compiled here (the spec already lists that as a to-do).
+cd7a2e6. This machine has no Swift compiler for macOS. Task 3 type-checks and exercises the
+helper-running, parsing and cache code on Linux in a `swift:6.0-noble` container (Cocoa and
+FinderSync are not available there), so the full build on a Mac stays a to-do. Two small
+details differ from Part 3's wording: the cache lookup (`directoryStatus`, returning the
+listing) and the fetch (`fetchStatus`, returning `(ok, statuses)`) are two functions, as in
+the Nautilus script; and the reader task writes into a small `OutputBuffer` class, so the
+Swift 6 compiler gives no warning about a captured variable. The Nautilus waiter also keeps
+the `provider` it was called with, for `update_complete_invoke`.
 
 **Global constraints**
 

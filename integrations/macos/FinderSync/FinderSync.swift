@@ -8,6 +8,40 @@
 import Cocoa
 import FinderSync
 
+/// Deadline for `menu`, which runs on Finder's main thread.
+private let MENU_TIMEOUT: TimeInterval = 5
+/// Deadline for `status`, which runs on the serial status queue.
+private let STATUS_TIMEOUT: TimeInterval = 10
+/// How long a successful status listing is reused, counted from when the helper returned.
+private let STATUS_TTL: TimeInterval = 2
+/// How long a failed or timed-out listing is reused.
+private let FAILURE_TTL: TimeInterval = 30
+/// Most folders kept in the status cache.
+private let CACHE_SIZE = 256
+
+/// Paths as the helper reads them with `--stdin`: UTF-8, each followed by one NUL byte.
+private func pathList(_ paths: [String]) -> Data {
+    var data = Data()
+    for path in paths {
+        data.append(contentsOf: path.utf8)
+        data.append(0)
+    }
+    return data
+}
+
+/// The helper's output, written by the reader task before it leaves the
+/// group and read only after the group is done.
+private final class OutputBuffer: @unchecked Sendable {
+    var data = Data()
+}
+
+/// One folder's status listing in the cache.
+private struct CacheEntry {
+    var expires: Date
+    var lastUsed: UInt64
+    var statuses: [String: String]
+}
+
 /// Overlay ids printed by `koopagit-shell status`, with badge colour and glyph
 /// (same palette as the Nautilus emblems).
 private let overlays: [(id: String, color: NSColor, glyph: String, label: String)] = [
@@ -51,8 +85,10 @@ private func realHome() -> URL {
 
 class FinderSync: FIFinderSync {
     private let queue = DispatchQueue(label: "koopagit.status")
-    /// directory path -> (time, [file path: overlay id])
-    private var statusCache: [String: (Date, [String: String])] = [:]
+    /// directory path -> listing. Read and written only on `queue`.
+    private var statusCache: [String: CacheEntry] = [:]
+    /// Grows by one per cache lookup; orders entries for least-recently-used eviction.
+    private var lookups: UInt64 = 0
     /// Invoke arrays of the last menu, indexed by NSMenuItem.tag (Finder drops representedObject).
     private var menuActions: [[String]] = []
 
@@ -74,6 +110,9 @@ class FinderSync: FIFinderSync {
 
     override init() {
         super.init()
+        // A helper that exits before reading its input makes the write fail
+        // with an error instead of killing the extension.
+        signal(SIGPIPE, SIG_IGN)
         let controller = FIFinderSyncController.default()
         controller.directoryURLs = Set(watchedRoots())
         for o in overlays {
@@ -95,8 +134,10 @@ class FinderSync: FIFinderSync {
         return roots.isEmpty ? [realHome()] : roots
     }
 
-    /// Runs the helper synchronously and returns stdout (nil on failure).
-    private func runHelper(_ args: [String]) -> String? {
+    /// Runs the helper with `input` on its standard input and returns its output.
+    /// Returns nil when it cannot start, exits non-zero, or misses `timeout`; a
+    /// helper past its deadline gets SIGTERM, then SIGKILL one second later.
+    private func runHelper(_ args: [String], input: Data? = nil, timeout: TimeInterval) -> Data? {
         let process = Process()
         process.executableURL = helper
         process.arguments = args
@@ -104,18 +145,49 @@ class FinderSync: FIFinderSync {
         env["HOME"] = realHome().path
         env["KOOPAGIT_SETTINGS"] = realHome().appendingPathComponent(".config/koopagit/settings.ini").path
         process.environment = env
-        let pipe = Pipe()
-        process.standardOutput = pipe
+        let output = Pipe()
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let inputPipe = input == nil ? nil : Pipe()
+        process.standardInput = inputPipe ?? FileHandle.nullDevice
+
+        let done = DispatchGroup()
+        let exited = DispatchSemaphore(value: 0)
+        done.enter()
+        process.terminationHandler = { _ in
+            exited.signal()
+            done.leave()
+        }
         do {
             try process.run()
         } catch {
             return nil
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        // Write and read on separate tasks, so a helper that fills its output
+        // pipe before it has read all its input cannot deadlock.
+        if let input, let inputPipe {
+            DispatchQueue.global().async {
+                let handle = inputPipe.fileHandleForWriting
+                // A write error (the helper exited early) is ignored: the exit status decides.
+                try? handle.write(contentsOf: input)
+                try? handle.close()
+            }
+        }
+        let buffer = OutputBuffer()
+        done.enter()
+        DispatchQueue.global().async {
+            buffer.data = output.fileHandleForReading.readDataToEndOfFile()
+            done.leave()
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + 1) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            return nil
+        }
         guard process.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)
+        return buffer.data
     }
 
     // MARK: - Badges
@@ -124,28 +196,59 @@ class FinderSync: FIFinderSync {
         let dir = url.deletingLastPathComponent().path
         let path = url.path
         queue.async {
-            let statuses = self.directoryStatus(dir)
-            if let id = statuses[path], id != "none" {
-                FIFinderSyncController.default().setBadgeIdentifier(id, for: url)
-            }
+            // Status `none`, a path missing from the listing, or a failed call
+            // clears the badge, so a stale one does not stay.
+            let id = self.directoryStatus(dir)[path] ?? "none"
+            FIFinderSyncController.default().setBadgeIdentifier(id == "none" ? "" : id, for: url)
         }
     }
 
+    /// The cached listing of `dir`, fetched when missing or expired. Runs on `queue`.
     private func directoryStatus(_ dir: String) -> [String: String] {
-        if let (time, cached) = statusCache[dir], Date().timeIntervalSince(time) < 2 {
-            return cached
+        lookups += 1
+        if var entry = statusCache[dir], entry.expires > Date() {
+            entry.lastUsed = lookups
+            statusCache[dir] = entry
+            return entry.statuses
         }
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
-        let paths = names.filter { $0 != ".git" }.map { (dir as NSString).appendingPathComponent($0) }
-        var result: [String: String] = [:]
-        if !paths.isEmpty, let out = runHelper(["status"] + paths) {
-            for line in out.split(separator: "\0") {
-                let parts = line.split(separator: "\t", maxSplits: 1).map(String.init)
-                if parts.count == 2 { result[parts[1]] = parts[0] }
+        let (ok, statuses) = fetchStatus(dir)
+        // Stamped now, when the helper returned, not when it started.
+        let now = Date()
+        statusCache[dir] = CacheEntry(
+            expires: now.addingTimeInterval(ok ? STATUS_TTL : FAILURE_TTL),
+            lastUsed: lookups,
+            statuses: ok ? statuses : [:]
+        )
+        statusCache = statusCache.filter { $0.value.expires > now }
+        if statusCache.count > CACHE_SIZE {
+            let oldest = statusCache.sorted { $0.value.lastUsed < $1.value.lastUsed }
+            for (key, _) in oldest.prefix(statusCache.count - CACHE_SIZE) {
+                statusCache.removeValue(forKey: key)
             }
         }
-        statusCache[dir] = (Date(), result)
-        return result
+        return ok ? statuses : [:]
+    }
+
+    /// (ok, [path: overlay id]) for the entries of `dir`. A folder that cannot
+    /// be listed, or a helper that fails, is a failure with no statuses.
+    private func fetchStatus(_ dir: String) -> (ok: Bool, statuses: [String: String]) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
+            return (false, [:])
+        }
+        let paths = names.filter { $0 != ".git" }.map { (dir as NSString).appendingPathComponent($0) }
+        if paths.isEmpty { return (true, [:]) }
+        guard let out = runHelper(["status", "--stdin"], input: pathList(paths), timeout: STATUS_TIMEOUT) else {
+            return (false, [:])
+        }
+        var result: [String: String] = [:]
+        // NUL-terminated `<id>\t<path>` records; a record that is not UTF-8 is
+        // skipped on its own instead of dropping the whole listing.
+        for record in out.split(separator: 0) {
+            guard let text = String(data: Data(record), encoding: .utf8) else { continue }
+            let parts = text.split(separator: "\t", maxSplits: 1).map(String.init)
+            if parts.count == 2 { result[parts[1]] = parts[0] }
+        }
+        return (true, result)
     }
 
     // MARK: - Context menu
@@ -155,11 +258,13 @@ class FinderSync: FIFinderSync {
         menuActions = []
         let controller = FIFinderSyncController.default()
         var args = ["menu"]
+        var input: Data?
         switch menuKind {
         case .contextualMenuForItems:
             let items = controller.selectedItemURLs() ?? []
             if items.isEmpty { return menu }
-            args += ["--"] + items.map(\.path)
+            args.append("--stdin")
+            input = pathList(items.map(\.path))
         case .contextualMenuForContainer:
             guard let target = controller.targetedURL() else { return menu }
             args += ["--background", target.path]
@@ -169,8 +274,7 @@ class FinderSync: FIFinderSync {
         if NSEvent.modifierFlags.contains(.shift) {
             args.insert("--extended", at: 1)
         }
-        guard let out = runHelper(args),
-              let data = out.data(using: .utf8),
+        guard let data = runHelper(args, input: input, timeout: MENU_TIMEOUT),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return menu }
 
