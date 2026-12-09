@@ -1,5 +1,6 @@
 //! `CShellExt::Initialize`: compute `ITEMIS_*` flags for a file-manager selection.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
@@ -9,15 +10,36 @@ use koopagit_core::status::WcStatus;
 use crate::flags::*;
 use crate::menu::Selection;
 
+/// A repository found for one side of a query. The submodule check runs at
+/// most once, whichever of the flags and the repository info asks first.
+struct Found {
+    repo: Repo,
+    submodule: OnceCell<bool>,
+}
+
+impl Found {
+    fn new(repo: Repo) -> Self {
+        Found {
+            repo,
+            submodule: OnceCell::new(),
+        }
+    }
+
+    fn is_submodule(&self) -> bool {
+        *self.submodule.get_or_init(|| is_submodule_root(&self.repo))
+    }
+}
+
 /// `GetAdminDirMask`: flags derived from the repository state around `path`.
-fn admin_dir_mask(path: &Path, repo: &Repo) -> ItemFlags {
+fn admin_dir_mask(path: &Path, is_dir: bool, found: &Found) -> ItemFlags {
+    let repo = &found.repo;
     let mut mask = INGIT | INVERSIONEDFOLDER;
-    if is_tree_dir(path) {
+    if is_dir {
         mask |= FOLDERINGIT;
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         if canonical == repo.workdir() {
             mask |= WCROOT;
-            if is_submodule_root(repo) {
+            if found.is_submodule() {
                 mask |= SUBMODULE;
             }
         }
@@ -42,18 +64,20 @@ fn admin_dir_mask(path: &Path, repo: &Repo) -> ItemFlags {
 }
 
 /// The work tree is a submodule if the enclosing repository's `.gitmodules`
-/// lists it as a `path`.
+/// lists it as a `path`. The enclosing work tree is searched for, not opened.
 fn is_submodule_root(repo: &Repo) -> bool {
-    let Some(parent) = repo.workdir().parent() else {
+    let Some(outer) = repo.workdir().parent().and_then(Repo::locate_work_tree) else {
         return false;
     };
-    let Ok(outer) = Repo::discover(parent) else {
+    let Ok(rel) = repo.workdir().strip_prefix(&outer) else {
         return false;
     };
-    let Ok(rel) = outer.relative_path(repo.workdir()) else {
-        return false;
-    };
-    std::fs::read_to_string(outer.workdir().join(".gitmodules")).is_ok_and(|text| {
+    let rel: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    let rel = rel.join("/");
+    std::fs::read_to_string(outer.join(".gitmodules")).is_ok_and(|text| {
         text.lines().any(|l| {
             l.trim()
                 .strip_prefix("path")
@@ -61,6 +85,22 @@ fn is_submodule_root(repo: &Repo) -> bool {
                 .is_some_and(|v| v.trim() == rel)
         })
     })
+}
+
+/// Whether the folder `dir` lies in `repo`'s work tree, so a search from it
+/// would find `repo`: it is under the work tree and no folder between them has
+/// a `.git` entry of its own.
+fn in_same_work_tree(dir: &Path, repo: &Repo) -> bool {
+    let Ok(canonical) = dir.canonicalize() else {
+        return false;
+    };
+    let Ok(rel) = canonical.strip_prefix(repo.workdir()) else {
+        return false;
+    };
+    canonical
+        .ancestors()
+        .take(rel.components().count())
+        .all(|d| !d.join(".git").exists())
 }
 
 fn status_flags(status: WcStatus) -> ItemFlags {
@@ -86,8 +126,9 @@ fn is_inside_git_dir(path: &Path) -> bool {
 }
 
 /// `.git` exists but the repository is not usable (TortoiseGit's "Inaccessible").
+/// Called only after the search for a repository from `dir` failed.
 fn inaccessible(dir: &Path) -> bool {
-    dir.join(".git").exists() && Repo::discover(dir).is_err() && !Repo::is_bare_repo(dir)
+    dir.join(".git").exists() && !Repo::is_bare_repo(dir)
 }
 
 /// Flags and paths for a selection. `items` are the selected files/folders;
@@ -113,31 +154,43 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
     }
 
     // Status is looked up for the first item only (upstream behaviour).
+    let mut first_found: Option<Found> = None;
     if let Some(first) = items.first() {
         if Repo::is_bare_repo(first) {
             flags = BAREREPO | (flags & PATCHFILE);
         } else {
+            let is_dir = is_tree_dir(first);
             if let Ok(repo) = Repo::discover(first) {
-                flags |= admin_dir_mask(first, &repo);
-                let status = repo.path_status(first).unwrap_or(WcStatus::Normal);
+                let found = Found::new(repo);
+                // Sets INVERSIONEDFOLDER: the parent lies in this work tree, or
+                // for a work-tree root, the search runs in the submodule check.
+                flags |= admin_dir_mask(first, is_dir, &found);
+                let status = if is_dir {
+                    found.repo.folder_status(first)
+                } else {
+                    found.repo.path_status(first)
+                }
+                .unwrap_or(WcStatus::Normal);
                 if not_versioned(status) {
                     flags &= !INGIT;
                 }
                 flags |= status_flags(status);
-                if is_tree_dir(first) && !not_versioned(status) {
+                if is_dir && !not_versioned(status) {
                     flags |= FOLDERINGIT;
                 }
-                fill_repo_info(&mut sel, &repo);
+                fill_repo_info(&mut sel, &found);
+                first_found = Some(found);
+            } else if is_dir {
+                // A file's search started at its parent, so its parent is in no
+                // work tree either. A folder's parent may be (a broken `.git`).
+                if first.parent().and_then(Repo::locate_work_tree).is_some() {
+                    flags |= INVERSIONEDFOLDER;
+                } else if inaccessible(first) {
+                    flags |= INACCESSIBLE;
+                }
             }
-            if is_tree_dir(first) {
+            if is_dir {
                 flags |= FOLDER;
-            }
-            if first.parent().is_some_and(|p| Repo::discover(p).is_ok()) {
-                flags |= INVERSIONEDFOLDER;
-            }
-            if is_tree_dir(first) && flags & (INVERSIONEDFOLDER | INGIT) == 0 && inaccessible(first)
-            {
-                flags |= INACCESSIBLE;
             }
         }
     }
@@ -146,15 +199,28 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
         let mut folder_flags = FOLDER;
         if Repo::is_bare_repo(folder) {
             folder_flags = BAREREPO;
-        } else if let Ok(repo) = Repo::discover(folder) {
-            folder_flags |= admin_dir_mask(folder, &repo);
-            let status = repo.path_status(folder).unwrap_or(WcStatus::Normal);
-            folder_flags |= status_flags(status);
-            if sel.branch.is_none() && sel.head_id.is_none() {
-                fill_repo_info(&mut sel, &repo);
+        } else {
+            let discovered;
+            let found = match first_found
+                .as_ref()
+                .filter(|f| in_same_work_tree(folder, &f.repo))
+            {
+                Some(found) => Some(found),
+                None => {
+                    discovered = Repo::discover(folder).ok().map(Found::new);
+                    discovered.as_ref()
+                }
+            };
+            if let Some(found) = found {
+                folder_flags |= admin_dir_mask(folder, is_tree_dir(folder), found);
+                let status = found.repo.folder_status(folder).unwrap_or(WcStatus::Normal);
+                folder_flags |= status_flags(status);
+                if sel.branch.is_none() && sel.head_id.is_none() {
+                    fill_repo_info(&mut sel, found);
+                }
+            } else if inaccessible(folder) {
+                folder_flags |= INACCESSIBLE;
             }
-        } else if inaccessible(folder) {
-            folder_flags |= INACCESSIBLE;
         }
         if items.is_empty() {
             flags |= ONLYONE;
@@ -185,10 +251,11 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, extended: bool) -> 
     sel
 }
 
-fn fill_repo_info(sel: &mut Selection, repo: &Repo) {
+fn fill_repo_info(sel: &mut Selection, found: &Found) {
+    let repo = &found.repo;
     sel.branch = repo.current_branch().ok().flatten();
     sel.head_id = repo.head_id().ok().flatten();
-    sel.is_submodule = is_submodule_root(repo);
+    sel.is_submodule = found.is_submodule();
     sel.has_lfs = repo.git_dir().join("lfs").exists() || repo.common_dir().join("lfs").exists();
 }
 
@@ -245,5 +312,93 @@ mod tests {
             analyse(&[], Some(dir.path()), false).flags & INACCESSIBLE,
             0
         );
+    }
+
+    #[test]
+    fn folder_status_comes_from_the_index() {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        let git = Git::new(&root);
+        std::fs::write(root.join(".gitignore"), "ign/\n").unwrap();
+        std::fs::create_dir(root.join("c")).unwrap();
+        std::fs::write(root.join("c/x.txt"), "base").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "base"]).unwrap();
+        git.run(["checkout", "-qb", "other"]).unwrap();
+        std::fs::write(root.join("c/x.txt"), "other").unwrap();
+        git.run(["commit", "-qam", "other"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(root.join("c/x.txt"), "main").unwrap();
+        git.run(["commit", "-qam", "main"]).unwrap();
+        assert!(!git.output(["merge", "other"]).unwrap().success());
+
+        std::fs::create_dir(root.join("added")).unwrap();
+        std::fs::write(root.join("added/n.txt"), "n").unwrap();
+        git.run(["add", "added/n.txt"]).unwrap();
+        std::fs::create_dir(root.join("u")).unwrap();
+        std::fs::write(root.join("u/f"), "").unwrap();
+        std::fs::create_dir(root.join("ign")).unwrap();
+        std::fs::write(root.join("ign/f"), "").unwrap();
+
+        let added = analyse(&[root.join("added")], None, false).flags;
+        assert_ne!(added & NORMAL, 0, "{added:#x}");
+        assert_eq!(added & ADDED, 0, "{added:#x}");
+
+        let conflicted = analyse(&[root.join("c")], None, false).flags;
+        assert_ne!(conflicted & CONFLICTED, 0, "{conflicted:#x}");
+        let background = analyse(&[], Some(&root.join("c")), false).flags;
+        assert_ne!(background & CONFLICTED, 0, "{background:#x}");
+        let root_flags = analyse(&[], Some(&root), false).flags;
+        assert_ne!(root_flags & CONFLICTED, 0, "{root_flags:#x}");
+
+        let untracked = analyse(&[root.join("u")], None, false).flags;
+        assert_eq!(untracked & INGIT, 0, "{untracked:#x}");
+        assert_ne!(untracked & (FOLDER | INVERSIONEDFOLDER), 0);
+
+        let ignored = analyse(&[root.join("ign")], None, false).flags;
+        assert_ne!(ignored & IGNORED, 0, "{ignored:#x}");
+        assert_eq!(ignored & INGIT, 0, "{ignored:#x}");
+    }
+
+    #[test]
+    fn submodule_and_nested_background() {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        let inner = tempfile::tempdir().unwrap();
+        let inner_root = inner.path().canonicalize().unwrap();
+        let git = Git::new(&inner_root);
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        git.run(["config", "user.name", "T"]).unwrap();
+        git.run(["config", "user.email", "t@e"]).unwrap();
+        std::fs::write(inner_root.join("i.txt"), "i").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "i"]).unwrap();
+        Git::new(&root)
+            .run([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &inner_root.to_string_lossy(),
+                "sub",
+            ])
+            .unwrap();
+        let sub = root.join("sub");
+
+        // The submodule root as the item, its superproject as the background.
+        let sel = analyse(&[sub.clone()], Some(&root), false);
+        assert!(sel.is_submodule);
+        for f in [SUBMODULE, WCROOT, SUBMODULECONTAINER, INGIT] {
+            assert_ne!(sel.flags & f, 0, "flag {f:#x} missing in {:#x}", sel.flags);
+        }
+        // A file in the superproject: not a submodule.
+        let sel = analyse(&[root.join("a.txt")], Some(&root), false);
+        assert!(!sel.is_submodule);
+        assert_eq!(sel.flags & SUBMODULE, 0);
+        // A file inside the submodule with the submodule as background.
+        let sel = analyse(&[sub.join("i.txt")], Some(&sub), false);
+        assert!(sel.is_submodule);
+        assert_ne!(sel.flags & (SUBMODULE | WCROOT), 0);
     }
 }

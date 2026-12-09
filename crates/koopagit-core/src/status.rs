@@ -402,6 +402,34 @@ impl Repo {
             .collect())
     }
 
+    /// A folder's status for the context menu, from the index rather than a
+    /// recursive status. The work-tree root, or a folder with tracked files
+    /// under it, is [`WcStatus::Conflicted`] when an index entry under it is
+    /// unmerged and [`WcStatus::Normal`] otherwise; it is never Added, Deleted
+    /// or Modified. A folder with no tracked files gets [`Repo::path_status`],
+    /// which walks only that folder (Unversioned or Ignored).
+    pub fn folder_status(&self, path: impl AsRef<std::path::Path>) -> Result<WcStatus> {
+        let path = path.as_ref();
+        // Outside the tree, or not UTF-8: the single-path lookup handles both.
+        let Ok(rel) = self.relative_path(path) else {
+            return self.path_status(path);
+        };
+        if rel == ".git" || rel.starts_with(".git/") {
+            return Ok(WcStatus::None);
+        }
+        let index = self.gix().index_or_empty().map_err(Error::gix)?;
+        let under = if rel.is_empty() {
+            Some(index.entries())
+        } else {
+            index.prefixed_entries(format!("{rel}/").as_str().into())
+        };
+        match under {
+            Some(entries) if entries.iter().any(|e| e.stage_raw() > 0) => Ok(WcStatus::Conflicted),
+            Some(_) => Ok(WcStatus::Normal),
+            None => self.path_status(path),
+        }
+    }
+
     /// Status of a single path for overlay icons. Folders fold their children's
     /// statuses (highest [`WcStatus`] wins); a clean tracked path is
     /// [`WcStatus::Normal`].
@@ -668,5 +696,31 @@ mod tests {
             repo.path_status(dir.path().join("d.txt")).unwrap(),
             WcStatus::Normal
         );
+    }
+
+    #[test]
+    fn folder_status_from_index() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        let p = |s: &str| dir.path().join(s);
+        std::fs::write(p(".gitignore"), "ign/\n").unwrap();
+        for d in ["added", "u", "ign", "m"] {
+            std::fs::create_dir(p(d)).unwrap();
+        }
+        std::fs::write(p("m/f"), "f").unwrap();
+        git.run(["add", "."]).unwrap();
+        git.run(["commit", "-qm", "m"]).unwrap();
+        std::fs::write(p("m/f"), "changed").unwrap();
+        std::fs::write(p("added/n"), "n").unwrap();
+        git.run(["add", "added/n"]).unwrap();
+        std::fs::write(p("u/f"), "").unwrap();
+        std::fs::write(p("ign/f"), "").unwrap();
+
+        assert_eq!(repo.folder_status(p("added")).unwrap(), WcStatus::Normal);
+        assert_eq!(repo.folder_status(p("m")).unwrap(), WcStatus::Normal);
+        assert_eq!(repo.folder_status(p("u")).unwrap(), WcStatus::Unversioned);
+        assert_eq!(repo.folder_status(p("ign")).unwrap(), WcStatus::Ignored);
+        assert_eq!(repo.folder_status(dir.path()).unwrap(), WcStatus::Normal);
+        assert_eq!(repo.folder_status(p(".git")).unwrap(), WcStatus::None);
     }
 }
