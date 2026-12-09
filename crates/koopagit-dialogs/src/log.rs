@@ -702,9 +702,27 @@ fn compact_picked<'a>(
         .collect()
 }
 
+/// `ParserFromLog`'s `LOGACTIONS_MERGED`: a file of a merge commit that
+/// differs from every parent is Merged. Added and Deleted keep their text,
+/// as §3.2 puts them before Merged.
+fn mark_merged(list: &mut [ChangedFile], merged: &HashSet<String>) {
+    use koopagit_core::status::Action;
+    for f in list {
+        if matches!(
+            f.action,
+            Action::Modified | Action::Renamed | Action::Copied
+        ) && merged.contains(&f.path)
+        {
+            f.action = Action::Merged;
+        }
+    }
+}
+
 /// The selected commits whose files and diff to show.
 struct LogReq {
     picked: Vec<Picked>,
+    /// The one selected commit when it is a merge (two or more parents).
+    merge: Option<String>,
     toggled: bool,
     contiguous: bool,
     head: Option<String>,
@@ -804,7 +822,11 @@ impl LogWorker {
                 } else {
                     // An error (a bad ref, or a working-tree side whose index refresh failed
                     // because `index.lock` is held) leaves the file list empty.
-                    LogFiles::Changes(repo.pair_changes(&pair).unwrap_or_default())
+                    let mut list = repo.pair_changes(&pair).unwrap_or_default();
+                    if let Some(merge) = &r.merge {
+                        mark_merged(&mut list, &repo.merged_paths(merge).unwrap_or_default());
+                    }
+                    LogFiles::Changes(list)
                 };
                 let notes = match r.picked.as_slice() {
                     [p] if !p.wc => repo.git().run(["notes", "show", &p.id]).ok(),
@@ -1861,8 +1883,18 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 .current_row()
                 .and_then(|i| st.files.get(i))
                 .map(|f| f.path.clone());
+            let merge = match st
+                .sel
+                .rows()
+                .filter_map(|r| st.entry(r))
+                .collect::<Vec<_>>()[..]
+            {
+                [e] if e.parents.len() > 1 && !is_wc(e) => Some(e.id.clone()),
+                _ => None,
+            };
             let req = LogReq {
                 picked,
+                merge,
                 toggled: st.sel.toggled(),
                 contiguous: st.sel.is_contiguous(),
                 head: st.head.clone(),
@@ -3132,6 +3164,43 @@ fn message_menu(selected: usize, real_commit: bool, has_text_selection: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_merged_keeps_added_and_deleted() {
+        use koopagit_core::status::Action;
+        let f = |path: &str, action| ChangedFile {
+            path: path.into(),
+            old_path: None,
+            action,
+            added: None,
+            removed: None,
+            is_submodule: false,
+            has_stat: false,
+        };
+        let mut list = vec![
+            f("both.rs", Action::Modified),
+            f("renamed.rs", Action::Renamed),
+            f("one.rs", Action::Modified),
+            f("new.rs", Action::Added),
+            f("gone.rs", Action::Deleted),
+        ];
+        let merged: HashSet<String> = ["both.rs", "renamed.rs", "new.rs", "gone.rs"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        mark_merged(&mut list, &merged);
+        let actions: Vec<Action> = list.iter().map(|f| f.action).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::Merged,
+                Action::Merged,
+                Action::Modified,
+                Action::Added,
+                Action::Deleted,
+            ]
+        );
+    }
     use koopagit_core::history::GraphLine;
     use koopagit_core::log::RefLabel;
 
