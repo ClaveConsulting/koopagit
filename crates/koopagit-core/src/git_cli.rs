@@ -34,6 +34,60 @@ pub struct Capped {
     pub cut: bool,
 }
 
+/// Argument budget of one command line on Windows. The limit is 32,767 characters; the rest
+/// leaves room for the git executable's path and for what [`compat_args`] and
+/// [`Git::command`] add.
+pub const WINDOWS_ARGS_BUDGET: usize = 30_000;
+
+/// Argument budget of one command line on macOS and Linux. They allow about 1 MiB and at
+/// least 2 MiB, shared with the environment, so this leaves a wide margin.
+pub const UNIX_ARGS_BUDGET: usize = 128 * 1024;
+
+/// The budget of the platform KoopaGit runs on.
+#[cfg(windows)]
+pub const ARGS_BUDGET: usize = WINDOWS_ARGS_BUDGET;
+/// The budget of the platform KoopaGit runs on.
+#[cfg(not(windows))]
+pub const ARGS_BUDGET: usize = UNIX_ARGS_BUDGET;
+
+/// What one argument adds to a command line: its UTF-8 length (never below the UTF-16 length
+/// Windows counts), a space and two quotes, and one more for each `"` and `\` it may escape.
+fn arg_cost(arg: &str) -> usize {
+    arg.len() + 3 + arg.bytes().filter(|b| matches!(b, b'"' | b'\\')).count()
+}
+
+#[cfg(test)]
+fn args_cost(args: &[String]) -> usize {
+    args.iter().map(|a| arg_cost(a)).sum()
+}
+
+/// `prefix` followed by `items`, split into command lines that each stay within the
+/// platform's argument budget. Every line starts with the whole `prefix`
+/// (TortoiseGit's `CMassiveGitTask`). No items gives no lines.
+pub fn chunk_args(prefix: &[String], items: &[String]) -> Vec<Vec<String>> {
+    chunk_args_within(prefix, items, ARGS_BUDGET)
+}
+
+fn chunk_args_within(prefix: &[String], items: &[String], budget: usize) -> Vec<Vec<String>> {
+    let base: usize = prefix.iter().map(|a| arg_cost(a)).sum();
+    let mut lines = Vec::new();
+    let mut line: Vec<String> = Vec::new();
+    let mut cost = base;
+    for item in items {
+        let c = arg_cost(item);
+        if !line.is_empty() && cost + c > budget {
+            lines.push(prefix.iter().cloned().chain(line.drain(..)).collect());
+            cost = base;
+        }
+        line.push(item.clone());
+        cost += c;
+    }
+    if !line.is_empty() {
+        lines.push(prefix.iter().cloned().chain(line).collect());
+    }
+    lines
+}
+
 /// A git invocation rooted in a working directory.
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -204,6 +258,17 @@ impl Git {
             cut,
         })
     }
+
+    /// Runs each command line in order and stops at the first failure.
+    pub fn run_all<I>(&self, commands: I) -> Result<()>
+    where
+        I: IntoIterator<Item = Vec<String>>,
+    {
+        for args in commands {
+            self.run(args)?;
+        }
+        Ok(())
+    }
 }
 
 type Version = (u32, u32);
@@ -308,6 +373,151 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         out.join(" ")
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    fn flat_items(lines: &[Vec<String>], prefix_len: usize) -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|l| l[prefix_len..].iter().cloned())
+            .collect()
+    }
+
+    #[test]
+    fn chunking_with_a_small_budget() {
+        let prefix = strs(&["add", "-f", "--"]);
+        assert!(chunk_args_within(&prefix, &[], 100).is_empty());
+
+        let few = strs(&["a", "b"]);
+        let one = chunk_args_within(&prefix, &few, 1000);
+        assert_eq!(one, vec![strs(&["add", "-f", "--", "a", "b"])]);
+
+        let items: Vec<String> = (0..50).map(|i| format!("file-{i:03}.txt")).collect();
+        let budget = 200;
+        let lines = chunk_args_within(&prefix, &items, budget);
+        assert!(lines.len() > 1);
+        for l in &lines {
+            assert_eq!(&l[..3], &prefix[..]);
+            assert!(l.len() > 3, "no line without items");
+            assert!(args_cost(l) <= budget, "{}", args_cost(l));
+        }
+        assert_eq!(flat_items(&lines, 3), items);
+
+        let big = "x".repeat(500);
+        let items = vec![s("a"), big.clone(), s("b")];
+        let lines = chunk_args_within(&prefix, &items, 100);
+        assert_eq!(
+            lines,
+            vec![
+                strs(&["add", "-f", "--", "a"]),
+                vec![s("add"), s("-f"), s("--"), big],
+                strs(&["add", "-f", "--", "b"]),
+            ]
+        );
+    }
+
+    fn s(v: &str) -> String {
+        v.to_owned()
+    }
+
+    /// An independent model of how Windows builds a command line from arguments
+    /// (`CommandLineToArgvW` rules): quotes around each argument, `\"` for a quote
+    /// and doubled backslashes before a quote or the closing quote.
+    fn windows_quote(arg: &str) -> String {
+        let mut out = String::from("\"");
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    out.push('"');
+                    backslashes = 0;
+                }
+                c => {
+                    out.extend(std::iter::repeat_n('\\', backslashes));
+                    out.push(c);
+                    backslashes = 0;
+                }
+            }
+        }
+        out.extend(std::iter::repeat_n('\\', backslashes * 2));
+        out.push('"');
+        out
+    }
+
+    fn windows_units(exe_len: usize, args: &[String]) -> usize {
+        exe_len
+            + args
+                .iter()
+                .map(|a| 1 + windows_quote(a).encode_utf16().count())
+                .sum::<usize>()
+    }
+
+    fn many_paths(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| match i % 4 {
+                0 => {
+                    format!("dir with space/sub\\folder/file number {i:06} \u{e6}\u{f8}\u{e5}.txt")
+                }
+                1 => format!("-dash/very/long/directory/name/for/testing/{i:06}.txt"),
+                2 => format!("dir/it's/q\"uote/ends-with-backslash-{i:06}\\"),
+                _ => format!("plain/path/with/many/components/to/make/it/long/{i:06}.rs"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_budget_keeps_the_command_line_below_the_limit() {
+        let prefix = strs(&["-c", "core.quotepath=false", "add", "-f", "--"]);
+        let items = many_paths(2000);
+        assert!(items.iter().map(|i| i.len()).sum::<usize>() > 100_000);
+        let lines = chunk_args_within(&prefix, &items, WINDOWS_ARGS_BUDGET);
+        assert!(lines.len() > 3);
+        for l in &lines {
+            // A 260-character executable path in front, as the longest ordinary one.
+            let units = windows_units(260 + "git".len(), l);
+            assert!(units < 32_767, "{units}");
+        }
+        assert_eq!(flat_items(&lines, prefix.len()), items);
+    }
+
+    #[test]
+    fn unix_budget_is_respected() {
+        let prefix = strs(&["add", "-f", "--"]);
+        let items = many_paths(20_000);
+        let lines = chunk_args_within(&prefix, &items, UNIX_ARGS_BUDGET);
+        assert!(lines.len() > 1);
+        for l in &lines {
+            assert!(args_cost(l) <= UNIX_ARGS_BUDGET);
+        }
+        assert_eq!(flat_items(&lines, prefix.len()), items);
+        // The public helper uses the platform's budget.
+        for l in chunk_args(&prefix, &items) {
+            assert!(args_cost(&l) <= ARGS_BUDGET);
+        }
+    }
+
+    #[test]
+    fn run_all_runs_in_order_and_stops_at_the_first_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        git.run_all([strs(&["config", "a.b", "1"]), strs(&["config", "c.d", "2"])])
+            .unwrap();
+        assert_eq!(git.run(["config", "c.d"]).unwrap().trim(), "2");
+        let err = git.run_all([
+            strs(&["config", "e.f", "3"]),
+            strs(&["no-such-command"]),
+            strs(&["config", "g.h", "4"]),
+        ]);
+        assert!(err.is_err());
+        assert_eq!(git.run(["config", "e.f"]).unwrap().trim(), "3");
+        assert!(!git.output(["config", "g.h"]).unwrap().success());
+        git.run_all(Vec::<Vec<String>>::new()).unwrap();
     }
 
     #[test]
