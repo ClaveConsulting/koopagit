@@ -2137,41 +2137,49 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         });
     }
 
-    // Ref label menu (LogDlg.cpp:1368-1456).
+    // Ref label menu (LogDlg.cpp:1368-1456), built once per open: the menu
+    // asks for its model once per block.
+    let ref_menu_cache = Rc::new(MenuCache::default());
+    {
+        let ref_menu_cache = ref_menu_cache.clone();
+        dlg.on_ref_menu_opening(move || ref_menu_cache.invalidate());
+    }
     {
         let ref_history = ref_history.clone();
         let workdir = workdir.clone();
         dlg.on_ref_menu(move || {
-            let fetch_head = Git::new(&workdir)
-                .output(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
-                .is_ok_and(|o| o.success());
-            let branch = Repo::discover_including_bare(&workdir)
-                .ok()
-                .and_then(|r| r.current_branch().ok().flatten());
-            let mut m = Menu::new();
-            m.raw(1, "Browse References", true);
-            m.raw(
-                2,
-                match &branch {
-                    Some(b) => format!("HEAD -> \"{b}\""),
-                    None => "HEAD".to_owned(),
-                },
-                true,
-            );
-            m.raw(3, "FETCH_HEAD", fetch_head);
-            m.raw(4, "All", true);
-            m.raw(5, "All basic refs", true);
-            m.raw(6, "All local branches", true);
-            m.sep();
-            for (k, h) in ref_history.borrow().iter().enumerate() {
-                let label = if h.chars().count() > 150 {
-                    format!("{}...", h.chars().take(150).collect::<String>())
-                } else {
-                    h.clone()
-                };
-                m.raw(7 + k as i32, label, true);
-            }
-            to_model(&m.finish())
+            ref_menu_cache.get(0, || {
+                let fetch_head = Git::new(&workdir)
+                    .output(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
+                    .is_ok_and(|o| o.success());
+                let branch = Repo::discover_including_bare(&workdir)
+                    .ok()
+                    .and_then(|r| r.current_branch().ok().flatten());
+                let mut m = Menu::new();
+                m.raw(1, "Browse References", true);
+                m.raw(
+                    2,
+                    match &branch {
+                        Some(b) => format!("HEAD -> \"{b}\""),
+                        None => "HEAD".to_owned(),
+                    },
+                    true,
+                );
+                m.raw(3, "FETCH_HEAD", fetch_head);
+                m.raw(4, "All", true);
+                m.raw(5, "All basic refs", true);
+                m.raw(6, "All local branches", true);
+                m.sep();
+                for (k, h) in ref_history.borrow().iter().enumerate() {
+                    let label = if h.chars().count() > 150 {
+                        format!("{}...", h.chars().take(150).collect::<String>())
+                    } else {
+                        h.clone()
+                    };
+                    m.raw(7 + k as i32, label, true);
+                }
+                m.finish()
+            })
         });
     }
     // Switches the shown refs; a single range goes into the ref history.

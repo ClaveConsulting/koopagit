@@ -138,6 +138,8 @@ export component LogDialog inherits KoopaWindow {
     pure callback row-menu(int) -> [MenuBlock];
     callback menu-action(int, int);
     pure callback ref-menu() -> [MenuBlock];
+    // A new open of the ref-label menu starts: the menu is built again.
+    callback ref-menu-opening();
     callback ref-menu-action(int);
     callback browse-refs();
     // The Browse References picker returned a ref (OnBnClickedBrowseRef).
@@ -263,6 +265,7 @@ export component LogDialog inherits KoopaWindow {
                             clicked => { root.browse-refs(); }
                             pointer-event(e) => {
                                 if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                                    root.ref-menu-opening();
                                     ref-menu-area.show({ x: self.mouse-x, y: self.mouse-y });
                                 }
                             }
