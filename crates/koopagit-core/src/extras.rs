@@ -229,6 +229,31 @@ impl Repo {
         ))
     }
 
+    /// Each parent of commit `rev`, in parent order: its full id and its
+    /// subject line. Read in-process, for the RefLog's merge menus and Revert.
+    pub fn parent_summaries(&self, rev: &str) -> Result<Vec<(String, String)>> {
+        let commit = self
+            .gix()
+            .rev_parse_single(rev)
+            .map_err(Error::gix)?
+            .object()
+            .map_err(Error::gix)?
+            .peel_to_commit()
+            .map_err(Error::gix)?;
+        commit
+            .parent_ids()
+            .map(|id| {
+                let parent = id
+                    .object()
+                    .map_err(Error::gix)?
+                    .try_into_commit()
+                    .map_err(Error::gix)?;
+                let subject = parent.message().map_err(Error::gix)?.summary().to_string();
+                Ok((id.to_string(), subject))
+            })
+            .collect()
+    }
+
     /// Resolves `rev` to a commit id, or `None` if it isn't a valid revision.
     pub fn resolve_commit(&self, rev: &str) -> Option<String> {
         self.git()
@@ -1034,6 +1059,35 @@ mod tests {
             .unwrap();
         assert!(!out.success());
         assert_eq!(read("a.txt"), "changed\n");
+    }
+
+    #[test]
+    fn parent_summaries_in_order() {
+        let (_dir, repo) = fixture();
+        let git = repo.git();
+        for args in [
+            &["checkout", "-q", "-b", "side"][..],
+            &["commit", "-q", "--allow-empty", "-m", "side work\n\nbody"],
+            &["checkout", "-q", "main"],
+            &["commit", "-q", "--allow-empty", "-m", "main work"],
+            &["merge", "-q", "--no-ff", "-m", "merge", "side"],
+        ] {
+            git.run(args.iter().copied()).unwrap();
+        }
+        let id = |r: &str| git.run(["rev-parse", r]).unwrap().trim().to_owned();
+        assert_eq!(
+            repo.parent_summaries("HEAD").unwrap(),
+            [
+                (id("HEAD^1"), "main work".to_owned()),
+                (id("HEAD^2"), "side work".to_owned())
+            ]
+        );
+        assert_eq!(
+            repo.parent_summaries("HEAD^1").unwrap(),
+            [(id("HEAD~2"), "initial".to_owned())]
+        );
+        assert!(repo.parent_summaries("HEAD~2").unwrap().is_empty());
+        assert!(repo.parent_summaries("no-such-rev").is_err());
     }
 
     #[test]
