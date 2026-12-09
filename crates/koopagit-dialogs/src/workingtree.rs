@@ -130,7 +130,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                     entry,
                 })
                 .collect();
-            let numstat = repo.numstat("HEAD");
+            // No HEAD yet (or any git failure) leaves the line-count columns empty.
+            let numstat = repo.numstat("HEAD").unwrap_or_default();
             model.set_vec(
                 list.iter()
                     .map(|i| filelist::to_row(i, &numstat))

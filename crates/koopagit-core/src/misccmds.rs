@@ -362,7 +362,7 @@ mod tests {
         refs.sort();
         assert_eq!(refs, ["main", "side", "tags/v1"]);
         assert!(repo.is_clean());
-        assert!(repo.is_ancestor(&head, "HEAD"));
+        assert!(repo.is_ancestor(&head, "HEAD").unwrap());
         let src = dir.path().join("d");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("sub/f"), "x").unwrap();

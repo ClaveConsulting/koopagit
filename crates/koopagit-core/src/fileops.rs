@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::git_cli::chunk_args;
 use crate::status::{Action, StatusEntry};
-use crate::{Repo, Result};
+use crate::{Error, Repo, Result};
 
 fn s(v: &str) -> String {
     v.to_owned()
@@ -304,17 +304,26 @@ impl Repo {
             .collect())
     }
 
-    /// Whether `ancestor` is an ancestor of `descendant`.
-    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
-        self.git()
-            .output([
-                "merge-base",
-                "--is-ancestor",
-                "--end-of-options",
-                ancestor,
-                descendant,
-            ])
-            .is_ok_and(|o| o.success())
+    /// Whether `ancestor` is an ancestor of `descendant`. Exit code 1 is `Ok(false)`; a bad
+    /// ref or a failure to start git is an error.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let args = [
+            "merge-base",
+            "--is-ancestor",
+            "--end-of-options",
+            ancestor,
+            descendant,
+        ];
+        let out = self.git().output(args)?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            code => Err(Error::GitFailed {
+                args: args.join(" "),
+                code,
+                stderr: out.stderr,
+            }),
+        }
     }
 
     /// Resolves a revision to a full commit id.
@@ -493,7 +502,13 @@ mod tests {
             commits.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
             ["one", "two", "three"]
         );
-        assert!(!repo.is_ancestor("topic", "main"));
+        assert!(!repo.is_ancestor("topic", "main").unwrap());
+        assert!(repo.is_ancestor("main", "nope").is_err());
+        git.run(["checkout", "-q", "--orphan", "unrelated"])
+            .unwrap();
+        git.run(["commit", "-qm", "unrelated"]).unwrap();
+        assert!(!repo.is_ancestor("main", "unrelated").unwrap());
+        git.run(["checkout", "-qf", "topic"]).unwrap();
         let rows = vec![
             (commits[0].0.clone(), RebaseAction::Pick),
             (commits[1].0.clone(), RebaseAction::Squash),

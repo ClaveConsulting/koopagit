@@ -490,23 +490,24 @@ impl Repo {
     }
 
     /// `--numstat` of `commit` against its first parent.
-    pub fn commit_numstat(&self, commit: &str) -> std::collections::HashMap<String, (u32, u32)> {
-        self.git()
-            .run([
-                "diff-tree",
-                "-r",
-                "--root",
-                "--numstat",
-                "-M",
-                "-z",
-                "--no-commit-id",
-                "-m",
-                "--first-parent",
-                "--end-of-options",
-                commit,
-            ])
-            .map(|o| crate::commit::parse_numstat_z(&o))
-            .unwrap_or_default()
+    pub fn commit_numstat(
+        &self,
+        commit: &str,
+    ) -> Result<std::collections::HashMap<String, (u32, u32)>> {
+        let out = self.git().run([
+            "diff-tree",
+            "-r",
+            "--root",
+            "--numstat",
+            "-M",
+            "-z",
+            "--no-commit-id",
+            "-m",
+            "--first-parent",
+            "--end-of-options",
+            commit,
+        ])?;
+        Ok(crate::commit::parse_numstat_z(&out))
     }
 }
 
@@ -838,7 +839,7 @@ mod tests {
         let out = dir.path().join("x");
         let rev = format!("--output={}", out.display());
         assert!(repo.commit_changes(&rev).is_err());
-        assert!(repo.commit_numstat(&rev).is_empty());
+        assert!(repo.commit_numstat(&rev).is_err());
         assert!(!out.exists(), "git read the revision as --output");
     }
 

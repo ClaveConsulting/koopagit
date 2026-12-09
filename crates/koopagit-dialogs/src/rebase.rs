@@ -129,11 +129,12 @@ enum Condition {
 }
 
 fn condition(repo: &Repo, branch: &str, upstream: &str, force: bool) -> Condition {
+    // A git failure counts as "not an ancestor", so the dialog offers a normal rebase.
     // The merge base equals the upstream (this includes identical refs).
-    if !force && repo.is_ancestor(upstream, branch) {
+    if !force && repo.is_ancestor(upstream, branch).unwrap_or(false) {
         return Condition::UpToDate;
     }
-    if repo.is_ancestor(branch, upstream) {
+    if repo.is_ancestor(branch, upstream).unwrap_or(false) {
         return Condition::FastForward;
     }
     Condition::Normal

@@ -54,7 +54,8 @@ fn pick_files(
     dlg.set_extra_check_text(spec.extra_check.into());
     let items = Rc::new(RefCell::new(load(false)));
     let numstat: HashMap<String, (u32, u32)> = if spec.show_numstat {
-        ctx.repo.numstat("HEAD")
+        // No HEAD yet (or any git failure) leaves the line-count columns empty.
+        ctx.repo.numstat("HEAD").unwrap_or_default()
     } else {
         HashMap::new()
     };
