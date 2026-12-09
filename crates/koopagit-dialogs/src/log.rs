@@ -574,6 +574,43 @@ impl FileListHandler for LogFilesRoute {
     }
 }
 
+/// The selected rows [`revision_pair`] reads, in list order: the
+/// working-tree row (always the first row), the first two selected commits
+/// and the last one. At most four, whatever the selection's size.
+fn compact_picked<'a>(
+    sel: &Selection,
+    entry: impl Fn(usize) -> Option<&'a LogEntry>,
+) -> Vec<Picked> {
+    let mut rows: Vec<usize> = Vec::with_capacity(4);
+    let mut commits = 0;
+    for r in sel.rows() {
+        if commits == 2 {
+            break;
+        }
+        let Some(e) = entry(r) else { continue };
+        if !is_wc(e) {
+            commits += 1;
+        }
+        rows.push(r);
+    }
+    if let Some(last) = sel
+        .rows()
+        .rev()
+        .find(|&r| entry(r).is_some_and(|e| !is_wc(e)))
+        && !rows.contains(&last)
+    {
+        rows.push(last);
+    }
+    rows.into_iter()
+        .filter_map(entry)
+        .map(|e| Picked {
+            id: e.id.clone(),
+            parent: e.parents.first().cloned(),
+            wc: is_wc(e),
+        })
+        .collect()
+}
+
 /// The selected commits whose files and diff to show.
 struct LogReq {
     picked: Vec<Picked>,
@@ -1540,16 +1577,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             // Notes arrive with the files.
             d.set_details(details_text(&e, relative, None).into());
             trace.stage("selection");
-            let picked: Vec<Picked> = st
-                .sel
-                .rows()
-                .filter_map(|r| st.entry(r))
-                .map(|e| Picked {
-                    id: e.id.clone(),
-                    parent: e.parents.first().cloned(),
-                    wc: is_wc(e),
-                })
-                .collect();
+            let picked = compact_picked(&st.sel, |r| st.entry(r));
             let keep_file = files_menu
                 .current_row()
                 .and_then(|i| st.files.get(i))
@@ -2490,15 +2518,28 @@ pub fn menu_input_for(
     rs: &RepoState,
     mask: LogMask,
 ) -> LogMenuInput {
-    let ids: HashMap<&str, &LogEntry> = rows
-        .iter()
-        .filter(|e| !is_wc(e))
-        .map(|e| (e.id.as_str(), *e))
-        .collect();
     let picked: Vec<usize> = sel.to_vec();
-    let selected: Vec<MenuCommit> = picked
+    let chosen: Vec<&LogEntry> = picked
         .iter()
-        .filter_map(|&r| rows.get(r))
+        .filter_map(|&r| rows.get(r).copied())
+        .collect();
+    // The subjects of the selected commits' parents, from one pass over the
+    // rows that stops once every parent is found.
+    let wanted: HashSet<&str> = chosen
+        .iter()
+        .flat_map(|e| e.parents.iter().map(String::as_str))
+        .collect();
+    let mut subjects: HashMap<&str, &str> = HashMap::with_capacity(wanted.len());
+    for e in rows {
+        if subjects.len() == wanted.len() {
+            break;
+        }
+        if !is_wc(e) && wanted.contains(e.id.as_str()) {
+            subjects.entry(e.id.as_str()).or_insert(e.subject.as_str());
+        }
+    }
+    let selected: Vec<MenuCommit> = chosen
+        .iter()
         .map(|e| MenuCommit {
             id: e.id.clone(),
             parent_labels: e
@@ -2506,10 +2547,7 @@ pub fn menu_input_for(
                 .iter()
                 .enumerate()
                 .map(|(k, p)| {
-                    let subject = ids
-                        .get(p.as_str())
-                        .map(|e| e.subject.as_str())
-                        .unwrap_or("");
+                    let subject = subjects.get(p.as_str()).copied().unwrap_or("");
                     log_menu::parent_label(k + 1, subject, p)
                 })
                 .collect(),
@@ -2521,7 +2559,8 @@ pub fn menu_input_for(
             rolled_up: false,
         })
         .collect();
-    let parent_of: HashMap<&str, &str> = rows
+    // `combine_ok` only asks about selected ids.
+    let parent_of: HashMap<&str, &str> = chosen
         .iter()
         .filter_map(|e| e.parents.first().map(|p| (e.id.as_str(), p.as_str())))
         .collect();
@@ -2677,6 +2716,177 @@ mod tests {
             message: String::new(),
             refs,
         }
+    }
+
+    /// Rows: the working tree, then h, h1 .. h6 on one first-parent chain.
+    fn chain_rows() -> Vec<LogEntry> {
+        let mut rows = vec![wc_entry("h", "A", "a@example.com")];
+        let ids = ["h", "h1", "h2", "h3", "h4", "h5", "h6"];
+        for (k, id) in ids.iter().enumerate() {
+            let parents: Vec<&str> = ids.get(k + 1).into_iter().copied().collect();
+            rows.push(commit(id, &parents, Vec::new()));
+        }
+        rows
+    }
+
+    #[test]
+    fn compact_picked_gives_the_same_pair() {
+        let rows = chain_rows();
+        let full = |sel: &Selection| -> Vec<Picked> {
+            sel.rows()
+                .filter_map(|r| rows.get(r))
+                .map(|e| Picked {
+                    id: e.id.clone(),
+                    parent: e.parents.first().cloned(),
+                    wc: is_wc(e),
+                })
+                .collect()
+        };
+        let mut checked = 0;
+        for mask in 0u32..(1 << rows.len()) {
+            if mask.count_ones() > 6 {
+                continue;
+            }
+            for toggled in [false, true] {
+                let mut sel = Selection::default();
+                for r in (0..rows.len()).filter(|r| mask & (1 << r) != 0) {
+                    sel.click(
+                        r,
+                        Mods {
+                            toggle: true,
+                            range: false,
+                        },
+                    );
+                }
+                let (a, b) = (full(&sel), compact_picked(&sel, |r| rows.get(r)));
+                assert!(b.len() <= 4);
+                for head in [None, Some("h")] {
+                    assert_eq!(
+                        revision_pair(&a, toggled, sel.is_contiguous(), head),
+                        revision_pair(&b, toggled, sel.is_contiguous(), head),
+                        "rows {mask:b}"
+                    );
+                }
+                assert_eq!(
+                    matches!(a.as_slice(), [p] if p.wc),
+                    matches!(b.as_slice(), [p] if p.wc)
+                );
+                assert_eq!(
+                    matches!(a.as_slice(), [p] if !p.wc),
+                    matches!(b.as_slice(), [p] if !p.wc)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 200);
+    }
+
+    /// Today's map-based parent labels and `combine_ok`.
+    fn menu_reference(
+        rows: &[&LogEntry],
+        sel: &Selection,
+        head: Option<&str>,
+    ) -> (Vec<Vec<String>>, bool) {
+        let ids: HashMap<&str, &LogEntry> = rows
+            .iter()
+            .filter(|e| !is_wc(e))
+            .map(|e| (e.id.as_str(), *e))
+            .collect();
+        let selected: Vec<&LogEntry> = sel.rows().filter_map(|r| rows.get(r).copied()).collect();
+        let labels = selected
+            .iter()
+            .map(|e| {
+                e.parents
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| {
+                        let subject = ids
+                            .get(p.as_str())
+                            .map(|e| e.subject.as_str())
+                            .unwrap_or("");
+                        log_menu::parent_label(k + 1, subject, p)
+                    })
+                    .collect()
+            })
+            .collect();
+        let parent_of: HashMap<&str, &str> = rows
+            .iter()
+            .filter_map(|e| e.parents.first().map(|p| (e.id.as_str(), p.as_str())))
+            .collect();
+        let sel_ids: Vec<&str> = selected.iter().map(|e| e.id.as_str()).collect();
+        let ok = head.is_some_and(|h| logtools::combine_ok(&sel_ids, &parent_of, h));
+        (labels, ok)
+    }
+
+    #[test]
+    fn menu_input_matches_the_map_based_labels() {
+        let rows = chain_rows();
+        let refs: Vec<&LogEntry> = rows.iter().collect();
+        let sel = |rs: &[usize]| {
+            let mut s = Selection::default();
+            for &r in rs {
+                s.click(
+                    r,
+                    Mods {
+                        toggle: true,
+                        range: false,
+                    },
+                );
+            }
+            s
+        };
+        let cases = [
+            sel(&[1, 2, 3]), // HEAD, HEAD~1, HEAD~2: combinable
+            sel(&[2, 4]),    // parents visible
+            sel(&[7]),       // root commit: no parent
+            sel(&[0, 1]),    // working tree and HEAD
+            sel(&[1, 3]),
+        ];
+        for s in &cases {
+            let inp = menu_input_for(
+                &refs,
+                s,
+                Some("h"),
+                &RepoState::default(),
+                LogMask::default_log(),
+            );
+            let labels: Vec<Vec<String>> = inp
+                .selected
+                .iter()
+                .map(|c| c.parent_labels.clone())
+                .collect();
+            assert_eq!(
+                (labels, inp.combine_ok),
+                menu_reference(&refs, s, Some("h"))
+            );
+        }
+        // A parent that is not in the list.
+        let short: Vec<&LogEntry> = refs[..3].to_vec();
+        let s = sel(&[2]);
+        let inp = menu_input_for(
+            &short,
+            &s,
+            Some("h"),
+            &RepoState::default(),
+            LogMask::default_log(),
+        );
+        let labels: Vec<Vec<String>> = inp
+            .selected
+            .iter()
+            .map(|c| c.parent_labels.clone())
+            .collect();
+        assert_eq!(
+            (labels, inp.combine_ok),
+            menu_reference(&short, &s, Some("h"))
+        );
+        let inp = menu_input_for(
+            &refs,
+            &cases[0],
+            Some("h"),
+            &RepoState::default(),
+            LogMask::default_log(),
+        );
+        assert!(inp.combine_ok);
     }
 
     #[test]
