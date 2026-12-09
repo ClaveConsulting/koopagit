@@ -194,6 +194,7 @@ as Ubuntu on WSL don't, and the dialogs then stop with
 cargo install --locked --path crates/koopagit-shell   # menus + status helper
 cargo install --locked --path crates/koopagit-proc    # the dialogs
 cargo install --locked --path crates/koopagit-merge   # KoopaGitMerge
+cargo install --locked --path crates/koopagit-askpass # credential prompt for git and ssh
 ```
 
 **3. Install the Nautilus extension and emblems**, then restart Nautilus:
@@ -223,7 +224,7 @@ For details, see [integrations/nautilus/README.md](integrations/nautilus/README.
 **Uninstall:**
 
 ```sh
-cargo uninstall koopagit-shell koopagit-proc koopagit-merge
+cargo uninstall koopagit-shell koopagit-proc koopagit-merge koopagit-askpass
 rm ~/.local/share/nautilus-python/extensions/koopagit_nautilus.py
 rm ~/.local/share/icons/hicolor/scalable/emblems/emblem-koopagit-*.svg
 rm -f ~/.local/bin/koopagit ~/.config/environment.d/koopagit.conf
@@ -242,7 +243,7 @@ Prerequisites:
 **1. Build** (in a normal PowerShell, from the repository folder):
 
 ```powershell
-cargo build --release -p koopagit-proc -p koopagit-merge -p koopagit-explorer
+cargo build --release -p koopagit-proc -p koopagit-merge -p koopagit-askpass -p koopagit-explorer
 ```
 
 **2. Install** (in an **administrator** PowerShell, from the repository folder):
@@ -251,7 +252,7 @@ cargo build --release -p koopagit-proc -p koopagit-merge -p koopagit-explorer
 $dest = "$env:ProgramFiles\KoopaGit"
 New-Item -ItemType Directory -Force $dest | Out-Null
 Copy-Item target\release\koopagit-proc.exe, target\release\koopagit-merge.exe,
-          target\release\koopagit_explorer.dll $dest
+          target\release\koopagit-askpass.exe, target\release\koopagit_explorer.dll $dest
 ```
 
 At this point you can open the dialogs from a terminal, for example

@@ -8,6 +8,7 @@ KoopaGit.app/Contents/MacOS/KoopaGit          host app; runs menu actions (reque
 KoopaGit.app/Contents/MacOS/koopagit-shell    menus + statuses (JSON / TSV)
 KoopaGit.app/Contents/MacOS/koopagit-proc     the dialogs
 KoopaGit.app/Contents/MacOS/koopagit-merge    KoopaGitMerge (diff / conflict / patch viewer)
+KoopaGit.app/Contents/MacOS/koopagit-askpass  credential prompt git and ssh run (SshAskPass)
 KoopaGit.app/Contents/PlugIns/KoopaGitFinderSync.appex
 ```
 

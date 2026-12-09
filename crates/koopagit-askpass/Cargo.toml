@@ -1,0 +1,15 @@
+[package]
+name = "koopagit-askpass"
+description = "koopagit's SshAskPass: the prompt git and ssh run to ask for a username, password or passphrase."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "koopagit-askpass"
+path = "src/main.rs"
+
+[dependencies]
+koopagit-dialogs.workspace = true

@@ -10,13 +10,15 @@ and statuses, and `koopagit-shell invoke` starts `koopagit-proc` detached.
 cargo install --path crates/koopagit-shell   # koopagit-shell
 cargo install --path crates/koopagit-proc    # koopagit-proc (dialogs)
 cargo install --path crates/koopagit-merge   # koopagit-merge (KoopaGitMerge)
+cargo install --path crates/koopagit-askpass # koopagit-askpass (credential prompt)
 sudo apt install python3-nautilus            # or: dnf install nautilus-python
 ./integrations/nautilus/install.sh
 nautilus -q
 ```
 
 `koopagit-proc` and `koopagit-merge` must sit next to `koopagit-shell` or be
-found via `KOOPAGIT_PROC` / `KOOPAGIT_MERGE`. Set `KOOPAGIT_SHELL` if the helper is not on Nautilus's PATH.
+found via `KOOPAGIT_PROC` / `KOOPAGIT_MERGE`. `koopagit-askpass` must sit next to
+`koopagit-proc` (or be named by `KOOPAGIT_ASKPASS`) for git to ask for credentials. Set `KOOPAGIT_SHELL` if the helper is not on Nautilus's PATH.
 
 ## Differences from Explorer
 
