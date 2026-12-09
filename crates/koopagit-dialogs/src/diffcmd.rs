@@ -187,6 +187,32 @@ pub(crate) fn unified_text(repo: &Repo, revs: &[&str], rel: Option<&str>) -> Dia
     Ok(repo.git().run(args)?)
 }
 
+/// `IDS_PROC_DIFFERROR_FILENOTINWORKINGTREE` when the working tree side
+/// `path` does not exist; `None` when it does.
+pub(crate) fn missing_wt_question(path: &Path) -> Option<String> {
+    (!path.exists()).then(|| {
+        format!(
+            "The file \"{}\" does not exist in your working tree.\nDo you want to select another file to diff?",
+            path.display()
+        )
+    })
+}
+
+/// The working tree side of a diff and its title: `path` when it exists,
+/// else the file the person picks after TortoiseGit's question (its full
+/// path is the title). `None` ends the command.
+fn wt_side(path: &Path, rel: &str) -> Option<(PathBuf, String)> {
+    let Some(question) = missing_wt_question(path) else {
+        return Some((path.to_owned(), wt_title(rel)));
+    };
+    if msgbox::ask("KoopaGit", &question, &["Yes", "No"]) != Some(0) {
+        return None;
+    }
+    let chosen = crate::pick::open_file("Select file", path.parent(), &[])?;
+    let title = chosen.display().to_string();
+    Some((chosen, title))
+}
+
 pub(crate) fn is_zero_rev(r: &str) -> bool {
     !r.is_empty() && r.bytes().all(|b| b == b'0')
 }
@@ -288,13 +314,16 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
             let text = unified_text(repo, &[s], Some(&rel))?;
             viewers::run_udiff(&wt_title(&rel), &text)?;
         } else {
+            let Some((right, right_title)) = wt_side(&path, &rel) else {
+                return Ok(0);
+            };
             let left = repo.extract_blob(s, &rel)?;
             start_diff(
                 &settings,
                 &left,
-                &path,
+                &right,
                 &rev_title(repo, &rel, s),
-                &wt_title(&rel),
+                &right_title,
                 alternative,
                 line,
             );
@@ -320,13 +349,9 @@ fn diff_with_head(
     line: Option<i64>,
 ) -> DialogResult {
     let repo = &ctx.repo;
-    if !path.exists() {
-        msgbox::error(
-            "KoopaGit",
-            &format!("The file \"{rel}\" does not exist in your working tree."),
-        );
+    let Some((right, right_title)) = wt_side(path, rel) else {
         return Ok(());
-    }
+    };
     let has_head = repo.head_id()?.is_some();
     let in_head = has_head
         && repo
@@ -351,9 +376,9 @@ fn diff_with_head(
     start_diff(
         &ctx.settings,
         &left,
-        path,
+        &right,
         &left_title,
-        &wt_title(rel),
+        &right_title,
         alternative,
         line,
     );
@@ -629,6 +654,22 @@ mod tests {
         assert_eq!(
             delete_on_close(root.path(), &[&none, &none, &none], &patch, true),
             [patch.clone().unwrap()]
+        );
+    }
+
+    #[test]
+    fn missing_working_tree_file_asks_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here.txt");
+        std::fs::write(&here, "x").unwrap();
+        assert_eq!(missing_wt_question(&here), None);
+        let gone = dir.path().join("gone.txt");
+        assert_eq!(
+            missing_wt_question(&gone).unwrap(),
+            format!(
+                "The file \"{}\" does not exist in your working tree.\nDo you want to select another file to diff?",
+                gone.display()
+            )
         );
     }
 
