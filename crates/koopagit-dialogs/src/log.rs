@@ -250,6 +250,9 @@ struct Extra {
     notes: Box<str>,
 }
 
+/// How long typing in the filter box waits before filtering (`LOGFILTER_TIMER`).
+const FILTER_DELAY_MS: u64 = 1000;
+
 /// Commits per paths/notes `git` run: the most output held at once.
 const EXTRA_CHUNK: usize = 1000;
 
@@ -1864,15 +1867,46 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         dlg.on_refresh(move || reload());
     }
     {
+        // `LOGFILTER_TIMER`: typing and the filter options wait for a pause
+        // before the list is filtered; Enter, Escape and an empty text filter
+        // at once.
+        let timer = Rc::new(slint::Timer::default());
+        {
+            let request_filter = request_filter.clone();
+            let timer = timer.clone();
+            dlg.on_filter_changed(move || {
+                timer.stop();
+                request_filter(After::SelectFirst);
+            });
+        }
         let request_filter = request_filter.clone();
         let mut settings = settings.clone();
+        // The options as last saved: written when they change, as upstream's
+        // `OnClickedInfoIcon` does, never while typing.
+        let saved = std::cell::Cell::new((
+            settings.bool("UseRegexFilter", false),
+            settings.bool("FilterCaseSensitively", false),
+        ));
         let weak = dlg.as_weak();
-        dlg.on_filter_changed(move || {
-            request_filter(After::SelectFirst);
-            if let Some(d) = weak.upgrade() {
-                settings.set_bool("UseRegexFilter", d.get_filter_regex());
-                settings.set_bool("FilterCaseSensitively", d.get_filter_case());
+        dlg.on_filter_edited(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let options = (d.get_filter_regex(), d.get_filter_case());
+            if options != saved.get() {
+                settings.set_bool("UseRegexFilter", options.0);
+                settings.set_bool("FilterCaseSensitively", options.1);
                 let _ = settings.save();
+                saved.set(options);
+            }
+            if d.get_filter_text().is_empty() {
+                timer.stop();
+                request_filter(After::SelectFirst);
+            } else {
+                let request_filter = request_filter.clone();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(FILTER_DELAY_MS),
+                    move || request_filter(After::SelectFirst),
+                );
             }
         });
     }

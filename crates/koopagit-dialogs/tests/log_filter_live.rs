@@ -69,4 +69,18 @@ fn filter_follows_reloads_and_waits_for_typing() {
     dlg.set_filter_text("new note".into());
     dlg.invoke_filter_changed();
     wait_for(&dlg, &["second"], "new note");
+
+    // Typing waits for a pause before the list is filtered.
+    dlg.set_filter_text("first".into());
+    dlg.invoke_filter_edited();
+    assert_eq!(commits(&dlg), ["second"], "right after typing");
+    settle_for(300);
+    assert_eq!(commits(&dlg), ["second"], "during the pause");
+    settle_for(1000);
+    assert_eq!(commits(&dlg), ["first"], "after the pause");
+
+    // Clearing the text filters at once.
+    dlg.set_filter_text("".into());
+    dlg.invoke_filter_edited();
+    assert_eq!(commits(&dlg), ["third", "second", "first"], "cleared");
 }
