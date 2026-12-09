@@ -106,20 +106,40 @@ pub fn file_columns(
             width: layout.width(c) as f32,
             visible: layout.is_visible(c),
             right: c.right(),
-            sort: match sort {
-                Some(k) if k.column == c => {
-                    if k.ascending {
-                        1
-                    } else {
-                        2
-                    }
-                }
-                _ => 0,
-            },
+            sort: sort_mark(sort, c),
         })
         .collect();
     let chooser = cols.iter().filter(|c| c.id != 0).cloned().collect();
     (cols, chooser)
+}
+
+/// `FileColumn.sort` of `column`: 0 not sorted, 1 ascending, 2 descending.
+fn sort_mark(sort: Option<SortKey>, column: Column) -> i32 {
+    match sort {
+        Some(k) if k.column == column => {
+            if k.ascending {
+                1
+            } else {
+                2
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Moves the sort arrow in `columns` to `sort`, keeping every other field
+/// (a width the user just dragged stays).
+pub fn set_sort_marks(columns: &VecModel<FileColumn>, sort: Option<SortKey>) {
+    for i in 0..columns.row_count() {
+        let Some(mut col) = columns.row_data(i) else {
+            continue;
+        };
+        let mark = Column::from_id(col.id).map_or(0, |c| sort_mark(sort, c));
+        if col.sort != mark {
+            col.sort = mark;
+            columns.set_row_data(i, col);
+        }
+    }
 }
 
 /// Dialog-level settings of one list.
@@ -1716,6 +1736,26 @@ fn open_with(p: &Path) {
 mod tests {
     use super::*;
     use koopagit_core::status::StatusEntry;
+
+    #[test]
+    fn sort_marks_move_and_keep_widths() {
+        let layout = ColumnLayout::new(ColumnConfig::FILE_DIFF, false);
+        let model = VecModel::from(file_columns(&layout, None, ("File", "Action")).0);
+        let mut ext = model.row_data(1).unwrap();
+        ext.width = 222.0;
+        model.set_row_data(1, ext);
+        let key = |column, ascending| Some(SortKey { column, ascending });
+        set_sort_marks(&model, key(Column::Extension, false));
+        let marks = |m: &VecModel<FileColumn>| {
+            (0..m.row_count())
+                .map(|i| m.row_data(i).unwrap().sort)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marks(&model)[..3], [0, 2, 0]);
+        set_sort_marks(&model, key(Column::Path, true));
+        assert_eq!(marks(&model)[..3], [1, 0, 0]);
+        assert_eq!(model.row_data(1).unwrap().width, 222.0);
+    }
 
     #[test]
     fn batch_messages() {
