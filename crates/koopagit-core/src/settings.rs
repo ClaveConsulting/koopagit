@@ -6,9 +6,11 @@
 //! Values are typed at the call site with a default, like `CRegDWORD`/`CRegString`.
 
 use std::collections::BTreeMap;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// Default values of settings read by more than one crate. Keys are the
 /// upstream registry value names.
@@ -98,6 +100,9 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Held until the rename is done, so a concurrent save reads the
+        // file only after this one replaced it.
+        let _lock = lock(path)?;
         let mut merged = read_values(path)?;
         for (k, v) in &self.values {
             if self.baseline.get(k) != Some(v) {
@@ -229,6 +234,36 @@ impl Settings {
     pub fn count_prefix(&self, prefix: &str) -> usize {
         let p = format!("{prefix}\\");
         self.values.keys().filter(|k| k.starts_with(&p)).count()
+    }
+}
+
+/// How long `save` waits for another process's save.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// An exclusive lock on `<settings file name>.lock` next to the file. The
+/// lock file is never deleted; the OS releases the lock when the returned
+/// file is dropped or the process ends.
+fn lock(path: &Path) -> Result<std::fs::File> {
+    let lock_path = path.with_file_name(format!(
+        "{}.lock",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_TIMEOUT => {
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(TryLockError::WouldBlock) => return Err(Error::SettingsLocked(path.to_owned())),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
 }
 
@@ -458,6 +493,58 @@ mod tests {
         let mut s = Settings::load(&path).unwrap();
         s.remove("Other");
         check(&s);
+    }
+
+    #[test]
+    fn save_waits_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let mut s = Settings::load(&path).unwrap();
+        s.set("Seed", 1);
+        s.save().unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("s.ini.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let p = path.clone();
+        let saver = std::thread::spawn(move || {
+            let mut s = Settings::load(&p).unwrap();
+            s.set("Waited", 1);
+            s.save()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(!saver.is_finished());
+        held.unlock().unwrap();
+        saver.join().unwrap().unwrap();
+        assert_eq!(Settings::load(&path).unwrap().get("Waited"), Some("1"));
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let mut s = Settings::load(&path).unwrap();
+                        s.set(&format!("Thread{t}"), i);
+                        s.save().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let s = Settings::load(&path).unwrap();
+        for t in 0..8 {
+            assert_eq!(s.get(&format!("Thread{t}")), Some("19"), "Thread{t}");
+        }
     }
 
     #[test]
