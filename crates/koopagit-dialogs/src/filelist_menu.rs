@@ -879,6 +879,38 @@ mod tests {
     }
 
     #[test]
+    fn lfs_entries_follow_the_lock_state() {
+        let lfs = ListInfo {
+            uses_lfs: true,
+            ..wt()
+        };
+        let with = |locked: Option<bool>| RowInfo {
+            lfs_locked: locked,
+            ..row("a.bin", st::MODIFIED)
+        };
+        let lfs_ids = |sel: &[RowInfo]| -> Vec<FileAction> {
+            ids(&build(sel, &sel[0], PopMask::CHANGED_DLG, &lfs))
+                .into_iter()
+                .filter(|a| matches!(a, FileAction::LfsLock | FileAction::LfsUnlock))
+                .collect()
+        };
+        let (locked, unlocked, unknown) = (with(Some(true)), with(Some(false)), with(None));
+        assert_eq!(lfs_ids(&[locked.clone(), unlocked.clone()]), []);
+        assert_eq!(
+            lfs_ids(&[unlocked.clone(), unlocked.clone()]),
+            [FileAction::LfsLock]
+        );
+        assert_eq!(
+            lfs_ids(&[locked.clone(), locked.clone()]),
+            [FileAction::LfsUnlock]
+        );
+        assert_eq!(
+            lfs_ids(&[unknown.clone(), unknown]),
+            [FileAction::LfsLock, FileAction::LfsUnlock]
+        );
+    }
+
+    #[test]
     fn every_dialog_mask_builds_for_every_status() {
         let masks = [
             PopMask::COMMIT_DLG,

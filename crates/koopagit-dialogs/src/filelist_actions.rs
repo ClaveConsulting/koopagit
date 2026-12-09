@@ -628,6 +628,10 @@ pub struct FileListMenu {
     /// Called when the current row changes.
     on_current: RefCell<Option<CurrentHook>>,
     last_current: Cell<Option<usize>>,
+    /// Paths locked on the LFS server, once `git lfs locks` answered.
+    lfs_locks: RefCell<Option<std::collections::HashSet<String>>>,
+    /// Counts lock loads, so only the latest one is kept.
+    lfs_load: Cell<u64>,
     me: RefCell<Weak<FileListMenu>>,
     /// The visible columns and widths (`ColumnManager`).
     layout: RefCell<ColumnLayout>,
@@ -653,6 +657,8 @@ impl FileListMenu {
             on_toggle: RefCell::new(None),
             on_current: RefCell::new(None),
             last_current: Cell::new(None),
+            lfs_locks: RefCell::new(None),
+            lfs_load: Cell::new(0),
             me: RefCell::new(Weak::new()),
             layout: RefCell::new(ColumnLayout::new(ColumnConfig::FILE_DIFF, false)),
             sort_key: Cell::new(None),
@@ -871,6 +877,46 @@ impl FileListMenu {
         self.selection.borrow_mut().clamp(len);
         self.apply_selection();
         self.cache.invalidate();
+        self.load_lfs_locks();
+    }
+
+    /// Reads the LFS locks in the background for a working tree list whose
+    /// menu can show LFS Lock or Unlock (`FillLFSLocks`), when the LFS Lock
+    /// Owner column is hidden (the column's own load covers it otherwise).
+    /// A failure leaves the state unknown, so both entries show; no message
+    /// is shown.
+    fn load_lfs_locks(&self) {
+        let (workdir, wanted) = {
+            let env = self.env.borrow();
+            (
+                env.workdir.clone(),
+                env.current_version.is_none()
+                    && env.mask.has(PopMask::LFS_LOCK | PopMask::LFS_UNLOCK)
+                    && !self.wants_lfs(),
+            )
+        };
+        if !wanted || !Repo::discover(&workdir).is_ok_and(|r| r.state().uses_lfs) {
+            return;
+        }
+        let load = self.lfs_load.get() + 1;
+        self.lfs_load.set(load);
+        let me = self.me.borrow().clone();
+        crate::worker::background(
+            move || {
+                Repo::discover(&workdir)
+                    .and_then(|r| r.lfs_lock_owners())
+                    .ok()
+                    .map(|m| m.into_keys().collect())
+            },
+            move |locks| {
+                if let Some(m) = me.upgrade()
+                    && m.lfs_load.get() == load
+                {
+                    *m.lfs_locks.borrow_mut() = locks;
+                    m.cache.invalidate();
+                }
+            },
+        );
     }
 
     /// Changes the shown revision (Log changed-files pane); clears the selection.
@@ -1170,9 +1216,15 @@ impl FileListMenu {
             flags,
             is_dir: item.is_dir,
             has_backup: self.backups.borrow().contains_key(&item.entry.path),
-            lfs_locked: self
-                .wants_lfs()
-                .then(|| item.meta.lfs_owner.as_ref().is_some_and(|o| !o.is_empty())),
+            // The LFS Lock Owner column when shown, else the background load.
+            lfs_locked: if self.wants_lfs() {
+                Some(item.meta.lfs_owner.as_ref().is_some_and(|o| !o.is_empty()))
+            } else {
+                self.lfs_locks
+                    .borrow()
+                    .as_ref()
+                    .map(|locks| locks.contains(&item.entry.path))
+            },
             parent_no: item.parent_no,
         }
     }
