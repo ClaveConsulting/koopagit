@@ -44,13 +44,22 @@ pub fn open_files(title: &str, start: Option<&Path>, filters: &[(&str, &[&str])]
     d.pick_files().unwrap_or_default()
 }
 
-/// Asks where to save a file, proposing `file_name` in `start`.
-pub fn save_file(title: &str, start: Option<&Path>, file_name: &str) -> Option<PathBuf> {
+/// Asks where to save a file, proposing `file_name` in `start`; `filters`
+/// are `(name, extensions)` pairs, none for any file.
+pub fn save_file(
+    title: &str,
+    start: Option<&Path>,
+    file_name: &str,
+    filters: &[(&str, &[&str])],
+) -> Option<PathBuf> {
     let mut d = rfd::FileDialog::new()
         .set_title(title)
         .set_file_name(file_name);
     if let Some(s) = start {
         d = d.set_directory(s);
+    }
+    for (name, exts) in filters {
+        d = d.add_filter(*name, exts);
     }
     d.save_file()
 }

@@ -1834,7 +1834,7 @@ impl FileListMenu {
                 let name = save_as_name(&first.entry.path, env.current_version.as_deref());
                 let start = first_full.parent().map(Path::to_owned);
                 if let Some(dest) =
-                    crate::pick::save_file("Save revision to", start.as_deref(), &name)
+                    crate::pick::save_file("Save revision to", start.as_deref(), &name, &[])
                 {
                     self.save(&env, &first.entry.path, &dest)?;
                 }

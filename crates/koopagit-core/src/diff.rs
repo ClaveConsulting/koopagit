@@ -464,6 +464,55 @@ pub fn prev_block(blocks: &[usize], current: Option<usize>) -> Option<usize> {
     blocks.iter().copied().rev().find(|&b| b < c)
 }
 
+/// Rewrites the header of a `git diff --no-index` patch to the repository's
+/// names, as "Create patch file" does when both reflected names are known
+/// (`OnEditCreateunifieddifffile`): when the first line starts with
+/// `diff --git ` and the second with `index `, the first line becomes
+/// `diff --git "a/<base>" "b/<mine>"` and the header's `---` and `+++` lines
+/// `--- "a/<base>"` and `+++ "b/<mine>"`. Any other patch is returned as is.
+pub fn reflect_headers(patch: &[u8], base: &str, mine: &str) -> Vec<u8> {
+    let lines: Vec<&[u8]> = patch.split_inclusive(|b| *b == b'\n').collect();
+    let starts = |i: usize, p: &[u8]| lines.get(i).is_some_and(|l| l.starts_with(p));
+    if !starts(0, b"diff --git ") || !starts(1, b"index ") {
+        return patch.to_vec();
+    }
+    let eol = |l: &[u8]| -> Vec<u8> {
+        let n = l
+            .iter()
+            .rev()
+            .take_while(|b| **b == b'\n' || **b == b'\r')
+            .count();
+        l[l.len() - n..].to_vec()
+    };
+    let (mut minus, mut plus) = (false, false);
+    let mut out = Vec::with_capacity(patch.len());
+    for (i, l) in lines.iter().enumerate() {
+        let new = if i == 0 {
+            Some(format!("diff --git \"a/{base}\" \"b/{mine}\""))
+        } else if l.starts_with(b"@@") {
+            // The header ends at the first hunk.
+            out.extend(lines[i..].concat());
+            break;
+        } else if !minus && l.starts_with(b"--- ") {
+            minus = true;
+            Some(format!("--- \"a/{base}\""))
+        } else if !plus && l.starts_with(b"+++ ") {
+            plus = true;
+            Some(format!("+++ \"b/{mine}\""))
+        } else {
+            None
+        };
+        match new {
+            Some(text) => {
+                out.extend(text.as_bytes());
+                out.extend(eol(l));
+            }
+            None => out.extend(*l),
+        }
+    }
+    out
+}
+
 /// Renders an edit script as a unified diff with `context` lines.
 pub fn unified(
     a: &[&str],
@@ -525,6 +574,23 @@ pub fn unified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflect_headers_rewrites_a_no_index_patch() {
+        let patch = b"diff --git a/tmp/x/o b/tmp/x/m\nindex 422c2b7..0f7bc76 100644\n--- a/tmp/x/o\n+++ b/tmp/x/m\n@@ -1,2 +1,2 @@\n a\n--- b\n+++ c\n";
+        assert_eq!(
+            String::from_utf8(reflect_headers(patch, "src/o.rs", "src/m.rs")).unwrap(),
+            "diff --git \"a/src/o.rs\" \"b/src/m.rs\"\nindex 422c2b7..0f7bc76 100644\n--- \"a/src/o.rs\"\n+++ \"b/src/m.rs\"\n@@ -1,2 +1,2 @@\n a\n--- b\n+++ c\n"
+        );
+        // Other output is left as it is.
+        for other in [
+            &b"--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n"[..],
+            b"diff --git a/x b/x\nnew file mode 100644\n",
+            b"",
+        ] {
+            assert_eq!(reflect_headers(other, "o", "m"), other);
+        }
+    }
 
     #[test]
     fn display_columns_follow_tabs_and_chars() {

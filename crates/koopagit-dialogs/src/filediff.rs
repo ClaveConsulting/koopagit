@@ -1207,7 +1207,7 @@ impl ChangedFilesMenu {
             }
             A::SaveAs => {
                 let Some(out) =
-                    crate::pick::save_file("Save list of selected files", None, "changes.txt")
+                    crate::pick::save_file("Save list of selected files", None, "changes.txt", &[])
                 else {
                     return;
                 };

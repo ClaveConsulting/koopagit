@@ -657,7 +657,7 @@ fn build(workdir: PathBuf) -> DialogResult<RevisionGraphDialog> {
         dlg.on_save_graph(move || {
             let Some(d) = weak.upgrade() else { return };
             let Some(path) =
-                crate::pick::save_file("Save graph as", Some(&workdir), "revisiongraph.png")
+                crate::pick::save_file("Save graph as", Some(&workdir), "revisiongraph.png", &[])
             else {
                 return;
             };

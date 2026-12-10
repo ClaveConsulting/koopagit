@@ -123,6 +123,17 @@ pub fn save_prompt(left_modified: bool, right_modified: bool) -> Vec<(&'static s
     out
 }
 
+/// The two-way window's exit question: `save_required` (`/saverequired`,
+/// with a writable right side) asks as if the right side were modified
+/// (`HasUnsavedEdits`).
+pub fn two_way_exit_choices(
+    left_modified: bool,
+    right_modified: bool,
+    save_required: bool,
+) -> Vec<(&'static str, SaveChoice)> {
+    save_prompt(left_modified, right_modified || save_required)
+}
+
 /// The question in the conflict viewer's notice bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictAsk {
@@ -172,6 +183,20 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
         rows,
         placeholder: None,
     }
+}
+
+/// Whether KoopaGitMerge may write `target`: not with `/readonly` or `/blame`
+/// (`read_only_switch`), and only when it is a file that is not read-only on
+/// disk and does not lie inside `temp_root` (extracted revisions are deleted
+/// on close).
+pub fn target_writable(target: &Path, read_only_switch: bool, temp_root: &Path) -> bool {
+    !read_only_switch && writable_on_disk(target) && !target.starts_with(temp_root)
+}
+
+/// `target` is a file that is not read-only on disk (upstream reads the mine
+/// file's read-only attribute).
+fn writable_on_disk(target: &Path) -> bool {
+    std::fs::metadata(target).is_ok_and(|m| m.is_file() && !m.permissions().readonly())
 }
 
 /// Which sides of the two-way window can be edited: a side must be writable,
@@ -414,17 +439,49 @@ struct TwoWay {
     /// The status line's read-only note.
     note: String,
     allow_large: bool,
+    /// `/saverequired` with a writable right side, until a save.
+    save_required: bool,
 }
 
-/// Shows two files side by side. `line` scrolls to that (1-based) right-hand
-/// line. The window shows at once; the files are read and diffed on a worker.
-pub fn run_diff(
-    left: &Path,
-    right: &Path,
-    left_title: &str,
-    right_title: &str,
-    line: Option<usize>,
-) -> DialogResult {
+/// What the two-way window shows and how it may save.
+#[derive(Debug, Clone, Default)]
+pub struct DiffArgs {
+    pub left: PathBuf,
+    pub right: PathBuf,
+    pub left_title: String,
+    pub right_title: String,
+    /// Scrolls to this (1-based) right-hand line.
+    pub line: Option<usize>,
+    /// Where Save writes the right side (`/merged`); `None` is `right`.
+    pub merged: Option<PathBuf>,
+    /// `/readonly` or `/blame`: neither side can be edited.
+    pub read_only: bool,
+    /// `/saverequired`: closing asks to save even without edits.
+    pub save_required: bool,
+    /// Offer "Create patch file" (KoopaGitMerge only).
+    pub create_patch: bool,
+    /// `/basereflectedname` and `/minereflectedname`, for the patch header.
+    pub reflected: Option<(String, String)>,
+}
+
+/// Shows two files side by side. The window shows at once; the files are
+/// read and diffed on a worker.
+pub fn run_diff(args: DiffArgs) -> DialogResult {
+    let DiffArgs {
+        left,
+        right,
+        left_title,
+        right_title,
+        line,
+        merged,
+        read_only,
+        save_required,
+        create_patch,
+        reflected,
+    } = args;
+    let (left, right) = (left.as_path(), right.as_path());
+    let right_target = merged.unwrap_or_else(|| right.to_owned());
+    let (left_title, right_title) = (left_title.as_str(), right_title.as_str());
     let dlg = DiffViewer::new()?;
     crate::diffpane::apply_font(&dlg, &koopagit_core::settings::Settings::load_default());
     dlg.set_dialog_title(format!("{left_title} - {right_title} - KoopaGitMerge").into());
@@ -477,8 +534,11 @@ pub fn run_diff(
             d.set_status_text(status.into());
         }
     };
-    let writable = |p: &Path| p.is_file() && !p.starts_with(std::env::temp_dir());
-    let sides_writable = (writable(left), writable(right));
+    let temp_root = std::env::temp_dir();
+    let sides_writable = (
+        target_writable(left, read_only, &temp_root),
+        target_writable(&right_target, read_only, &temp_root),
+    );
     let apply = {
         let weak = dlg.as_weak();
         let pane = pane.clone();
@@ -495,6 +555,7 @@ pub fn run_diff(
                     }
                     LoadResult::Ask { right, len } => {
                         d.set_status_text(SharedString::new());
+                        d.set_notice_error(false);
                         d.set_notice_text(large_file_question(right, len).into());
                         d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
                             SharedString::from("Load"),
@@ -507,6 +568,9 @@ pub fn run_diff(
                             let mut w = tw.borrow_mut();
                             w.note = read_only_note(&doc.left, &doc.right);
                             w.editable = editable_sides(sides_writable, &doc.left, &doc.right);
+                            // Only a writable right side can be required to save.
+                            w.save_required = save_required && w.editable.1;
+                            d.set_can_save(w.save_required);
                             w.doc = Some(*doc);
                             w.state = DiffState::default();
                             w.state.accept(0, hunks);
@@ -588,7 +652,7 @@ pub fn run_diff(
                 worker.submit(TwoWayReq::Load { opts, allow_large });
                 return;
             };
-            d.set_can_save(doc.left_modified || doc.right_modified);
+            d.set_can_save(doc.left_modified || doc.right_modified || w.save_required);
             let (left, right) = (owned_texts(&doc.left), owned_texts(&doc.right));
             let version = w.state.change();
             worker.submit(TwoWayReq::Diff {
@@ -744,17 +808,27 @@ pub fn run_diff(
     let save: Rc<dyn Fn(bool, bool) -> bool> = {
         let tw = tw.clone();
         let weak = dlg.as_weak();
-        let (left, right) = (left.to_owned(), right.to_owned());
+        let (left, right) = (left.to_owned(), right_target.clone());
         Rc::new(move |save_left, save_right| {
             let Some(d) = weak.upgrade() else {
                 return false;
             };
             let mut w = tw.borrow_mut();
-            let Some(doc) = w.doc.as_mut() else {
+            let TwoWay {
+                doc, save_required, ..
+            } = &mut *w;
+            let Some(doc) = doc.as_mut() else {
                 return false;
             };
+            // A required save writes the right side even without edits.
+            if save_right && *save_required {
+                doc.right_modified = true;
+            }
             let result = save_sides(doc, &left, &right, save_left, save_right);
-            d.set_can_save(doc.left_modified || doc.right_modified);
+            if save_right && !doc.right_modified {
+                *save_required = false;
+            }
+            d.set_can_save(doc.left_modified || doc.right_modified || *save_required);
             let ok = result.is_ok();
             d.set_status_text(result.err().unwrap_or_else(|| "Saved.".to_owned()).into());
             ok
@@ -772,6 +846,43 @@ pub fn run_diff(
             save(true, true);
         });
     }
+    // "Create patch file" (`OnEditCreateunifieddifffile`): the two files on
+    // disk, not unsaved edits.
+    dlg.global::<DiffPane>().set_can_create_patch(create_patch);
+    {
+        let weak = dlg.as_weak();
+        let ask = ask.clone();
+        let (left, right) = (left.to_owned(), right.to_owned());
+        dlg.global::<DiffPane>().on_create_patch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let proposal = format!(
+                "{}.diff",
+                right.file_name().unwrap_or_default().to_string_lossy()
+            );
+            let start = right.parent().filter(|p| !p.as_os_str().is_empty());
+            let Some(out) = crate::pick::save_file(
+                "Save as...",
+                start,
+                &proposal,
+                crate::diffcmd::PATCH_FILTERS,
+            ) else {
+                return;
+            };
+            let names = reflected.as_ref().map(|(b, m)| (b.as_str(), m.as_str()));
+            let context = crate::diffcmd::patch_context_lines();
+            match crate::diffcmd::create_patch(&left, &right, &out, context, names) {
+                Ok(()) => d.set_status_text(format!("Saved {}.", out.display()).into()),
+                Err(e) => {
+                    ask.set(MergeAsk::None);
+                    d.set_notice_error(true);
+                    d.set_notice_text(format!("Failed to create patch.\n{e}").into());
+                    d.set_notice_buttons(ModelRc::new(VecModel::from(vec![SharedString::from(
+                        "OK",
+                    )])));
+                }
+            }
+        });
+    }
     // Exit (keys, Close, the window's close button): ask first when there are
     // unsaved modifications (`CMainFrame::OnClose` → `CheckForSave`).
     let prompt: Rc<RefCell<Vec<(&'static str, SaveChoice)>>> = Rc::default();
@@ -784,17 +895,21 @@ pub fn run_diff(
             let Some(d) = weak.upgrade() else {
                 return true;
             };
-            let choices = tw
-                .borrow()
+            let w = tw.borrow();
+            let choices = w
                 .doc
                 .as_ref()
-                .map(|doc| save_prompt(doc.left_modified, doc.right_modified))
+                .map(|doc| {
+                    two_way_exit_choices(doc.left_modified, doc.right_modified, w.save_required)
+                })
                 .unwrap_or_default();
+            drop(w);
             if choices.is_empty() {
                 let _ = d.hide();
                 return true;
             }
             ask.set(MergeAsk::Exit);
+            d.set_notice_error(false);
             d.set_notice_text(SAVE_PROMPT.into());
             d.set_notice_buttons(notice_buttons(&choices));
             *prompt.borrow_mut() = choices;
@@ -1008,14 +1123,19 @@ fn merged_preview(file: &ConflictFile, choices: &[Choice]) -> String {
         .collect()
 }
 
-/// The conflict editor's status line.
-fn conflict_status(count: usize, open: usize, file: &ConflictFile) -> String {
+/// The conflict editor's status line; `opened_read_only` as in [`cannot_save`].
+fn conflict_status(
+    count: usize,
+    open: usize,
+    file: &ConflictFile,
+    opened_read_only: bool,
+) -> String {
     let mut status = if count == 0 {
         "No conflict markers found in this file.".to_owned()
     } else {
         format!("{count} conflict(s), {open} unresolved")
     };
-    if let Some(note) = cannot_save(file) {
+    if let Some(note) = cannot_save(file, opened_read_only) {
         if count > 0 {
             status.push('.');
         }
@@ -1026,19 +1146,142 @@ fn conflict_status(count: usize, open: usize, file: &ConflictFile) -> String {
 }
 
 /// Why the conflict editor cannot save `file`, if it cannot.
-fn cannot_save(file: &ConflictFile) -> Option<String> {
-    file.read_only
-        .map(|r| format!("KoopaGitMerge cannot save this file: {}.", r.reason()))
+/// `opened_read_only`: `/readonly`, `/blame`, or a target that is read-only
+/// on disk.
+fn cannot_save(file: &ConflictFile, opened_read_only: bool) -> Option<String> {
+    let reason = if opened_read_only {
+        Some("it was opened read-only")
+    } else {
+        file.read_only.map(|r| r.reason())
+    };
+    reason.map(|r| format!("KoopaGitMerge cannot save this file: {r}."))
+}
+
+/// `/saverequired` after loading (`LoadViews`): dropped when the file has
+/// conflicts, unless `/saverequiredonconflicts` keeps it.
+pub fn save_required_after_load(save_required: bool, on_conflicts: bool, conflicts: usize) -> bool {
+    save_required && (conflicts == 0 || on_conflicts)
+}
+
+/// The conflict editor's `(can_save, modified)`: `open` blocks
+/// unresolved, `edits` since the last save, and a required save. A file
+/// that cannot be written back never counts as modified, so closing asks
+/// nothing.
+pub fn conflict_flags(
+    read_only: bool,
+    open: usize,
+    edits: bool,
+    save_required: bool,
+) -> (bool, bool) {
+    if read_only {
+        return (false, false);
+    }
+    let modified = edits || save_required;
+    (open == 0 && modified, modified)
+}
+
+/// The exit code as the conflict editor closes (`ExitInstance`): 1 while a
+/// block is unresolved, else 0.
+pub fn conflict_exit_code(choices: &[Choice]) -> i32 {
+    i32::from(choices.contains(&Choice::Unresolved))
+}
+
+/// What the conflict editor resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictSource {
+    /// A file with conflict markers; it is also the save target.
+    Markers(PathBuf),
+    /// Three files (`/base /mine /theirs` without `/merged`); the save target
+    /// is `mine`.
+    Files {
+        base: PathBuf,
+        mine: PathBuf,
+        theirs: PathBuf,
+    },
+}
+
+impl ConflictSource {
+    /// The file Save writes.
+    pub fn target(&self) -> &Path {
+        match self {
+            ConflictSource::Markers(p) => p,
+            ConflictSource::Files { mine, .. } => mine,
+        }
+    }
+}
+
+/// Merges three files with `git merge-file -p --diff3` (run in the mine
+/// file's folder), giving the merge with diff3 conflict markers. `labels`
+/// are the mine, base and theirs marker labels. Exit codes 0 to 127 are the
+/// conflict count; any other is git's error.
+pub fn merge_files(
+    base: &Path,
+    mine: &Path,
+    theirs: &Path,
+    labels: [&str; 3],
+) -> Result<Vec<u8>, String> {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    let (base, mine, theirs) = (abs(base), abs(mine), abs(theirs));
+    let dir = mine.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["merge-file".into(), "-p".into(), "--diff3".into()];
+    for l in labels {
+        // A title shown from a path that is not UTF-8 holds U+FFFD, which
+        // `Git::command` refuses; a label is only marker text.
+        args.push("-L".into());
+        args.push(l.replace(char::REPLACEMENT_CHARACTER, "?").into());
+    }
+    args.extend([
+        mine.into_os_string(),
+        base.into_os_string(),
+        theirs.into_os_string(),
+    ]);
+    let out = koopagit_core::git_cli::Git::new(dir)
+        .command(args)
+        .map_err(|e| e.to_string())?
+        .output()
+        .map_err(|e| format!("git merge-file: {e}"))?;
+    match out.status.code() {
+        Some(0..=127) => Ok(out.stdout),
+        _ => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if err.is_empty() {
+                format!("git merge-file failed ({})", out.status)
+            } else {
+                err
+            })
+        }
+    }
+}
+
+/// Whether the conflict editor has something to save. For a marker file
+/// (`target: None`): some block has a choice. For three merged files, against
+/// the bytes of the target: the result, once every block is resolved,
+/// differs from them; before that, some block has a choice.
+pub fn conflict_edits(file: &ConflictFile, choices: &[Choice], target: Option<&[u8]>) -> bool {
+    let chosen = choices.iter().any(|c| *c != Choice::Unresolved);
+    match target {
+        None => chosen,
+        Some(t) => match conflict::render(file, choices) {
+            Some(result) => result != t,
+            None => chosen,
+        },
+    }
 }
 
 /// Titles and options for the conflict editor.
 pub struct ConflictArgs {
-    pub merged: PathBuf,
+    pub source: ConflictSource,
+    pub base_title: String,
     pub theirs_title: String,
     pub mine_title: String,
     pub merged_title: String,
     /// Files to delete when the window closes, after a success or an error.
     pub cleanup: Vec<PathBuf>,
+    /// `/readonly` or `/blame`.
+    pub read_only: bool,
+    pub save_required: bool,
+    pub save_required_on_conflicts: bool,
 }
 
 /// Three-way conflict editor on a file with conflict markers. After saving it
@@ -1055,15 +1298,37 @@ pub fn run_conflict(mut args: ConflictArgs) -> DialogResult<i32> {
 }
 
 fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
-    let file = Rc::new(conflict::parse(
-        &std::fs::read(&args.merged).unwrap_or_default(),
-    ));
-    let read_only = file.read_only.is_some();
+    let target = args.source.target().to_owned();
+    // For three files, the target's bytes as last saved: the window is
+    // modified while the result differs from them.
+    let (bytes, target_bytes) = match &args.source {
+        ConflictSource::Markers(p) => (std::fs::read(p).unwrap_or_default(), None),
+        ConflictSource::Files { base, mine, theirs } => {
+            let labels = [
+                args.mine_title.as_str(),
+                args.base_title.as_str(),
+                args.theirs_title.as_str(),
+            ];
+            let merged = merge_files(base, mine, theirs, labels)?;
+            (merged, Some(std::fs::read(mine).unwrap_or_default()))
+        }
+    };
+    let target_bytes = Rc::new(RefCell::new(target_bytes));
+    let file = Rc::new(conflict::parse(&bytes));
+    // The temp-folder rule of the two-way view is not applied: the target is
+    // a working-tree file, and a repository may live in the temp folder.
+    let opened_read_only = args.read_only || !writable_on_disk(&target);
+    let read_only = file.read_only.is_some() || opened_read_only;
     let count = file
         .segments
         .iter()
         .filter(|s| matches!(s, Segment::Conflict(_)))
         .count();
+    let save_required = Rc::new(std::cell::Cell::new(save_required_after_load(
+        args.save_required,
+        args.save_required_on_conflicts,
+        count,
+    )));
     let dlg = ConflictViewer::new()?;
     set_style(
         &dlg,
@@ -1078,6 +1343,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     dlg.set_merged_title(args.merged_title.clone().into());
     dlg.set_read_only(read_only);
     let choices = Rc::new(RefCell::new(vec![Choice::Unresolved; count]));
+    let exit_choices_of = choices.clone();
     let model = Rc::new(VecModel::from(conflict_rows(
         &file.segments,
         &choices.borrow(),
@@ -1091,16 +1357,18 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         let weak = dlg.as_weak();
         let file = file.clone();
         let choices = choices.clone();
+        let save_required = save_required.clone();
+        let target_bytes = target_bytes.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
             let ch = choices.borrow();
             d.set_merged_text(merged_preview(&file, &ch).into());
             let open = ch.iter().filter(|c| **c == Choice::Unresolved).count();
-            d.set_status_text(conflict_status(count, open, &file).into());
-            // A file that cannot be written back never counts as modified,
-            // so closing asks nothing.
-            d.set_can_save(!read_only && count > 0 && open == 0);
-            d.set_modified(!read_only && open < count);
+            d.set_status_text(conflict_status(count, open, &file, opened_read_only).into());
+            let edits = conflict_edits(&file, &ch, target_bytes.borrow().as_deref());
+            let (can_save, modified) = conflict_flags(read_only, open, edits, save_required.get());
+            d.set_can_save(can_save);
+            d.set_modified(modified);
         }
     };
     refresh();
@@ -1259,7 +1527,6 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
             }
         });
     }
-    let saved = Rc::new(std::cell::Cell::new(false));
     // What the notice bar asks; `closing`: Save was chosen on exit, so the
     // window closes once the resolve question is answered.
     let ask = Rc::new(std::cell::Cell::new(ConflictAsk::None));
@@ -1268,13 +1535,14 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         let weak = dlg.as_weak();
         let file = file.clone();
         let choices = choices.clone();
-        let merged = args.merged.clone();
-        let saved = saved.clone();
+        let merged = target.clone();
         let ask = ask.clone();
         let closing = closing.clone();
+        let save_required = save_required.clone();
+        let target_bytes = target_bytes.clone();
         dlg.on_save(move || {
             let Some(d) = weak.upgrade() else { return };
-            if let Some(why) = cannot_save(&file) {
+            if let Some(why) = cannot_save(&file, opened_read_only) {
                 closing.set(false);
                 ask.set(ConflictAsk::None);
                 d.set_notice_error(true);
@@ -1285,18 +1553,27 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
             let Some(text) = conflict::render(&file, &choices.borrow()) else {
                 return;
             };
-            match std::fs::write(&merged, text) {
+            match std::fs::write(&merged, &text) {
                 Ok(()) => {
-                    saved.set(true);
+                    save_required.set(false);
                     d.set_modified(false);
                     d.set_notice_error(false);
-                    d.set_notice_text(
-                        format!(
-                            "{} saved. Mark the file as resolved?",
-                            merged.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                        .into(),
-                    );
+                    let name = merged.file_name().unwrap_or_default().to_string_lossy();
+                    // Three files: mine is not a conflicted file in a
+                    // repository, so there is no resolve question; the window
+                    // stays open as after "Not now".
+                    let mut target = target_bytes.borrow_mut();
+                    if let Some(t) = target.as_mut() {
+                        *t = text;
+                        if closing.get() {
+                            let _ = d.hide();
+                            return;
+                        }
+                        d.set_notice_text(format!("{name} saved.").into());
+                        d.set_notice_buttons(ModelRc::default());
+                        return;
+                    }
+                    d.set_notice_text(format!("{name} saved. Mark the file as resolved?").into());
                     d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
                         SharedString::from("Mark as resolved"),
                         SharedString::from("Not now"),
@@ -1336,7 +1613,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     };
     {
         let weak = dlg.as_weak();
-        let merged = args.merged.clone();
+        let merged = target.clone();
         dlg.on_notice_clicked(move |i| {
             let Some(d) = weak.upgrade() else { return };
             d.set_notice_text(SharedString::new());
@@ -1396,7 +1673,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         go(0);
     }
     crate::window::run(&dlg, crate::window::names::MERGE_CONFLICT)?;
-    Ok(if saved.get() { 0 } else { 1 })
+    Ok(conflict_exit_code(&exit_choices_of.borrow()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1919,7 +2196,10 @@ mod tests {
         assert_eq!((rows[3].ltext.as_str(), rows[3].rtext.as_str()), ("", "m2"));
         assert!(merged_preview(&f, &[Choice::Unresolved]).contains("<<<<<<< HEAD"));
         assert_eq!(merged_preview(&f, &[Choice::Theirs]), "a\nt\nz\n");
-        assert_eq!(conflict_status(1, 1, &f), "1 conflict(s), 1 unresolved");
+        assert_eq!(
+            conflict_status(1, 1, &f, false),
+            "1 conflict(s), 1 unresolved"
+        );
         // Marker lines in the preview use the file's own line ending.
         let f = conflict::parse(b"a\r\n<<<<<<< x\r\nm\r\n=======\r\nt\r\n>>>>>>> y\r\n");
         assert_eq!(
@@ -1961,16 +2241,192 @@ mod tests {
     }
 
     #[test]
+    fn target_writable_follows_the_switch_the_disk_and_the_temp_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let other_root = elsewhere.path();
+        assert!(target_writable(&file, false, other_root), "a plain file");
+        assert!(!target_writable(&file, true, other_root), "the switch");
+        assert!(
+            !target_writable(&file, false, dir.path()),
+            "inside the temp root"
+        );
+        assert!(
+            !target_writable(&dir.path().join("missing"), false, other_root),
+            "a missing file"
+        );
+        assert!(!target_writable(dir.path(), false, other_root), "a folder");
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        assert!(
+            !target_writable(&file, false, other_root),
+            "read-only on disk"
+        );
+    }
+
+    #[test]
+    fn save_required_asks_without_edits_in_the_two_way_view() {
+        let labels = |l: bool, r: bool, req: bool| -> Vec<&str> {
+            two_way_exit_choices(l, r, req)
+                .iter()
+                .map(|(t, _)| *t)
+                .collect()
+        };
+        assert!(labels(false, false, false).is_empty());
+        assert_eq!(labels(false, false, true), ["Save", "Quit", "Cancel"]);
+        assert_eq!(
+            two_way_exit_choices(false, false, true)[0].1,
+            SaveChoice::Save
+        );
+        assert_eq!(labels(true, false, true).len(), 5, "both sides then");
+    }
+
+    #[test]
+    fn save_required_is_dropped_with_conflicts_unless_asked() {
+        assert!(save_required_after_load(true, false, 0));
+        assert!(!save_required_after_load(true, false, 2));
+        assert!(save_required_after_load(true, true, 2));
+        assert!(!save_required_after_load(false, true, 2));
+    }
+
+    #[test]
+    fn conflict_editor_save_and_modified_flags() {
+        // (read_only, open, edits, save_required) -> (can_save, modified)
+        assert_eq!(conflict_flags(false, 2, false, false), (false, false));
+        assert_eq!(conflict_flags(false, 1, true, false), (false, true));
+        assert_eq!(conflict_flags(false, 0, true, false), (true, true));
+        assert_eq!(conflict_flags(false, 2, false, true), (false, true));
+        assert_eq!(conflict_flags(false, 0, false, true), (true, true));
+        assert_eq!(conflict_flags(false, 0, false, false), (false, false));
+        // Read-only: never modified, so closing asks nothing.
+        assert_eq!(conflict_flags(true, 0, true, true), (false, false));
+    }
+
+    #[test]
+    fn conflict_exit_code_is_one_with_an_unresolved_block() {
+        assert_eq!(conflict_exit_code(&[]), 0);
+        assert_eq!(conflict_exit_code(&[Choice::Mine, Choice::Theirs]), 0);
+        assert_eq!(conflict_exit_code(&[Choice::Mine, Choice::Unresolved]), 1);
+    }
+
+    #[test]
+    fn a_conflict_file_opened_read_only_says_so() {
+        let f = conflict::parse(b"<<<<<<< x\nm\n=======\nt\n>>>>>>> y\n");
+        assert_eq!(cannot_save(&f, false), None);
+        assert_eq!(
+            cannot_save(&f, true).as_deref(),
+            Some("KoopaGitMerge cannot save this file: it was opened read-only.")
+        );
+        assert_eq!(
+            conflict_status(1, 1, &f, true),
+            "1 conflict(s), 1 unresolved. KoopaGitMerge cannot save this file: it was opened read-only."
+        );
+    }
+
+    fn three_files(base: &str, mine: &str, theirs: &str) -> (tempfile::TempDir, [PathBuf; 3]) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let files = [p("base.txt"), p("mine.txt"), p("theirs.txt")];
+        for (f, text) in files.iter().zip([base, mine, theirs]) {
+            std::fs::write(f, text).unwrap();
+        }
+        (dir, files)
+    }
+
+    #[test]
+    fn three_files_without_merged_merge_cleanly() {
+        let (_dir, [base, mine, theirs]) = three_files("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n");
+        let out = merge_files(&base, &mine, &theirs, ["Mine", "Base", "Theirs"]).unwrap();
+        assert_eq!(out, b"A\nb\nC\n");
+        let file = conflict::parse(&out);
+        assert!(
+            !file
+                .segments
+                .iter()
+                .any(|s| matches!(s, Segment::Conflict(_)))
+        );
+        // The result differs from mine, so the window counts as modified.
+        let mine_bytes = std::fs::read(&mine).unwrap();
+        assert!(conflict_edits(&file, &[], Some(&mine_bytes)));
+        assert!(!conflict_edits(&file, &[], Some(b"A\nb\nC\n")));
+        // A marker file with no choice made has no edits.
+        assert!(!conflict_edits(&file, &[], None));
+        let source = ConflictSource::Files {
+            base: base.clone(),
+            mine: mine.clone(),
+            theirs,
+        };
+        assert_eq!(source.target(), mine.as_path(), "the save writes into mine");
+    }
+
+    #[test]
+    fn three_files_without_merged_keep_the_conflict_and_its_base() {
+        let (_dir, [base, mine, theirs]) = three_files("a\nb\n", "a\nM\n", "a\nT\n");
+        let out = merge_files(&base, &mine, &theirs, ["Mine", "Base", "Theirs"]).unwrap();
+        let file = conflict::parse(&out);
+        let blocks: Vec<&Conflict> = file
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Conflict(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        let c = blocks[0];
+        let texts = |l: &[Line]| l.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&c.ours), ["M"]);
+        assert_eq!(texts(c.base.as_deref().unwrap()), ["b"]);
+        assert_eq!(texts(&c.theirs), ["T"]);
+        assert_eq!(
+            (c.ours_label.as_str(), c.theirs_label.as_str()),
+            ("Mine", "Theirs")
+        );
+        let mine_bytes = std::fs::read(&mine).unwrap();
+        // Unresolved and untouched: nothing to save; a choice is an edit.
+        assert!(!conflict_edits(
+            &file,
+            &[Choice::Unresolved],
+            Some(&mine_bytes)
+        ));
+        assert!(!conflict_edits(&file, &[Choice::Mine], Some(&mine_bytes)));
+        assert!(conflict_edits(&file, &[Choice::Theirs], Some(&mine_bytes)));
+        // Markers: a choice is an edit, as before.
+        assert!(conflict_edits(&file, &[Choice::Mine], None));
+        assert_eq!(
+            ConflictSource::Markers(mine.clone()).target(),
+            mine.as_path()
+        );
+    }
+
+    #[test]
+    fn a_label_from_a_path_that_is_not_utf8_is_accepted() {
+        let (_dir, [base, mine, theirs]) = three_files("a\nb\n", "a\nM\n", "a\nT\n");
+        let out = merge_files(&base, &mine, &theirs, ["m\u{FFFD}", "B", "T"]).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("<<<<<<< m?\n"));
+    }
+
+    #[test]
+    fn merging_a_missing_file_fails_with_gits_error() {
+        let (dir, [base, mine, _]) = three_files("a\n", "a\n", "a\n");
+        let err = merge_files(&base, &mine, &dir.path().join("gone"), ["M", "B", "T"]).unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
     fn read_only_conflict_file_says_why() {
         let f = conflict::parse(
             b"a\x00\n<<<<<<< x\nm\n=======\nt\n>>>>>>> y\n<<<<<<< x\nm\n=======\nt\n>>>>>>> y\n",
         );
         assert_eq!(
-            conflict_status(2, 2, &f),
+            conflict_status(2, 2, &f, false),
             "2 conflict(s), 2 unresolved. KoopaGitMerge cannot save this file: it contains NUL bytes."
         );
         assert_eq!(
-            cannot_save(&f).as_deref(),
+            cannot_save(&f, false).as_deref(),
             Some("KoopaGitMerge cannot save this file: it contains NUL bytes.")
         );
     }

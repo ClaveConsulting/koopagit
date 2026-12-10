@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
 use koopagit_core::launcher::Invocation;
+use koopagit_core::mergeargs::{MergeArgs, MergeMode};
 use koopagit_core::settings::Settings;
 use koopagit_core::subdiff;
 use koopagit_core::tools::{self, Tool};
 
-use crate::viewers::{self, ConflictArgs};
+use crate::viewers::{self, ConflictArgs, ConflictSource, DiffArgs};
 use crate::{Context, DialogResult, msgbox, spawn_launcher};
 
 /// Path of a sibling executable (`koopagit-merge`) next to the running one.
@@ -568,80 +569,205 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     Ok(0)
 }
 
-/// Entry point of the `koopagit-merge` binary (TortoiseGitMerge command line):
-/// `/base: /mine: [/theirs: /merged:] /basename: /minename: /theirsname:
-/// /mergedname: /line: /diff:<patch>`.
-pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
-    let p = |k: &str| inv.get_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let name = |k: &str, file: &Option<PathBuf>| {
-        inv.get(k)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
+/// `IDS_COMMANDLINEHELP`, shown by `/?` and `/help`.
+pub const HELP_TEXT: &str = "Valid command line options are:
+/base:<path to base file>
+/basename:<name to show on the view title>
+/theirs:<path to their file>
+/theirsname:<name to show on the view title>
+/mine:<path to your file>
+/minename:<name to show on the view title>
+/merged:<path to resulting merged file>
+/mergedname:<name to show on the view title>
+/diff:<path to unified diff file>
+/patchpath:<path to folder>
+/saverequired
+/saverequiredonconflicts
+/oneway <forces the one-way view>
+/line:<line number to jump to>";
+
+const USAGE: &str = "Usage: koopagit-merge /base:<file> /mine:<file> [/theirs:<file> /merged:<file>]\n       koopagit-merge /diff:<patchfile>";
+
+/// A patch file's text for display: decoded like KoopaGitMerge's files
+/// (UTF-8, else Windows-1252; UTF-16 and UTF-32 by their BOM).
+pub fn decode_patch(bytes: &[u8]) -> String {
+    let file = koopagit_core::textfile::TextFile::load(bytes);
+    file.lines
+        .iter()
+        .map(|l| format!("{}{}", l.text, l.eol.as_str()))
+        .collect()
+}
+
+/// The save dialog's filters for a patch file.
+pub const PATCH_FILTERS: &[(&str, &[&str])] =
+    &[("Patchfiles", &["diff", "patch"]), ("All Files", &["*"])];
+
+/// The `ContextLines` setting of KoopaGitMerge's patches (`u32::MAX`: git's
+/// default).
+pub fn patch_context_lines() -> u32 {
+    Settings::load_default().dword(r"TortoiseGitMerge\ContextLines", u32::MAX)
+}
+
+/// Writes the patch from `orig` to `modified` into `out` with
+/// `git diff --no-index [--unified=<context>]` (`CAppUtils::CreateUnifiedDiff`);
+/// `--unified` is passed unless `context` is `u32::MAX`. With
+/// `reflected = Some((base, mine))` the header shows those names
+/// ([`koopagit_core::diff::reflect_headers`]). Git's exit codes 0 and 1 are
+/// success, except an exit 1 with no patch and an error (a file git could
+/// not read). The error is git's message.
+pub fn create_patch(
+    orig: &Path,
+    modified: &Path,
+    out: &Path,
+    context: u32,
+    reflected: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let mut args: Vec<std::ffi::OsString> = vec!["diff".into(), "--no-index".into()];
+    if context != u32::MAX {
+        args.push(format!("--unified={context}").into());
+    }
+    args.extend(["--".into(), orig.into(), modified.into()]);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let res = koopagit_core::git_cli::Git::new(cwd)
+        .command(args)
+        .map_err(|e| e.to_string())?
+        .output()
+        .map_err(|e| format!("git diff: {e}"))?;
+    let stderr = String::from_utf8_lossy(&res.stderr).trim().to_owned();
+    let ok = match res.status.code() {
+        Some(0) => true,
+        Some(1) => !res.stdout.is_empty() || stderr.is_empty(),
+        _ => false,
+    };
+    if !ok {
+        return Err(if stderr.is_empty() {
+            format!("git diff failed ({})", res.status)
+        } else {
+            stderr
+        });
+    }
+    let patch = match reflected {
+        Some((base, mine)) => koopagit_core::diff::reflect_headers(&res.stdout, base, mine),
+        None => res.stdout,
+    };
+    std::fs::write(out, patch).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// Entry point of the `koopagit-merge` binary (TortoiseGitMerge command line,
+/// read by [`koopagit_core::mergeargs::parse`]). The result is the exit code.
+pub fn merge_app(args: &MergeArgs) -> DialogResult<i32> {
+    let name = |given: &Option<String>, file: &Option<PathBuf>| {
+        given
+            .clone()
             .or_else(|| file.as_ref().map(|f| f.display().to_string()))
             .unwrap_or_default()
     };
-    let (base, mine, theirs, merged) = (p("base"), p("mine"), p("theirs"), p("merged"));
-    let patch = p("diff").or_else(|| p("patchfile"));
+    let mode = args.mode();
+    if mode == MergeMode::Help {
+        msgbox::info("KoopaGitMerge", HELP_TEXT);
+        return Ok(0);
+    }
+    if let MergeMode::CreateUnifiedDiff(u) = &mode {
+        let out = u
+            .out
+            .clone()
+            .or_else(|| crate::pick::save_file("Save as...", None, "", PATCH_FILTERS));
+        let Some(out) = out else {
+            // Cancelled: start as if the switch were absent.
+            return merge_app(&MergeArgs {
+                create_unified_diff: None,
+                ..args.clone()
+            });
+        };
+        return Ok(
+            match create_patch(&u.orig, &u.modified, &out, patch_context_lines(), None) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Failed to create patch.\n{e}");
+                    1
+                }
+            },
+        );
+    }
+    let (base, mine, theirs) = (&args.base, &args.mine, &args.theirs);
+    let patch = match &mode {
+        MergeMode::ShowPatch { diff }
+        | MergeMode::ReviewPatch {
+            diff: Some(diff), ..
+        } => Some(diff.clone()),
+        _ => None,
+    };
     // Keep the sessions of the inputs alive while they are shown, and delete
     // the inputs in the temp directory (and the others with the switch) on close.
     let root = tools::temp_dir();
-    let _claims: Vec<_> = [&base, &mine, &theirs, &patch]
+    let _claims: Vec<_> = [base, mine, theirs, &patch]
         .into_iter()
         .flatten()
         .filter_map(|f| koopagit_core::tempfiles::claim(&root, f))
         .collect();
-    let cleanup = delete_on_close(
-        &root,
-        &[&base, &mine, &theirs],
-        &patch,
-        inv.has("deletebasetheirsmineonclose"),
-    );
+    let cleanup = delete_on_close(&root, &[base, mine, theirs], &patch, args.delete_on_close);
     let remove = |files: &[PathBuf]| {
         for f in files {
             let _ = std::fs::remove_file(f);
         }
     };
     if let Some(patch) = patch {
-        let title = inv
-            .get("title")
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
+        let title = args
+            .title
+            .clone()
             .unwrap_or_else(|| patch.display().to_string());
-        let res = std::fs::read_to_string(&patch)
+        let res = std::fs::read(&patch)
             .map_err(Into::into)
-            .and_then(|text| viewers::run_udiff(&title, &text));
+            .and_then(|bytes| viewers::run_udiff(&title, &decode_patch(&bytes)));
         remove(&cleanup);
         res?;
         return Ok(0);
     }
-    if let Some(merged) = merged {
-        return viewers::run_conflict(ConflictArgs {
-            theirs_title: name("theirsname", &theirs),
-            mine_title: name("minename", &mine),
-            merged_title: name("mergedname", &Some(merged.clone())),
-            merged,
-            cleanup,
-        });
-    }
-    match (base, mine) {
-        (Some(b), Some(m)) => {
-            let line = inv.get_long("line").and_then(|l| usize::try_from(l).ok());
-            let res = viewers::run_diff(
-                &b,
-                &m,
-                &name("basename", &Some(b.clone())),
-                &name("minename", &Some(m.clone())),
-                line,
-            );
+    match (mode, base, mine, theirs) {
+        (MergeMode::ThreeWay, Some(b), Some(m), Some(t)) => {
+            // Without /merged the merged file is mine (`LoadViews`).
+            let (source, merged) = match &args.merged {
+                Some(g) => (ConflictSource::Markers(g.clone()), g.clone()),
+                None => (
+                    ConflictSource::Files {
+                        base: b.clone(),
+                        mine: m.clone(),
+                        theirs: t.clone(),
+                    },
+                    m.clone(),
+                ),
+            };
+            viewers::run_conflict(ConflictArgs {
+                source,
+                base_title: name(&args.base_name, base),
+                theirs_title: name(&args.theirs_name, theirs),
+                mine_title: name(&args.mine_name, mine),
+                merged_title: name(&args.merged_name, &Some(merged)),
+                cleanup,
+                read_only: args.read_only,
+                save_required: args.save_required,
+                save_required_on_conflicts: args.save_required_on_conflicts,
+            })
+        }
+        (MergeMode::TwoWay, Some(b), Some(m), _) => {
+            let res = viewers::run_diff(DiffArgs {
+                left: b.clone(),
+                right: m.clone(),
+                left_title: name(&args.base_name, base),
+                right_title: name(&args.mine_name, mine),
+                line: args.line,
+                merged: args.merged.clone(),
+                read_only: args.read_only,
+                save_required: args.save_required,
+                create_patch: true,
+                reflected: args.base_reflected.clone().zip(args.mine_reflected.clone()),
+            });
             remove(&cleanup);
             res?;
             Ok(0)
         }
         _ => {
-            msgbox::info(
-                "KoopaGitMerge",
-                "Usage: koopagit-merge /base:<file> /mine:<file> [/theirs:<file> /merged:<file>]\n       koopagit-merge /diff:<patchfile>",
-            );
+            msgbox::info("KoopaGitMerge", USAGE);
             Ok(1)
         }
     }
@@ -725,6 +851,58 @@ mod tests {
         // A gitlink path without /submodule (a deleted submodule).
         assert_eq!(diff_route(false, false, || true), DiffRoute::Submodule);
         assert_eq!(diff_route(false, false, || false), DiffRoute::File);
+    }
+
+    #[test]
+    fn a_patch_that_is_not_utf8_is_shown() {
+        assert_eq!(
+            decode_patch(b"+caf\xe9 \xff\n-x\r\n"),
+            "+caf\u{e9} \u{ff}\n-x\r\n"
+        );
+        assert_eq!(decode_patch(b"+a\n+b"), "+a\n+b");
+    }
+
+    #[test]
+    fn help_text_lists_upstreams_switches() {
+        assert!(
+            HELP_TEXT.starts_with("Valid command line options are:\n/base:<path to base file>")
+        );
+        assert!(HELP_TEXT.ends_with("/line:<line number to jump to>"));
+        assert_eq!(HELP_TEXT.lines().count(), 15);
+    }
+
+    #[test]
+    fn create_patch_runs_git_diff_no_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        std::fs::write(p("o.txt"), "a\nb\nc\nd\ne\nf\ng\n").unwrap();
+        std::fs::write(p("m.txt"), "a\nb\nc\nD\ne\nf\ng\n").unwrap();
+        // Different files: git exits 1, which is success.
+        create_patch(&p("o.txt"), &p("m.txt"), &p("out.diff"), u32::MAX, None).unwrap();
+        let out = std::fs::read_to_string(p("out.diff")).unwrap();
+        assert!(out.starts_with("diff --git "), "{out}");
+        assert!(out.contains("\n@@ -1,7 +1,7 @@\n"), "{out}");
+        // Context 0 passes --unified=0.
+        create_patch(&p("o.txt"), &p("m.txt"), &p("zero.diff"), 0, None).unwrap();
+        let zero = std::fs::read_to_string(p("zero.diff")).unwrap();
+        assert!(zero.contains("\n@@ -4 +4 @@"), "{zero}");
+        assert!(zero.ends_with("\n-d\n+D\n"), "{zero}");
+        // Both reflected names rewrite the header.
+        create_patch(
+            &p("o.txt"),
+            &p("m.txt"),
+            &p("r.diff"),
+            u32::MAX,
+            Some(("src/o", "src/m")),
+        )
+        .unwrap();
+        let r = std::fs::read_to_string(p("r.diff")).unwrap();
+        assert!(r.starts_with("diff --git \"a/src/o\" \"b/src/m\"\n"), "{r}");
+        assert!(r.contains("\n--- \"a/src/o\"\n+++ \"b/src/m\"\n"), "{r}");
+        // A missing original returns git's error.
+        let err =
+            create_patch(&p("gone.txt"), &p("m.txt"), &p("e.diff"), u32::MAX, None).unwrap_err();
+        assert!(err.contains("gone.txt"), "{err}");
     }
 
     #[test]
