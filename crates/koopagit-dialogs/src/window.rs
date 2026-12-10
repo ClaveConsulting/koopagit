@@ -96,6 +96,7 @@ pub mod names {
     pub const MERGE_CONFLICT: &str = "KoopaGitMergeConflict";
     pub const UDIFF: &str = "KoopaGitUDiff";
     pub const BLAME: &str = "KoopaGitBlame";
+    pub const SUBMODULE_UPDATE: &str = "SubmoduleUpdateDlg";
 }
 
 /// A value remembered with a window besides its geometry (a divider
