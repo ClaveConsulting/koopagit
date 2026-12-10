@@ -199,12 +199,16 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             // The box has already cycled itself; the rule applies to the state
             // the rows were in before the click.
             let new = select_all_click(select_all_state(&model_checked(&model)));
-            for i in 0..model.row_count() {
-                if let Some(mut r) = model.row_data(i) {
-                    r.checked = new;
-                    model.set_row_data(i, r);
-                }
-            }
+            // Rebuilding the rows, not `set_row_data`: a row the user clicked no
+            // longer follows its model value, but a new row does.
+            let rows: Vec<RefCheckRow> = model
+                .iter()
+                .map(|r| RefCheckRow {
+                    text: r.text,
+                    checked: new,
+                })
+                .collect();
+            model.set_vec(rows);
             if let Some(d) = weak.upgrade() {
                 refresh(&d, &model);
             }

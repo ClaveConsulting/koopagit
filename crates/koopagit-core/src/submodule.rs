@@ -506,10 +506,8 @@ mod tests {
     #[test]
     fn no_repository_at_all_has_no_root() {
         let t = tempfile::tempdir().unwrap();
-        // A temp dir under a repository would find that one; the test only
-        // asserts that a folder with neither entry never reports itself.
-        let d = make_dir(t.path(), "plain");
-        assert_ne!(superproject_root(&d), Some(d));
+        let d = make_dir(t.path(), "plain/inner");
+        assert_eq!(superproject_root(&d), None);
     }
 
     #[test]
