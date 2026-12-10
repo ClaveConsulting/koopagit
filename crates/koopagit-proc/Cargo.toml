@@ -18,3 +18,19 @@ clap.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# The notice to the file managers when a command ends (src/notify/).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8"
+
+# As koopagit-dialogs pins it; Slint already builds zbus into the launcher.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = ">=5, <5.19", default-features = false, features = ["async-io", "blocking-api"] }

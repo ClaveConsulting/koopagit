@@ -3,6 +3,8 @@
 //! Also accepts `koopagit <command> [options] [path...]` (see [`cli`]).
 
 mod cli;
+mod notify;
+mod refresh;
 mod update;
 
 use std::ffi::OsString;
@@ -285,6 +287,20 @@ fn main() -> ExitCode {
         return run_per_root(name, &invocation, &paths);
     }
 
+    // The working tree the file managers re-query when the command ends, and the
+    // command's paths for Explorer (TortoiseGit's `CShellUpdater`).
+    let changed_root = refresh::refresh_root(
+        name,
+        repo.as_ref().map(Repo::workdir),
+        paths.first().map(PathBuf::as_path),
+        &cwd,
+    );
+    let changed_paths = if changed_root.is_some() {
+        paths.clone()
+    } else {
+        Vec::new()
+    };
+
     let result = match (needs, repo) {
         (Needs::WorkingTree, None) => {
             msgbox::error("KoopaGit", "No working directory found.");
@@ -310,6 +326,10 @@ fn main() -> ExitCode {
         }
         (Needs::Nothing, None) => dispatch(name, None, &invocation),
     };
+    // However the command ended: a failed merge or rebase changes the tree too.
+    if let Some(root) = &changed_root {
+        notify::changed(root, &changed_paths);
+    }
     exit_code(result)
 }
 
@@ -433,9 +453,14 @@ fn run_per_root(name: &str, invocation: &Invocation, paths: &[PathBuf]) -> ExitC
             repo,
             settings: Settings::load_default(),
             invocation: invocation.clone(),
-            paths: vec![root],
+            paths: vec![root.clone()],
         };
-        match dispatch(name, Some(&mut ctx), invocation) {
+        let result = dispatch(name, Some(&mut ctx), invocation);
+        // Pull changes each working tree it runs in; push sends nothing.
+        if let Some(changed) = refresh::refresh_root(name, Some(&root), None, &root) {
+            notify::changed(&changed, std::slice::from_ref(&root));
+        }
+        match result {
             Ok(0) => {}
             Ok(_) => ok = false,
             Err(e) => {
@@ -710,6 +735,16 @@ mod tests {
             probe_paths(&[], Some("rel".into()), cwd),
             [PathBuf::from("/cwd/rel"), PathBuf::from("/cwd")]
         );
+    }
+
+    #[test]
+    fn every_notifying_command_is_a_command() {
+        for name in refresh::NOTIFYING {
+            assert!(
+                COMMANDS.iter().any(|(n, _)| n == name),
+                "{name} is not in COMMANDS"
+            );
+        }
     }
 
     #[test]

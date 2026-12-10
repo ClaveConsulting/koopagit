@@ -3655,9 +3655,12 @@ name = "koopagit-proc"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "core-foundation-sys",
  "koopagit-core",
  "koopagit-dialogs",
  "tempfile",
+ "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]
