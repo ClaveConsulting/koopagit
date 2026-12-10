@@ -50,6 +50,18 @@ impl Invocation {
         }
     }
 
+    /// The invocation a `/urlhandler:<url>` command line becomes:
+    /// `/command:clone /url:<clone url> /hasurlhandler`. `None` when the URL
+    /// is not one KoopaGit opens ([`crate::startup::url_handler`]).
+    pub fn from_url_handler(url: &str) -> Option<Self> {
+        let url = crate::startup::url_handler(url)?;
+        Some(
+            Invocation::new("clone")
+                .with("url", url)
+                .with_switch("hasurlhandler"),
+        )
+    }
+
     /// Builder: sets `/key:value`. Setting `path` replaces every path.
     pub fn with(mut self, key: &str, value: impl Into<OsString>) -> Self {
         let key = key.to_lowercase();
@@ -544,6 +556,16 @@ mod tests {
         let inv = parsed(&["/path", "/x"]);
         assert_eq!(inv.get("path"), Some(""));
         assert!(inv.has("x"));
+    }
+
+    #[test]
+    fn url_handler_invocations() {
+        let inv = Invocation::from_url_handler("tgit://clone/https://h/r.git").unwrap();
+        assert_eq!(inv.command, "clone");
+        assert_eq!(inv.get("url"), Some("https://h/r.git"));
+        assert!(inv.has("hasurlhandler"));
+        assert!(!inv.has("path"));
+        assert_eq!(Invocation::from_url_handler("https://h/r.git"), None);
     }
 
     #[test]

@@ -99,6 +99,15 @@ impl Repo {
         Some(work_tree.canonicalize().unwrap_or(work_tree))
     }
 
+    /// The git directory that a search upwards from the folder `dir` finds,
+    /// without opening the repository, so a config file that does not parse
+    /// does not stop it. `None` when there is no repository.
+    pub fn git_dir_upwards(dir: &Path) -> Option<PathBuf> {
+        let (location, _trust) = gix::discover::upwards(dir).ok()?;
+        let (git_dir, _) = location.into_repository_and_work_tree_directories();
+        Some(git_dir)
+    }
+
     /// Groups `paths` by the work tree that contains them. Each path gets the
     /// work tree [`Repo::discover`] gives it, but the search runs once per
     /// distinct start folder and each repository is opened once.
@@ -323,6 +332,21 @@ impl Repo {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn git_dir_upwards_finds_the_git_dir_of_a_broken_config() {
+        let dir = tempfile::tempdir().unwrap();
+        Git::new(dir.path()).run(["init", "-q"]).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core\nbroken").unwrap();
+        let found = Repo::git_dir_upwards(&dir.path().join("sub")).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            dir.path().join(".git").canonicalize().unwrap()
+        );
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(Repo::git_dir_upwards(none.path()), None);
+    }
 
     /// Creates a repository with one commit containing `a.txt`.
     pub(crate) fn fixture() -> (tempfile::TempDir, Repo) {

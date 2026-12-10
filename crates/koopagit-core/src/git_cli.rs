@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 
+use crate::startup::GitProbe;
 use crate::{Error, Result};
 
 /// Environment variable that overrides the git executable (TortoiseGit's "Git.exe Path" setting).
@@ -512,22 +513,74 @@ fn subcommand_index(args: &[OsString]) -> Option<usize> {
     None
 }
 
-/// `(major, minor)` of the git at `exe`, from `git --version`, asked once per executable.
-fn version_of(exe: &Path) -> Option<Version> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<Version>>>> = OnceLock::new();
+/// What `<exe> --version` prints, asked once per executable. A program that
+/// cannot be found or started is [`GitProbe::NotFound`]; a non-zero exit or
+/// output without a version is [`GitProbe::Unreadable`].
+pub fn probe(exe: &Path) -> GitProbe {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, GitProbe>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap().get(exe) {
-        return *v;
+    if let Some(p) = cache.lock().unwrap().get(exe) {
+        return p.clone();
     }
-    let v = Command::new(exe)
+    let p = match Command::new(exe)
         .arg("--version")
         .stdin(Stdio::null())
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_version(&String::from_utf8_lossy(&o.stdout)));
-    cache.lock().unwrap().insert(exe.to_owned(), v);
-    v
+    {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            GitProbe::NotFound
+        }
+        Err(e) => GitProbe::Unreadable(e.to_string()),
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            match parse_version(&stdout).filter(|_| out.status.success()) {
+                Some((major, minor)) => GitProbe::Version {
+                    major,
+                    minor,
+                    line: stdout.lines().next().unwrap_or_default().trim().to_owned(),
+                },
+                None => GitProbe::Unreadable(
+                    format!("{stdout}{}", String::from_utf8_lossy(&out.stderr))
+                        .trim()
+                        .to_owned(),
+                ),
+            }
+        }
+    };
+    cache.lock().unwrap().insert(exe.to_owned(), p.clone());
+    p
+}
+
+/// The git KoopaGit runs: [`GIT_EXE_ENV`] when set, else the first `git`
+/// (`git.exe` on Windows) on `PATH`, else `git`.
+pub fn resolve_exe() -> PathBuf {
+    resolve_exe_from(std::env::var_os(GIT_EXE_ENV), std::env::var_os("PATH"))
+}
+
+fn resolve_exe_from(configured: Option<OsString>, path: Option<OsString>) -> PathBuf {
+    if let Some(exe) = configured.filter(|e| !e.is_empty()) {
+        return PathBuf::from(exe);
+    }
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    path.and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|exe| exe.is_file())
+    })
+    .unwrap_or_else(|| PathBuf::from("git"))
+}
+
+/// `(major, minor)` of the git at `exe`, from `git --version`, asked once per executable.
+fn version_of(exe: &Path) -> Option<Version> {
+    match probe(exe) {
+        GitProbe::Version { major, minor, .. } => Some((major, minor)),
+        GitProbe::NotFound | GitProbe::Unreadable(_) => None,
+    }
 }
 
 /// Parses `git version 2.43.0` (also `2.45.1.windows.1`, `2.39.3 (Apple Git-146)`).
@@ -738,6 +791,65 @@ mod tests {
         assert_eq!(unquote_path("\""), "\"");
         assert_eq!(unquote_path("\"\""), "");
         assert_eq!(unquote_path("\"a"), "\"a");
+    }
+
+    #[test]
+    fn probe_of_a_missing_executable_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(probe(&dir.path().join("no-git")), GitProbe::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_reads_versions_and_reports_other_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let hello = script("hello", "echo hello");
+        assert_eq!(probe(&hello), GitProbe::Unreadable("hello".into()));
+        let failing = script(
+            "failing",
+            "echo 'git version 2.40.0'; echo oops >&2; exit 1",
+        );
+        assert_eq!(
+            probe(&failing),
+            GitProbe::Unreadable("git version 2.40.0\noops".into())
+        );
+        let old = script("old", "echo 'git version 2.33.8 (Apple Git-1)'");
+        assert_eq!(
+            probe(&old),
+            GitProbe::Version {
+                major: 2,
+                minor: 33,
+                line: "git version 2.33.8 (Apple Git-1)".into()
+            }
+        );
+        assert_eq!(version_of(&old), Some((2, 33)));
+        assert_eq!(version_of(&hello), None);
+    }
+
+    #[test]
+    fn resolve_exe_prefers_the_setting_then_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "git.exe" } else { "git" };
+        std::fs::write(dir.path().join(name), "").unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([empty.path(), dir.path()]).unwrap();
+        assert_eq!(
+            resolve_exe_from(Some("/opt/git/bin/git".into()), Some(path.clone())),
+            PathBuf::from("/opt/git/bin/git")
+        );
+        assert_eq!(resolve_exe_from(None, Some(path)), dir.path().join(name));
+        assert_eq!(
+            resolve_exe_from(None, Some(empty.path().into())),
+            PathBuf::from("git")
+        );
+        assert_eq!(resolve_exe_from(None, None), PathBuf::from("git"));
     }
 
     #[test]
