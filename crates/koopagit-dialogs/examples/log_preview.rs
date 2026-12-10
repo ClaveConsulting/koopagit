@@ -28,6 +28,7 @@ fn row(message: &str, selected: bool, wc: bool, chip: Option<(&str, i32)>, g: Gr
             chip.map(|(n, k)| RefChip {
                 name: n.into(),
                 kind: k,
+                attached: false,
             })
             .into_iter()
             .collect::<Vec<_>>(),

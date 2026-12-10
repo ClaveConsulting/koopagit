@@ -14,6 +14,8 @@ export struct RefChip {
     name: string,
     // 0 current branch, 1 local branch, 2 remote branch, 3 tag, 4 stash, 5 other
     kind: int,
+    // A local branch's upstream (SymbolizeRefNames): drawn with no gap after it.
+    attached: bool,
 }
 
 // The lines of one graph row drawn in one lane colour: SVG path commands in
@@ -143,6 +145,8 @@ export component LogDialog inherits KoopaWindow {
     in property <length> list-font-size;
     in property <string> files-font-family;
     in property <length> files-font-size;
+    // DrawTagsBranchesOnRightSide: the Message cell shows the text first, then the labels.
+    in property <bool> labels-right;
     in property <[FileRow]> files;
     // The file list's current row (Rust selects the shown file).
     in-out property <int> files-current: -1;
@@ -663,22 +667,55 @@ export component LogDialog inherits KoopaWindow {
                                             height: parent.height;
                                             actions: row.actions;
                                           }
-                                          if c.id == 5: HorizontalLayout {
+                                          if c.id == 5 && !root.labels-right: HorizontalLayout {
                                             width: parent.width;
                                             height: parent.height;
-                                            spacing: 4px;
                                             alignment: start;
-                                            for chip in row.refs: VerticalLayout {
+                                            for chip[k] in row.refs: VerticalLayout {
                                                 alignment: center;
+                                                padding-left: k == 0 || chip.attached ? 0px : 4px;
                                                 Chip { chip: chip; }
                                             }
-                                            Cell {
+                                            HorizontalLayout {
+                                                padding-left: row.refs.length > 0 ? 4px : 0px;
+                                                Cell {
+                                                    text: row.message;
+                                                    font-family: root.list-font-family;
+                                                    font-size: root.list-font-size;
+                                                    font-weight: row.is-head ? (Theme.modern ? 600 : 700) : 400;
+                                                    font-italic: row.wc;
+                                                    color: row.wc && Theme.modern ? Theme.muted : Palette.foreground;
+                                                }
+                                            }
+                                          }
+                                          // Labels on the right: the text at its full width, then the
+                                          // labels; the column's edge clips both.
+                                          if c.id == 5 && root.labels-right: Rectangle {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            clip: true;
+                                            right-text := Text {
+                                                x: 0;
+                                                width: self.preferred-width;
+                                                height: parent.height;
+                                                vertical-alignment: center;
                                                 text: row.message;
                                                 font-family: root.list-font-family;
                                                 font-size: root.list-font-size;
                                                 font-weight: row.is-head ? (Theme.modern ? 600 : 700) : 400;
                                                 font-italic: row.wc;
                                                 color: row.wc && Theme.modern ? Theme.muted : Palette.foreground;
+                                            }
+                                            HorizontalLayout {
+                                                x: right-text.width;
+                                                width: self.preferred-width;
+                                                height: parent.height;
+                                                alignment: start;
+                                                for chip[k] in row.refs: VerticalLayout {
+                                                    alignment: center;
+                                                    padding-left: chip.attached ? 0px : 4px;
+                                                    Chip { chip: chip; }
+                                                }
                                             }
                                           }
                                           if c.id >= 6: Cell {

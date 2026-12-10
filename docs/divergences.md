@@ -130,6 +130,7 @@ platform forces a change.
 | Reset columns question | Asked in a message box. | Asked in the notice bar, with Yes and No. | Slint does not nest modal event loops. |
 | Dates with the system locale | The Windows user's date and time formats (Control Panel). | The standard formats of the system locale's name, from glibc's locale data; the long date is `<weekday>, <day> <month> <year>`. | One portable implementation for three platforms. |
 | Describe and branch revision number | Computed on the UI thread; a failed count shows a message box. | Computed on the Log's worker; a failed count shows "Could not get rev count" in the notice bar. | The list stays responsive on large repositories. |
+| Symbolized upstream labels | A line arrow is drawn before `/`. | The character `↑`. | Labels are text chips. |
 
 ## Reflog, refs, rebase and viewer menus
 

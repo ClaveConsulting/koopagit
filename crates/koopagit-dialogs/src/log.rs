@@ -34,7 +34,7 @@ use crate::filelist_menu::PopMask;
 use crate::format::DateFormat;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
-use crate::logcolumns::{Availability, ColumnState, LogColumn};
+use crate::logcolumns::{Availability, ColumnState, LogColumn, Upstreams, message_cell, ref_chips};
 use crate::logtools::{self, JUMP_TYPES, RefMode};
 use crate::menus::{Menu, MenuCache, to_model};
 use crate::selection::{Mods, Selection};
@@ -1248,6 +1248,10 @@ struct LogRows {
     state: Rc<RefCell<State>>,
     /// `LogDateFormat`, `UseSystemLocaleForDates`, `RelativeTimes`.
     date: DateFormat,
+    /// `FullCommitMessageOnLogLine`.
+    full_message: bool,
+    /// `SymbolizeRefNames`.
+    symbolize: bool,
     row_height: std::cell::Cell<f32>,
     notify: slint::ModelNotify,
     /// The shown columns: only their fields are filled.
@@ -1328,16 +1332,22 @@ impl Model for LogRows {
             node: g.node as i32,
             merge: e.parents.len() > 1,
             refs: ModelRc::new(VecModel::from(
-                e.refs
-                    .iter()
-                    .filter(|r| st.labels.shows(r.kind))
-                    .map(|r| RefChip {
-                        name: r.name.clone().into(),
-                        kind: chip_kind(r.kind),
-                    })
-                    .collect::<Vec<_>>(),
+                ref_chips(
+                    &e.refs,
+                    st.labels,
+                    self.symbolize,
+                    &st.upstreams,
+                    st.single_remote.as_deref(),
+                )
+                .into_iter()
+                .map(|c| RefChip {
+                    name: c.name.into(),
+                    kind: chip_kind(c.kind),
+                    attached: c.attached,
+                })
+                .collect::<Vec<_>>(),
             )),
-            message: e.subject.clone().into(),
+            message: message_cell(e, self.full_message).into(),
             // The working-tree row has no author or date.
             author: if is_wc(e) {
                 SharedString::default()
@@ -1427,6 +1437,11 @@ struct State {
     shift: bool,
     /// The repository's `bugtraq.*`, read with the first history load.
     bugtraq: Option<BugTraq>,
+    /// The local branches' upstreams, read with each load while
+    /// `SymbolizeRefNames` is on.
+    upstreams: Upstreams,
+    /// The only remote, when there is exactly one.
+    single_remote: Option<String>,
 }
 
 impl State {
@@ -1769,6 +1784,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         .bool("ShowDescribe", false)
         .then(|| DescribeOptions::from_settings(&settings));
     let show_rev_no = settings.bool("ShowBranchRevisionNumber", false);
+    let symbolize = settings.bool("SymbolizeRefNames", false);
+    dlg.set_labels_right(settings.bool("DrawTagsBranchesOnRightSide", false));
     apply_graph_settings(&dlg, &settings);
     let diff_by_double_click = settings.bool("DiffByDoubleClickInLog", false);
     let labels_key = |k: &str| format!(r"LogDialog\{k}\{wd_key}");
@@ -1875,6 +1892,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         }),
         shift: false,
         bugtraq: None,
+        upstreams: Upstreams::new(),
+        single_remote: None,
     }));
     let menu_cache = Rc::new(MenuCache::default());
     // The revision list's columns (`StatusColumns\logloglist*`). Bug-ID
@@ -1893,6 +1912,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let rows_model = Rc::new(LogRows {
         state: state.clone(),
         date: date_format.clone(),
+        full_message: settings.bool("FullCommitMessageOnLogLine", false),
+        symbolize,
         row_height: std::cell::Cell::new(dlg.global::<crate::Theme>().get_row_height()),
         notify: Default::default(),
         columns: columns.clone(),
@@ -2635,6 +2656,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         repo_state,
                         graph,
                         bugtraq,
+                        upstreams,
                     } => {
                         // The working tree changes between loads; commits do not.
                         marks.borrow_mut().known.remove("");
@@ -2652,6 +2674,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         // `visible` never indexes into the wrong entries.
                         {
                             let mut st = state.borrow_mut();
+                            (st.upstreams, st.single_remote) = *upstreams;
                             st.load += 1;
                             st.pending = Some(PendingLoad {
                                 load: st.load,
@@ -2730,6 +2753,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 show_filter: show_filter_of(d.get_show_filter()),
                 labels: labels_of(&d),
                 bugtraq: read_bugtraq.replace(false),
+                symbolize,
             });
         })
     };
@@ -3768,6 +3792,9 @@ struct HistoryReq {
     labels: LabelFilter,
     /// Read `bugtraq.*` (the first load).
     bugtraq: bool,
+    /// Read the local branches' upstreams and the remotes
+    /// (`SymbolizeRefNames`).
+    symbolize: bool,
 }
 
 /// A finished history load.
@@ -3778,6 +3805,8 @@ enum HistoryMsg {
         repo_state: RepoState,
         graph: Vec<GraphRow>,
         bugtraq: Option<Box<BugTraq>>,
+        /// The local branches' upstreams, and the remote when there is one.
+        upstreams: Box<(Upstreams, Option<String>)>,
     },
     Failed(String),
 }
@@ -3809,12 +3838,32 @@ fn load_history(
             .zip(&graph_parents)
             .map(|(e, p)| (e.id.as_str(), p.as_slice())),
     );
+    let (upstreams, single_remote) = if req.symbolize {
+        let remotes = repo.remotes();
+        let upstreams = repo
+            .git()
+            .run([
+                "for-each-ref",
+                "--format=%(refname)%00%(upstream)",
+                "refs/heads",
+            ])
+            .map(|out| crate::logcolumns::parse_upstreams(&out, &remotes))
+            .unwrap_or_default();
+        let single = match remotes.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        (upstreams, single)
+    } else {
+        Default::default()
+    };
     Ok(HistoryMsg::Loaded {
         entries,
         head,
         repo_state,
         graph,
         bugtraq: req.bugtraq.then(|| Box::new(repo.bugtraq())),
+        upstreams: Box::new((upstreams, single_remote)),
     })
 }
 
@@ -4208,12 +4257,16 @@ mod tests {
             highlight: None,
             shift: false,
             bugtraq: None,
+            upstreams: Upstreams::new(),
+            single_remote: None,
         }));
         let columns = Rc::new(RefCell::new(ColumnState::defaults(Availability::default())));
         let marks: Rc<RefCell<Marks>> = Rc::default();
         let rows = LogRows {
             state: state.clone(),
             date: DateFormat::default(),
+            full_message: false,
+            symbolize: false,
             row_height: std::cell::Cell::new(ROW),
             notify: Default::default(),
             columns: columns.clone(),

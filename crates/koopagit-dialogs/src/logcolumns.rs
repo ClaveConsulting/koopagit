@@ -2,7 +2,10 @@
 //! container): which are shown, their order and widths, and the saved
 //! `StatusColumns\logloglist*` values.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
+
+use koopagit_core::log::{LogEntry, RefKind, RefLabel};
 
 use koopagit_core::settings::Settings;
 
@@ -356,9 +359,274 @@ pub fn svn_rev(message: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The Message cell's text (GLLB `MessageDisplayStr`): the subject, or with
+/// `full` (`FullCommitMessageOnLogLine`) the subject, a space and the rest of
+/// the message with every line break as a space.
+pub fn message_cell(e: &LogEntry, full: bool) -> String {
+    let rest = e.message.split_once('\n').map_or("", |(_, rest)| rest);
+    if !full || rest.trim().is_empty() {
+        return e.subject.clone();
+    }
+    let rest = rest.replace(['\r', '\n'], " ");
+    format!("{} {}", e.subject, rest.trim_end())
+}
+
+/// A local branch's upstream: the remote and its branch name.
+pub type Upstreams = HashMap<String, (String, String)>;
+
+/// The upstreams in `git for-each-ref --format=%(refname)%00%(upstream)
+/// refs/heads` output: local branch name to remote and branch, for upstreams
+/// under `refs/remotes/<one of remotes>/`.
+pub fn parse_upstreams(out: &str, remotes: &[String]) -> Upstreams {
+    let mut map = Upstreams::new();
+    for line in out.lines() {
+        let Some((local, upstream)) = line.split_once('\0') else {
+            continue;
+        };
+        let (Some(local), Some(rest)) = (
+            local.strip_prefix("refs/heads/"),
+            upstream.strip_prefix("refs/remotes/"),
+        ) else {
+            continue;
+        };
+        // The longest remote name that prefixes the upstream.
+        let found = remotes
+            .iter()
+            .filter_map(|r| {
+                let branch = rest.strip_prefix(r.as_str())?.strip_prefix('/')?;
+                Some((r, branch))
+            })
+            .max_by_key(|(r, _)| r.len());
+        if let Some((remote, branch)) = found {
+            map.insert(local.to_owned(), (remote.clone(), branch.to_owned()));
+        }
+    }
+    map
+}
+
+/// One label chip of the Message cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChipText {
+    pub name: String,
+    pub kind: RefKind,
+    /// Drawn right after the chip before it, with no gap: a local branch's
+    /// upstream.
+    pub attached: bool,
+}
+
+/// The chips of one row: labels hidden by View > Labels dropped, and with
+/// `symbolize` (`SymbolizeRefNames`, GLLB:1206-1283), each local branch
+/// followed by its upstream when that points at the same commit.
+pub fn ref_chips(
+    refs: &[RefLabel],
+    labels: crate::log::LabelFilter,
+    symbolize: bool,
+    upstreams: &Upstreams,
+    single_remote: Option<&str>,
+) -> Vec<ChipText> {
+    let chip = |r: &RefLabel| ChipText {
+        name: r.name.clone(),
+        kind: r.kind,
+        attached: false,
+    };
+    let shown = refs.iter().filter(|r| labels.shows(r.kind));
+    if !symbolize {
+        return shown.map(chip).collect();
+    }
+    let is_local = |k: RefKind| matches!(k, RefKind::CurrentBranch | RefKind::LocalBranch);
+    // The remote labels a local branch of this row tracks.
+    let mut attached: HashMap<&str, (&str, &str, &str)> = HashMap::new();
+    if labels.shows(RefKind::RemoteBranch) {
+        for r in refs.iter().filter(|r| is_local(r.kind)) {
+            if let Some((remote, branch)) = upstreams.get(&r.name) {
+                let full = format!("{remote}/{branch}");
+                if let Some(t) = refs
+                    .iter()
+                    .find(|t| t.kind == RefKind::RemoteBranch && t.name == full)
+                {
+                    attached.insert(&t.name, (&r.name, remote, branch));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for r in shown {
+        match r.kind {
+            RefKind::RemoteBranch if attached.contains_key(r.name.as_str()) => {}
+            RefKind::RemoteBranch => {
+                let name = match single_remote
+                    .and_then(|s| r.name.strip_prefix(s))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                {
+                    Some(branch) => format!("↑/{branch}"),
+                    None => r.name.clone(),
+                };
+                out.push(ChipText {
+                    name,
+                    kind: r.kind,
+                    attached: false,
+                });
+            }
+            k if is_local(k) => {
+                out.push(chip(r));
+                if let Some((_, remote, branch)) = attached.values().find(|(l, _, _)| *l == r.name)
+                {
+                    let only = single_remote == Some(*remote);
+                    let left = if only { "↑" } else { remote };
+                    let right = if *branch == r.name { "≡" } else { branch };
+                    out.push(ChipText {
+                        name: format!("{left}/{right}"),
+                        kind: RefKind::RemoteBranch,
+                        attached: true,
+                    });
+                }
+            }
+            _ => out.push(chip(r)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::LabelFilter;
+    use koopagit_core::log::Signature;
+
+    fn entry(message: &str) -> LogEntry {
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@x".into(),
+            time: 0,
+            offset: 0,
+        };
+        LogEntry {
+            id: "1".into(),
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            subject: message.lines().next().unwrap_or("").into(),
+            message: message.into(),
+            refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn message_cells() {
+        let e = entry("Subject\n");
+        assert_eq!(message_cell(&e, false), "Subject");
+        assert_eq!(message_cell(&e, true), "Subject");
+        let e = entry("Subject\n\n  \n");
+        assert_eq!(message_cell(&e, true), "Subject");
+        let e = entry("Subject\r\n\r\nBody\r\n");
+        assert_eq!(message_cell(&e, true), "Subject   Body");
+        let e = entry("Subject\n\nBody one\r\nBody two\n\n");
+        assert_eq!(message_cell(&e, false), "Subject");
+        assert_eq!(message_cell(&e, true), "Subject  Body one  Body two");
+    }
+
+    fn label(kind: RefKind, name: &str) -> RefLabel {
+        RefLabel {
+            kind,
+            name: name.into(),
+        }
+    }
+
+    fn names(chips: &[ChipText]) -> Vec<(String, bool)> {
+        chips.iter().map(|c| (c.name.clone(), c.attached)).collect()
+    }
+
+    fn up(pairs: &[(&str, &str, &str)]) -> Upstreams {
+        pairs
+            .iter()
+            .map(|(l, r, b)| (l.to_string(), (r.to_string(), b.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn upstreams_parse() {
+        let out = "refs/heads/main\0refs/remotes/origin/main\n\
+                   refs/heads/x\0\n\
+                   refs/heads/y\0refs/heads/main\n\
+                   refs/heads/z\0refs/remotes/my/fork/dev\n";
+        let remotes = vec!["my".to_owned(), "my/fork".to_owned(), "origin".to_owned()];
+        assert_eq!(
+            parse_upstreams(out, &remotes),
+            up(&[("main", "origin", "main"), ("z", "my/fork", "dev")])
+        );
+    }
+
+    #[test]
+    fn chips_symbolized() {
+        use RefKind::*;
+        let refs = vec![
+            label(CurrentBranch, "main"),
+            label(Tag, "v1"),
+            label(RemoteBranch, "origin/main"),
+            label(LocalBranch, "topic"),
+            label(RemoteBranch, "origin/feature"),
+            label(RemoteBranch, "origin/other"),
+        ];
+        let ups = up(&[("main", "origin", "main"), ("topic", "origin", "feature")]);
+        let all = LabelFilter::ALL;
+        // Off: today's chips.
+        assert_eq!(
+            names(&ref_chips(&refs, all, false, &ups, Some("origin"))),
+            [
+                ("main", false),
+                ("v1", false),
+                ("origin/main", false),
+                ("topic", false),
+                ("origin/feature", false),
+                ("origin/other", false)
+            ]
+            .map(|(n, a)| (n.to_owned(), a))
+        );
+        // One remote: the same name and another branch name.
+        assert_eq!(
+            names(&ref_chips(&refs, all, true, &ups, Some("origin"))),
+            [
+                ("main", false),
+                ("↑/≡", true),
+                ("v1", false),
+                ("topic", false),
+                ("↑/feature", true),
+                ("↑/other", false)
+            ]
+            .map(|(n, a)| (n.to_owned(), a))
+        );
+        // Two remotes.
+        assert_eq!(
+            names(&ref_chips(&refs, all, true, &ups, None)),
+            [
+                ("main", false),
+                ("origin/≡", true),
+                ("v1", false),
+                ("topic", false),
+                ("origin/feature", true),
+                ("origin/other", false)
+            ]
+            .map(|(n, a)| (n.to_owned(), a))
+        );
+        // The upstream at another commit: not a label of this row.
+        let refs2 = vec![label(LocalBranch, "main"), label(RemoteBranch, "origin/x")];
+        assert_eq!(
+            names(&ref_chips(&refs2, all, true, &ups, Some("origin"))),
+            [("main", false), ("↑/x", false)].map(|(n, a)| (n.to_owned(), a))
+        );
+        // Remote labels hidden.
+        let no_remote = LabelFilter {
+            remote: false,
+            ..all
+        };
+        assert_eq!(
+            names(&ref_chips(&refs, no_remote, true, &ups, Some("origin"))),
+            [("main", false), ("v1", false), ("topic", false)].map(|(n, a)| (n.to_owned(), a))
+        );
+        // The attached chip is a remote branch.
+        let chips = ref_chips(&refs, all, true, &ups, Some("origin"));
+        assert_eq!(chips[1].kind, RemoteBranch);
+    }
 
     const NONE: Availability = Availability {
         bug_id: false,
