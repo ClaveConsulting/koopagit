@@ -88,7 +88,7 @@ pub fn export(ctx: &mut Context) -> DialogResult<i32> {
                 &d.get_commit_text(),
             );
             let proposal = format!("{}.zip", name.replace(['/', '\\'], "_"));
-            if let Some(p) = crate::pick::save_file("Export", start.as_deref(), &proposal) {
+            if let Some(p) = crate::pick::save_file("Export", start.as_deref(), &proposal, &[]) {
                 d.set_file(p.to_string_lossy().as_ref().into());
             }
         });

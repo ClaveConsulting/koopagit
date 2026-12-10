@@ -176,9 +176,12 @@ export global DiffPane {
     in-out property <int> whitespace;
     in-out property <bool> ignore-case;
     in-out property <bool> can-save;
+    // "Create patch file" in the More menu (KoopaGitMerge's two-way window only).
+    in-out property <bool> can-create-patch;
     // `whitespace` or `ignore-case` changed from the toolbar.
     callback options-changed();
     callback save();
+    callback create-patch();
     // Per-pane block menus (KoopaGitMerge only).
     pure callback pane-menu(int, int) -> [MenuBlock];
     callback pane-menu-action(int, int, int);
@@ -620,6 +623,10 @@ export component DiffPaneView inherits Rectangle {
                                     DiffPane.ignore-case = !DiffPane.ignore-case;
                                     DiffPane.options-changed();
                                 }
+                            }
+                            if DiffPane.can-create-patch: MenuItem {
+                                title: "Create patch file";
+                                activated => { DiffPane.create-patch(); }
                             }
                             if DiffPane.can-save && !DiffPane.read-only: MenuSeparator { }
                             if DiffPane.can-save && !DiffPane.read-only: MenuItem {

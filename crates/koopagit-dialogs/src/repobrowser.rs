@@ -576,7 +576,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 }
                 RepoBrowserAction::SaveAs => {
                     let Some(e) = first else { return };
-                    if let Some(dest) = crate::pick::save_file("Save revision to", None, &e.name) {
+                    if let Some(dest) =
+                        crate::pick::save_file("Save revision to", None, &e.name, &[])
+                    {
                         match repo.save_blob(&rev, &e.path, &dest) {
                             Ok(()) => {}
                             Err(koopagit_core::Error::GitFailed { stderr, .. }) => notice(

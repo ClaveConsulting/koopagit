@@ -27,6 +27,9 @@ as `ShowPatch`, and `ReviewPatch` without one and `Open` show today's usage box,
   temp-folder rule. Its target is a working-tree file, and today's conflict editor saves into a
   repository that lives in the temp folder; the temp rule would take that away. A target that is
   not writable gives the "it was opened read-only" note.
+- `git diff --no-index` exits 1 both for a difference and for a file it cannot read. An exit 1
+  with an empty patch and an error message counts as a failure, so the spec's "a missing
+  original returns git's error" holds.
 - `pick::save_file` gains a `filters` parameter (the spec's "optional filter"); the existing
   callers pass `&[]`.
 

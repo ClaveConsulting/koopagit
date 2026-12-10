@@ -458,6 +458,10 @@ pub struct DiffArgs {
     pub read_only: bool,
     /// `/saverequired`: closing asks to save even without edits.
     pub save_required: bool,
+    /// Offer "Create patch file" (KoopaGitMerge only).
+    pub create_patch: bool,
+    /// `/basereflectedname` and `/minereflectedname`, for the patch header.
+    pub reflected: Option<(String, String)>,
 }
 
 /// Shows two files side by side. The window shows at once; the files are
@@ -472,6 +476,8 @@ pub fn run_diff(args: DiffArgs) -> DialogResult {
         merged,
         read_only,
         save_required,
+        create_patch,
+        reflected,
     } = args;
     let (left, right) = (left.as_path(), right.as_path());
     let right_target = merged.unwrap_or_else(|| right.to_owned());
@@ -549,6 +555,7 @@ pub fn run_diff(args: DiffArgs) -> DialogResult {
                     }
                     LoadResult::Ask { right, len } => {
                         d.set_status_text(SharedString::new());
+                        d.set_notice_error(false);
                         d.set_notice_text(large_file_question(right, len).into());
                         d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
                             SharedString::from("Load"),
@@ -839,6 +846,43 @@ pub fn run_diff(args: DiffArgs) -> DialogResult {
             save(true, true);
         });
     }
+    // "Create patch file" (`OnEditCreateunifieddifffile`): the two files on
+    // disk, not unsaved edits.
+    dlg.global::<DiffPane>().set_can_create_patch(create_patch);
+    {
+        let weak = dlg.as_weak();
+        let ask = ask.clone();
+        let (left, right) = (left.to_owned(), right.to_owned());
+        dlg.global::<DiffPane>().on_create_patch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let proposal = format!(
+                "{}.diff",
+                right.file_name().unwrap_or_default().to_string_lossy()
+            );
+            let start = right.parent().filter(|p| !p.as_os_str().is_empty());
+            let Some(out) = crate::pick::save_file(
+                "Save as...",
+                start,
+                &proposal,
+                crate::diffcmd::PATCH_FILTERS,
+            ) else {
+                return;
+            };
+            let names = reflected.as_ref().map(|(b, m)| (b.as_str(), m.as_str()));
+            let context = crate::diffcmd::patch_context_lines();
+            match crate::diffcmd::create_patch(&left, &right, &out, context, names) {
+                Ok(()) => d.set_status_text(format!("Saved {}.", out.display()).into()),
+                Err(e) => {
+                    ask.set(MergeAsk::None);
+                    d.set_notice_error(true);
+                    d.set_notice_text(format!("Failed to create patch.\n{e}").into());
+                    d.set_notice_buttons(ModelRc::new(VecModel::from(vec![SharedString::from(
+                        "OK",
+                    )])));
+                }
+            }
+        });
+    }
     // Exit (keys, Close, the window's close button): ask first when there are
     // unsaved modifications (`CMainFrame::OnClose` → `CheckForSave`).
     let prompt: Rc<RefCell<Vec<(&'static str, SaveChoice)>>> = Rc::default();
@@ -865,6 +909,7 @@ pub fn run_diff(args: DiffArgs) -> DialogResult {
                 return true;
             }
             ask.set(MergeAsk::Exit);
+            d.set_notice_error(false);
             d.set_notice_text(SAVE_PROMPT.into());
             d.set_notice_buttons(notice_buttons(&choices));
             *prompt.borrow_mut() = choices;

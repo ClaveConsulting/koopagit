@@ -32,9 +32,10 @@ export component DiffViewer inherits KoopaWindow {
     callback use-left-block();
     // Exit request; Rust asks to save unsaved modifications first.
     callback close-viewer();
-    // The exit question (CheckForSave).
+    // The exit question (CheckForSave), and errors.
     in property <string> notice-text;
     in property <[string]> notice-buttons;
+    in property <bool> notice-error;
     callback notice-clicked(int);
 
     title: root.dialog-title;
@@ -94,6 +95,7 @@ export component DiffViewer inherits KoopaWindow {
             if root.notice-text != "": NoticeBar {
                 text: root.notice-text;
                 buttons: root.notice-buttons;
+                error: root.notice-error;
                 clicked(i) => { root.notice-clicked(i); }
             }
             Rectangle {
