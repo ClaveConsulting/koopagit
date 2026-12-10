@@ -56,6 +56,8 @@ pub enum Action {
     ViewEffectiveConfig,
     EditGlobalConfig,
     EditXdgConfig,
+    /// "Edit systemwide gitconfig": enabled only when the file is writable.
+    EditSystemConfig,
     ViewSystemConfig,
     /// "Show Environment Variables" (General).
     ShowEnvironment,
@@ -178,7 +180,15 @@ pub struct Opt {
     pub inherit: bool,
     /// Only enabled while the repository is available.
     pub needs_repo: bool,
+    /// KoopaGit does not read it: shown disabled, with [`UNAVAILABLE`] after
+    /// the label (docs/divergences.md).
+    pub unavailable: bool,
+    /// "Restore Default" of the page removes it too.
+    pub restorable: bool,
 }
+
+/// The label suffix of an option KoopaGit does not read.
+pub const UNAVAILABLE: &str = " (not available in KoopaGit)";
 
 impl Opt {
     fn new(label: &str, kind: Kind, store: Store) -> Self {
@@ -188,6 +198,8 @@ impl Opt {
             store,
             inherit: false,
             needs_repo: false,
+            unavailable: false,
+            restorable: false,
         }
     }
 
@@ -198,6 +210,16 @@ impl Opt {
 
     fn needs_repo(mut self) -> Self {
         self.needs_repo = true;
+        self
+    }
+
+    fn unavailable(mut self) -> Self {
+        self.unavailable = true;
+        self
+    }
+
+    fn restorable(mut self) -> Self {
+        self.restorable = true;
         self
     }
 }
@@ -449,7 +471,14 @@ pub fn pages(env: &Env) -> Vec<Page> {
     add("smtp", "Email", 1, Special::None, None, email());
     add("diff", "Diff Viewer", 0, Special::None, None, diff_viewer());
     add("merge", "Merge Tool", 1, Special::None, None, merge_tool());
-    add("save", "Saved Data", 0, Special::None, None, saved_data());
+    add(
+        "save",
+        "Saved Data",
+        0,
+        Special::None,
+        None,
+        saved_data(env),
+    );
     add("blame", "KoopaGitBlame", 0, Special::None, None, blame());
     add("udiff", "KoopaGitUDiff", 0, Special::None, None, udiff());
     add(
@@ -497,7 +526,8 @@ fn general(env: &Env) -> Vec<Opt> {
             "Automatically check for newer versions every week",
             "VersionCheck",
             true,
-        ),
+        )
+        .unavailable(),
         button("Re-run First Start Wizard", Action::FirstStartWizard),
         group(if env.is_windows {
             "Git for Windows"
@@ -621,14 +651,15 @@ fn dialogs2() -> Vec<Opt> {
             "Hide unchanged refs in Ref Compare List",
             "RefCompareHideUnchanged",
             false,
-        ),
+        )
+        .unavailable(),
         check(
             "Show git.exe execution timings and timestamp",
             "ShowGitexeTimings",
             true,
         ),
         check("Sort tag list in reversed order", "SortTagsReversed", false),
-        check("Disable sounds", "NoSounds", false),
+        check("Disable sounds", "NoSounds", false).unavailable(),
         check(
             "Include FETCH_HEAD in branch selection boxes",
             "BranchesIncludeFetchHead",
@@ -640,12 +671,14 @@ fn dialogs2() -> Vec<Opt> {
             "Use auto-completion of file paths and keywords",
             "Autocompletion",
             true,
-        ),
+        )
+        .unavailable(),
         number(
             "Timeout in seconds to stop the auto-completion parsing",
             "AutocompleteParseTimeout",
             "5",
-        ),
+        )
+        .unavailable(),
         number(
             "Max. items to keep in the log message history",
             "MaxHistoryItems",
@@ -677,7 +710,8 @@ fn dialogs3() -> Vec<Opt> {
             "tgit.projectlanguage",
             &["", "(auto)", "(disable)", "English (United States)"],
             &["", "0", "-1", "1033"],
-        ),
+        )
+        .unavailable(),
         Opt::new(
             "Minimum number of chars for a commit message: Limit:",
             Kind::Number,
@@ -697,7 +731,7 @@ fn dialogs3() -> Vec<Opt> {
             &["", "true", "false"],
         ),
         group("Dialogs"),
-        git_text("Overlay Icon:", "tgit.icon"),
+        git_text("Overlay Icon:", "tgit.icon").unavailable(),
     ]
 }
 
@@ -731,6 +765,10 @@ fn git(env: &Env) -> Vec<Opt> {
     if env.xdg_config_exists {
         v.push(button("Edit global XDG git/config", Action::EditXdgConfig));
     }
+    v.push(button(
+        "Edit systemwide gitconfig",
+        Action::EditSystemConfig,
+    ));
     v.push(button(
         "View systemwide gitconfig",
         Action::ViewSystemConfig,
@@ -863,7 +901,7 @@ fn merge_tool() -> Vec<Opt> {
     v
 }
 
-fn saved_data() -> Vec<Opt> {
+fn saved_data(env: &Env) -> Vec<Opt> {
     let mut v: Vec<Opt> = [
         ClearTarget::UrlHistory,
         ClearTarget::LogMessages,
@@ -874,7 +912,15 @@ fn saved_data() -> Vec<Opt> {
         ClearTarget::StoredDecisions,
     ]
     .into_iter()
-    .map(|t| Opt::new(t.label(), Kind::Clear(t), Store::None))
+    .map(|t| {
+        let o = Opt::new(t.label(), Kind::Clear(t), Store::None);
+        // Only Windows can list the stored git credentials (docs/divergences.md).
+        if t == ClearTarget::Authentication && !env.is_windows {
+            o.unavailable()
+        } else {
+            o
+        }
+    })
     .collect();
     v.push(group("Action log"));
     v.push(number(
@@ -912,7 +958,8 @@ fn colors1() -> Vec<Opt> {
             "Use local branch color for current branch",
             r"TortoiseProc\Graph\RevGraphUseLocalForCur",
             false,
-        ),
+        )
+        .restorable(),
         check("Dark theme", "DarkTheme", false),
         button("Restore Default", Action::RestoreDefaults),
     ]
@@ -943,8 +990,8 @@ fn colors3() -> Vec<Opt> {
         color("LINE6", r"Colors\BranchLine6", "32896"),
         color("LINE7", r"Colors\BranchLine7", "8421376"),
         color("LINE8", r"Colors\BranchLine8", "8388736"),
-        number("Line width", r"TortoiseProc\Graph\LogLineWidth", "2"),
-        number("Node size", r"TortoiseProc\Graph\LogNodeSize", "10"),
+        number("Line width", r"TortoiseProc\Graph\LogLineWidth", "2").restorable(),
+        number("Node size", r"TortoiseProc\Graph\LogNodeSize", "10").restorable(),
         button("Restore Default", Action::RestoreDefaults),
     ]
 }

@@ -1,6 +1,8 @@
 //! `/command:settings [/page:<id>]` — the TortoiseGit settings dialog (`CSettings`).
 
 use crate::editor;
+#[cfg(windows)]
+mod credentials;
 pub mod pages;
 
 use std::cell::RefCell;
@@ -397,7 +399,12 @@ impl State {
                 .filter(|k| self.settings.get(k).is_some())
                 .count(),
             ClearTarget::TempFiles => tempfiles::clear_count(&tools::temp_dir()),
-            ClearTarget::LogCache | ClearTarget::Authentication => 0,
+            #[cfg(windows)]
+            ClearTarget::Authentication => credentials::count(),
+            // Upstream's button is always disabled: KoopaGit has no log cache.
+            ClearTarget::LogCache => 0,
+            #[cfg(not(windows))]
+            ClearTarget::Authentication => 0,
         }
     }
 
@@ -441,7 +448,11 @@ impl State {
                 tempfiles::clear(&tools::temp_dir());
                 return Ok(());
             }
-            ClearTarget::LogCache | ClearTarget::Authentication => return Ok(()),
+            #[cfg(windows)]
+            ClearTarget::Authentication => return credentials::clear(),
+            ClearTarget::LogCache => return Ok(()),
+            #[cfg(not(windows))]
+            ClearTarget::Authentication => return Ok(()),
         };
         self.settings.save_where(pick).map_err(|e| e.to_string())
     }
@@ -491,6 +502,26 @@ impl State {
             }
             _ => {}
         }
+        self.fill_store(&mut row, opt, git, read_only, cache_default);
+        if let Kind::Button(a) = &opt.kind {
+            self.button_enabled(&mut row, *a, git, read_only);
+        }
+        if opt.unavailable {
+            row.enabled = false;
+            row.label = format!("{}{}", opt.label, pages::UNAVAILABLE).into();
+        }
+        row
+    }
+
+    /// The row's value from where the option is stored.
+    fn fill_store(
+        &self,
+        row: &mut OptRow,
+        opt: &Opt,
+        git: Option<&GitPage>,
+        read_only: bool,
+        cache_default: bool,
+    ) {
         match &opt.store {
             Store::None => {}
             Store::Sender => {
@@ -511,7 +542,7 @@ impl State {
                         ((c >> 16) & 0xFF) as u8,
                     );
                 } else {
-                    fill_value(&mut row, &opt.kind, Some(&v), false);
+                    fill_value(row, &opt.kind, Some(&v), false);
                 }
                 if pages::PROXY_ENABLED != *key && key.contains("http-proxy-") {
                     row.enabled &= self.settings.bool(pages::PROXY_ENABLED, false);
@@ -538,7 +569,7 @@ impl State {
                 }
             }
             Store::Git(key) => {
-                let Some(g) = git else { return row };
+                let Some(g) = git else { return };
                 let v = g.values.get(key).cloned().flatten();
                 row.enabled &= !read_only;
                 row.inherit_visible = opt.inherit;
@@ -552,7 +583,7 @@ impl State {
                     }
                     _ => v.clone(),
                 };
-                fill_value(&mut row, &opt.kind, shown.as_deref(), true);
+                fill_value(row, &opt.kind, shown.as_deref(), true);
                 if matches!(opt.kind, Kind::TriState)
                     && v.is_none()
                     && g.scope == ConfigScope::Effective
@@ -585,15 +616,19 @@ impl State {
                 }
             }
         }
-        if let Kind::Button(a) = &opt.kind {
-            if matches!(a, Action::RemoteRemove | Action::RemoteRename) {
+    }
+
+    /// Buttons that are enabled only in some states.
+    fn button_enabled(&self, row: &mut OptRow, a: Action, git: Option<&GitPage>, read_only: bool) {
+        match a {
+            Action::RemoteRemove | Action::RemoteRename => {
                 row.enabled &= self.remote.selected.is_some();
             }
-            if matches!(a, Action::HookRemove | Action::HookCopy) {
+            Action::HookRemove | Action::HookCopy => {
                 row.enabled &= self.hook_selected.is_some();
             }
             // Test: not on a read-only level, and not while logregex inherits.
-            if *a == Action::BugtraqTest {
+            Action::BugtraqTest => {
                 row.enabled &= !read_only
                     && git.is_some_and(|g| {
                         g.values
@@ -604,11 +639,18 @@ impl State {
                     });
             }
             // Upstream enables Show and Clear only while the log file exists.
-            if matches!(a, Action::ShowActionLog | Action::ClearActionLog) {
+            Action::ShowActionLog | Action::ClearActionLog => {
                 row.enabled &= koopagit_core::actionlog::path().exists();
             }
+            // KoopaGit does not raise its rights (docs/divergences.md).
+            Action::EditSystemConfig => {
+                row.enabled &= self
+                    .cfg
+                    .file_of(ConfigScope::System)
+                    .is_some_and(|p| can_write(&p));
+            }
+            _ => {}
         }
-        row
     }
 
     // ----- edits -----
@@ -1192,7 +1234,9 @@ impl State {
             Action::EditProjectConfig => open(self.cfg.project_file()),
             Action::EditGlobalConfig => open(self.cfg.file_of(ConfigScope::Global)),
             Action::EditXdgConfig => open(gitconfig::xdg_config_file()),
-            Action::ViewSystemConfig => open(self.cfg.file_of(ConfigScope::System)),
+            Action::EditSystemConfig | Action::ViewSystemConfig => {
+                open(self.cfg.file_of(ConfigScope::System))
+            }
             Action::ViewEffectiveConfig => {
                 let text = self.cfg.effective_listing().map_err(|e| e.to_string())?;
                 let (path, mut file) =
@@ -1235,6 +1279,7 @@ impl State {
                     .iter()
                     .filter_map(|o| match (&o.kind, &o.store) {
                         (Kind::Color, Store::Reg(k, _)) => Some(*k),
+                        (_, Store::Reg(k, _)) if o.restorable => Some(*k),
                         _ => None,
                     })
                     .collect();
@@ -1300,6 +1345,11 @@ impl State {
             }
         }
     }
+}
+
+/// The current user can open `path` for writing ("Edit systemwide gitconfig").
+fn can_write(path: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
 /// Upstream's sample message of the Bugtraq Regex Tester (`IDS_SAMPLEBUGTRAQTESTMSG`).
@@ -1936,7 +1986,7 @@ mod tests {
         let mut st = state(&dir, false);
         assert_eq!(st.page().id, "main");
         goto(&mut st, "dialog2");
-        let i = row_index(&st, "Disable sounds");
+        let i = row_index(&st, "Sort tag list in reversed order");
         assert!(!st.rows()[i].checked);
         st.edit_checked(i, true);
         let i = row_index(&st, "Autoclose Git.exe dialog:");
@@ -1958,7 +2008,7 @@ mod tests {
         assert!(st.dirty());
         st.apply().unwrap();
         let s = Settings::load(&dir.path().join("settings.ini")).unwrap();
-        assert!(s.bool("NoSounds", false));
+        assert!(s.bool("SortTagsReversed", false));
         assert_eq!(s.dword("AutoCloseGitProgress", 0), 2);
         assert_eq!(s.dword("CacheType", 1), 0);
         assert_eq!(s.string("Diff", ""), "meld %base %mine");
@@ -2242,6 +2292,122 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_rows_are_disabled_and_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "dialog2");
+        for label in [
+            "Disable sounds",
+            "Use auto-completion of file paths and keywords",
+            "Timeout in seconds to stop the auto-completion parsing",
+            "Hide unchanged refs in Ref Compare List",
+        ] {
+            let row = &st.rows()[row_index(&st, label)];
+            assert!(!row.enabled, "{label}");
+            assert_eq!(
+                row.label.as_str(),
+                format!("{label} (not available in KoopaGit)")
+            );
+        }
+        let sync = &st.rows()[row_index(&st, "Randomize Sync Dialog startup position")];
+        assert!(sync.enabled);
+        assert_eq!(
+            sync.label.as_str(),
+            "Randomize Sync Dialog startup position"
+        );
+        goto(&mut st, "main");
+        let row = &st.rows()[row_index(&st, "Automatically check for newer versions every week")];
+        assert!(!row.enabled);
+        goto(&mut st, "dialog3");
+        let page = st.current;
+        st.set_scope(page, ConfigScope::Local);
+        for label in ["Language:", "Overlay Icon:"] {
+            assert!(!st.rows()[row_index(&st, label)].enabled, "{label}");
+        }
+        assert!(
+            st.rows()[row_index(&st, "Overlay Icon:")]
+                .label
+                .ends_with(" (not available in KoopaGit)")
+        );
+        goto(&mut st, "save");
+        let auth = &st.rows()[row_index(&st, "Authentication data")];
+        assert_eq!(
+            auth.label.ends_with(" (not available in KoopaGit)"),
+            !cfg!(windows)
+        );
+        let log_cache = &st.rows()[row_index(&st, "Log messages (Show log dialog)")];
+        assert!(!log_cache.enabled);
+        assert_eq!(log_cache.text.as_str(), "0");
+    }
+
+    #[test]
+    fn restore_default_resets_the_marked_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, false);
+        goto(&mut st, "color1");
+        let local = row_index(&st, "Use local branch color for current branch");
+        st.edit_checked(local, true);
+        st.edit_checked(row_index(&st, "Dark theme"), true);
+        st.edit_text(row_index(&st, "added files"), "#123456");
+        st.button(Action::RestoreDefaults).unwrap();
+        assert_eq!(
+            st.settings
+                .get(r"TortoiseProc\Graph\RevGraphUseLocalForCur"),
+            None
+        );
+        assert_eq!(st.settings.get(r"Colors\Added"), None);
+        assert!(st.settings.bool("DarkTheme", false), "Dark theme stays");
+        assert!(!st.rows()[local].checked);
+
+        goto(&mut st, "color3");
+        let width = row_index(&st, "Line width");
+        let node = row_index(&st, "Node size");
+        st.edit_text(width, "5");
+        st.edit_text(node, "3");
+        st.button(Action::RestoreDefaults).unwrap();
+        assert_eq!(st.rows()[width].text.as_str(), "2");
+        assert_eq!(st.rows()[node].text.as_str(), "10");
+        st.apply().unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.get(r"TortoiseProc\Graph\LogLineWidth"), None);
+        assert!(file.bool("DarkTheme", false));
+    }
+
+    #[test]
+    fn edit_system_config_needs_a_writable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(&dir, false);
+        let row = |st: &State| {
+            let i = st.pages.iter().position(|p| p.id == "gitconfig").unwrap();
+            let edit = st.pages[i]
+                .options
+                .iter()
+                .position(|o| o.kind == Kind::Button(Action::EditSystemConfig))
+                .unwrap();
+            let view = st.pages[i]
+                .options
+                .iter()
+                .position(|o| o.kind == Kind::Button(Action::ViewSystemConfig))
+                .unwrap();
+            assert_eq!(edit + 1, view, "Edit comes before View");
+            assert_eq!(st.pages[i].options[edit].label, "Edit systemwide gitconfig");
+            st.row(&st.pages[i].options[edit], None, false, true)
+                .enabled
+        };
+        assert!(!row(&st), "no system config file");
+
+        let system = dir.path().join("system");
+        std::fs::write(&system, "[core]\n\tx = 1\n").unwrap();
+        let cfg = GitConfig::new(None)
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+            .with_env("GIT_CONFIG_SYSTEM", &system);
+        let settings = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        let st = State::new(None, settings, cfg, None);
+        assert!(row(&st));
+        assert!(!can_write(&dir.path().join("missing")));
+    }
+
+    #[test]
     fn clear_does_not_save_other_edits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.ini");
@@ -2249,14 +2415,18 @@ mod tests {
         st.settings.push_history(r"History\PushURLS", "url", "a", 5);
         st.settings.save().unwrap();
         goto(&mut st, "dialog2");
-        let i = row_index(&st, "Disable sounds");
+        let i = row_index(&st, "Sort tag list in reversed order");
         st.edit_checked(i, true);
         st.clear(ClearTarget::UrlHistory).unwrap();
         let file = Settings::load(&path).unwrap();
         assert!(file.history(r"History\PushURLS", "url").is_empty());
-        assert_eq!(file.get("NoSounds"), None);
+        assert_eq!(file.get("SortTagsReversed"), None);
         assert!(st.dirty());
         st.apply().unwrap();
-        assert!(Settings::load(&path).unwrap().bool("NoSounds", false));
+        assert!(
+            Settings::load(&path)
+                .unwrap()
+                .bool("SortTagsReversed", false)
+        );
     }
 }
