@@ -9,6 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
+from typing import ClassVar
 from urllib.parse import quote
 
 # ---- stub gi modules, installed before the script is imported ---------------
@@ -500,7 +501,7 @@ class MenuTest(Base):
 
 
 class KeysTest(Base):
-    NODE = {
+    NODE: ClassVar[dict] = {
         "kind": "item",
         "label": "Diff later",
         "invoke": ["remember-diff", "/r/a"],
@@ -524,7 +525,7 @@ class KeysTest(Base):
     def clicked(self, node):
         """The invoke array a click on `node` runs, with the stub's keys held now."""
         kn._run = HelperStub(
-            lambda _a, _d: ('{"top":[%s],"submenu":{"children":[]}}' % json.dumps(node)).encode()
+            lambda _a, _d: json.dumps({"top": [node], "submenu": {"children": []}}).encode()
         )
         [item] = self.ext._menu(["--background", "/r"])
         real_invoke = kn._invoke

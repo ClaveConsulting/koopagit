@@ -372,7 +372,10 @@ mod tests {
         // `b` is dropped: the menu is that of `a` alone, with ONLYONE.
         let menu = query_menu(&[a.clone(), b.clone()], None, Default::default(), &s);
         let json = menu_json(&menu);
-        let remember = format!(r#""invoke":["remember-diff","{}"]"#, a.display());
+        let remember = format!(
+            r#""invoke":["remember-diff",{}]"#,
+            Value::from(a.display().to_string()).render()
+        );
         assert!(json.contains(&remember), "{json}");
         // Only matching items: nothing is left.
         let menu = query_menu(std::slice::from_ref(&b), None, Default::default(), &s);
@@ -391,8 +394,12 @@ mod tests {
             Default::default(),
             &s,
         );
-        let remember = format!(r#""invoke":["remember-diff","{}"]"#, c.display());
-        assert!(menu_json(&menu).contains(&remember));
+        let remember = format!(
+            r#""invoke":["remember-diff",{}]"#,
+            Value::from(c.display().to_string()).render()
+        );
+        let json = menu_json(&menu);
+        assert!(json.contains(&remember), "{json}");
         // A background inside `.git` still gives an empty menu.
         let git = dir.path().join(".git");
         let menu = query_menu(
