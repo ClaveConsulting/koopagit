@@ -454,7 +454,8 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Rc<Snapshot>) {
     let remote_branch = d.get_remote_branch().trim().to_owned();
     if all_branches
         && !confirmed.contains(&Ask::AllBranches)
-        && !all_branches_remembered(&snap.settings.borrow())
+        // Read fresh, as `ShowCheck` does: a tick in this dialog stored it on disk.
+        && !all_branches_remembered(&Settings::load_default())
     {
         let weak = d.as_weak();
         let state = state.clone();

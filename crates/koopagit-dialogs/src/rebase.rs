@@ -1590,7 +1590,9 @@ impl Ui {
         d.set_status_text(text.into());
         match stashed {
             Stashed::Auto => {
-                self.stash_pop();
+                if self.stash_pop() {
+                    self.finished_notice();
+                }
             }
             Stashed::Asked => self.notice(
                 Pending::PopAfter,
@@ -1598,16 +1600,21 @@ impl Ui {
                 &["Yes", "No"],
                 false,
             ),
-            Stashed::No => {
-                let after_fetch = self.state.borrow().after_fetch.is_some();
-                self.notice(
-                    Pending::Finished,
-                    text,
-                    finished_buttons(after_fetch),
-                    false,
-                )
-            }
+            Stashed::No => self.finished_notice(),
         }
+    }
+
+    /// The finished notice with its post buttons, after any stash step; a
+    /// failed stash pop shows its error instead.
+    fn finished_notice(&self) {
+        let Some(d) = self.dlg() else { return };
+        let after_fetch = self.state.borrow().after_fetch.is_some();
+        self.notice(
+            Pending::Finished,
+            &d.get_status_text(),
+            finished_buttons(after_fetch),
+            false,
+        )
     }
 
     /// Pops the held stash. On failure the error is shown, and the stash stays
@@ -1748,9 +1755,14 @@ impl Ui {
                 self.start(false);
             }
             (Pending::PopAfter, 0) => {
-                self.stash_pop();
+                if self.stash_pop() {
+                    self.finished_notice();
+                }
             }
-            (Pending::PopAfter, 1) => self.state.borrow_mut().stashed = Stashed::No,
+            (Pending::PopAfter, 1) => {
+                self.state.borrow_mut().stashed = Stashed::No;
+                self.finished_notice();
+            }
             (Pending::PopOnClose, 0) => {
                 if self.stash_pop() {
                     self.hide();
