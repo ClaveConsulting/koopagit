@@ -3,16 +3,18 @@
 //! `CStashSaveDlg`, `CAppUtils::Stash*`).
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
 use koopagit_core::commands::{
     self, MergeOptions, ResetType, StashUntracked, SwitchOptions, TriState,
 };
-use koopagit_core::launcher::Invocation;
+use koopagit_core::git_cli::Git;
+use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::progress::{EndRules, PostAction, ProgressJob, When};
+use crate::progress::{Check, EndRules, PostAction, ProgressJob, When};
 use crate::{
     AbortMergeDialog, BranchTagDialog, Context, DialogResult, MergeDialog, StashDialog,
     SwitchDialog, msgbox, spawn_launcher,
@@ -226,14 +228,29 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_version_changed(move || f());
     }
     let chosen: Rc<RefCell<Option<SwitchOptions>>> = Rc::default();
-    {
+    // The options OK would use while the name-clash question is open.
+    let pending: Rc<RefCell<Option<SwitchOptions>>> = Rc::default();
+    let finish = {
         let weak = dlg.as_weak();
         let chosen = chosen.clone();
+        move |opts: SwitchOptions| {
+            *chosen.borrow_mut() = Some(opts);
+            if let Some(d) = weak.upgrade() {
+                let _ = d.hide();
+            }
+        }
+    };
+    let finish = Rc::new(finish);
+    {
+        let weak = dlg.as_weak();
         let versions = versions.clone();
         let workdir = ctx.repo.workdir().to_owned();
+        let pending = pending.clone();
+        let finish = finish.clone();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
             let Ok(repo) = Repo::discover(&workdir) else { return };
+            clear_question(&d.as_weak());
             let version = versions.selected(
                 d.get_mode(),
                 d.get_branch_index(),
@@ -258,7 +275,11 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
                     return;
                 }
             }
-            *chosen.borrow_mut() = Some(SwitchOptions {
+            let tag_exists = new_branch
+                .as_ref()
+                .is_some_and(|b| ref_exists(&repo, &format!("refs/tags/{b}")));
+            let clash = tag_clash(new_branch.as_deref(), tag_exists);
+            let opts = SwitchOptions {
                 version,
                 new_branch,
                 force: d.get_force(),
@@ -269,8 +290,24 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
                     TriState::Default
                 },
                 override_branch: d.get_override_branch(),
-            });
-            let _ = d.hide();
+            };
+            if clash {
+                *pending.borrow_mut() = Some(opts);
+                d.set_notice_text(SAME_TAG_NAME.into());
+                d.set_notice_buttons(string_model(&["Continue".into(), "Abort".into()]));
+                return;
+            }
+            finish(opts);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        dlg.on_notice_clicked(move |i| {
+            clear_question(&weak);
+            let opts = pending.borrow_mut().take();
+            if let (0, Some(opts)) = (i, opts) {
+                finish(opts);
+            }
         });
     }
     {
@@ -301,41 +338,99 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
     Ok(if perform_switch(ctx, &opts)? { 0 } else { 1 })
 }
 
-/// `CAppUtils::PerformSwitch` with its post-command buttons.
-pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool> {
+/// What [`switch_job`] needs to know besides the options.
+#[derive(Debug, Clone)]
+pub struct SwitchFacts {
+    pub workdir: PathBuf,
+    pub title: String,
+    /// `.gitmodules` exists.
+    pub submodules: bool,
+    pub close_on_end: CloseOnEnd,
+}
+
+/// The checkout of `CAppUtils::PerformSwitch` with its post-command buttons.
+pub fn switch_job(facts: &SwitchFacts, opts: &SwitchOptions) -> ProgressJob {
+    let launch = |c: &str| Invocation::new(c).with_paths([facts.workdir.clone()]);
     let mut post = Vec::new();
-    if has_submodules(ctx) {
+    if facts.submodules {
         post.push(PostAction::on_success(
             "Update submodules",
-            ctx.launch("subupdate")
-                .with("bkpath", ctx.repo.workdir().to_string_lossy().into_owned()),
+            launch("subupdate").with("bkpath", facts.workdir.to_string_lossy().into_owned()),
         ));
     }
-    post.push(PostAction::on_success("Merge", ctx.launch("merge")));
-    post.push(PostAction::on_success("Pull", ctx.launch("pull")));
-    post.push(PostAction::on_success("Commit", ctx.launch("commit")));
-    if opts.merge {
-        post.push(PostAction::on_failure("Resolve", ctx.launch("resolve")));
-    } else {
-        post.push(PostAction::on_failure(
-            "Stash Save",
-            ctx.launch("stashsave"),
-        ));
-    }
-    post.push(PostAction::on_failure(
-        "Retry",
-        ctx.launch("switch").with("rev", opts.version.clone()),
+    post.push(PostAction::on_success("Merge", launch("merge")));
+    post.push(PostAction::launch(
+        "Pull",
+        When::SuccessIf(Check::OnBranch),
+        launch("pull"),
     ));
-    let ok = crate::progress::run(ProgressJob {
-        end: EndRules::default(),
+    post.push(PostAction::on_success("Commit", launch("commit")));
+    if opts.merge {
+        post.push(PostAction::launch(
+            "Resolve",
+            When::FailureIf(Check::Conflicts),
+            launch("resolve"),
+        ));
+    } else {
+        post.push(PostAction::on_failure("Stash Save", launch("stashsave")));
+    }
+    post.push(PostAction::rerun("Retry", When::Failure));
+    if !opts.merge {
+        post.push(PostAction::job(
+            "Checkout with merge",
+            When::Failure,
+            switch_job(
+                facts,
+                &SwitchOptions {
+                    merge: true,
+                    ..opts.clone()
+                },
+            ),
+        ));
+    }
+    ProgressJob {
         prepare: None,
-        title: ctx.window_title("Switch/Checkout"),
-        git: ctx.repo.git(),
+        title: facts.title.clone(),
+        git: Git::new(&facts.workdir),
         commands: vec![commands::switch(opts)],
         post_actions: post,
+        close_on_end: facts.close_on_end,
+        end: EndRules {
+            // `PerformSwitch`'s `m_PostExecCallback`.
+            fail_if: opts
+                .merge
+                .then_some((Check::Conflicts, "Has merge conflict")),
+            notice: None,
+        },
+    }
+}
+
+/// `CAppUtils::PerformSwitch`.
+pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool> {
+    let facts = SwitchFacts {
+        workdir: ctx.repo.workdir().to_owned(),
+        title: ctx.window_title("Switch/Checkout"),
+        submodules: has_submodules(ctx),
         close_on_end: crate::progress::default_close_on_end(),
-    })?;
-    Ok(ok)
+    };
+    Ok(crate::progress::run(switch_job(&facts, opts))?)
+}
+
+/// Withdraws the notice bar's text and question buttons.
+fn clear_question(weak: &slint::Weak<SwitchDialog>) {
+    if let Some(d) = weak.upgrade() {
+        d.set_notice_text("".into());
+        d.set_notice_buttons(string_model(&[]));
+    }
+}
+
+/// `IDS_B_SAMETAGNAMEEXISTS`.
+const SAME_TAG_NAME: &str = "A tag with the same name as your entered branch name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it.";
+
+/// Whether Switch's OK asks Continue / Abort: a new branch is created and a
+/// tag already has its name (`CGitSwitchDlg::OnOK`).
+pub fn tag_clash(new_branch: Option<&str>, tag_exists: bool) -> bool {
+    new_branch.is_some() && tag_exists
 }
 
 // ---------------------------------------------------------------- Branch / Tag
@@ -975,5 +1070,133 @@ mod tests {
             Some("dev".into())
         );
         assert_eq!(remote_branch_part("main", &["origin".into()]), None);
+    }
+
+    use crate::progress::{Facts, shows};
+
+    /// The labels a job shows after a run that ended with `ok` and `facts`.
+    fn shown(job: &ProgressJob, ok: bool, facts: &Facts) -> Vec<String> {
+        job.post_actions
+            .iter()
+            .filter(|a| shows(&a.when, ok, "", facts))
+            .map(|a| a.label.clone())
+            .collect()
+    }
+
+    fn switch_facts(submodules: bool) -> SwitchFacts {
+        SwitchFacts {
+            workdir: PathBuf::from("/w"),
+            title: "Switch".into(),
+            submodules,
+            close_on_end: CloseOnEnd::Manual,
+        }
+    }
+
+    #[test]
+    fn switch_buttons() {
+        let plain = SwitchOptions {
+            version: "topic".into(),
+            ..Default::default()
+        };
+        let job = switch_job(&switch_facts(true), &plain);
+        let on_branch = Facts::of([(Check::OnBranch, true)]);
+        let detached = Facts::of([(Check::OnBranch, false)]);
+        assert_eq!(
+            shown(&job, true, &on_branch),
+            ["Update submodules", "Merge", "Pull", "Commit"]
+        );
+        assert_eq!(
+            shown(&job, true, &detached),
+            ["Update submodules", "Merge", "Commit"]
+        );
+        assert_eq!(
+            shown(&job, false, &Facts::default()),
+            ["Stash Save", "Retry", "Checkout with merge"]
+        );
+        assert!(job.end.fail_if.is_none());
+        let retry = job
+            .post_actions
+            .iter()
+            .find(|a| a.label == "Retry")
+            .unwrap();
+        assert!(retry.rerun);
+        assert_eq!(
+            shown(&switch_job(&switch_facts(false), &plain), true, &on_branch),
+            ["Merge", "Pull", "Commit"]
+        );
+
+        // "Checkout with merge" runs the same checkout with `--merge`.
+        let follow = job
+            .post_actions
+            .iter()
+            .find(|a| a.label == "Checkout with merge")
+            .and_then(|a| a.job.clone())
+            .unwrap();
+        assert!(follow.commands[0].contains(&"--merge".to_owned()));
+        assert_eq!(
+            follow.end.fail_if,
+            Some((Check::Conflicts, "Has merge conflict"))
+        );
+        assert!(
+            !follow
+                .post_actions
+                .iter()
+                .any(|a| a.label == "Checkout with merge")
+        );
+        let conflicts = Facts::of([(Check::Conflicts, true)]);
+        assert_eq!(shown(&follow, false, &conflicts), ["Resolve", "Retry"]);
+        assert_eq!(shown(&follow, false, &Facts::default()), ["Retry"]);
+
+        let merge = SwitchOptions {
+            merge: true,
+            ..plain
+        };
+        let job = switch_job(&switch_facts(false), &merge);
+        assert_eq!(job.commands, follow.commands);
+        assert_eq!(shown(&job, false, &conflicts), ["Resolve", "Retry"]);
+    }
+
+    #[test]
+    fn a_new_branch_named_like_a_tag_asks() {
+        assert!(tag_clash(Some("v1"), true));
+        assert!(!tag_clash(Some("v1"), false));
+        assert!(!tag_clash(None, true));
+    }
+
+    /// `main` has `f` changed in the working tree; `topic` changed `f` too.
+    fn conflicting_checkout() -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        std::fs::write(dir.path().join("f"), "1\n").unwrap();
+        git.run(["add", "f"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        git.run(["checkout", "-qb", "topic"]).unwrap();
+        std::fs::write(dir.path().join("f"), "topic\n").unwrap();
+        git.run(["commit", "-qam", "topic"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("f"), "local\n").unwrap();
+        (dir, git)
+    }
+
+    #[test]
+    fn a_merge_checkout_with_conflicts_is_a_failure() {
+        let (_dir, git) = conflicting_checkout();
+        let opts = SwitchOptions {
+            version: "topic".into(),
+            merge: true,
+            ..Default::default()
+        };
+        let out = git.output(commands::switch(&opts)).unwrap();
+        assert!(out.success(), "git exits 0 with conflicts");
+        let (check, _) = switch_job(&switch_facts(false), &opts).end.fail_if.unwrap();
+        assert!(!crate::progress::ends_ok(out.success(), check.eval(&git)));
     }
 }
