@@ -274,6 +274,13 @@ The button shows as pressed while any of these is active. None of the six is sav
 | SVN Rev | `SVN Rev` | yes, only if git-svn | |
 
 Column visibility, order and widths are saved per list (`ColumnManager`, version 6, :340-341).
+A right-click on the list header opens the column chooser: "Reset columns" (asks "Are you sure to
+reset columns?"), then one check per available column. Graph is not in the chooser and cannot be
+hidden. A header cell can be dragged to a new place, and its right edge to a new width. The Log
+saves its columns on close in `StatusColumns\Version` and `StatusColumns\logloglistVersion`
+(both `6`), `StatusColumns\logloglist` (the visibility mask, default `0x30F1`),
+`StatusColumns\logloglist_Width` (8 hex digits per column, `7FFFFFFF` for the default) and
+`StatusColumns\logloglist_Order` (2 hex digits per column, in display order).
 
 #### 2.2.2 Commit context menu (`GitLogListBase.cpp:1640-2360`), in order, each item gated by its condition
 

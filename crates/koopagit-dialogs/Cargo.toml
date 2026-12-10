@@ -18,6 +18,7 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "w
 trash = "5.2"
 # Last Modified: the local time-zone offset of a file time.
 jiff = "0.2"
+regex = "1"
 
 # Not used directly: caps the zbus Slint uses. Slint 1.18.1 treats a missing D-Bus
 # session bus (WSLg, bare compositors) as normal only for zbus < 5.19's error variants;

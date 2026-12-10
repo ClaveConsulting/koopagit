@@ -55,6 +55,7 @@ pub mod worktree;
 
 pub mod clipboard;
 pub mod log;
+pub mod logcolumns;
 pub mod menus;
 pub mod misc;
 pub mod nonmodal;

@@ -9,6 +9,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use koopagit_core::Repo;
+use koopagit_core::bugtraq::BugTraq;
 use koopagit_core::compare::{Picked, RevPair, Side, revision_pair};
 use koopagit_core::diff;
 use koopagit_core::diffload::{FileDiff, file_diff, line_stats};
@@ -16,7 +17,7 @@ use koopagit_core::extras::ChangedFile;
 use koopagit_core::git_cli::Git;
 use koopagit_core::history::{self, FilterFields, GraphRow, LogFilter, LogLimit, ShowFilter};
 use koopagit_core::launcher::Invocation;
-use koopagit_core::log::{LogEntry, LogOptions, LogOrder, RefKind, Signature};
+use koopagit_core::log::{Actions, LogEntry, LogOptions, LogOrder, RefKind, Signature};
 use koopagit_core::settings::{keys, workdir_key};
 use koopagit_core::state::RepoState;
 use koopagit_core::status::{StatusEntry, StatusOptions};
@@ -32,13 +33,14 @@ use crate::filelist_columns::{ColumnConfig, apply_order};
 use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
+use crate::logcolumns::{Availability, ColumnState, LogColumn};
 use crate::logtools::{self, JUMP_TYPES, RefMode};
 use crate::menus::{Menu, MenuCache, to_model};
 use crate::selection::{Mods, Selection};
 use crate::worker::{Emit, LatestWorker};
 use crate::{
-    Context, DialogResult, DiffPane, FileListBridge, GraphPath, LogDialog, LogRow, MenuBlock,
-    RefChip, StatRow, StatisticsDialog, keep_alive, spawn_launcher,
+    ColumnChoice, Context, DialogResult, DiffPane, FileListBridge, GraphPath, LogColumnView,
+    LogDialog, LogRow, MenuBlock, RefChip, StatRow, StatisticsDialog, keep_alive, spawn_launcher,
 };
 
 /// Lane width: three quarters of the Classic row height, as upstream's `DrawGraph`.
@@ -984,6 +986,105 @@ fn load_log_file(repo: &Repo, req: FileReqData) -> LogMsg {
     }
 }
 
+/// The Actions cell while its marks load.
+const ACTIONS_LOADING: i32 = -1;
+/// The Actions cell when its marks could not be read.
+const ACTIONS_FAILED: i32 = -2;
+/// The most ids one actions request takes.
+const ACTIONS_BATCH: usize = 100;
+
+/// The Actions column's marks, by commit id ("" is the working-tree row),
+/// and the ids drawn rows still wait for.
+#[derive(Default)]
+struct Marks {
+    known: HashMap<String, i32>,
+    /// Ids a drawn row asked for, with that row, oldest first.
+    wanted: Vec<(String, usize)>,
+    /// The ids in `wanted` or in the running request.
+    asked: HashSet<String>,
+    /// A request runs on the actions worker.
+    running: bool,
+    /// A zero-delay submit is scheduled.
+    scheduled: bool,
+}
+
+/// One actions request: ids with the row that drew them.
+struct ActionsReq {
+    ids: Vec<(String, usize)>,
+}
+
+/// The marks of each requested id, with its row.
+type ActionsMsg = Vec<(String, usize, i32)>;
+
+/// The bit of a working-tree file's action; unversioned files count for
+/// nothing, as upstream.
+fn status_actions(a: koopagit_core::status::Action) -> u8 {
+    use koopagit_core::status::Action as A;
+    match a {
+        A::Added | A::Copied => Actions::ADDED,
+        A::Modified => Actions::MODIFIED,
+        A::Deleted | A::Missing => Actions::DELETED,
+        A::Renamed => Actions::RENAMED,
+        A::Unmerged => Actions::CONFLICTED,
+        A::Unversioned | A::Ignored => 0,
+    }
+}
+
+/// Reads the marks of `req` (on the actions worker).
+fn load_actions(repo: Option<&Repo>, req: ActionsReq) -> ActionsMsg {
+    let Some(repo) = repo else {
+        return req
+            .ids
+            .into_iter()
+            .map(|(id, row)| (id, row, ACTIONS_FAILED))
+            .collect();
+    };
+    let commits: Vec<&str> = req
+        .ids
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let found = repo.commit_actions(&commits).unwrap_or_default();
+    req.ids
+        .iter()
+        .map(|(id, row)| {
+            let marks = if id.is_empty() {
+                match repo.status(StatusOptions::default(), &[]) {
+                    Ok(list) => {
+                        i32::from(list.iter().fold(0, |a, f| a | status_actions(f.action())))
+                    }
+                    Err(_) => ACTIONS_FAILED,
+                }
+            } else {
+                found.get(id).map_or(ACTIONS_FAILED, |a| i32::from(a.0))
+            };
+            (id.clone(), *row, marks)
+        })
+        .collect()
+}
+
+/// The gap a moved column lands in: the number of shown columns whose
+/// middle lies left of `x`. `widths` are the shown columns' widths, `None`
+/// for Message, which takes what the others leave of `content` (at least
+/// 100 px); columns are 6 px apart.
+pub fn drop_gap(widths: &[Option<f32>], content: f32, x: f32) -> usize {
+    const SPACING: f32 = 6.0;
+    let fixed: f32 = widths.iter().flatten().sum();
+    let gaps = SPACING * widths.len().saturating_sub(1) as f32;
+    let message = (content - fixed - gaps).max(100.0);
+    let mut left = 0.0;
+    let mut gap = 0;
+    for w in widths {
+        let w = w.unwrap_or(message);
+        if x > left + w / 2.0 {
+            gap += 1;
+        }
+        left += w + SPACING;
+    }
+    gap
+}
+
 /// The Log's rows, built when Slint asks for them (about one screen at a
 /// time) from the loaded entries, the visible list and the loaded graph.
 struct LogRows {
@@ -991,6 +1092,11 @@ struct LogRows {
     relative: bool,
     row_height: std::cell::Cell<f32>,
     notify: slint::ModelNotify,
+    /// The shown columns: only their fields are filled.
+    columns: Rc<RefCell<ColumnState>>,
+    marks: Rc<RefCell<Marks>>,
+    /// Submits the wanted marks; set once the actions worker exists.
+    submit_marks: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl LogRows {
@@ -1002,6 +1108,25 @@ impl LogRows {
     /// Row `r` changed (its selection flag).
     fn row_changed(&self, r: usize) {
         self.notify.row_changed(r);
+    }
+
+    /// The Actions cell of `id` drawn at `row`: its marks, or loading while
+    /// they are asked for. Only borrows; the request starts from a timer.
+    fn marks(&self, id: &str, row: usize) -> i32 {
+        let mut m = self.marks.borrow_mut();
+        if let Some(&v) = m.known.get(id) {
+            return v;
+        }
+        if m.asked.insert(id.to_owned()) {
+            m.wanted.push((id.to_owned(), row));
+        }
+        if !m.scheduled && !m.running {
+            m.scheduled = true;
+            if let Some(submit) = self.submit_marks.borrow().clone() {
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || submit());
+            }
+        }
+        ACTIONS_LOADING
     }
 }
 
@@ -1015,6 +1140,17 @@ impl Model for LogRows {
     fn row_data(&self, row: usize) -> Option<LogRow> {
         let st = self.state.borrow();
         let e = st.entry(row)?;
+        let cols = self.columns.borrow();
+        let wc = is_wc(e);
+        // Only the fields of shown columns; the working-tree row has none
+        // but Actions.
+        let field = |c: LogColumn, f: &dyn Fn() -> String| -> SharedString {
+            if !wc && cols.is_shown(c) {
+                f().into()
+            } else {
+                SharedString::default()
+            }
+        };
         let g = if st.draw_graph {
             st.graph.get(row).cloned().unwrap_or_default()
         } else {
@@ -1058,7 +1194,27 @@ impl Model for LogRows {
             sha: e.id[..e.id.len().min(8)].to_string().into(),
             is_head: st.head.as_deref() == Some(e.id.as_str()),
             selected: st.sel.contains(row),
-            wc: is_wc(e),
+            wc,
+            actions: if cols.is_shown(LogColumn::Actions) {
+                self.marks(&e.id, row)
+            } else {
+                0
+            },
+            email: field(LogColumn::Email, &|| e.author.email.clone()),
+            commit_name: field(LogColumn::CommitName, &|| e.committer.name.clone()),
+            commit_email: field(LogColumn::CommitEmail, &|| e.committer.email.clone()),
+            commit_date: field(LogColumn::CommitDate, &|| {
+                format_date(e.committer.time, e.committer.offset, self.relative)
+            }),
+            bug_id: field(LogColumn::BugId, &|| {
+                st.bugtraq
+                    .as_ref()
+                    .map(|b| b.bug_ids(&e.message).join(" "))
+                    .unwrap_or_default()
+            }),
+            svn_rev: field(LogColumn::SvnRev, &|| {
+                crate::logcolumns::svn_rev(&e.message)
+            }),
         })
     }
 
@@ -1111,6 +1267,8 @@ struct State {
     highlight: Option<String>,
     /// Row whose menu was built with Shift held (not observable; always false).
     shift: bool,
+    /// The repository's `bugtraq.*`, read with the first history load.
+    bugtraq: Option<BugTraq>,
 }
 
 impl State {
@@ -1167,11 +1325,17 @@ struct Setup {
     file_log: Option<PathBuf>,
 }
 
+/// A question the notice bar asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Question {
+    ResetColumns,
+}
+
 /// A refresh bound after the closures that call it, held weakly.
 type WeakRefresh = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
 
 /// Saves the Log's settings once its window has closed.
-type Finish = Box<dyn FnOnce(&LogDialog)>;
+pub type Finish = Box<dyn FnOnce(&LogDialog)>;
 
 /// The Log's files as file-list items.
 fn log_file_items(files: &[StatusEntry]) -> Vec<Item> {
@@ -1268,6 +1432,24 @@ pub fn open_for_test_with(
     Ok(build(&mut ctx)?.0)
 }
 
+/// [`open_for_test_with`], with the closure that saves the Log's settings
+/// on close.
+#[doc(hidden)]
+pub fn open_for_test_finish(
+    workdir: PathBuf,
+    paths: Vec<PathBuf>,
+    invocation: Invocation,
+    settings: koopagit_core::settings::Settings,
+) -> DialogResult<(LogDialog, Finish)> {
+    let mut ctx = Context {
+        repo: Repo::discover(&workdir)?,
+        settings,
+        invocation,
+        paths,
+    };
+    build(&mut ctx)
+}
+
 /// The "All Branches" box for ref mode `mode`: 1 checked (all branches), 2
 /// the middle state (local branches, basic refs), 0 unchecked.
 fn all_branches_state(mode: &RefMode) -> i32 {
@@ -1326,6 +1508,35 @@ fn set_filter_fields(d: &LogDialog, f: FilterFields) {
     d.set_filter_paths(f.paths);
     d.set_filter_notes(f.notes);
     d.set_filter_tag_info(f.tag_info);
+}
+
+/// Shows `cs` in the header, the rows and the column chooser.
+fn show_columns(d: &LogDialog, cs: &ColumnState, model: &VecModel<LogColumnView>) {
+    model.set_vec(
+        cs.shown()
+            .into_iter()
+            .map(|(c, w)| column_view(c, w))
+            .collect::<Vec<_>>(),
+    );
+    d.set_column_choices(ModelRc::new(VecModel::from(
+        cs.choices()
+            .into_iter()
+            .map(|(c, shown)| ColumnChoice {
+                id: c.index() as i32,
+                title: c.title().into(),
+                shown,
+            })
+            .collect::<Vec<_>>(),
+    )));
+    d.set_message_shown(cs.is_shown(LogColumn::Message));
+}
+
+fn column_view(c: LogColumn, width: u32) -> LogColumnView {
+    LogColumnView {
+        id: c.index() as i32,
+        title: c.title().into(),
+        width: width as f32,
+    }
 }
 
 /// The View ▸ Labels toggles the controls show.
@@ -1493,15 +1704,98 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 .map(|id| id.trim().to_owned())
         }),
         shift: false,
+        bugtraq: None,
     }));
     let menu_cache = Rc::new(MenuCache::default());
+    // The revision list's columns (`StatusColumns\logloglist*`). Bug-ID
+    // becomes available once the first load has read `bugtraq.*`.
+    let columns = Rc::new(RefCell::new(ColumnState::read(
+        &settings,
+        Availability {
+            bug_id: false,
+            svn_rev: repo.git_dir().join("svn").join(".metadata").exists(),
+        },
+    )));
+    let columns_model = Rc::new(VecModel::<LogColumnView>::default());
+    dlg.set_columns(ModelRc::from(columns_model.clone()));
+    show_columns(&dlg, &columns.borrow(), &columns_model);
+    let marks: Rc<RefCell<Marks>> = Rc::default();
     let rows_model = Rc::new(LogRows {
         state: state.clone(),
         relative,
         row_height: std::cell::Cell::new(dlg.global::<crate::Theme>().get_row_height()),
         notify: Default::default(),
+        columns: columns.clone(),
+        marks: marks.clone(),
+        submit_marks: RefCell::new(None),
     });
     dlg.set_rows(ModelRc::from(rows_model.clone()));
+    // The Actions marks of drawn rows load on their own worker, one batch
+    // at a time, the newest rows first.
+    {
+        let submit: Rc<RefCell<Weak<dyn Fn()>>> =
+            Rc::new(RefCell::new(Weak::<Box<dyn Fn()>>::new() as Weak<dyn Fn()>));
+        let actions_worker: Rc<LatestWorker<ActionsReq>> = {
+            let rows = Rc::downgrade(&rows_model);
+            let marks = marks.clone();
+            let state = state.clone();
+            let submit = submit.clone();
+            let workdir = workdir.clone();
+            Rc::new(LatestWorker::spawn(
+                move || Repo::discover_including_bare(&workdir).ok(),
+                |repo: &mut Option<Repo>, req: ActionsReq, emit: &Emit<ActionsMsg>| {
+                    emit.send(load_actions(repo.as_ref(), req));
+                },
+                move |msg: ActionsMsg| {
+                    let Some(rows) = rows.upgrade() else { return };
+                    {
+                        let mut m = marks.borrow_mut();
+                        m.running = false;
+                        for (id, _, v) in &msg {
+                            m.asked.remove(id);
+                            m.known.insert(id.clone(), *v);
+                        }
+                    }
+                    // The rows that show an answered id; a row that moved
+                    // since it asked is found by its id.
+                    let changed: Vec<usize> = {
+                        let st = state.borrow();
+                        msg.iter()
+                            .filter_map(|(id, row, _)| {
+                                if st.entry(*row).is_some_and(|e| &e.id == id) {
+                                    Some(*row)
+                                } else {
+                                    st.visible.iter().position(|&i| &st.entries[i].id == id)
+                                }
+                            })
+                            .collect()
+                    };
+                    for r in changed {
+                        rows.row_changed(r);
+                    }
+                    let next = submit.borrow().upgrade();
+                    if let Some(next) = next {
+                        next();
+                    }
+                },
+            ))
+        };
+        let marks = marks.clone();
+        let submit_marks: Rc<dyn Fn()> = Rc::new(move || {
+            let mut m = marks.borrow_mut();
+            m.scheduled = false;
+            if m.running || m.wanted.is_empty() {
+                return;
+            }
+            let from = m.wanted.len().saturating_sub(ACTIONS_BATCH);
+            let ids = m.wanted.split_off(from);
+            m.running = true;
+            drop(m);
+            actions_worker.submit(ActionsReq { ids });
+        });
+        *submit.borrow_mut() = Rc::downgrade(&submit_marks);
+        *rows_model.submit_marks.borrow_mut() = Some(submit_marks);
+    }
     let files_model = Rc::new(VecModel::<crate::FileRow>::default());
     dlg.set_files(ModelRc::from(files_model.clone()));
     let files_columns = Rc::new(VecModel::<crate::FileColumn>::default());
@@ -2129,6 +2423,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let state = state.clone();
         let request_filter = request_filter.clone();
         let weak = dlg.as_weak();
+        let marks = marks.clone();
+        let columns = columns.clone();
+        let columns_model = columns_model.clone();
         Rc::new(LatestWorker::spawn(
             || (),
             |_: &mut (), req: HistoryReq, emit: &Emit<HistoryMsg>| match load_history(req, &|| {
@@ -2148,7 +2445,20 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         head,
                         repo_state,
                         graph,
+                        bugtraq,
                     } => {
+                        // The working tree changes between loads; commits do not.
+                        marks.borrow_mut().known.remove("");
+                        if let Some(b) = bugtraq {
+                            let mut cs = columns.borrow_mut();
+                            let available = Availability {
+                                bug_id: b.has_bug_id_column(),
+                                ..cs.available()
+                            };
+                            cs.set_available(available);
+                            show_columns(&d, &cs, &columns_model);
+                            state.borrow_mut().bugtraq = Some(*b);
+                        }
                         // The loaded history waits for its filter result, so
                         // `visible` never indexes into the wrong entries.
                         {
@@ -2177,6 +2487,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     // (Re)loads history on the history worker.
     let reload: Rc<dyn Fn()> = {
         let state = state.clone();
+        let read_bugtraq = std::cell::Cell::new(true);
         let weak = dlg.as_weak();
         let setup = setup.clone();
         let files_menu = files_menu.clone();
@@ -2229,6 +2540,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 with_wc,
                 show_filter: show_filter_of(d.get_show_filter()),
                 labels: labels_of(&d),
+                bugtraq: read_bugtraq.replace(false),
             });
         })
     };
@@ -2888,13 +3200,105 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             }
         });
     }
+    // The question the notice bar asks, if any.
+    let question: Rc<std::cell::Cell<Option<Question>>> = Rc::default();
     {
         let weak = dlg.as_weak();
-        dlg.on_notice_clicked(move |_| {
-            if let Some(d) = weak.upgrade() {
-                d.set_notice_text("".into());
-                d.set_notice_buttons(ModelRc::default());
+        let question = question.clone();
+        let columns = columns.clone();
+        let columns_model = columns_model.clone();
+        let rows_model = rows_model.clone();
+        dlg.on_notice_clicked(move |i| {
+            let Some(d) = weak.upgrade() else { return };
+            d.set_notice_text("".into());
+            d.set_notice_buttons(ModelRc::default());
+            if let (Some(Question::ResetColumns), 0) = (question.take(), i) {
+                let mut cs = columns.borrow_mut();
+                *cs = ColumnState::defaults(cs.available());
+                show_columns(&d, &cs, &columns_model);
+                drop(cs);
+                rows_model.reset();
             }
+        });
+    }
+    // The header's column chooser, resizing and moving.
+    {
+        let columns = columns.clone();
+        let columns_model = columns_model.clone();
+        dlg.on_column_resized(move |pos, width| {
+            let mut cs = columns.borrow_mut();
+            let Some(&(c, _)) = cs.shown().get(pos as usize) else {
+                return;
+            };
+            cs.set_width(c, width.max(0.0) as u32);
+            let view = column_view(c, cs.width(c));
+            drop(cs);
+            // Only the width changes: the header cell being dragged stays.
+            columns_model.set_row_data(pos as usize, view);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let columns = columns.clone();
+        dlg.on_column_drop(move |x, content| {
+            let Some(d) = weak.upgrade() else { return -1 };
+            let widths: Vec<Option<f32>> = columns
+                .borrow()
+                .shown()
+                .iter()
+                .map(|&(c, w)| match c {
+                    LogColumn::Graph => Some(d.get_graph_width()),
+                    LogColumn::Message => None,
+                    _ => Some(w as f32),
+                })
+                .collect();
+            drop_gap(&widths, content, x) as i32
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let columns = columns.clone();
+        let columns_model = columns_model.clone();
+        dlg.on_column_moved(move |from, gap| {
+            let Some(d) = weak.upgrade() else { return };
+            let (from, gap) = (from.max(0) as usize, gap.max(0) as usize);
+            // The gap after the column itself is its own place.
+            let to = if gap > from { gap - 1 } else { gap };
+            let mut cs = columns.borrow_mut();
+            cs.move_shown(from, to);
+            show_columns(&d, &cs, &columns_model);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let columns = columns.clone();
+        let columns_model = columns_model.clone();
+        let rows_model = rows_model.clone();
+        dlg.on_column_chosen(move |id, shown| {
+            let Some(d) = weak.upgrade() else { return };
+            let Some(c) = LogColumn::from_index(id.max(0) as usize) else {
+                return;
+            };
+            let mut cs = columns.borrow_mut();
+            cs.set_shown(c, shown);
+            show_columns(&d, &cs, &columns_model);
+            drop(cs);
+            // `row_data` fills the fields of the new set of columns.
+            rows_model.reset();
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let question = question.clone();
+        dlg.on_reset_columns(move || {
+            let Some(d) = weak.upgrade() else { return };
+            question.set(Some(Question::ResetColumns));
+            d.set_notice_error(false);
+            d.set_notice_text("Are you sure to reset columns?".into());
+            d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
+                SharedString::from("Yes"),
+                SharedString::from("No"),
+            ])));
         });
     }
 
@@ -3001,6 +3405,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             dlg.get_show_remote_branches(),
         );
         settings.set_bool(&labels_key("ShowOtherRefs"), dlg.get_show_other_refs());
+        // `CColumnManager::WriteSettings` in `OnDestroy`.
+        columns.borrow().write(&mut settings);
         let _ = settings.save();
     });
     Ok((dlg, finish))
@@ -3169,6 +3575,8 @@ struct HistoryReq {
     show_filter: ShowFilter,
     /// The ref labels shown (View ▸ Labels), which the show filter keeps.
     labels: LabelFilter,
+    /// Read `bugtraq.*` (the first load).
+    bugtraq: bool,
 }
 
 /// A finished history load.
@@ -3178,6 +3586,7 @@ enum HistoryMsg {
         head: Option<String>,
         repo_state: RepoState,
         graph: Vec<GraphRow>,
+        bugtraq: Option<Box<BugTraq>>,
     },
     Failed(String),
 }
@@ -3214,6 +3623,7 @@ fn load_history(
         head,
         repo_state,
         graph,
+        bugtraq: req.bugtraq.then(|| Box::new(repo.bugtraq())),
     })
 }
 
@@ -3606,12 +4016,18 @@ mod tests {
             repo_state: RepoState::default(),
             highlight: None,
             shift: false,
+            bugtraq: None,
         }));
+        let columns = Rc::new(RefCell::new(ColumnState::defaults(Availability::default())));
+        let marks: Rc<RefCell<Marks>> = Rc::default();
         let rows = LogRows {
             state: state.clone(),
             relative: false,
             row_height: std::cell::Cell::new(ROW),
             notify: Default::default(),
+            columns: columns.clone(),
+            marks: marks.clone(),
+            submit_marks: RefCell::new(None),
         };
         assert_eq!(rows.row_count(), 3);
         assert!(rows.row_data(3).is_none());
@@ -3652,6 +4068,50 @@ mod tests {
         assert_eq!(r.sha, "aaaaaaaa");
         assert_eq!(r.graph.row_count(), 0);
         assert_eq!(r.lanes, 0);
+
+        // Hidden columns stay empty; shown ones are filled, but not on the
+        // working-tree row.
+        assert_eq!(r.email, "");
+        columns.borrow_mut().set_shown(LogColumn::Email, true);
+        columns.borrow_mut().set_shown(LogColumn::CommitName, true);
+        let r = rows.row_data(0).unwrap();
+        assert_eq!(r.email, "a@example.com");
+        assert_eq!(r.commit_name, "A");
+        assert_eq!(r.commit_email, "");
+        state.borrow_mut().visible = vec![0, 1, 2];
+        assert_eq!(rows.row_data(0).unwrap().email, "");
+
+        // Actions: loading, each id asked once, then the known marks.
+        marks.borrow_mut().wanted.clear();
+        marks.borrow_mut().asked.clear();
+        assert_eq!(rows.row_data(1).unwrap().actions, ACTIONS_LOADING);
+        assert_eq!(rows.row_data(1).unwrap().actions, ACTIONS_LOADING);
+        assert_eq!(rows.row_data(0).unwrap().actions, ACTIONS_LOADING);
+        assert_eq!(
+            marks.borrow().wanted,
+            [(head.clone(), 1), (String::new(), 0)]
+        );
+        marks.borrow_mut().known.insert(head.clone(), 3);
+        assert_eq!(rows.row_data(1).unwrap().actions, 3);
+        // Hidden: nothing asked.
+        columns.borrow_mut().set_shown(LogColumn::Actions, false);
+        assert_eq!(rows.row_data(2).unwrap().actions, 0);
+        assert_eq!(marks.borrow().wanted.len(), 2);
+    }
+
+    #[test]
+    fn a_moved_column_lands_in_the_gap_nearest_its_middle() {
+        // Graph 64, Actions 90, Message (the rest), Date 130 in 600 px:
+        // Message is 600 - 284 - 18 = 298 px wide.
+        let widths = [Some(64.0), Some(90.0), None, Some(130.0)];
+        assert_eq!(drop_gap(&widths, 600.0, 0.0), 0);
+        assert_eq!(drop_gap(&widths, 600.0, 40.0), 1);
+        assert_eq!(drop_gap(&widths, 600.0, 100.0), 1);
+        assert_eq!(drop_gap(&widths, 600.0, 200.0), 2);
+        assert_eq!(drop_gap(&widths, 600.0, 400.0), 3);
+        assert_eq!(drop_gap(&widths, 600.0, 599.0), 4);
+        // Message never gets narrower than 100 px.
+        assert_eq!(drop_gap(&widths, 100.0, 200.0), 2);
     }
 
     #[test]

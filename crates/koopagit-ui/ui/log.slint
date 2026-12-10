@@ -38,6 +38,32 @@ export struct LogRow {
     selected: bool,
     // The "Working tree changes" pseudo-row.
     wc: bool,
+    // The Actions column: bits 1 modified, 2 added, 4 deleted, 8 renamed,
+    // 16 conflicted; -1 loading, -2 failed.
+    actions: int,
+    email: string,
+    commit-name: string,
+    commit-email: string,
+    commit-date: string,
+    bug-id: string,
+    svn-rev: string,
+}
+
+// One shown column of the revision list (ids: `logcolumns.rs`, upstream's
+// indexes): 0 Graph, 3 SHA-1, 4 Actions, 5 Message, 6 Author, 7 Date,
+// 8 Email, 9 Commit Name, 10 Commit Email, 11 Commit Date, 12 Bug-ID,
+// 13 SVN Rev.
+export struct LogColumnView {
+    id: int,
+    title: string,
+    width: length,
+}
+
+// One entry of the column chooser.
+export struct ColumnChoice {
+    id: int,
+    title: string,
+    shown: bool,
 }
 
 component Chip inherits Rectangle {
@@ -61,6 +87,28 @@ component Chip inherits Rectangle {
 component Cell inherits Text {
     vertical-alignment: center;
     overflow: elide;
+}
+
+// The Actions cell: five 16 px slots after a 5 px margin, in upstream's
+// order (modified, added, deleted, renamed, conflicted).
+component ActionsCell inherits Rectangle {
+    in property <int> actions;
+    pure function has(bit: int) -> bool {
+        return root.actions >= 0 && mod(floor(root.actions / bit), 2) == 1;
+    }
+    Text {
+        x: 5px;
+        width: 16px;
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        text: root.actions == -1 ? "…" : root.actions == -2 ? "!" : root.has(1) ? "M" : "";
+        color: root.actions == -1 ? Colors.muted : root.actions == -2 ? Colors.conflict : Colors.modified;
+    }
+    Text { x: 21px; width: 16px; height: parent.height; vertical-alignment: center; horizontal-alignment: center; text: root.has(2) ? "A" : ""; color: Colors.added; }
+    Text { x: 37px; width: 16px; height: parent.height; vertical-alignment: center; horizontal-alignment: center; text: root.has(4) ? "D" : ""; color: Colors.deleted; }
+    Text { x: 53px; width: 16px; height: parent.height; vertical-alignment: center; horizontal-alignment: center; text: root.has(8) ? "R" : ""; color: Colors.renamed; }
+    Text { x: 69px; width: 16px; height: parent.height; vertical-alignment: center; horizontal-alignment: center; text: root.has(16) ? "C" : ""; color: Colors.conflict; }
 }
 
 
@@ -115,7 +163,13 @@ export component LogDialog inherits KoopaWindow {
     out property <int> show-filter: root.compressed-graph ? 1 : root.labeled-only ? 2 : 0;
     // OnBnClickedFollowRenames disables "All Branches" and "Show Whole Project".
     out property <bool> all-branches-enabled: !root.follow-renames;
-    in-out property <bool> show-sha;
+    // The revision list's shown columns, in display order, and the column
+    // chooser's entries (`logcolumns.rs`).
+    in property <[LogColumnView]> columns;
+    in property <[ColumnChoice]> column-choices;
+    // Message is shown: it stretches; otherwise an empty area after the
+    // last column does.
+    in property <bool> message-shown: true;
     in-out property <bool> show-tags: true;
     in-out property <bool> show-local-branches: true;
     in-out property <bool> show-remote-branches: true;
@@ -145,6 +199,17 @@ export component LogDialog inherits KoopaWindow {
     in property <bool> lane-colors-default: true;
 
     callback refresh();
+    // A column's header was dragged to a new width: (display position, width).
+    callback column-resized(int, length);
+    // A column was dropped in the header: (display position, the gap it
+    // landed in, 0 before the first column to the number of columns).
+    callback column-moved(int, int);
+    // The gap a column dropped at `x` (from the start of the header's
+    // columns, which are `width` wide) lands in.
+    pure callback column-drop(length, length) -> int;
+    // A column chooser checkbox: (column id, shown).
+    callback column-chosen(int, bool);
+    callback reset-columns();
     // "Follow renames" was toggled: leaves the all-branch modes, then reloads.
     callback follow-renames-toggled();
     // A click on "All Branches", with its new state (0 or 1).
@@ -210,6 +275,12 @@ export component LogDialog inherits KoopaWindow {
     forward-focus: log-list;
 
     property <length> lane-width: 16px;
+    // The left padding of the header and rows.
+    property <length> header-pad: 6px + Theme.row-inset;
+    // While a column is moved: the gap it would land in; -1 otherwise.
+    property <int> drop-to: -1;
+    property <length> columns-popup-x;
+    property <length> columns-popup-y;
     property <length> row-height: Theme.row-height;
 
     pure function lane-color(i: int) -> color {
@@ -409,16 +480,87 @@ export component LogDialog inherits KoopaWindow {
                             }
                         }
                         VerticalLayout {
-                            ListHeader {
+                            log-header := ListHeader {
                                 HorizontalLayout {
-                                    padding-left: 6px + Theme.row-inset;
+                                    padding-left: root.header-pad;
                                     padding-right: Theme.row-inset;
                                     spacing: 6px;
-                                    HeaderText { text: "Graph"; width: root.graph-width; }
-                                    if root.show-sha: HeaderText { text: "SHA-1"; width: 80px; }
-                                    HeaderText { text: "Message"; horizontal-stretch: 1; }
-                                    HeaderText { text: "Author"; width: 140px; }
-                                    HeaderText { text: "Date"; width: 130px; }
+                                    for c[k] in root.columns: Rectangle {
+                                        min-width: c.id == 0 ? root.graph-width : c.id == 5 ? 100px : c.width;
+                                        preferred-width: self.min-width;
+                                        max-width: c.id == 5 ? 100000px : self.min-width;
+                                        horizontal-stretch: c.id == 5 ? 1 : 0;
+                                        // Where the pointer went down (window x), to tell a
+                                        // click from a move.
+                                        property <length> press-x;
+                                        HeaderText {
+                                            x: 0;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: c.title;
+                                        }
+                                        TouchArea {
+                                            pointer-event(e) => {
+                                                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                                                    root.columns-popup-x = self.absolute-position.x + self.mouse-x;
+                                                    root.columns-popup-y = self.absolute-position.y + self.mouse-y;
+                                                    columns-popup.show();
+                                                }
+                                                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                                    parent.press-x = self.absolute-position.x + self.mouse-x;
+                                                    root.drop-to = -1;
+                                                }
+                                                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                                                    // Released outside the header: no move.
+                                                    if (root.drop-to >= 0 && self.mouse-y >= 0 && self.mouse-y <= self.height
+                                                        && self.absolute-position.x + self.mouse-x >= log-header.absolute-position.x
+                                                        && self.absolute-position.x + self.mouse-x <= log-header.absolute-position.x + log-header.width) {
+                                                        root.column-moved(k, root.drop-to);
+                                                    }
+                                                    root.drop-to = -1;
+                                                }
+                                            }
+                                            moved => {
+                                                if (self.pressed && (root.drop-to >= 0
+                                                    || abs(self.absolute-position.x + self.mouse-x - parent.press-x) > 4px)) {
+                                                    root.drop-to = root.column-drop(
+                                                        self.absolute-position.x + self.mouse-x - log-header.absolute-position.x - root.header-pad,
+                                                        log-header.width - root.header-pad - Theme.row-inset);
+                                                }
+                                            }
+                                        }
+                                        // The right 6 px resize the column.
+                                        if c.id != 0 && c.id != 5: TouchArea {
+                                            x: parent.width - 6px;
+                                            width: 6px;
+                                            mouse-cursor: col-resize;
+                                            property <length> start-x;
+                                            property <length> start-width;
+                                            pointer-event(e) => {
+                                                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                                    self.start-x = self.absolute-position.x + self.mouse-x;
+                                                    self.start-width = c.width;
+                                                }
+                                            }
+                                            moved => {
+                                                if (self.pressed) {
+                                                    root.column-resized(k, max(20px, self.start-width + self.absolute-position.x + self.mouse-x - self.start-x));
+                                                }
+                                            }
+                                        }
+                                        // Where a moved column would land.
+                                        if root.drop-to == k: Rectangle {
+                                            x: -4px;
+                                            width: 2px;
+                                            background: Theme.focus-ring;
+                                        }
+                                        if root.drop-to == root.columns.length && k == root.columns.length - 1: Rectangle {
+                                            x: parent.width + 2px;
+                                            width: 2px;
+                                            background: Theme.focus-ring;
+                                        }
+                                    }
+                                    if !root.message-shown: Rectangle { horizontal-stretch: 1; }
                                 }
                             }
                             ListView {
@@ -449,11 +591,18 @@ export component LogDialog inherits KoopaWindow {
                                         }
                                     }
                                     HorizontalLayout {
-                                        padding-left: 6px + Theme.row-inset;
+                                        padding-left: root.header-pad;
                                         padding-right: Theme.row-inset;
                                         spacing: 6px;
-                                        Rectangle {
-                                            width: root.graph-width;
+                                        for c in root.columns: Rectangle {
+                                          min-width: c.id == 0 ? root.graph-width : c.id == 5 ? 100px : c.width;
+                                          preferred-width: self.min-width;
+                                          max-width: c.id == 5 ? 100000px : self.min-width;
+                                          horizontal-stretch: c.id == 5 ? 1 : 0;
+                                          clip: true;
+                                          if c.id == 0: Rectangle {
+                                            width: parent.width;
+                                            height: parent.height;
                                             clip: true;
                                             // Path insets its viewbox by half the stroke on every
                                             // side; grow it by the stroke so lines meet the row edges.
@@ -491,10 +640,22 @@ export component LogDialog inherits KoopaWindow {
                                                 border-color: row.wc ? Theme.disabled : root.lane-color(mod(row.node, 8));
                                                 background: row.wc || (row.merge && !row.is-head) ? Theme.surface : root.lane-color(mod(row.node, 8));
                                             }
-                                        }
-                                        if root.show-sha: Cell { text: row.sha; width: 80px; font-family: "monospace"; color: Theme.modern ? Theme.muted : Palette.foreground; }
-                                        HorizontalLayout {
-                                            horizontal-stretch: 1;
+                                          }
+                                          if c.id == 3: Cell {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: row.sha;
+                                            font-family: "monospace";
+                                            color: Theme.modern ? Theme.muted : Palette.foreground;
+                                          }
+                                          if c.id == 4: ActionsCell {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            actions: row.actions;
+                                          }
+                                          if c.id == 5: HorizontalLayout {
+                                            width: parent.width;
+                                            height: parent.height;
                                             spacing: 4px;
                                             alignment: start;
                                             for chip in row.refs: VerticalLayout {
@@ -507,9 +668,17 @@ export component LogDialog inherits KoopaWindow {
                                                 font-italic: row.wc;
                                                 color: row.wc && Theme.modern ? Theme.muted : Palette.foreground;
                                             }
+                                          }
+                                          if c.id >= 6: Cell {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: c.id == 6 ? row.author : c.id == 7 ? row.date : c.id == 8 ? row.email
+                                                : c.id == 9 ? row.commit-name : c.id == 10 ? row.commit-email
+                                                : c.id == 11 ? row.commit-date : c.id == 12 ? row.bug-id : row.svn-rev;
+                                            color: Theme.modern && (c.id == 7 || c.id == 11) ? Theme.muted : Palette.foreground;
+                                          }
                                         }
-                                        Cell { text: row.author; width: 140px; }
-                                        Cell { text: row.date; width: 130px; color: Theme.modern ? Theme.muted : Palette.foreground; }
+                                        if !root.message-shown: Rectangle { horizontal-stretch: 1; }
                                     }
                                 }
                             }
@@ -713,13 +882,40 @@ export component LogDialog inherits KoopaWindow {
             }
         }
     }
+    // The column chooser: a right-click on the list header.
+    columns-popup := PopupWindow {
+        x: root.columns-popup-x;
+        y: root.columns-popup-y;
+        close-policy: close-on-click-outside;
+        PopupPanel {
+            VerticalBox {
+                Rectangle {
+                    height: Theme.row-height;
+                    background: reset-columns-touch.has-hover ? Theme.hover : transparent;
+                    Text { x: 4px; text: "Reset columns"; vertical-alignment: center; height: parent.height; }
+                    reset-columns-touch := TouchArea {
+                        clicked => {
+                            columns-popup.close();
+                            root.reset-columns();
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.border; }
+                // The popup stays open after a checkbox.
+                for ch in root.column-choices: CheckBox {
+                    text: ch.title;
+                    checked: ch.shown;
+                    toggled => { root.column-chosen(ch.id, self.checked); }
+                }
+            }
+        }
+    }
     view-popup := PopupWindow {
         x: root.width - 240px;
         y: root.height - 210px;
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
-                CheckBox { text: "Show SHA-1 column"; checked <=> root.show-sha; }
                 Text { text: "Labels"; font-weight: 600; }
                 CheckBox { text: "Tags"; checked <=> root.show-tags; toggled => { root.labels-changed(); } }
                 CheckBox { text: "Local branches"; checked <=> root.show-local-branches; toggled => { root.labels-changed(); } }

@@ -3566,6 +3566,7 @@ dependencies = [
  "koopagit-shell",
  "koopagit-ui",
  "libc",
+ "regex",
  "rfd",
  "slint",
  "tempfile",
