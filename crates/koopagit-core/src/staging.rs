@@ -5,7 +5,13 @@
 //! Every line is written back as its own bytes and terminator: a lossy decode
 //! here would put changed bytes into the index.
 
+use std::collections::HashSet;
+
+use crate::commit::CommitRow;
+use crate::git_cli::chunk_args;
+use crate::status::Action;
 use crate::textfile::{self, Line};
+use crate::{Repo, Result};
 
 /// What a patch line is, by upstream's parser states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +405,143 @@ pub fn lines_patch(p: &Patch, first: usize, last: usize, dir: Direction) -> Opti
     write(p, written)
 }
 
+/// A row's staging state: what its three-state check box shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Staging {
+    NotStaged,
+    Partial,
+    Staged,
+}
+
+/// `Git.cpp:3535-3577`: in both sets partially staged, only in `staged`
+/// staged; a conflicted path, or one only in `unstaged` or in neither, is not
+/// staged.
+pub fn staging_state(
+    path: &str,
+    conflicted: bool,
+    staged: &HashSet<String>,
+    unstaged: &HashSet<String>,
+) -> Staging {
+    match (conflicted, staged.contains(path), unstaged.contains(path)) {
+        (true, _, _) => Staging::NotStaged,
+        (false, true, true) => Staging::Partial,
+        (false, true, false) => Staging::Staged,
+        _ => Staging::NotStaged,
+    }
+}
+
+fn args(v: &[&str]) -> Vec<String> {
+    v.iter().map(|a| (*a).to_owned()).collect()
+}
+
+/// Parses `--name-only -z` output.
+fn names(out: &str) -> impl Iterator<Item = String> + '_ {
+    out.split('\0').filter(|p| !p.is_empty()).map(str::to_owned)
+}
+
+impl Repo {
+    /// The paths that differ between `base` and the index, and between the
+    /// index and the working tree, limited to `paths` (none: the whole tree).
+    /// `base` is the empty tree in a repository without a commit.
+    pub fn staged_paths(
+        &self,
+        base: &str,
+        paths: &[String],
+    ) -> Result<(HashSet<String>, HashSet<String>)> {
+        let git = self.git();
+        let run = |prefix: Vec<String>| -> Result<HashSet<String>> {
+            let mut set = HashSet::new();
+            let lines = if paths.is_empty() {
+                vec![prefix]
+            } else {
+                chunk_args(&prefix, paths)
+            };
+            for line in lines {
+                set.extend(names(&git.run(line)?));
+            }
+            Ok(set)
+        };
+        let mut index = args(&[
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+        ]);
+        index.extend([base.to_owned(), "--".to_owned()]);
+        let files = args(&["diff-files", "--name-only", "-z", "--no-renames", "--"]);
+        Ok((run(index)?, run(files)?))
+    }
+}
+
+/// The git command lines that stage (`GitStageEntry`) or unstage
+/// (`GitUnstageEntry`) whole rows: one `git add` for staging; for
+/// unstaging every `rm --cached` line, then every `reset <base>` line.
+/// `base` is the dialog's base (`HEAD~1` while amending against it).
+pub fn stage_commands(
+    rows: &[CommitRow],
+    stage: bool,
+    base: &str,
+    has_head: bool,
+) -> Vec<Vec<String>> {
+    if stage {
+        let paths: Vec<String> = rows.iter().map(|r| r.entry.path.clone()).collect();
+        return chunk_args(&args(&["add", "--"]), &paths);
+    }
+    let mut rm = Vec::new();
+    let mut reset = Vec::new();
+    for row in rows {
+        let e = &row.entry;
+        match e.action() {
+            Action::Unversioned | Action::Ignored => {}
+            _ if e.staged == Some(Action::Added) || !has_head => rm.push(e.path.clone()),
+            Action::Renamed | Action::Copied => {
+                rm.push(e.path.clone());
+                if let Some(old) = &e.old_path {
+                    reset.push(old.clone());
+                }
+            }
+            _ => reset.push(e.path.clone()),
+        }
+    }
+    let mut reset_prefix = args(&["reset", "-q"]);
+    reset_prefix.extend([base.to_owned(), "--".to_owned()]);
+    let mut out = chunk_args(&args(&["rm", "-q", "-f", "--cached", "--"]), &rm);
+    out.extend(chunk_args(&reset_prefix, &reset));
+    out
+}
+
+/// The `git diff` of the patch pane in a staging mode, without `--` and the
+/// paths: a patch `git apply` takes back whatever the user's diff config
+/// says. Staging shows the index against the working tree; unstaging
+/// `base` against the index.
+pub fn staging_diff_args(dir: Direction, base: &str) -> Vec<String> {
+    let mut a = args(&[
+        "-c",
+        "diff.suppressBlankEmpty=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "-U3",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]);
+    if dir == Direction::Unstage {
+        a.extend(["--cached".to_owned(), base.to_owned()]);
+    }
+    a
+}
+
+/// `git apply --cached` (`-R` to unstage); the patch goes to standard input.
+pub fn apply_args(dir: Direction) -> Vec<String> {
+    match dir {
+        Direction::Stage => args(&["apply", "--cached"]),
+        Direction::Unstage => args(&["apply", "--cached", "-R"]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +854,180 @@ index 0000000..3333333
             s(&out),
             "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -8,2 +8,1 @@\n c\n-d\n"
         );
+    }
+
+    fn row(
+        path: &str,
+        old: Option<&str>,
+        staged: Option<Action>,
+        unstaged: Option<Action>,
+    ) -> CommitRow {
+        CommitRow {
+            entry: crate::status::StatusEntry {
+                path: path.into(),
+                old_path: old.map(Into::into),
+                staged,
+                unstaged,
+            },
+            checked: false,
+            is_dir: false,
+        }
+    }
+
+    fn strs(v: &[Vec<String>]) -> Vec<String> {
+        v.iter().map(|l| l.join(" ")).collect()
+    }
+
+    #[test]
+    fn staging_state_cases() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let (staged, unstaged) = (set(&["s", "p"]), set(&["u", "p"]));
+        let st = |p: &str, c: bool| staging_state(p, c, &staged, &unstaged);
+        assert_eq!(st("p", false), Staging::Partial);
+        assert_eq!(st("s", false), Staging::Staged);
+        assert_eq!(st("u", false), Staging::NotStaged);
+        assert_eq!(st("none", false), Staging::NotStaged);
+        assert_eq!(st("p", true), Staging::NotStaged);
+        assert_eq!(st("s", true), Staging::NotStaged);
+    }
+
+    #[test]
+    fn stage_commands_for_each_row_kind() {
+        let rows = [
+            row("added", None, Some(Action::Added), None),
+            row("mod", None, None, Some(Action::Modified)),
+            row("del", None, Some(Action::Deleted), None),
+            row("new", Some("old"), Some(Action::Renamed), None),
+            row("u", None, None, Some(Action::Unversioned)),
+        ];
+        assert_eq!(
+            strs(&stage_commands(&rows, true, "HEAD", true)),
+            ["add -- added mod del new u"]
+        );
+        assert_eq!(
+            strs(&stage_commands(&rows, false, "HEAD", true)),
+            [
+                "rm -q -f --cached -- added new",
+                "reset -q HEAD -- mod del old"
+            ]
+        );
+        assert_eq!(
+            strs(&stage_commands(&rows, false, "HEAD~1", true)),
+            [
+                "rm -q -f --cached -- added new",
+                "reset -q HEAD~1 -- mod del old"
+            ]
+        );
+        // Without a HEAD every versioned row leaves the index.
+        assert_eq!(
+            strs(&stage_commands(&rows, false, "HEAD", false)),
+            ["rm -q -f --cached -- added mod del new"]
+        );
+        assert!(stage_commands(&rows[4..], false, "HEAD", true).is_empty());
+    }
+
+    #[test]
+    fn diff_and_apply_args() {
+        let stage = "-c diff.suppressBlankEmpty=false diff --no-color --no-ext-diff --no-textconv --no-relative -U3 --src-prefix=a/ --dst-prefix=b/";
+        assert_eq!(staging_diff_args(Direction::Stage, "HEAD").join(" "), stage);
+        assert_eq!(
+            staging_diff_args(Direction::Unstage, "HEAD~1").join(" "),
+            format!("{stage} --cached HEAD~1")
+        );
+        assert_eq!(apply_args(Direction::Stage).join(" "), "apply --cached");
+        assert_eq!(
+            apply_args(Direction::Unstage).join(" "),
+            "apply --cached -R"
+        );
+    }
+
+    /// Stages one of two hunks on a scratch repository, then unstages it.
+    fn stage_one_of_two_hunks(eol: &str) {
+        use crate::git_cli::Git;
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("core.autocrlf", "false"),
+            ("diff.noprefix", "true"),
+            ("diff.context", "0"),
+        ] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let text = |a: &str, b: &str| -> String {
+            (1..=30)
+                .map(|i| match i {
+                    2 => format!("{a}{eol}"),
+                    28 => format!("{b}{eol}"),
+                    _ => format!("line {i}{eol}"),
+                })
+                .collect()
+        };
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, text("line 2", "line 28")).unwrap();
+        git.run(["add", "--", "f.txt"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        std::fs::write(&path, text("first change", "second change")).unwrap();
+
+        let diff = |dir: Direction| {
+            let mut a = staging_diff_args(dir, "HEAD");
+            a.extend(["--".to_owned(), "f.txt".to_owned()]);
+            let out = git.output_bytes_with_input(a, b"").unwrap();
+            assert!(out.status.success());
+            Patch::parse(&out.stdout)
+        };
+        let apply = |dir: Direction, patch: &[u8]| {
+            let out = git.output_bytes_with_input(apply_args(dir), patch).unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let p = diff(Direction::Stage);
+        assert_eq!(p.hunks.len(), 2);
+        let first_added = (0..p.kinds.len())
+            .find(|&i| p.kinds[i] == LineKind::Added)
+            .unwrap();
+        apply(
+            Direction::Stage,
+            &hunks_patch(&p, first_added, first_added).unwrap(),
+        );
+        let cached = git.run(["diff", "--cached"]).unwrap();
+        let unstaged = git.run(["diff"]).unwrap();
+        assert!(cached.contains("first change") && !cached.contains("second change"));
+        assert!(unstaged.contains("second change") && !unstaged.contains("first change"));
+        let blob = git
+            .output_bytes_with_input(["cat-file", "blob", ":f.txt"], b"")
+            .unwrap()
+            .stdout;
+        assert_eq!(blob, text("first change", "line 28").as_bytes());
+        let repo = Repo::discover(dir.path()).unwrap();
+        let (s, u) = repo.staged_paths("HEAD", &["f.txt".to_owned()]).unwrap();
+        assert!(s.contains("f.txt") && u.contains("f.txt"));
+        assert_eq!(staging_state("f.txt", false, &s, &u), Staging::Partial);
+
+        // Unstage it again, by its lines.
+        let p = diff(Direction::Unstage);
+        assert_eq!(p.hunks.len(), 1);
+        apply(
+            Direction::Unstage,
+            &lines_patch(&p, 0, p.lines.len() - 1, Direction::Unstage).unwrap(),
+        );
+        assert_eq!(git.run(["diff", "--cached"]).unwrap(), "");
+        let (s, u) = repo.staged_paths("HEAD", &[]).unwrap();
+        assert!(s.is_empty() && u.contains("f.txt"));
+    }
+
+    #[test]
+    fn stages_one_of_two_hunks_on_a_scratch_repository() {
+        stage_one_of_two_hunks("\n");
+    }
+
+    #[test]
+    fn stages_one_of_two_hunks_of_a_crlf_file() {
+        stage_one_of_two_hunks("\r\n");
     }
 }
