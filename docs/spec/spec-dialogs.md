@@ -487,7 +487,7 @@ Then, **one git call per path**: `git rm -r -f -- <p>`, or with `/keep` `git rm 
 
 **Command** (`CleanupCommand.cpp:134-160`): `git clean [-n] [-d] (-fx|-f|-fX) [-f] [-- <dir>]`.
 - `-n` is added for a dry run, **or whenever the recycle bin is used**. In that case TortoiseGit takes the "Would remove …" list (quotepath-aware) and recycles the files itself (:68-100, :229-275).
-- The pathspec is the selected directory, or the containing directory of a selected file. The WC root passes no pathspec.
+- The pathspec is the selected directory, or the containing directory of a selected file. With several paths, each runs its own `git clean` (`CleanupCommand.cpp`, loop over `pathList`). The WC root passes no pathspec.
 - Submodules: the same command is run in every initialised submodule below the selection, recursively, using libgit2 `git_submodule_foreach`.
 - Dry run / no recycle bin: runs in "Git Command Progress".
 - Post-buttons:

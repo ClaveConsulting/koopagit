@@ -1,7 +1,7 @@
 //! Command lines and helpers for TortoiseGit's file operations: Add, Revert,
 //! Remove, Resolve, Clean up, Ignore, Rename, Create repository and Rebase.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::git_cli::chunk_args;
 use crate::status::{Action, StatusEntry};
@@ -281,6 +281,24 @@ pub fn clean(o: &CleanOptions) -> Vec<String> {
     a
 }
 
+/// The folders Clean up runs in, one per selected path
+/// (`CleanupCommand.cpp`, loop over `pathList`): a folder stays, a file
+/// becomes its parent folder. Later duplicates are dropped and the order is kept.
+pub fn clean_dirs(paths: &[PathBuf], is_dir: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let dir = if is_dir(p) {
+            p.clone()
+        } else {
+            p.parent().map(Path::to_owned).unwrap_or_default()
+        };
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 /// Ignore dialog "Ignore Type".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IgnoreType {
@@ -504,6 +522,25 @@ mod tests {
             staged,
             unstaged,
         }
+    }
+
+    #[test]
+    fn clean_dirs_keeps_folders_maps_files_and_drops_repeats() {
+        let is_dir = |p: &Path| p.extension().is_none();
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(clean_dirs(&[p("/w/src")], is_dir), [p("/w/src")]);
+        assert_eq!(
+            clean_dirs(&[p("/w/src/a.rs"), p("/w/src/b.rs")], is_dir),
+            [p("/w/src")]
+        );
+        assert_eq!(
+            clean_dirs(
+                &[p("/w/src/a.rs"), p("/w/doc/c.md"), p("/w/src"), p("/w/doc")],
+                is_dir
+            ),
+            [p("/w/src"), p("/w/doc")]
+        );
+        assert!(clean_dirs(&[], is_dir).is_empty());
     }
 
     #[test]

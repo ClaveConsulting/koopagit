@@ -1055,26 +1055,29 @@ pub fn cleanup(ctx: &mut Context) -> DialogResult<i32> {
         let _ = ctx.settings.save();
     }
 
-    // The pathspec is the selected directory, or a selected file's directory.
-    let path = ctx.paths.first().map(|p| {
-        if p.is_dir() {
-            p.clone()
-        } else {
-            p.parent().map(Path::to_owned).unwrap_or_default()
-        }
-    });
-    let rel = path
-        .map(|p| ctx.repo.relative_path(p))
-        .transpose()?
-        .filter(|r| !r.is_empty());
-    let opts = CleanOptions {
+    // Each selected path runs its own `git clean` (`CleanupCommand.cpp`): the
+    // pathspec is the selected directory, or a selected file's directory.
+    let mut dirs = fileops::clean_dirs(&ctx.paths, Path::is_dir);
+    if dirs.is_empty() {
+        dirs.push(ctx.repo.workdir().to_owned());
+    }
+    let base = CleanOptions {
         kind,
         directories: dlg.get_directories(),
         nested_repos: dlg.get_nested_repos(),
         dry_run: dlg.get_dry_run(),
-        path: rel.clone(),
+        path: None,
     };
-    let mut cmds = vec![fileops::clean(&opts)];
+    let mut all = Vec::new();
+    for dir in dirs {
+        let rel = ctx.repo.relative_path(dir)?;
+        all.push(CleanOptions {
+            path: Some(rel).filter(|r| !r.is_empty()),
+            ..base.clone()
+        });
+    }
+    let opts = base;
+    let mut cmds: Vec<Vec<String>> = all.iter().map(fileops::clean).collect();
     if dlg.get_submodules() {
         // Same clean in every initialised submodule (recursively).
         let mut sub = vec![
@@ -1082,26 +1085,19 @@ pub fn cleanup(ctx: &mut Context) -> DialogResult<i32> {
             "foreach".to_owned(),
             "--recursive".to_owned(),
         ];
-        sub.push(format!(
-            "git {}",
-            fileops::clean(&CleanOptions {
-                path: None,
-                ..opts.clone()
-            })
-            .join(" ")
-        ));
+        sub.push(format!("git {}", fileops::clean(&opts).join(" ")));
         cmds.push(sub);
     }
     let use_recycle = !dlg.get_no_recycle();
     if use_recycle && !opts.dry_run {
-        return clean_to_trash(ctx, &opts, dlg.get_submodules());
+        return clean_to_trash(ctx, &all, dlg.get_submodules());
     }
     let mut post = vec![PostAction::on_failure("Retry", ctx.launch("cleanup"))];
     if opts.dry_run {
         // "Clean to recycle bin" / "Clean permanently" (RC:5074-5075); the
         // preferred one first, depending on "Do not use recycle bin".
         let relaunch = |recycle: bool| {
-            let mut inv = ctx
+            let inv = ctx
                 .launch("cleanup")
                 .with_switch("noui")
                 .with("cleantype", kind.index().to_string())
@@ -1109,10 +1105,7 @@ pub fn cleanup(ctx: &mut Context) -> DialogResult<i32> {
                 .with("nestedrepos", u8::from(opts.nested_repos).to_string())
                 .with("submodules", u8::from(dlg.get_submodules()).to_string())
                 .with("recycle", u8::from(recycle).to_string());
-            if let Some(p) = ctx.paths.first() {
-                inv = inv.with_paths([p.clone()]);
-            }
-            inv
+            inv.with_paths(ctx.paths.clone())
         };
         let to_trash = PostAction::on_success("Clean to recycle bin", relaunch(true));
         let permanent = PostAction::on_success("Clean permanently", relaunch(false));
@@ -1128,30 +1121,42 @@ pub fn cleanup(ctx: &mut Context) -> DialogResult<i32> {
 
 /// Recycle-bin clean (`CleanupCommand.cpp:68-100, 229-275`): ask git what it
 /// would remove, then move those paths to the trash.
-fn clean_to_trash(ctx: &Context, opts: &CleanOptions, submodules: bool) -> DialogResult<i32> {
-    let dry = CleanOptions {
-        dry_run: true,
-        ..opts.clone()
-    };
+fn clean_to_trash(
+    ctx: &Context,
+    entries: &[CleanOptions],
+    submodules: bool,
+) -> DialogResult<i32> {
     let git = ctx.repo.git();
-    let mut args = vec!["-c".to_owned(), "core.quotepath=false".to_owned()];
-    args.extend(fileops::clean(&dry));
-    let mut out = git.run(&args)?;
-    if submodules {
+    let mut out = String::new();
+    for opts in entries {
+        let dry = CleanOptions {
+            dry_run: true,
+            ..opts.clone()
+        };
+        let mut args = vec!["-c".to_owned(), "core.quotepath=false".to_owned()];
+        args.extend(fileops::clean(&dry));
+        out.push_str(&git.run(&args)?);
+    }
+    if submodules && let Some(first) = entries.first() {
         let inner = format!(
             "git -c core.quotepath=false {}",
             fileops::clean(&CleanOptions {
                 path: None,
-                ..dry.clone()
+                dry_run: true,
+                ..first.clone()
             })
             .join(" ")
         );
         out.push_str(&git.run(["submodule", "foreach", "--recursive", &inner])?);
     }
-    let paths: Vec<PathBuf> = koopagit_core::misccmds::parse_clean_dry_run(&out)
-        .into_iter()
-        .map(|p| ctx.repo.workdir().join(p))
-        .collect();
+    // Nested pathspecs list the same item twice.
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for p in koopagit_core::misccmds::parse_clean_dry_run(&out) {
+        let full = ctx.repo.workdir().join(p);
+        if !paths.contains(&full) {
+            paths.push(full);
+        }
+    }
     if paths.is_empty() {
         msgbox::info("Clean", "Nothing to clean.");
         return Ok(0);
