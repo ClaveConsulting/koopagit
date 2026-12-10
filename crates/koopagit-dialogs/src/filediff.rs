@@ -24,6 +24,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use crate::diffcmd::{rev_title, start_diff, wt_title};
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::filelist_actions::{FileListHandler, export_failures, revert_failures, tell};
+use crate::filelist_columns::{Column, SortKey};
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
@@ -56,15 +57,39 @@ pub fn matches_filter(f: &ChangedFile, filter: &str) -> bool {
             .is_some_and(|o| o.to_lowercase().contains(&filter.to_lowercase()))
 }
 
-fn to_row(f: &ChangedFile) -> FileRow {
-    let kind = match f.action {
-        Action::Added | Action::Copied => 1,
-        Action::Deleted | Action::Missing => 2,
-        Action::Modified => 3,
-        Action::Unmerged => 4,
-        Action::Renamed => 5,
-        Action::Unversioned | Action::Ignored => 6,
+/// `CFileDiffDlg::SortCompare`: File compares the shown path text,
+/// Extension without case, Action the status flag values, and the line
+/// counts as `CSorter::A2L` ("-" is -1, empty is -2). A tie on any column
+/// but File compares the path, and the direction reverses the whole result.
+pub(crate) fn sort_changed(files: &mut [ChangedFile], key: SortKey) {
+    use std::cmp::Ordering;
+    let a2l = |f: &ChangedFile, v: Option<u32>| match (f.has_stat, v) {
+        (false, _) => -2,
+        (true, None) => -1,
+        (true, Some(n)) => i64::from(n),
     };
+    let cmp = |a: &ChangedFile, b: &ChangedFile| -> Ordering {
+        let o = match key.column {
+            Column::Path => return row_name(a).cmp(&row_name(b)),
+            Column::Extension => crate::filelist::extension(&a.path)
+                .to_lowercase()
+                .cmp(&crate::filelist::extension(&b.path).to_lowercase()),
+            Column::Status => crate::filelist_menu::status_flags(a.action)
+                .cmp(&crate::filelist_menu::status_flags(b.action)),
+            Column::LinesAdded => a2l(a, a.added).cmp(&a2l(b, b.added)),
+            Column::LinesRemoved => a2l(a, a.removed).cmp(&a2l(b, b.removed)),
+            _ => Ordering::Equal,
+        };
+        o.then_with(|| a.path.cmp(&b.path))
+    };
+    files.sort_by(|a, b| {
+        let o = cmp(a, b);
+        if key.ascending { o } else { o.reverse() }
+    });
+}
+
+fn to_row(f: &ChangedFile) -> FileRow {
+    let kind = crate::filelist::kind(f.action);
     let stat = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
     FileRow {
         path: row_name(f).into(),
@@ -339,6 +364,18 @@ fn build(
     let repo = Rc::new(repo);
     let rows_model = Rc::new(VecModel::<FileRow>::default());
     dlg.set_rows(ModelRc::from(rows_model.clone()));
+    // File, Extension, Action and the line counts; no chooser, nothing saved.
+    let layout = crate::filelist_columns::ColumnLayout::new(
+        crate::filelist_columns::ColumnConfig::FILE_DIFF,
+        false,
+    );
+    let columns = Rc::new(VecModel::from(
+        crate::filelist_actions::file_columns(&layout, None, ("File", "Action")).0,
+    ));
+    // The header sort lives for the window's life and is applied again on
+    // each reload; a filter change keeps the sorted order of `files`.
+    let sort: Rc<std::cell::Cell<Option<SortKey>>> = Rc::default();
+    dlg.set_columns(ModelRc::from(columns.clone()));
     let menu = ChangedFilesMenu::new(
         state.clone(),
         rows_model.clone(),
@@ -540,10 +577,49 @@ fn build(
         })
     };
 
+    {
+        let state = state.clone();
+        let weak = dlg.as_weak();
+        let rows_model = rows_model.clone();
+        let columns = columns.clone();
+        let sort = sort.clone();
+        let me = Rc::downgrade(&menu);
+        menu.set_on_header(move |id| {
+            let (Some(d), Some(menu), Some(column)) =
+                (weak.upgrade(), me.upgrade(), Column::from_id(id))
+            else {
+                return;
+            };
+            let key = crate::filelist_columns::click(sort.get(), column);
+            sort.set(Some(key));
+            let selected = menu.selected_paths();
+            let current = menu.current_path();
+            {
+                let mut st = state.borrow_mut();
+                let st = &mut *st;
+                sort_changed(&mut st.files, key);
+                let filter = d.get_filter_text().to_string();
+                st.filtered = (0..st.files.len())
+                    .filter(|&i| matches_filter(&st.files[i], &filter))
+                    .collect();
+                rows_model.set_vec(
+                    st.filtered
+                        .iter()
+                        .map(|&i| to_row(&st.files[i]))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            let row = menu.select_paths(&selected, current.as_deref());
+            d.set_current_row(row.map_or(-1, |r| r as i32));
+            crate::filelist_actions::set_sort_marks(&columns, Some(key));
+        });
+    }
+
     let reload = {
         let state = state.clone();
         let weak = dlg.as_weak();
         let repo = repo.clone();
+        let sort = sort.clone();
         let apply_filter = apply_filter.clone();
         let request_patch = request_patch.clone();
         Rc::new(move || {
@@ -585,7 +661,10 @@ fn build(
             let opts = list_options(&d);
             d.set_list_text(SharedString::new());
             match repo.changed_files(&r1, &r2, &opts, d.get_opt_ancestor()) {
-                Ok(files) => {
+                Ok(mut files) => {
+                    if let Some(key) = sort.get() {
+                        sort_changed(&mut files, key);
+                    }
                     let mut st = state.borrow_mut();
                     st.files = files;
                     st.rev1 = r1;
@@ -832,7 +911,16 @@ impl FileListHandler for ChangedFilesMenu {
             self.run(FileDiffAction::CopyPaths);
         }
     }
+    fn header_clicked(&self, column: i32) {
+        let hook = self.on_header.borrow().clone();
+        if let Some(f) = hook {
+            f(column);
+        }
+    }
 }
+
+/// Called with the column id of a header click.
+type HeaderHook = Rc<dyn Fn(i32)>;
 
 /// Selection and context menu of the Changed Files list (spec-menus §1.7).
 pub(crate) struct ChangedFilesMenu {
@@ -849,6 +937,8 @@ pub(crate) struct ChangedFilesMenu {
     /// Called when the set of selected rows changes (the patch pane).
     on_selection: RefCell<Option<Rc<dyn Fn()>>>,
     last_selected: RefCell<Vec<usize>>,
+    /// A click on a column header (the column id).
+    on_header: RefCell<Option<HeaderHook>>,
     /// This menu, for background jobs that reload the list when they end.
     me: Weak<ChangedFilesMenu>,
 }
@@ -873,6 +963,7 @@ impl ChangedFilesMenu {
             last_current: std::cell::Cell::new(None),
             on_selection: RefCell::new(None),
             last_selected: RefCell::new(Vec::new()),
+            on_header: RefCell::new(None),
             me: me.clone(),
         })
     }
@@ -894,6 +985,29 @@ impl ChangedFilesMenu {
 
     pub(crate) fn set_on_selection(&self, f: impl Fn() + 'static) {
         *self.on_selection.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub(crate) fn set_on_header(&self, f: impl Fn(i32) + 'static) {
+        *self.on_header.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Paths of the selected rows' files.
+    fn selected_paths(&self) -> Vec<String> {
+        self.selected().into_iter().map(|f| f.path).collect()
+    }
+
+    /// Selects the rows of `paths` after the rows were rebuilt in a new
+    /// order, with `current`'s row as the current one. Returns that row.
+    fn select_paths(&self, paths: &[String], current: Option<&str>) -> Option<usize> {
+        let (rows, current) = {
+            let st = self.state.borrow();
+            let row_of = |p: &str| st.filtered.iter().position(|&i| st.files[i].path == p);
+            let rows: Vec<usize> = paths.iter().filter_map(|p| row_of(p)).collect();
+            (rows, current.and_then(row_of))
+        };
+        self.sel.borrow_mut().set(rows, current);
+        self.apply_selection();
+        current
     }
 
     fn notify_selection(&self) {
@@ -1286,6 +1400,25 @@ mod tests {
     }
 
     #[test]
+    fn selection_follows_its_files_across_a_sort() {
+        let (_dir, m) = test_menu(4);
+        m.pressed(1, false, false);
+        m.pressed(3, true, false);
+        let selected = m.selected_paths();
+        let current = m.current_path();
+        {
+            let mut st = m.state.borrow_mut();
+            st.files.reverse();
+        }
+        assert_eq!(m.select_paths(&selected, current.as_deref()), Some(0));
+        assert_eq!(m.sel.borrow().to_vec(), [0, 2]);
+        let flags: Vec<bool> = (0..4)
+            .map(|i| m.rows.row_data(i).unwrap().selected)
+            .collect();
+        assert_eq!(flags, [true, false, true, false]);
+    }
+
+    #[test]
     fn current_row_changes_are_reported_once() {
         let (_dir, m) = test_menu(3);
         let seen = Rc::new(RefCell::new(Vec::new()));
@@ -1411,6 +1544,45 @@ mod tests {
             is_submodule: false,
             has_stat: true,
         }
+    }
+
+    #[test]
+    fn sort_changed_per_column() {
+        use crate::filelist_columns::{Column, SortKey};
+        let key = |column, ascending| SortKey { column, ascending };
+        let paths = |v: &[ChangedFile]| v.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        let stat = |path: &str, added: Option<u32>, has_stat: bool| ChangedFile {
+            added,
+            has_stat,
+            ..cf(path, None, Action::Modified)
+        };
+        let mut files = vec![
+            stat("b.TXT", Some(3), true),
+            stat("a.rs", None, true),
+            stat("c.txt", None, false),
+            stat("d.rs", Some(3), true),
+        ];
+        // Lines added: empty (-2) below binary "-" (-1); ties by path.
+        sort_changed(&mut files, key(Column::LinesAdded, true));
+        assert_eq!(paths(&files), ["c.txt", "a.rs", "b.TXT", "d.rs"]);
+        // Descending reverses the tie-break too.
+        sort_changed(&mut files, key(Column::LinesAdded, false));
+        assert_eq!(paths(&files), ["d.rs", "b.TXT", "a.rs", "c.txt"]);
+        // Extension without case, ties by path.
+        sort_changed(&mut files, key(Column::Extension, true));
+        assert_eq!(paths(&files), ["a.rs", "d.rs", "b.TXT", "c.txt"]);
+        // File compares the shown text.
+        sort_changed(&mut files, key(Column::Path, false));
+        assert_eq!(paths(&files), ["d.rs", "c.txt", "b.TXT", "a.rs"]);
+        // Action compares the `status_flags` values.
+        let mut files = vec![
+            cf("x", None, Action::Deleted),
+            cf("y", None, Action::Modified),
+            cf("z", None, Action::Added),
+        ];
+        let flags = |f: &ChangedFile| crate::filelist_menu::status_flags(f.action);
+        sort_changed(&mut files, key(Column::Status, true));
+        assert!(files.windows(2).all(|w| flags(&w[0]) <= flags(&w[1])));
     }
 
     #[test]

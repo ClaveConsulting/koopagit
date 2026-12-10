@@ -1,6 +1,6 @@
 // CFileDiffDlg (IDD_DIFFFILES): caption "Changed Files".
 import { Button, LineEdit, GroupBox, VerticalBox, HorizontalBox, TextEdit } from "std-widgets.slint";
-import { FileList, FileRow, LinkLabel } from "common.slint";
+import { FileList, FileRow, FileColumn, LinkLabel } from "common.slint";
 import { DialogKeys } from "keys.slint";
 import { EditCombo, KeyMenu } from "remote_widgets.slint";
 import { KoopaWindow } from "window.slint";
@@ -9,6 +9,8 @@ import { Splitter } from "splitter.slint";
 import { DiffPane, DiffPaneView } from "diffpane.slint";
 
 export component FileDiffDialog inherits KoopaWindow {
+    // File, Extension, Action and the line counts (fixed, no chooser).
+    in-out property <[FileColumn]> columns;
     in property <string> dialog-title: "Changed Files - KoopaGit";
     in-out property <string> rev1-text;
     in-out property <string> rev2-text;
@@ -189,8 +191,7 @@ export component FileDiffDialog inherits KoopaWindow {
                             checkable: false;
                             list-id: 1;
                             menu-enabled: true;
-                            path-header: "File";
-                            status-header: "Action";
+                            columns <=> root.columns;
                             rows: root.rows;
                             current <=> root.current-row;
                             activated(i) => { root.row-activated(i); }

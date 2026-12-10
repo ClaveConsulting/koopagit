@@ -156,6 +156,7 @@ pub mod st {
     pub const DEL: u32 = 0x8;
     pub const UNM: u32 = 0x10;
     pub const COPY: u32 = 0x40;
+    pub const MERGED: u32 = 0x80;
     pub const ASSUMEVALID: u32 = 0x200;
     pub const SKIPWORKTREE: u32 = 0x400;
     pub const MISS: u32 = 0x1000;
@@ -175,6 +176,9 @@ pub fn status_flags(action: StatusAction) -> u32 {
         StatusAction::Missing => st::MISS | st::DEL,
         StatusAction::Unversioned => st::UNV,
         StatusAction::Ignored => st::IGN,
+        StatusAction::Merged => st::MODIFIED | st::MERGED,
+        StatusAction::AssumeValid => st::ASSUMEVALID,
+        StatusAction::SkipWorktree => st::SKIPWORKTREE,
     }
 }
 
@@ -531,6 +535,32 @@ mod tests {
     }
 
     const COPY: &str = "[Copy to clipboard: full paths|relative paths|file/foldernames|Copy all information to clipboard]";
+
+    #[test]
+    fn flagged_statuses_gate_their_menu_entries() {
+        assert_eq!(
+            status_flags(StatusAction::Merged),
+            st::MODIFIED | st::MERGED
+        );
+        let skip = row("s.txt", status_flags(StatusAction::SkipWorktree));
+        let assume = row("a.txt", status_flags(StatusAction::AssumeValid));
+        let t = |r: &RowInfo| titles(&build(&[r.clone()], r, PopMask::CHANGED_DLG, &wt()));
+        let s = t(&skip);
+        assert!(s.contains(&"Assume Unchanged".to_owned()), "{s:?}");
+        assert!(!s.contains(&"Skip worktree".to_owned()), "{s:?}");
+        assert!(
+            s.iter().any(|x| x.starts_with("Unflag as skip-worktree")),
+            "{s:?}"
+        );
+        assert!(!s.contains(&"Commit...".to_owned()), "{s:?}");
+        let a = t(&assume);
+        assert!(a.contains(&"Skip worktree".to_owned()), "{a:?}");
+        assert!(!a.contains(&"Assume Unchanged".to_owned()), "{a:?}");
+        assert!(
+            a.iter().any(|x| x.starts_with("Unflag as skip-worktree")),
+            "{a:?}"
+        );
+    }
 
     #[test]
     fn modified_file_in_commit_dialog() {

@@ -4,7 +4,7 @@ import { EditCombo, KeyMenu } from "remote_widgets.slint";
 import { DialogKeys, HelpButton } from "keys.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
-import { FileList, FileRow } from "common.slint";
+import { FileList, FileRow, FileColumn } from "common.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
 import { HeaderText, ListHeader, RowBackground } from "common.slint";
@@ -83,6 +83,12 @@ component CommitList inherits Rectangle {
 }
 
 export component SyncDialog inherits KoopaWindow {
+    // File list columns and the column chooser (`FileListMenu::set_columns`).
+    in-out property <[FileColumn]> in-columns;
+    in property <[FileColumn]> in-chooser;
+    // File list columns and the column chooser (`FileListMenu::set_columns`).
+    in-out property <[FileColumn]> out-columns;
+    in property <[FileColumn]> out-chooser;
     in property <string> dialog-title: "Git Synchronization";
     in property <[string]> local-branches;
     in-out property <int> local-index;
@@ -236,6 +242,9 @@ export component SyncDialog inherits KoopaWindow {
                         rows: root.in-files;
                         checkable: false;
                         list-id: 1;
+                        columns <=> root.in-columns;
+                        chooser: root.in-chooser;
+                        column-menu: true;
                         menu-enabled: true;
                         activated(i) => { root.file-activated(0, i); }
                     }
@@ -260,6 +269,9 @@ export component SyncDialog inherits KoopaWindow {
                         rows: root.out-files;
                         checkable: false;
                         list-id: 2;
+                        columns <=> root.out-columns;
+                        chooser: root.out-chooser;
+                        column-menu: true;
                         menu-enabled: true;
                         activated(i) => { root.file-activated(1, i); }
                     }

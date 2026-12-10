@@ -1,7 +1,7 @@
 // CCommitDlg (IDD_COMMITDLG): caption "Commit".
 import "fonts/CascadiaCode-Regular.ttf";
 import { Button, CheckBox, LineEdit, GroupBox, ScrollView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
-import { FileList, FileRow, LinkLabel, Panel } from "common.slint";
+import { FileList, FileRow, FileColumn, LinkLabel, Panel } from "common.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { DialogKeys, KeyboardPrefs, HelpButton } from "keys.slint";
@@ -9,6 +9,9 @@ import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
 
 export component CommitDialog inherits KoopaWindow {
+    // File list columns and the column chooser (`FileListMenu::set_columns`).
+    in-out property <[FileColumn]> columns;
+    in property <[FileColumn]> chooser;
     in property <string> dialog-title: "Commit - KoopaGit";
     in property <string> branch;
     in-out property <bool> new-branch;
@@ -305,6 +308,9 @@ export component CommitDialog inherits KoopaWindow {
                     rows <=> root.rows;
                     current <=> root.current-row;
                     list-id: 0;
+                    columns <=> root.columns;
+                    chooser: root.chooser;
+                    column-menu: true;
                     menu-enabled: true;
                     enabled: !root.message-only;
                     busy: root.loading;

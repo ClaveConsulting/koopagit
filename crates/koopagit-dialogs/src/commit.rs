@@ -13,7 +13,8 @@ use koopagit_core::status::{Action, StatusEntry, StatusOptions};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::filelist::{self, CheckLink, Item};
-use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, restore_all};
+use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh, restore_all};
+use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
 use crate::progress::{PostAction, ProgressJob};
 use crate::worker::{Emit, LatestWorker};
@@ -374,6 +375,10 @@ struct LoadRequest {
     check_unversioned: bool,
     /// The dialog's first load: the default check marks are kept as loaded.
     first: bool,
+    /// Last Modified or Size is shown.
+    time_size: bool,
+    /// LFS Lock Owner is shown.
+    lfs: bool,
 }
 
 /// What a load gives back to the UI thread.
@@ -383,6 +388,8 @@ struct Loaded {
     numstat: HashMap<String, (u32, u32)>,
     has_unversioned: bool,
     first: bool,
+    /// A failed `git lfs locks`.
+    lfs_error: Option<String>,
 }
 
 /// Loads the file list (`StatusThread`): changes under the selected paths plus
@@ -439,7 +446,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let items: Vec<Item> = entries
+    let mut items: Vec<Item> = entries
         .into_iter()
         .map(|entry| {
             let action = entry.action();
@@ -449,12 +456,14 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
                 && !(req.skip_missing && action == Action::Missing)
                 && !(req.skip_submodules && is_dir);
             Item {
+                meta: Default::default(),
                 entry,
                 checked,
                 is_dir,
             }
         })
         .collect();
+    let lfs_error = filelist::read_meta(repo, &mut items, req.time_size, req.lfs);
     let numstat = if req.has_head {
         // A git failure leaves the line-count columns empty.
         repo.numstat(if req.amend { "HEAD~1" } else { "HEAD" })
@@ -473,6 +482,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
         numstat,
         has_unversioned,
         first: req.first,
+        lfs_error,
     }
 }
 
@@ -597,6 +607,10 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
 
     let model = Rc::new(VecModel::<crate::FileRow>::default());
     dlg.set_rows(ModelRc::from(model.clone()));
+    let columns = Rc::new(VecModel::<crate::FileColumn>::default());
+    dlg.set_columns(ModelRc::from(columns.clone()));
+    // Re-sorts the rows on a header click (bound once `sync` exists).
+    let resort: LateRefresh = Rc::default();
 
     // File-list context menu and multi-selection (spec-menus §1, CommitDlg mask).
     let list_menu = {
@@ -617,9 +631,21 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                         d.invoke_refresh();
                     }
                 }),
+                columns: columns.clone(),
+                resort: {
+                    let resort = resort.clone();
+                    Box::new(move || {
+                        let f = resort.borrow().clone();
+                        if let Some(f) = f {
+                            f();
+                        }
+                    })
+                },
             },
         )
     };
+    list_menu.set_columns(ColumnConfig::COMMIT, repo.state().uses_lfs);
+    dlg.set_chooser(list_menu.chooser_model());
     list_menu.set_backups(std::mem::take(&mut carry.backups));
     FileListMenu::install(
         &dlg.global::<FileListBridge>(),
@@ -671,7 +697,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 let rows: Vec<crate::FileRow> = st
                     .items
                     .iter()
-                    .map(|i| filelist::to_row(i, &st.numstat))
+                    .map(|i| list_menu.row(i, &st.numstat))
                     .collect();
                 model.set_vec(rows);
                 list_menu.after_rebuild();
@@ -697,6 +723,19 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         })
     };
     sync(true);
+    {
+        let state = state.clone();
+        let sync = sync.clone();
+        let menu = Rc::downgrade(&list_menu);
+        *resort.borrow_mut() = Some(Rc::new(move || {
+            let Some(menu) = menu.upgrade() else { return };
+            {
+                let st = &mut *state.borrow_mut();
+                menu.sort(&mut st.items, &st.numstat);
+            }
+            sync(true);
+        }));
+    }
 
     // The list loads on one worker (`StatusThread`); the newest request wins.
     let worker = {
@@ -704,6 +743,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let sync = sync.clone();
         let weak = dlg.as_weak();
         let workdir = repo.workdir().to_owned();
+        let list_menu = list_menu.clone();
         Rc::new(LatestWorker::spawn(
             move || Repo::discover(&workdir).ok(),
             |repo: &mut Option<Repo>, req: LoadRequest, emit: &Emit<Loaded>| {
@@ -719,6 +759,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 let Some(d) = weak.upgrade() else { return };
                 let loaded_flags = (loaded.first, loaded.has_unversioned);
                 let mut items = loaded.items;
+                list_menu.sort(&mut items, &loaded.numstat);
+                filelist::show_lfs_error(loaded.lfs_error);
                 {
                     let mut st = state.borrow_mut();
                     if !loaded.first {
@@ -755,6 +797,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     let request = {
         let weak = dlg.as_weak();
         let sync = sync.clone();
+        let list_menu = list_menu.clone();
         let rel_paths = selected(ctx);
         let select_files = ctx.settings.bool(keys::SELECT_FILES_FOR_COMMIT, true);
         let skip_missing = ctx.settings.bool(keys::AUTOSELECT_MISSING_FILES, false);
@@ -775,6 +818,8 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 skip_submodules: d.get_no_autoselect_submodules(),
                 check_unversioned: first && !merge_active && !show_unversioned,
                 first,
+                time_size: list_menu.wants_time_size(),
+                lfs: list_menu.wants_lfs(),
             };
             d.set_loading(true);
             sync(false);
@@ -1490,6 +1535,7 @@ mod tests {
 
     fn item(path: &str) -> Item {
         Item {
+            meta: Default::default(),
             entry: StatusEntry {
                 path: path.into(),
                 old_path: None,

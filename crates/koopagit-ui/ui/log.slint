@@ -1,6 +1,6 @@
 // CLogDlg (IDD_LOGMESSAGE): caption "Log Messages".
 import { Button, CheckBox, ComboBox, LineEdit, TextEdit, ListView, ScrollView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
-import { FileList, FileRow, Colors, ListHeader, HeaderText, RowBackground, Panel, PopupPanel } from "common.slint";
+import { FileList, FileRow, FileColumn, Colors, ListHeader, HeaderText, RowBackground, Panel, PopupPanel } from "common.slint";
 import { Theme } from "theme.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
@@ -65,6 +65,9 @@ component Cell inherits Text {
 
 
 export component LogDialog inherits KoopaWindow {
+    // File list columns and the column chooser (`FileListMenu::set_columns`).
+    in-out property <[FileColumn]> files-columns;
+    in property <[FileColumn]> files-chooser;
     in property <string> dialog-title: "Log Messages - KoopaGit";
     in property <string> ref-label: "Branch";
     in-out property <string> filter-text;
@@ -572,6 +575,9 @@ export component LogDialog inherits KoopaWindow {
                         current <=> root.files-current;
                         checkable: false;
                         list-id: 1;
+                        columns <=> root.files-columns;
+                        chooser: root.files-chooser;
+                        column-menu: true;
                         menu-enabled: true;
                         activated(i) => { root.file-activated(i); }
                     }

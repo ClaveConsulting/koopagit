@@ -1,7 +1,7 @@
 // File-operation dialogs: Add, Revert, Resolve (shared file-list dialog), Clean,
 // Ignore, Working Tree (Check for modifications), Git Init and a simple input box.
 import { Button, CheckBox, LineEdit, GroupBox, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
-import { FileList, FileRow, LinkLabel } from "common.slint";
+import { FileList, FileRow, FileColumn, LinkLabel } from "common.slint";
 import { Radio } from "choose.slint";
 import { NoticeBar } from "msgbox.slint";
 import { KoopaWindow } from "window.slint";
@@ -10,9 +10,11 @@ import { Theme } from "theme.slint";
 
 // IDD_ADD / IDD_REVERT / IDD_RESOLVE.
 export component FileListDialog inherits KoopaWindow {
+    // File list columns and the column chooser (`FileListMenu::set_columns`).
+    in-out property <[FileColumn]> columns;
+    in property <[FileColumn]> chooser;
     in property <string> dialog-title;
     in-out property <[FileRow]> rows;
-    in property <bool> show-numstat: true;
     in property <string> empty-text;
     in property <string> extra-check-text;
     in-out property <bool> extra-checked;
@@ -75,8 +77,10 @@ export component FileListDialog inherits KoopaWindow {
                 list := FileList {
                     vertical-stretch: 1;
                     rows <=> root.rows;
-                    show-numstat: root.show-numstat;
                     list-id: 0;
+                    columns <=> root.columns;
+                    chooser: root.chooser;
+                    column-menu: true;
                     menu-enabled: true;
                     toggled(i, c) => {
                         root.row-toggled(i, c);
@@ -327,11 +331,16 @@ export component IgnoreDialog inherits KoopaWindow {
 
 // IDD_CHANGEDFILES "Working Tree" (Check for modifications).
 export component WorkingTreeDialog inherits KoopaWindow {
+    // File list columns and the column chooser (`FileListMenu::set_columns`).
+    in-out property <[FileColumn]> columns;
+    in property <[FileColumn]> chooser;
     in property <string> dialog-title: "Working Tree";
     in property <string> branch;
     in-out property <[FileRow]> rows;
     in-out property <bool> show-unversioned: true;
     in-out property <bool> show-ignored;
+    // "Show ignore local changes flagged files": not saved.
+    in-out property <bool> show-local-changes-ignored;
     in-out property <bool> show-staged: true;
     in-out property <bool> whole-project;
     in property <bool> filters-enabled: true;
@@ -416,6 +425,9 @@ export component WorkingTreeDialog inherits KoopaWindow {
                     checkable: false;
                     rows <=> root.rows;
                     list-id: 0;
+                    columns <=> root.columns;
+                    chooser: root.chooser;
+                    column-menu: true;
                     menu-enabled: true;
                     busy: root.loading;
                     activated(i) => {
@@ -437,6 +449,13 @@ export component WorkingTreeDialog inherits KoopaWindow {
                         text: "Show unversioned files";
                         enabled: root.filters-enabled;
                         checked <=> root.show-unversioned;
+                        toggled => {
+                            root.refresh();
+                        }
+                    }
+                    CheckBox {
+                        text: "Show ignore local changes flagged files";
+                        checked <=> root.show-local-changes-ignored;
                         toggled => {
                             root.refresh();
                         }

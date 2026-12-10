@@ -2,6 +2,7 @@
 //! of a revision.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -11,6 +12,7 @@ use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffcmd::{rev_title, start_diff, wt_title};
+use crate::filelist_columns::{ListSort, logical_cmp};
 use crate::menus::repobrowser::{MenuState, RepoBrowserAction, SelectionType, menu};
 use crate::menus::{ActionId, MenuCache};
 use crate::selection::{Mods, Selection};
@@ -100,6 +102,31 @@ pub fn info_text(dir: &str, items: &[TreeEntry], selected: &[&TreeEntry]) -> Str
     }
 }
 
+/// `CRepoListCompareFunc`: Filename (column 0) logically, Extension (1)
+/// without case, Size (2) by bytes with no size smallest; a tie compares the
+/// name. After the direction, folders and submodules stay above files.
+pub fn sort_entries(entries: &mut [TreeEntry], key: ListSort) {
+    let ext = |e: &TreeEntry| {
+        if e.kind == EntryKind::File {
+            crate::filelist::extension(&e.name).to_lowercase()
+        } else {
+            String::new()
+        }
+    };
+    entries.sort_by(|a, b| {
+        let o = match key.column {
+            1 => ext(a).cmp(&ext(b)),
+            2 => a.size.cmp(&b.size),
+            _ => Ordering::Equal,
+        }
+        .then_with(|| logical_cmp(&a.name, &b.name));
+        let o = if key.ascending { o } else { o.reverse() };
+        (a.kind == EntryKind::File)
+            .cmp(&(b.kind == EntryKind::File))
+            .then(o)
+    });
+}
+
 fn entry_row(e: &TreeEntry, selected: bool) -> RepoEntryRow {
     let file = e.kind == EntryKind::File;
     RepoEntryRow {
@@ -131,6 +158,10 @@ struct State {
     expanded: BTreeSet<String>,
     nodes: Vec<Node>,
     dir: String,
+    /// The shown folder's children in the list's order.
+    shown: Vec<TreeEntry>,
+    /// The header sort; it stays for the window's life (`None`: tree order).
+    sort: Option<ListSort>,
     selection: Selection,
     marked: Option<(String, String)>,
 }
@@ -138,7 +169,29 @@ struct State {
 impl State {
     /// The shown folder's children, as listed.
     fn listed(&self) -> &[TreeEntry] {
-        self.levels.get(&self.dir).map_or(&[], Vec::as_slice)
+        &self.shown
+    }
+
+    /// Fills `shown` from the shown folder's level, in the header's order.
+    fn reshow(&mut self) {
+        self.shown = self.levels.get(&self.dir).cloned().unwrap_or_default();
+        if let Some(key) = self.sort {
+            sort_entries(&mut self.shown, key);
+        }
+    }
+
+    /// A header click: sorts the list and keeps the selected entries (and
+    /// the current one) selected by name.
+    fn sort_by_header(&mut self, column: i32) {
+        self.sort = Some(ListSort::click(self.sort, column));
+        let name = |r: usize| self.shown.get(r).map(|e| e.name.clone());
+        let selected: Vec<String> = self.selection.rows().filter_map(name).collect();
+        let current = self.selection.current().and_then(name);
+        self.reshow();
+        let row = |n: &String| self.shown.iter().position(|e| &e.name == n);
+        let rows: Vec<usize> = selected.iter().filter_map(row).collect();
+        let current = current.as_ref().and_then(row);
+        self.selection.set(rows, current);
     }
 
     fn selected(&self) -> Vec<&TreeEntry> {
@@ -174,6 +227,7 @@ impl State {
             self.list(repo, path)?;
         }
         self.dir = dir.to_owned();
+        self.reshow();
         self.expanded.extend(paths);
         self.selection = Selection::default();
         self.nodes = visible_nodes(&self.levels, &self.expanded);
@@ -220,6 +274,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         expanded: BTreeSet::new(),
         nodes: Vec::new(),
         dir: String::new(),
+        shown: Vec::new(),
+        sort: None,
         selection: Selection::default(),
         marked: None,
     }));
@@ -310,6 +366,8 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                         Ok(()) => d.set_notice_text(SharedString::new()),
                         Err(e) => notice(&d, &e.to_string(), &[], true),
                     }
+                    // A failed enter leaves the old folder with no level.
+                    st.reshow();
                 }
                 Err(e) => {
                     notice(&d, &format!("\"{rev}\" is invalid.\n{e}"), &[], true);
@@ -320,6 +378,24 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     };
     let initial = state.borrow().rev.clone();
     load(&initial);
+    {
+        let state = state.clone();
+        let render = render.clone();
+        let weak = dlg.as_weak();
+        dlg.on_sort_clicked(move |column| {
+            let Some(d) = weak.upgrade() else { return };
+            let key = {
+                let mut st = state.borrow_mut();
+                st.sort_by_header(column);
+                st.sort
+            };
+            if let Some(k) = key {
+                d.set_sort_column(k.column);
+                d.set_sort_ascending(k.ascending);
+            }
+            render();
+        });
+    }
 
     {
         let weak = dlg.as_weak();
@@ -816,6 +892,68 @@ mod tests {
             .into_iter()
             .map(|n| (n.path, n.depth, n.has_children))
             .collect()
+    }
+
+    #[test]
+    fn entries_sort_with_folders_first_both_ways() {
+        let sized = |name: &str, size| TreeEntry {
+            size: Some(size),
+            ..e(name, EntryKind::File, false)
+        };
+        let mut v = vec![
+            sized("file10.TXT", 5),
+            e("src", EntryKind::Folder, false),
+            sized("file2.rs", 50),
+            e("lib", EntryKind::Submodule, false),
+            sized("a.txt", 5),
+        ];
+        let names = |v: &[TreeEntry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let key = |column, ascending| ListSort { column, ascending };
+        sort_entries(&mut v, key(0, true));
+        assert_eq!(names(&v), ["lib", "src", "a.txt", "file2.rs", "file10.TXT"]);
+        sort_entries(&mut v, key(0, false));
+        assert_eq!(names(&v), ["src", "lib", "file10.TXT", "file2.rs", "a.txt"]);
+        // Extension without case; a tie compares the name.
+        sort_entries(&mut v, key(1, true));
+        assert_eq!(names(&v), ["lib", "src", "file2.rs", "a.txt", "file10.TXT"]);
+        // Size by bytes, ties by name.
+        sort_entries(&mut v, key(2, false));
+        assert_eq!(names(&v), ["src", "lib", "file2.rs", "file10.TXT", "a.txt"]);
+    }
+
+    #[test]
+    fn header_sort_keeps_the_selection_by_name() {
+        let mut st = State {
+            rev: "HEAD".into(),
+            tree: String::new(),
+            levels: [(
+                String::new(),
+                vec![
+                    e("b", EntryKind::File, false),
+                    e("a", EntryKind::File, false),
+                    e("c", EntryKind::File, false),
+                ],
+            )]
+            .into(),
+            expanded: BTreeSet::new(),
+            nodes: Vec::new(),
+            dir: String::new(),
+            shown: Vec::new(),
+            sort: None,
+            selection: Selection::default(),
+            marked: None,
+        };
+        st.reshow();
+        st.selection.set([0, 2], Some(2));
+        st.sort_by_header(0);
+        let names: Vec<&str> = st.listed().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(st.selection.to_vec(), [1, 2]);
+        assert_eq!(st.selection.current(), Some(2));
+        st.sort_by_header(0);
+        assert_eq!(st.sort.map(|k| k.ascending), Some(false));
+        assert_eq!(st.selection.to_vec(), [0, 1]);
+        assert_eq!(st.selection.current(), Some(0));
     }
 
     fn row(path: &str, depth: usize, has_children: bool) -> (String, usize, bool) {

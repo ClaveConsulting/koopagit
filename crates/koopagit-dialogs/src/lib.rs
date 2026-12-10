@@ -17,6 +17,7 @@ pub mod export;
 pub mod filediff;
 pub mod filelist;
 pub mod filelist_actions;
+pub mod filelist_columns;
 pub mod filelist_menu;
 pub mod fileops;
 pub mod format;

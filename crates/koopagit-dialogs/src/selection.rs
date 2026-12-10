@@ -170,6 +170,17 @@ impl Selection {
         self.toggled = false;
     }
 
+    /// Replaces the selection, e.g. after the rows moved (a header sort).
+    /// The anchor follows the current row.
+    pub fn set(&mut self, rows: impl IntoIterator<Item = usize>, current: Option<usize>) {
+        self.set_rows(0..0);
+        for row in rows {
+            self.insert(row..row + 1);
+        }
+        self.current = current;
+        self.anchor = current;
+    }
+
     /// Ctrl/Cmd+A.
     pub fn select_all(&mut self, len: usize) {
         self.set_rows(0..len);
