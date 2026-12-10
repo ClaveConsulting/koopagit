@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! koopagit-shell menu [--extended] [--background <dir>] [-- <paths...>]
+//! koopagit-shell menu [--extended] [--background <dir>] --stdin
 //! koopagit-shell status <paths...>
 //! koopagit-shell status --stdin
 //! koopagit-shell invoke <action> [args...]
@@ -13,9 +14,9 @@
 //! overlay applies; the path's raw bytes, then one NUL byte and no newline),
 //! and `invoke` performs the `invoke` array of a menu item.
 //!
-//! With --stdin, paths are read from standard input, separated by NUL when the
-//! input contains one, else by newlines. Without it, `status` never reads
-//! standard input.
+//! With --stdin, `status` and `menu` read their paths from standard input,
+//! separated by NUL when the input contains one, else by newlines. Without it,
+//! neither reads standard input.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -28,14 +29,15 @@ use koopagit_shell::overlay::{OverlaySettings, overlays_for_paths};
 
 const USAGE: &str = "usage:
   koopagit-shell menu [--extended] [--background <dir>] [-- <paths...>]
+  koopagit-shell menu [--extended] [--background <dir>] --stdin
   koopagit-shell status <paths...>    (prints <id>\t<path>\0 records)
   koopagit-shell status --stdin
   koopagit-shell invoke <launch|merge-viewer|remember-diff|forget-diff> [args...]
   koopagit-shell --help
 
-With --stdin, paths are read from standard input, separated by NUL when the input contains one, else by newlines.";
+With --stdin, `status` and `menu` read their paths from standard input, separated by NUL when the input contains one, else by newlines.";
 
-/// Splits a `status --stdin` path list: by NUL when the input holds one, else
+/// Splits a `--stdin` path list: by NUL when the input holds one, else
 /// by newlines (dropping a `\r` before each). Empty entries are skipped.
 fn split_path_list(input: &[u8]) -> Vec<OsString> {
     let entries: Vec<&[u8]> = if input.contains(&0) {
@@ -53,6 +55,17 @@ fn split_path_list(input: &[u8]) -> Vec<OsString> {
         .collect()
 }
 
+/// Reads a `--stdin` path list, printing the error and returning `None` when
+/// standard input cannot be read.
+fn read_stdin_paths() -> Option<Vec<OsString>> {
+    let mut input = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
+        eprintln!("koopagit-shell: cannot read standard input: {e}");
+        return None;
+    }
+    Some(split_path_list(&input))
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
@@ -68,15 +81,24 @@ fn main() -> ExitCode {
         "menu" => {
             let mut extended = false;
             let mut background = None;
+            let mut from_stdin = false;
             let mut paths = Vec::new();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.to_str() {
                     Some("--extended") => extended = true,
                     Some("--background") => background = it.next().map(PathBuf::from),
+                    Some("--stdin") => from_stdin = true,
                     Some("--") => paths.extend(it.by_ref().map(PathBuf::from)),
                     _ => paths.push(PathBuf::from(a)),
                 }
+            }
+            if from_stdin {
+                // Path arguments are ignored with --stdin, as `status --stdin` does.
+                let Some(names) = read_stdin_paths() else {
+                    return ExitCode::FAILURE;
+                };
+                paths = names.into_iter().map(PathBuf::from).collect();
             }
             let menu = actions::query_menu(&paths, background.as_deref(), extended, &settings);
             println!("{}", actions::menu_json(&menu));
@@ -84,12 +106,10 @@ fn main() -> ExitCode {
         }
         "status" => {
             let names: Vec<OsString> = if rest.first().is_some_and(|a| a == "--stdin") {
-                let mut input = Vec::new();
-                if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-                    eprintln!("koopagit-shell: cannot read standard input: {e}");
+                let Some(names) = read_stdin_paths() else {
                     return ExitCode::FAILURE;
-                }
-                split_path_list(&input)
+                };
+                names
             } else {
                 rest.to_vec()
             };

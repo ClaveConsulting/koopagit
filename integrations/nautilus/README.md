@@ -20,6 +20,15 @@ nautilus -q
 found via `KOOPAGIT_PROC` / `KOOPAGIT_MERGE`. `koopagit-askpass` must sit next to
 `koopagit-proc` (or be named by `KOOPAGIT_ASKPASS`) for git to ask for credentials. Set `KOOPAGIT_SHELL` if the helper is not on Nautilus's PATH.
 
+## Tests
+
+The script has standard-library unit tests that stub Nautilus and GLib. Run
+them from the repository root:
+
+```sh
+python3 -m unittest discover -s integrations/nautilus
+```
+
 ## Differences from Explorer
 
 See `docs/divergences.md`: Nautilus shows emblems (several may stack, we add

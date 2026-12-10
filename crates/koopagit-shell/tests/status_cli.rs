@@ -224,3 +224,69 @@ fn status_survives_a_non_utf8_name() {
         assert_eq!(records[2], record("normal", &paths[2]), "{via_stdin}");
     }
 }
+
+#[test]
+fn menu_reads_paths_from_stdin() {
+    let f = fixture();
+    let names: Vec<String> = f.paths.iter().map(|p| p.display().to_string()).collect();
+    let with_args = |pre: &[&str]| {
+        let mut args: Vec<&str> = vec!["menu"];
+        args.extend_from_slice(pre);
+        args.push("--");
+        args.extend(names.iter().map(String::as_str));
+        stdout(&run(&f, &args, None))
+    };
+    let plain = with_args(&[]);
+    let extended = with_args(&["--extended"]);
+    assert!(plain.starts_with('{'), "{plain}");
+    assert_ne!(plain, extended);
+
+    let nul: String = names.iter().map(|n| format!("{n}\0")).collect();
+    let lines: String = names.iter().map(|n| format!("{n}\n")).collect();
+    for input in [&nul, &lines] {
+        let out = run(
+            &f,
+            &["menu", "--stdin", "ignored-arg"],
+            Some(input.as_bytes()),
+        );
+        assert_eq!(stdout(&out), plain, "input {input:?}");
+        let out = run(
+            &f,
+            &["menu", "--stdin", "--", "ignored-arg"],
+            Some(input.as_bytes()),
+        );
+        assert_eq!(stdout(&out), plain, "input {input:?}");
+        for args in [
+            ["menu", "--extended", "--stdin"],
+            ["menu", "--stdin", "--extended"],
+        ] {
+            let out = run(&f, &args, Some(input.as_bytes()));
+            assert_eq!(stdout(&out), extended, "{args:?} input {input:?}");
+        }
+    }
+}
+
+#[test]
+fn menu_without_stdin_flag_never_reads_stdin() {
+    let f = fixture();
+    let name = f.paths[0].display().to_string();
+    let expected = stdout(&run(&f, &["menu", "--", &name], None));
+    // Paths on stdin are ignored without --stdin.
+    let other = f.paths[2].display().to_string();
+    let out = run(&f, &["menu", "--", &name], Some(other.as_bytes()));
+    assert_eq!(stdout(&out), expected);
+}
+
+#[test]
+fn help_mentions_menu_stdin() {
+    let f = fixture();
+    let text = stdout(&run(&f, &["--help"], None));
+    assert!(
+        text.contains("koopagit-shell menu [--extended] [--background <dir>] --stdin"),
+        "{text}"
+    );
+    assert!(
+        text.contains("With --stdin, `status` and `menu` read their paths from standard input"),
+        "{text}"
+    );
+}

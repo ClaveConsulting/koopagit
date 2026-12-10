@@ -16,6 +16,8 @@ building from source; see the [README](README.md).
   separated by NUL when the input contains one, else by newlines, so callers
   are not limited by the command-line length. `koopagit-shell --help` prints
   the usage.
+- `koopagit-shell menu --stdin` reads the selected paths from standard input
+  with the same separator rule, so a selection of any size gets a context menu.
 
 ### Changed
 
@@ -24,5 +26,15 @@ building from source; see the [README](README.md).
   are no longer listed file by file. The context menu takes a folder's status
   from the index instead of a full recursive status, so a folder with only
   added files gets the same entries as any versioned folder.
+
+### Fixed
+
+- Nautilus loads emblems in the background, one helper run per folder, so a
+  slow status no longer freezes the window. Its status cache is bounded, and a
+  failed or timed-out status is not retried for 30 seconds. Folders and
+  selections of any size get emblems and menus.
+- Finder stops a hung helper after a deadline (5 seconds for the menu, 10 for
+  status), keeps a bounded status cache, sends folders and selections of any
+  size on standard input, and clears a badge whose file no longer has one.
 
 [Unreleased]: https://github.com/ClaveConsulting/koopagit/commits/main

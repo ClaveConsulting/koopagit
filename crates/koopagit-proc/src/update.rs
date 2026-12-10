@@ -764,10 +764,15 @@ mod tests {
         let exe = Path::new("/Applications/KoopaGit.app/Contents/MacOS/koopagit-proc");
         let wrapper =
             |app: &str| format!("#!/bin/sh\nexec \"{app}/Contents/MacOS/koopagit-proc\" \"$@\"\n");
-        let read = |f: &Path| match f.to_str()? {
-            "/other/koopagit" => Some(wrapper("/Users/u/Applications/KoopaGit.app")),
-            "/first/koopagit" | "/second/koopagit" => Some(wrapper("/Applications/KoopaGit.app")),
-            _ => None,
+        // Compare as paths: `Path::join` puts `\` between parts on Windows.
+        let read = |f: &Path| {
+            if f == p("/other").join("koopagit") {
+                Some(wrapper("/Users/u/Applications/KoopaGit.app"))
+            } else if f == p("/first").join("koopagit") || f == p("/second").join("koopagit") {
+                Some(wrapper("/Applications/KoopaGit.app"))
+            } else {
+                None
+            }
         };
         let dirs = [p("/none"), p("/other"), p("/first"), p("/second")];
         assert_eq!(command_folder(&dirs, exe, read), Some(p("/first")));
