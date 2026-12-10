@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
 use koopagit_core::launcher::Invocation;
+use koopagit_core::mergeargs::{MergeArgs, MergeMode};
 use koopagit_core::settings::Settings;
 use koopagit_core::subdiff;
 use koopagit_core::tools::{self, Tool};
@@ -568,80 +569,108 @@ pub fn blame(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     Ok(0)
 }
 
-/// Entry point of the `koopagit-merge` binary (TortoiseGitMerge command line):
-/// `/base: /mine: [/theirs: /merged:] /basename: /minename: /theirsname:
-/// /mergedname: /line: /diff:<patch>`.
-pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
-    let p = |k: &str| inv.get_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let name = |k: &str, file: &Option<PathBuf>| {
-        inv.get(k)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
+/// `IDS_COMMANDLINEHELP`, shown by `/?` and `/help`.
+pub const HELP_TEXT: &str = "Valid command line options are:
+/base:<path to base file>
+/basename:<name to show on the view title>
+/theirs:<path to their file>
+/theirsname:<name to show on the view title>
+/mine:<path to your file>
+/minename:<name to show on the view title>
+/merged:<path to resulting merged file>
+/mergedname:<name to show on the view title>
+/diff:<path to unified diff file>
+/patchpath:<path to folder>
+/saverequired
+/saverequiredonconflicts
+/oneway <forces the one-way view>
+/line:<line number to jump to>";
+
+const USAGE: &str = "Usage: koopagit-merge /base:<file> /mine:<file> [/theirs:<file> /merged:<file>]\n       koopagit-merge /diff:<patchfile>";
+
+/// A patch file's text for display: decoded like KoopaGitMerge's files
+/// (UTF-8, else Windows-1252; UTF-16 and UTF-32 by their BOM).
+pub fn decode_patch(bytes: &[u8]) -> String {
+    let file = koopagit_core::textfile::TextFile::load(bytes);
+    file.lines
+        .iter()
+        .map(|l| format!("{}{}", l.text, l.eol.as_str()))
+        .collect()
+}
+
+/// Entry point of the `koopagit-merge` binary (TortoiseGitMerge command line,
+/// read by [`koopagit_core::mergeargs::parse`]). The result is the exit code.
+pub fn merge_app(args: &MergeArgs) -> DialogResult<i32> {
+    let name = |given: &Option<String>, file: &Option<PathBuf>| {
+        given
+            .clone()
             .or_else(|| file.as_ref().map(|f| f.display().to_string()))
             .unwrap_or_default()
     };
-    let (base, mine, theirs, merged) = (p("base"), p("mine"), p("theirs"), p("merged"));
-    let patch = p("diff").or_else(|| p("patchfile"));
+    let mode = args.mode();
+    if mode == MergeMode::Help {
+        msgbox::info("KoopaGitMerge", HELP_TEXT);
+        return Ok(0);
+    }
+    let (base, mine, theirs) = (&args.base, &args.mine, &args.theirs);
+    let patch = match &mode {
+        MergeMode::ShowPatch { diff }
+        | MergeMode::ReviewPatch {
+            diff: Some(diff), ..
+        } => Some(diff.clone()),
+        _ => None,
+    };
     // Keep the sessions of the inputs alive while they are shown, and delete
     // the inputs in the temp directory (and the others with the switch) on close.
     let root = tools::temp_dir();
-    let _claims: Vec<_> = [&base, &mine, &theirs, &patch]
+    let _claims: Vec<_> = [base, mine, theirs, &patch]
         .into_iter()
         .flatten()
         .filter_map(|f| koopagit_core::tempfiles::claim(&root, f))
         .collect();
-    let cleanup = delete_on_close(
-        &root,
-        &[&base, &mine, &theirs],
-        &patch,
-        inv.has("deletebasetheirsmineonclose"),
-    );
+    let cleanup = delete_on_close(&root, &[base, mine, theirs], &patch, args.delete_on_close);
     let remove = |files: &[PathBuf]| {
         for f in files {
             let _ = std::fs::remove_file(f);
         }
     };
     if let Some(patch) = patch {
-        let title = inv
-            .get("title")
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
+        let title = args
+            .title
+            .clone()
             .unwrap_or_else(|| patch.display().to_string());
-        let res = std::fs::read_to_string(&patch)
+        let res = std::fs::read(&patch)
             .map_err(Into::into)
-            .and_then(|text| viewers::run_udiff(&title, &text));
+            .and_then(|bytes| viewers::run_udiff(&title, &decode_patch(&bytes)));
         remove(&cleanup);
         res?;
         return Ok(0);
     }
-    if let Some(merged) = merged {
-        return viewers::run_conflict(ConflictArgs {
-            theirs_title: name("theirsname", &theirs),
-            mine_title: name("minename", &mine),
-            merged_title: name("mergedname", &Some(merged.clone())),
-            merged,
-            cleanup,
-        });
-    }
-    match (base, mine) {
-        (Some(b), Some(m)) => {
-            let line = inv.get_long("line").and_then(|l| usize::try_from(l).ok());
+    match (mode, base, mine) {
+        (MergeMode::ThreeWay, _, _) if args.merged.is_some() => {
+            let merged = args.merged.clone().unwrap_or_default();
+            viewers::run_conflict(ConflictArgs {
+                theirs_title: name(&args.theirs_name, theirs),
+                mine_title: name(&args.mine_name, mine),
+                merged_title: name(&args.merged_name, &Some(merged.clone())),
+                merged,
+                cleanup,
+            })
+        }
+        (MergeMode::ThreeWay | MergeMode::TwoWay, Some(b), Some(m)) => {
             let res = viewers::run_diff(
-                &b,
-                &m,
-                &name("basename", &Some(b.clone())),
-                &name("minename", &Some(m.clone())),
-                line,
+                b,
+                m,
+                &name(&args.base_name, base),
+                &name(&args.mine_name, mine),
+                args.line,
             );
             remove(&cleanup);
             res?;
             Ok(0)
         }
         _ => {
-            msgbox::info(
-                "KoopaGitMerge",
-                "Usage: koopagit-merge /base:<file> /mine:<file> [/theirs:<file> /merged:<file>]\n       koopagit-merge /diff:<patchfile>",
-            );
+            msgbox::info("KoopaGitMerge", USAGE);
             Ok(1)
         }
     }
@@ -725,6 +754,24 @@ mod tests {
         // A gitlink path without /submodule (a deleted submodule).
         assert_eq!(diff_route(false, false, || true), DiffRoute::Submodule);
         assert_eq!(diff_route(false, false, || false), DiffRoute::File);
+    }
+
+    #[test]
+    fn a_patch_that_is_not_utf8_is_shown() {
+        assert_eq!(
+            decode_patch(b"+caf\xe9 \xff\n-x\r\n"),
+            "+caf\u{e9} \u{ff}\n-x\r\n"
+        );
+        assert_eq!(decode_patch(b"+a\n+b"), "+a\n+b");
+    }
+
+    #[test]
+    fn help_text_lists_upstreams_switches() {
+        assert!(
+            HELP_TEXT.starts_with("Valid command line options are:\n/base:<path to base file>")
+        );
+        assert!(HELP_TEXT.ends_with("/line:<line number to jump to>"));
+        assert_eq!(HELP_TEXT.lines().count(), 15);
     }
 
     #[test]
