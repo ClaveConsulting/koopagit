@@ -25,8 +25,11 @@ builds. `conflict::Choice`, `chosen`, `render` and `viewers::merge_files` stay u
   `conflict::terminated` still adds the usual terminator to such a line when lines follow it.
 - Undo steps record per-chunk splices (the lines replaced and their replacements), not whole
   chunk copies, so one typed character in a large unchanged chunk costs one line.
-- `replace` takes the caret before the edit as a fourth parameter, since the step records it.
-  Block commands record the start of the first chunk they change as the caret before and after.
+- `replace` and the block commands take the caret before the edit as their last parameter, since
+  the step records it. A block command's caret after is the start of the first chunk it changed.
+- A conflicted line is `MLine::Conflicted { row }`: the chunk row it was made for. Markers write
+  the mine and theirs lines of that row, so an edit that moves the line inside its chunk does not
+  pair it with other lines or drop one (found in review).
 - `to_bytes(false)` writes a conflicted line left over as an empty line (it acts as one).
 - "An edited line keeps its terminator": when a line is split, the line holding the old line's
   end keeps its terminator and the lines before it get the usual one, so Enter at the end of a

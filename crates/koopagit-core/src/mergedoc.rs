@@ -19,8 +19,10 @@ pub enum MLine {
     /// A line of text. `edited` is set when the user typed on it; its bytes
     /// are then the UTF-8 of `line.text`.
     Text { line: Line, edited: bool },
-    /// A row of an unresolved conflict. It acts as an empty line.
-    Conflicted,
+    /// A row of an unresolved conflict. It acts as an empty line. `row` is
+    /// the chunk row it was made for: its mine and theirs lines are the ones
+    /// written between conflict markers, wherever edits have moved it.
+    Conflicted { row: usize },
 }
 
 impl MLine {
@@ -28,12 +30,12 @@ impl MLine {
     pub fn text(&self) -> &str {
         match self {
             MLine::Text { line, .. } => &line.text,
-            MLine::Conflicted => "",
+            MLine::Conflicted { .. } => "",
         }
     }
 
     pub fn is_conflicted(&self) -> bool {
-        matches!(self, MLine::Conflicted)
+        matches!(self, MLine::Conflicted { .. })
     }
 }
 
@@ -222,9 +224,9 @@ impl MergeDoc {
                     doc.side_lines(c, Side::Mine, 0..usize::MAX)
                 }
                 ChunkKind::Theirs => doc.side_lines(c, Side::Theirs, 0..usize::MAX),
-                ChunkKind::Conflict => {
-                    vec![MLine::Conflicted; ch.mine.len().max(ch.theirs.len())]
-                }
+                ChunkKind::Conflict => (0..ch.mine.len().max(ch.theirs.len()))
+                    .map(|row| MLine::Conflicted { row })
+                    .collect(),
             };
             doc.merged.push(lines);
         }
@@ -423,7 +425,7 @@ impl MergeDoc {
         let last_old = self.merged_line(to.line).clone();
         let end_eol = match &last_old {
             MLine::Text { line, .. } => line.eol,
-            MLine::Conflicted => self.usual,
+            MLine::Conflicted { .. } => self.usual,
         };
         let keeps = |old: &MLine, text: &str, eol: Eol| matches!(old, MLine::Text { line, .. } if line.text == text && line.eol == eol);
         let mut first_kept = false;
@@ -486,16 +488,18 @@ impl MergeDoc {
         }
     }
 
-    /// Replaces the merged lines of `chunk` by the side's lines. One undo step.
-    pub fn use_block(&mut self, chunk: usize, how: Use) {
+    /// Replaces the merged lines of `chunk` by the side's lines. One undo
+    /// step, which records `caret` as the caret before it.
+    pub fn use_block(&mut self, chunk: usize, how: Use, caret: Pos) {
         let new = self.use_lines(chunk, how, 0..usize::MAX);
         let splices = self.whole(chunk, new).into_iter().collect();
-        self.push_block_step(splices);
+        self.push_block_step(splices, caret);
     }
 
     /// For each chunk the rows touch, replaces the merged lines on the
-    /// selected rows by the side's lines on the same rows. One undo step.
-    pub fn use_rows(&mut self, rows: Range<usize>, how: Use) {
+    /// selected rows by the side's lines on the same rows. One undo step,
+    /// which records `caret` as the caret before it.
+    pub fn use_rows(&mut self, rows: Range<usize>, how: Use, caret: Pos) {
         let rows = rows.start..rows.end.min(self.row_count());
         if rows.is_empty() {
             return;
@@ -517,18 +521,19 @@ impl MergeDoc {
                 });
             }
         }
-        self.push_block_step(splices);
+        self.push_block_step(splices, caret);
     }
 
-    /// Takes one side's whole file: every chunk at once, one undo step.
-    pub fn use_file(&mut self, side: Side) {
+    /// Takes one side's whole file: every chunk at once, one undo step,
+    /// which records `caret` as the caret before it.
+    pub fn use_file(&mut self, side: Side, caret: Pos) {
         let splices = (0..self.chunks.len())
             .filter_map(|c| {
                 let new = self.side_lines(c, side, 0..usize::MAX);
                 self.whole(c, new)
             })
             .collect();
-        self.push_block_step(splices);
+        self.push_block_step(splices, caret);
     }
 
     /// Undoes the last step; gives the caret from before it.
@@ -572,7 +577,8 @@ impl MergeDoc {
 
     /// The bytes of the merged result. With `markers`, each run of
     /// conflicted lines is written as `<<<<<<< .mine`, mine's lines on those
-    /// rows, `=======`, theirs' lines on those rows, `>>>>>>> .theirs`;
+    /// rows (the rows the lines were made for), `=======`, theirs' lines on
+    /// those rows, `>>>>>>> .theirs`;
     /// without, a conflicted line is an empty line.
     pub fn to_bytes(&self, markers: bool) -> Result<Vec<u8>, SaveError> {
         if let Some(r) = self.read_only {
@@ -596,11 +602,16 @@ impl MergeDoc {
                 let end = k + merged[k..].iter().take_while(|l| l.is_conflicted()).count();
                 if markers {
                     let text = |side| {
-                        self.side_lines(c, side, k..end)
-                            .into_iter()
+                        merged[k..end]
+                            .iter()
+                            .filter_map(|l| match l {
+                                MLine::Conflicted { row } => Some(*row),
+                                MLine::Text { .. } => None,
+                            })
+                            .flat_map(move |row| self.side_lines(c, side, row..row + 1))
                             .filter_map(|l| match l {
                                 MLine::Text { line, .. } => Some(line),
-                                MLine::Conflicted => None,
+                                MLine::Conflicted { .. } => None,
                             })
                     };
                     lines.push(marker("<<<<<<< .mine"));
@@ -684,17 +695,17 @@ impl MergeDoc {
         })
     }
 
-    /// Applies a block command's splices as one step; the caret before and
-    /// after is the start of the first splice.
-    fn push_block_step(&mut self, splices: Vec<Splice>) {
+    /// Applies a block command's splices as one step; the caret after it is
+    /// the start of the first splice.
+    fn push_block_step(&mut self, splices: Vec<Splice>, caret: Pos) {
         let Some(first) = splices.first() else {
             return;
         };
-        let pos = Pos {
+        let after = Pos {
             line: self.line_starts[first.chunk] + first.at,
             ch: 0,
         };
-        self.push_step(splices, pos, pos);
+        self.push_step(splices, caret, after);
     }
 
     /// Applies `splices` and records them as a new undo step.
@@ -756,7 +767,7 @@ mod tests {
     fn texts(d: &MergeDoc) -> Vec<String> {
         (0..d.merged_len())
             .map(|i| match d.merged_line(i) {
-                MLine::Conflicted => "?".to_owned(),
+                MLine::Conflicted { .. } => "?".to_owned(),
                 l => l.text().to_owned(),
             })
             .collect()
@@ -835,7 +846,7 @@ mod tests {
             (Use::MineBeforeTheirs, vec!["D1", "D2", "X"]),
             (Use::TheirsBeforeMine, vec!["X", "D1", "D2"]),
         ] {
-            d.use_block(3, how);
+            d.use_block(3, how, Pos::default());
             let got: Vec<&str> = d.merged(3).iter().map(|l| l.text()).collect();
             assert_eq!(got, want, "{how:?}");
             assert!(d.is_resolved(3) && !d.has_conflicts());
@@ -844,7 +855,7 @@ mod tests {
         }
         assert_eq!(text(&d, false), "a\nB\nc\nX\nD1\nD2\ne\nF\ng\nh\n");
         // Use theirs on a mine-only chunk.
-        d.use_block(1, Use::Theirs);
+        d.use_block(1, Use::Theirs, Pos::default());
         assert_eq!(d.merged(1)[0].text(), "b");
     }
 
@@ -852,7 +863,7 @@ mod tests {
     fn block_commands_on_rows_across_two_chunks() {
         let mut d = doc();
         // Rows 1..4: the mine chunk, c and the conflict's first row.
-        d.use_rows(1..4, Use::Theirs);
+        d.use_rows(1..4, Use::Theirs, p(2, 1));
         assert_eq!(texts(&d), ["a", "b", "c", "X", "?", "e", "F", "g", "h"]);
         assert!(!d.is_resolved(3));
         // The conflicted line left is written with the lines of its own row.
@@ -860,12 +871,14 @@ mod tests {
             text(&d, true),
             "a\nb\nc\nX\n<<<<<<< .mine\nD2\n=======\n>>>>>>> .theirs\ne\nF\ng\nh\n"
         );
-        // One undo step for the whole selection.
-        assert_eq!(d.undo(), Some(Pos { line: 1, ch: 0 }));
+        // One undo step for the whole selection; it restores the caret.
+        assert_eq!(d.undo(), Some(p(2, 1)));
+        assert_eq!(d.redo(), Some(p(1, 0)));
+        assert_eq!(d.undo(), Some(p(2, 1)));
         assert_eq!(texts(&d), ["a", "B", "c", "?", "?", "e", "F", "g", "h"]);
         assert!(!d.can_undo());
         // Both sides, in order, on the conflict's rows and the row after.
-        d.use_rows(3..6, Use::TheirsBeforeMine);
+        d.use_rows(3..6, Use::TheirsBeforeMine, Pos::default());
         assert_eq!(
             texts(&d),
             ["a", "B", "c", "X", "D1", "D2", "e", "e", "F", "g", "h"]
@@ -876,25 +889,28 @@ mod tests {
     #[test]
     fn whole_file_commands_take_one_side() {
         let mut d = doc();
-        d.use_file(Side::Theirs);
+        d.use_file(Side::Theirs, p(6, 1));
         assert_eq!(d.to_bytes(false).unwrap(), THEIRS);
         assert!(!d.has_conflicts());
-        d.use_file(Side::Mine);
+        d.use_file(Side::Mine, p(0, 1));
         assert_eq!(d.to_bytes(false).unwrap(), MINE);
-        // The caret goes to the first chunk the command changed.
-        assert_eq!(d.undo(), Some(Pos { line: 1, ch: 0 }));
+        // Undo restores the caret from before; redo goes to the first chunk
+        // the command changed.
+        assert_eq!(d.undo(), Some(p(0, 1)));
         assert_eq!(d.to_bytes(false).unwrap(), THEIRS);
-        assert_eq!(d.undo(), Some(Pos { line: 1, ch: 0 }));
+        assert_eq!(d.undo(), Some(p(6, 1)));
+        assert_eq!(d.redo(), Some(p(1, 0)));
+        d.undo();
         assert!(d.has_conflicts() && !d.can_undo());
     }
 
     #[test]
     fn undo_redo_and_modified() {
         let mut d = doc();
-        d.use_block(3, Use::Mine);
-        d.use_block(1, Use::Theirs);
+        d.use_block(3, Use::Mine, Pos::default());
+        d.use_block(1, Use::Theirs, p(5, 0));
         assert!(d.is_modified());
-        assert_eq!(d.undo(), Some(Pos { line: 1, ch: 0 }));
+        assert_eq!(d.undo(), Some(p(5, 0)));
         assert_eq!(d.merged(1)[0].text(), "B");
         assert!(d.can_redo());
         assert_eq!(d.redo(), Some(Pos { line: 1, ch: 0 }));
@@ -913,12 +929,12 @@ mod tests {
         d.redo();
         d.undo();
         assert!(d.can_redo());
-        d.use_block(1, Use::MineBeforeTheirs);
+        d.use_block(1, Use::MineBeforeTheirs, Pos::default());
         assert!(!d.can_redo());
         assert!(d.is_modified());
         // A command that changes nothing is no step.
         let mut e = doc();
-        e.use_block(0, Use::Mine);
+        e.use_block(0, Use::Mine, Pos::default());
         assert!(!e.can_undo() && !e.is_modified());
     }
 
@@ -935,7 +951,7 @@ mod tests {
             d.to_bytes(false).unwrap(),
             b"\xEF\xBB\xBFcaf\xE9 \x80\r\ny\r\nend\r\n"
         );
-        d.use_file(Side::Mine);
+        d.use_file(Side::Mine, Pos::default());
         assert_eq!(d.to_bytes(false).unwrap(), mine);
     }
 
@@ -1024,7 +1040,7 @@ mod tests {
         assert_eq!(d.base.texts(), ["aé", "b", "z"]);
         assert_eq!(d.chunks()[1].base, 1..2);
         assert_eq!(d.usual_eol(), Eol::CrLf);
-        d.use_block(1, Use::TheirsBeforeMine);
+        d.use_block(1, Use::TheirsBeforeMine, Pos::default());
         assert_eq!(
             d.to_bytes(false).unwrap(),
             b"\xEF\xBB\xBFa\xE9\r\nt\r\nm\r\nz"
@@ -1146,6 +1162,26 @@ mod tests {
         d.undo();
         assert_eq!(d.merged_len(), 0);
         assert_eq!(d.to_bytes(false).unwrap(), b"");
+    }
+
+    #[test]
+    fn markers_keep_the_side_lines_of_a_conflicted_line_moved_by_an_edit() {
+        let mut d = MergeDoc::from_bytes(b"x\n", b"M1\nM2\n", b"T\n", &DiffOptions::default());
+        assert_eq!(texts(&d), ["?", "?"]);
+        // A line break typed on the first row moves the second row's line down.
+        d.replace(p(0, 0), p(0, 0), "x\n", p(0, 0));
+        assert_eq!(texts(&d), ["x", "", "?"]);
+        assert_eq!(
+            text(&d, true),
+            "x\n\n<<<<<<< .mine\nM2\n=======\n>>>>>>> .theirs\n"
+        );
+        // Deleting a typed line moves it back up; it still writes M2.
+        d.replace(p(0, 0), p(1, 0), "", p(0, 0));
+        assert_eq!(texts(&d), ["", "?"]);
+        assert_eq!(
+            text(&d, true),
+            "\n<<<<<<< .mine\nM2\n=======\n>>>>>>> .theirs\n"
+        );
     }
 
     #[test]
