@@ -734,9 +734,22 @@ fn run_external_merge(
             return 1;
         }
     };
-    let Ok(waiter) = koopagit_core::process::reap(child) else {
-        // The tool runs on, unwatched: its input files must stay.
-        return 0;
+    let waiter = match koopagit_core::process::reap(child) {
+        Ok(waiter) => waiter,
+        Err(e) => {
+            // The tool runs on, unwatched: its input files must stay.
+            msgbox::error(
+                "KoopaGit",
+                &format!(
+                    "Could not wait for the external merge program:\n{exe}\n\n{e}\n\nThe files {}.BASE, .LOCAL and .REMOTE stay next to the file, and it stays conflicted.",
+                    merged
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+            );
+            return 1;
+        }
     };
     let exit_ok = waiter
         .join()
