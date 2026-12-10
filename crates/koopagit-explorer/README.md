@@ -20,11 +20,32 @@ koopagit-askpass.exe     credential prompt git and ssh run (next to koopagit-pro
 icons\<Name>Icon.ico     Conflict, Modified, Deleted, ReadOnly, Locked, Added, Normal, Ignored, Unversioned
 ```
 
+The icons come from `icons/` in the repository. `icons/generate.py` (Python 3
+standard library only) draws them from the Nautilus emblems' colours and
+writes them; `python3 icons/generate.py --check` exits 1 when a committed
+file differs from what it makes. `install.ps1` copies them next to the DLL.
+
 ## Register
 
-Edit the DLL path in `register.reg`, import it as administrator, then restart
-Explorer. The CLSIDs are KoopaGit's own (`{5e1a8f0X-...}`), so it can coexist
-with TortoiseGit. `unregister.reg` removes the same keys.
+The DLL writes and removes its own keys, with the path it was loaded from:
+
+- `regsvr32 koopagit_explorer.dll` registers it for every user (HKLM, as
+  administrator); `regsvr32 /u koopagit_explorer.dll` removes it.
+- `regsvr32 /n /i:user koopagit_explorer.dll` registers it for the current
+  user only (HKCU, no administrator rights);
+  `regsvr32 /u /n /i:user koopagit_explorer.dll` removes it.
+
+Restart Explorer afterwards (`install.ps1` does both). `install.ps1` registers
+per user when the install folder is under `%LOCALAPPDATA%` or
+`%USERPROFILE%`, or is writable and the installer does not run as
+administrator; it registers per machine otherwise, so an administrator's
+install into Program Files is for every user. The keys are listed in
+`src/registry.rs`: the ten COM classes, the context menu for `*`, `Directory`,
+`Directory\Background`, `Drive`, `Folder`, `lnkfile`, `InternetShortcut`,
+`LibraryFolder` and `LibraryFolder\background`, the nine overlay identifiers
+and the `Shell Extensions\Approved` values. Overlay identifiers under HKCU are
+not confirmed to work: Microsoft documents them only under HKLM. The CLSIDs
+are KoopaGit's own (`{5e1a8f0X-...}`), so it can coexist with TortoiseGit.
 
 ## Behaviour
 
@@ -41,5 +62,21 @@ with TortoiseGit. `unregister.reg` removes the same keys.
 - A panic in any COM method or DLL export returns `E_UNEXPECTED` (`DllMain`
   fails the load) instead of unwinding into Explorer. Programs started from
   the menu get `CREATE_NO_WINDOW`, so no console window opens.
+- `GetCommandString` gives each entry's help text for the status bar
+  (`GCS_HELPTEXTA`/`W`, "no description for this command is available" when
+  an entry has none) and its verb (`GCS_VERBA`/`W`): the label without `&`.
+  `InvokeCommand` accepts that verb, as ANSI `lpVerb` or Unicode `lpVerbW`.
+- Every inserted separator, item and popup carries a marker in `dwItemData`.
+  When the menu already holds one (a folder matches both `Directory` and
+  `Folder`), the menu is not added again.
+- A shortcut's verbs-only menu (`CMF_VERBSONLY`, one `.lnk`) shows entries
+  only when the shortcut's target is inside a working tree.
+- The folder-background path has no 260-character limit.
+- When Explorer did not load an overlay handler (it loads only 15 in all),
+  that slot falls back one step as upstream: Added, Deleted and Conflict show
+  Modified, and Modified shows Normal. A skip-worktree file whose Locked slot
+  is not loaded shows ReadOnly when it is also assume-valid and ReadOnly is
+  loaded, and Normal otherwise. A handler counts as loaded once Explorer
+  called its `GetOverlayInfo`.
 - Not implemented yet: Windows 11 `IExplorerCommand` menu, right-drag menu,
-  menu icons, `GetCommandString` help text.
+  menu icons.

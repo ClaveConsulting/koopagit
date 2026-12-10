@@ -10,9 +10,11 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+koopagit-shell.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 koopagit-core.workspace = true
-koopagit-shell.workspace = true
 # Needed by the `#[implement]` macro.
 windows-core = "0.101"
 windows = { version = "0.101", features = [
@@ -23,6 +25,8 @@ windows = { version = "0.101", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_SystemServices",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

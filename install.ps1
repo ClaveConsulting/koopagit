@@ -9,8 +9,10 @@ registers the experimental Explorer extension, and verifies the result.
 Choose the recommended setup to accept every default with one key press, or
 customize the install location and each option. Run it again to update.
 
-Building runs as you; only installing into Program Files and registering the
-Explorer extension ask for administrator rights (one UAC prompt).
+Building runs as you; only installing into Program Files asks for
+administrator rights (one UAC prompt). The Explorer extension is registered
+for every user from Program Files, and only for you (no admin rights) from the
+"only for you" location.
 
 Outside a checkout it clones the sources into $env:KOOPAGIT_SRC (default:
 %LOCALAPPDATA%\KoopaGit\src), so it also works as
@@ -37,6 +39,8 @@ param(
     [string]$Dest = "$env:ProgramFiles\KoopaGit",
     # Internal: the step run in the elevated process (install | uninstall).
     [string]$ElevatedStep = '',
+    # Internal: who the elevated step registers the Explorer extension for (machine | user).
+    [string]$RegisterScope = 'machine',
     [string]$Source = '',
     [string]$Log = ''
 )
@@ -203,6 +207,14 @@ function Join-Arguments([string[]]$Arguments) {
         }) -join ' '
 }
 
+# Run regsvr32 and wait for it. It is a GUI program, so Invoke-Native would
+# not wait; /s keeps it from showing a message box.
+function Invoke-Regsvr32([string[]]$Arguments) {
+    Write-Host "    > regsvr32 $($Arguments -join ' ')" -ForegroundColor DarkGray
+    $p = Start-Process regsvr32.exe -ArgumentList (Join-Arguments $Arguments) -Wait -PassThru -WindowStyle Hidden
+    if ($p.ExitCode -ne 0) { Fail "regsvr32 failed (exit code $($p.ExitCode))" }
+}
+
 # Run a native command, show it, and fail on a non-zero exit code.
 function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     Write-Host "    > $Exe $($Arguments -join ' ')" -ForegroundColor DarkGray
@@ -313,15 +325,34 @@ function Test-Checkout($dir) {
     $dir -and (Test-Path (Join-Path $dir 'Cargo.toml')) -and (Test-Path (Join-Path $dir 'crates\koopagit-proc'))
 }
 
+# Whether this process can write into $dir. A folder created for the test is
+# removed again.
 function Test-Writable($dir) {
+    $created = -not (Test-Path $dir)
     try {
-        New-Item -ItemType Directory -Force $dir | Out-Null
+        New-Item -ItemType Directory -Force $dir -ErrorAction Stop | Out-Null
         $probe = Join-Path $dir '.koopagit-write-test'
         Set-Content $probe '' -ErrorAction Stop
         Remove-Item $probe
         return $true
     } catch { return $false }
+    finally { if ($created) { Remove-Item $dir -Force -ErrorAction SilentlyContinue } }
 }
+
+# Who the Explorer extension is registered for: 'user' (HKCU, no admin rights)
+# when $dest is the person's own folder or writable without admin rights,
+# 'machine' (HKLM) otherwise.
+function Get-RegisterScope([string]$dest) {
+    $full = [IO.Path]::GetFullPath($dest)
+    foreach ($own in $env:LOCALAPPDATA, $env:USERPROFILE) {
+        if ($own -and $full.StartsWith($own.TrimEnd('\') + '\', 'OrdinalIgnoreCase')) { return 'user' }
+    }
+    if (-not (Test-Admin) -and (Test-Writable $dest)) { return 'user' }
+    return 'machine'
+}
+
+function Test-UserRegistered { Test-Path "Registry::HKEY_CURRENT_USER\Software\Classes\CLSID\$MenuClsid" }
+function Test-MachineRegistered { Test-Path "Registry::HKEY_LOCAL_MACHINE\Software\Classes\CLSID\$MenuClsid" }
 
 function Restart-Explorer {
     Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
@@ -399,37 +430,62 @@ function Get-KoopaGitFiles($dest) {
     }
 }
 
-function Install-Files($srcRoot, $dest, [bool]$register) {
+function Install-Files($srcRoot, $dest, [bool]$register, [string]$scope) {
     $bin = Join-Path $srcRoot 'target\release'
     New-Item -ItemType Directory -Force $dest | Out-Null
     foreach ($f in $Binaries) { Copy-Replacing (Join-Path $bin $f) (Join-Path $dest $f) }
     foreach ($f in $Binaries) {
         Get-ChildItem -LiteralPath $dest -Filter "$f.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
     }
+    # Overlay icons, also when the extension is not registered, so registering later finds them.
+    $icons = Join-Path $dest 'icons'
+    New-Item -ItemType Directory -Force $icons | Out-Null
+    Get-ChildItem (Join-Path $srcRoot 'crates\koopagit-explorer\icons') -Filter '*.ico' |
+        ForEach-Object { Copy-Replacing $_.FullName (Join-Path $icons $_.Name) }
+    foreach ($n in $OverlayIcons) {
+        Get-ChildItem -LiteralPath $icons -Filter "${n}Icon.ico.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     # `koopagit` command, like the macOS and Linux installs.
     Set-Content (Join-Path $dest 'koopagit.cmd') '@"%~dp0koopagit-proc.exe" %*' -Encoding ASCII
     Ok "Copied the program files to $dest"
 
     if ($register) {
-        # register.reg assumes C:\Program Files\KoopaGit; point it at $dest.
-        $reg = Get-Content (Join-Path $srcRoot 'crates\koopagit-explorer\register.reg') -Raw
-        $reg = $reg.Replace('C:\\Program Files\\KoopaGit', $dest.Replace('\', '\\'))
-        $tmp = Join-Path $env:TEMP 'koopagit-register.reg'
-        Set-Content $tmp $reg -Encoding Unicode
-        Invoke-Native reg.exe @('import', $tmp)
-        Remove-Item $tmp
-        Ok 'Registered the Explorer extension'
+        $dll = Join-Path $dest 'koopagit_explorer.dll'
+        if ($scope -eq 'user') {
+            Invoke-Regsvr32 @('/s', '/n', '/i:user', $dll)
+            Ok 'Registered the Explorer extension for you'
+            if (Test-MachineRegistered) {
+                Warn 'An earlier install registered the Explorer extension for all users; run this installer with -Uninstall as administrator to remove it.'
+            }
+        } else {
+            Invoke-Regsvr32 @('/s', $dll)
+            Ok 'Registered the Explorer extension for every user'
+        }
         Restart-Explorer
         Ok 'Restarted Explorer'
     }
 }
 
-function Uninstall-Files($srcRoot, $dest) {
-    if (Test-ExplorerRegistered) {
-        Invoke-Native reg.exe @('import', (Join-Path $srcRoot 'crates\koopagit-explorer\unregister.reg'))
-        Ok 'Unregistered the Explorer extension'
-        Restart-Explorer
+# Remove one scope's registration with the DLL in $dest. Returns whether it
+# was removed. A missing DLL is reported, and the uninstall goes on.
+function Unregister-Explorer($dest, [string]$scope) {
+    $registered = if ($scope -eq 'user') { Test-UserRegistered } else { Test-MachineRegistered }
+    if (-not $registered) { return $false }
+    $dll = Join-Path $dest 'koopagit_explorer.dll'
+    if (-not (Test-Path $dll)) {
+        Warn "Cannot unregister the Explorer extension: $dll is missing. Install KoopaGit again, then run -Uninstall."
+        return $false
     }
+    if ($scope -eq 'user') { Invoke-Regsvr32 @('/s', '/u', '/n', '/i:user', $dll) }
+    else { Invoke-Regsvr32 @('/s', '/u', $dll) }
+    Ok $(if ($scope -eq 'user') { 'Unregistered the Explorer extension for you' } else { 'Unregistered the Explorer extension for every user' })
+    return $true
+}
+
+# The uninstall step that may need admin rights: the every-user registration
+# and the files. The current user's registration is removed before it.
+function Uninstall-Files($srcRoot, $dest) {
+    if (Unregister-Explorer $dest 'machine') { Restart-Explorer }
     if (-not (Test-Path -LiteralPath $dest)) { return }
     $left = @()
     foreach ($p in @(Get-KoopaGitFiles $dest)) {
@@ -468,7 +524,7 @@ function Uninstall-Files($srcRoot, $dest) {
 # PowerShell (one UAC prompt) whose output is copied back here.
 function Invoke-Elevated([string]$stepName, [bool]$register) {
     if (Test-Admin) {
-        if ($stepName -eq 'install') { Install-Files $script:Src $script:Dest $register }
+        if ($stepName -eq 'install') { Install-Files $script:Src $script:Dest $register $script:Scope }
         else { Uninstall-Files $script:Src $script:Dest }
         return
     }
@@ -476,7 +532,7 @@ function Invoke-Elevated([string]$stepName, [bool]$register) {
     $exe = (Get-Process -Id $PID).Path
     $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$script:Src\install.ps1`" " +
         "-ElevatedStep $stepName -Source `"$script:Src`" -Dest `"$script:Dest`" -Log `"$logFile`""
-    if ($register) { $argLine += ' -Explorer' }
+    if ($register) { $argLine += " -Explorer -RegisterScope $script:Scope" }
     Note 'Windows asks for administrator rights (UAC) for this step.'
     try { $p = Start-Process $exe -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -PassThru }
     catch { Fail 'administrator rights were refused' }
@@ -494,7 +550,7 @@ if ($ElevatedStep) {
     if ($Log) { Start-Transcript -Path $Log -Force | Out-Null }
     $code = 0
     try {
-        if ($ElevatedStep -eq 'install') { Install-Files $Source $Dest ([bool]$Explorer) }
+        if ($ElevatedStep -eq 'install') { Install-Files $Source $Dest ([bool]$Explorer) $RegisterScope }
         elseif ($ElevatedStep -eq 'uninstall') { Uninstall-Files $Source $Dest }
     } catch {
         Bad $_.Exception.Message
@@ -614,8 +670,8 @@ function Show-Plan {
     Write-PlanRow 'Command' "koopagit (koopagit.cmd in the install folder)"
     Write-PlanRow 'PATH' $(if ($script:AddPath) { 'add the install folder to your PATH' } elseif (Test-OnUserPath $script:Dest) { 'already set' } else { 'leave alone' })
     Write-PlanRow 'Explorer' $(if ($script:Register) { 'register the extension (experimental; Explorer restarts)' } else { 'not registered (experimental)' })
-    if (-not (Test-Admin) -and ($script:Register -or $script:Dest -like "$env:ProgramFiles*")) {
-        Write-PlanRow 'Admin' 'one UAC prompt, for installing and registering'
+    if (-not (Test-Writable $script:Dest)) {
+        Write-PlanRow 'Admin' $(if ($script:Register) { 'one UAC prompt, for installing and registering' } else { 'one UAC prompt, for installing' })
     }
     Write-PlanRow 'Source' $(if (Test-Checkout $script:Src) { Format-Path $script:Src } else { "download to $(Format-Path $script:Src)" })
 }
@@ -802,8 +858,9 @@ function Invoke-Install {
 
     # 5. Install
     Show-Screen 5 'Installing'
-    $needAdmin = $script:Register -or -not (Test-Writable $script:Dest)
-    if ($needAdmin) { Invoke-Elevated 'install' $script:Register } else { Install-Files $script:Src $script:Dest $script:Register }
+    $script:Scope = Get-RegisterScope $script:Dest
+    $needAdmin = -not (Test-Writable $script:Dest)
+    if ($needAdmin) { Invoke-Elevated 'install' $script:Register } else { Install-Files $script:Src $script:Dest $script:Register $script:Scope }
     if ($script:AddPath) { Add-UserPath $script:Dest }
 
     # 6. Finish
@@ -844,7 +901,7 @@ function Invoke-Uninstall {
     if (Test-ExplorerRegistered) { Info 'The Explorer extension' }
     Write-Host ''
     if ((Select-Menu 1 @('Remove KoopaGit|', 'Cancel|')) -ne 1) { return }
-    if (-not (Test-Checkout $script:Src)) { Fail 'run the uninstaller from a KoopaGit checkout (it needs unregister.reg)' }
+    if (-not (Test-Checkout $script:Src)) { Fail 'run the uninstaller from a KoopaGit checkout' }
     $settings = Join-Path $env:APPDATA 'koopagit'
     $dropSettings = $false
     if (Test-Path $settings) {
@@ -853,7 +910,11 @@ function Invoke-Uninstall {
     }
 
     Show-Screen 2 'Removing KoopaGit'
-    Invoke-Elevated 'uninstall' $false
+    # The current user's registration first, from this (non-elevated) process:
+    # an elevated process may run as another user.
+    if (Unregister-Explorer $script:Dest 'user') { Restart-Explorer }
+    $needAdmin = (Test-MachineRegistered) -or ((Test-Path $script:Dest) -and -not (Test-Writable $script:Dest))
+    if ($needAdmin) { Invoke-Elevated 'uninstall' $false } else { Uninstall-Files $script:Src $script:Dest }
     Remove-UserPath $script:Dest
     if ($dropSettings) { Remove-Item -Recurse -Force $settings; Ok "Removed $settings" }
 

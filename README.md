@@ -250,9 +250,10 @@ cargo build --release -p koopagit-proc -p koopagit-merge -p koopagit-askpass -p 
 
 ```powershell
 $dest = "$env:ProgramFiles\KoopaGit"
-New-Item -ItemType Directory -Force $dest | Out-Null
+New-Item -ItemType Directory -Force $dest, "$dest\icons" | Out-Null
 Copy-Item target\release\koopagit-proc.exe, target\release\koopagit-merge.exe,
           target\release\koopagit-askpass.exe, target\release\koopagit_explorer.dll $dest
+Copy-Item crates\koopagit-explorer\icons\*.ico "$dest\icons"
 ```
 
 At this point you can open the dialogs from a terminal, for example
@@ -264,28 +265,32 @@ has never been loaded into Explorer. Try it only if you are fine with
 restarting Explorer, or unregistering the extension, if something goes wrong.
 
 ```powershell
-reg import crates\koopagit-explorer\register.reg
+regsvr32 "$env:ProgramFiles\KoopaGit\koopagit_explorer.dll"   # every user, as administrator
 Stop-Process -Name explorer        # Windows restarts it automatically
 ```
 
-`register.reg` assumes `C:\Program Files\KoopaGit`. If you installed somewhere
-else, edit the DLL path in the file first. On Windows 11 the menu is under
-**Show more options**. The extension uses its own CLSIDs, so it can be
-installed next to TortoiseGit.
+The DLL registers itself with the path it was loaded from. To register it only
+for yourself, without administrator rights, run
+`regsvr32 /n /i:user koopagit_explorer.dll` instead. Overlay icons may not show
+for such a registration: Windows documents the overlay keys only for all users.
+On Windows 11 the menu is under **Show more options**. The extension uses its
+own CLSIDs, so it can be installed next to TortoiseGit.
 
-Status overlay icons don't work yet, because the extension expects
-`icons\<Name>Icon.ico` files next to the DLL and the repository doesn't ship
-any.
+Status overlay icons need the `icons` folder next to the DLL (copied above)
+and an Explorer restart.
 
 For details, see [crates/koopagit-explorer/README.md](crates/koopagit-explorer/README.md).
 
 **Uninstall** (administrator PowerShell):
 
 ```powershell
-reg import crates\koopagit-explorer\unregister.reg
+regsvr32 /u "$env:ProgramFiles\KoopaGit\koopagit_explorer.dll"
 Stop-Process -Name explorer
 Remove-Item -Recurse "$env:ProgramFiles\KoopaGit"
 ```
+
+A registration made only for you is removed with
+`regsvr32 /u /n /i:user koopagit_explorer.dll`, without administrator rights.
 
 If Explorer still has the DLL loaded, restart Explorer again and retry the
 `Remove-Item`.

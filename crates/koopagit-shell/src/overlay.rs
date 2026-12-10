@@ -68,6 +68,39 @@ impl Overlay {
     }
 }
 
+/// A set of overlay slots (bit i = [`Overlay::ALL`]`[i]`). On Windows, the
+/// slots whose handler Explorer loaded (it loads only 15 handlers in all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlaySet(u16);
+
+impl OverlaySet {
+    /// All nine slots.
+    pub const ALL: OverlaySet = OverlaySet((1 << Overlay::ALL.len()) - 1);
+    pub const EMPTY: OverlaySet = OverlaySet(0);
+
+    /// Builds a set from its bits (bit i = [`Overlay::ALL`]`[i]`).
+    pub const fn from_bits(bits: u16) -> OverlaySet {
+        OverlaySet(bits & OverlaySet::ALL.0)
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// The bit of `o`. The enum's declaration order is `Overlay::ALL` order.
+    pub const fn bit(o: Overlay) -> u16 {
+        1 << o as u16
+    }
+
+    pub fn contains(self, o: Overlay) -> bool {
+        self.0 & OverlaySet::bit(o) != 0
+    }
+
+    pub fn with(self, o: Overlay) -> OverlaySet {
+        OverlaySet(self.0 | OverlaySet::bit(o))
+    }
+}
+
 /// Overlay-related settings (`ShellCache`).
 #[derive(Debug, Clone)]
 pub struct OverlaySettings {
@@ -78,6 +111,9 @@ pub struct OverlaySettings {
     pub show_excluded_as_normal: bool,
     pub unversioned_as_modified: bool,
     pub filter: PathFilter,
+    /// The slots that can show (spec §2.2's fallback chain). Nautilus and
+    /// Finder have no slot limit: [`OverlaySet::ALL`].
+    pub loaded: OverlaySet,
 }
 
 impl Default for OverlaySettings {
@@ -89,6 +125,7 @@ impl Default for OverlaySettings {
             show_excluded_as_normal: true,
             unversioned_as_modified: false,
             filter: PathFilter::default(),
+            loaded: OverlaySet::ALL,
         }
     }
 }
@@ -105,12 +142,17 @@ impl OverlaySettings {
                 &s.string(keys::OVERLAY_INCLUDE_LIST, ""),
                 &s.string(keys::OVERLAY_EXCLUDE_LIST, ""),
             ),
+            loaded: OverlaySet::ALL,
         }
     }
 }
 
 /// Maps a status to the overlay shown (spec §2.2). Folders never show
 /// Added/Deleted (`AdjustFolderStatus`): those become Modified.
+///
+/// A slot missing from `s.loaded` falls back one step, as upstream: Deleted,
+/// Added and Conflict to Modified, Modified to Normal, Locked to ReadOnly to
+/// Normal. The fallback may not be loaded either; then nothing shows.
 pub fn overlay_for(
     status: WcStatus,
     is_dir: bool,
@@ -122,17 +164,28 @@ pub fn overlay_for(
         WcStatus::Added | WcStatus::Deleted if is_dir => WcStatus::Modified,
         other => other,
     };
+    let or = |slot: Overlay, fallback: Overlay| {
+        Some(if s.loaded.contains(slot) {
+            slot
+        } else {
+            fallback
+        })
+    };
     match status {
         WcStatus::None | WcStatus::Unknown => None,
         WcStatus::Unversioned => s.show_unversioned.then_some(Overlay::Unversioned),
         WcStatus::Ignored => s.show_ignored.then_some(Overlay::Ignored),
-        WcStatus::Normal if skip_worktree => Some(Overlay::Locked),
-        WcStatus::Normal if assume_valid => Some(Overlay::ReadOnly),
+        WcStatus::Normal if skip_worktree && s.loaded.contains(Overlay::Locked) => {
+            Some(Overlay::Locked)
+        }
+        WcStatus::Normal if assume_valid && s.loaded.contains(Overlay::ReadOnly) => {
+            Some(Overlay::ReadOnly)
+        }
         WcStatus::Normal => Some(Overlay::Normal),
-        WcStatus::Deleted => Some(Overlay::Deleted),
-        WcStatus::Modified => Some(Overlay::Modified),
-        WcStatus::Added => Some(Overlay::Added),
-        WcStatus::Conflicted => Some(Overlay::Conflict),
+        WcStatus::Deleted => or(Overlay::Deleted, Overlay::Modified),
+        WcStatus::Modified => or(Overlay::Modified, Overlay::Normal),
+        WcStatus::Added => or(Overlay::Added, Overlay::Modified),
+        WcStatus::Conflicted => or(Overlay::Conflict, Overlay::Modified),
     }
 }
 
@@ -208,6 +261,84 @@ mod tests {
         assert_eq!(
             overlay_for(WcStatus::Ignored, false, false, false, &hide),
             None
+        );
+    }
+
+    fn without(missing: &[Overlay]) -> OverlaySettings {
+        let mut loaded = OverlaySet::EMPTY;
+        for o in Overlay::ALL {
+            if !missing.contains(&o) {
+                loaded = loaded.with(o);
+            }
+        }
+        OverlaySettings {
+            loaded,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overlay_set_basics() {
+        for o in Overlay::ALL {
+            assert!(OverlaySet::ALL.contains(o));
+            assert!(!OverlaySet::EMPTY.contains(o));
+            let index = Overlay::ALL.iter().position(|&x| x == o).unwrap();
+            assert_eq!(OverlaySet::bit(o), 1 << index);
+            let one = OverlaySet::EMPTY.with(o);
+            assert!(one.contains(o));
+            assert_eq!(Overlay::ALL.iter().filter(|&&x| one.contains(x)).count(), 1);
+        }
+        let all = Overlay::ALL
+            .iter()
+            .fold(OverlaySet::EMPTY, |set, &o| set.with(o));
+        assert_eq!(all, OverlaySet::ALL);
+        assert_eq!(OverlaySettings::default().loaded, OverlaySet::ALL);
+    }
+
+    #[test]
+    fn unloaded_slots_fall_back_one_step() {
+        let f = |st, s: &OverlaySettings| overlay_for(st, false, false, false, s);
+        let s = without(&[Overlay::Deleted]);
+        assert_eq!(f(WcStatus::Deleted, &s), Some(Overlay::Modified));
+        let s = without(&[Overlay::Modified]);
+        assert_eq!(f(WcStatus::Modified, &s), Some(Overlay::Normal));
+        let s = without(&[Overlay::Added]);
+        assert_eq!(f(WcStatus::Added, &s), Some(Overlay::Modified));
+        let s = without(&[Overlay::Conflict]);
+        assert_eq!(f(WcStatus::Conflicted, &s), Some(Overlay::Modified));
+        // One step only: Modified is not loaded either, so nothing answers.
+        let s = without(&[Overlay::Added, Overlay::Modified]);
+        assert_eq!(f(WcStatus::Added, &s), Some(Overlay::Modified));
+    }
+
+    #[test]
+    fn normal_falls_back_from_locked_to_readonly_to_normal() {
+        let f = |s: &OverlaySettings| overlay_for(WcStatus::Normal, false, true, true, s);
+        assert_eq!(f(&OverlaySettings::default()), Some(Overlay::Locked));
+        assert_eq!(f(&without(&[Overlay::Locked])), Some(Overlay::ReadOnly));
+        let neither = without(&[Overlay::Locked, Overlay::ReadOnly]);
+        assert_eq!(f(&neither), Some(Overlay::Normal));
+    }
+
+    #[test]
+    fn unversioned_and_ignored_have_no_fallback() {
+        let s = without(&[Overlay::Unversioned, Overlay::Ignored]);
+        assert_eq!(
+            overlay_for(WcStatus::Unversioned, false, false, false, &s),
+            Some(Overlay::Unversioned)
+        );
+        assert_eq!(
+            overlay_for(WcStatus::Ignored, false, false, false, &s),
+            Some(Overlay::Ignored)
+        );
+    }
+
+    #[test]
+    fn an_added_folder_counts_as_modified_before_the_fallback() {
+        let s = without(&[Overlay::Modified]);
+        assert_eq!(
+            overlay_for(WcStatus::Added, true, false, false, &s),
+            Some(Overlay::Normal)
         );
     }
 
