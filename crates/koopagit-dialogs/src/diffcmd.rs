@@ -160,8 +160,10 @@ fn merge_command(
     }
 }
 
-/// Writes `text` to a temp `.diff` file and opens it in its own
-/// `koopagit-merge /diff:<file> [/title:<title>]` process.
+/// Writes `text` to a temp `<stem>.<nnn>.diff` file and opens it in the
+/// unified-diff viewer, in its own process: the external `DiffViewer` with
+/// `title` (or `stem`) for `%title`, or `koopagit-merge /diff:<file>
+/// [/title:<title>]`. A viewer that cannot start shows in a message box.
 pub(crate) fn show_patch(stem: &str, text: &str, title: Option<&str>) {
     use std::io::Write;
     let Ok((file, mut f)) = koopagit_core::tempfiles::new_file(stem, ".diff") else {
@@ -171,14 +173,92 @@ pub(crate) fn show_patch(stem: &str, text: &str, title: Option<&str>) {
         return;
     }
     drop(f);
-    let mut cmd = std::process::Command::new(sibling_exe("koopagit-merge"));
-    cmd.arg(format!("/diff:{}", file.to_string_lossy()));
-    if let Some(t) = title {
-        cmd.arg(format!("/title:{t}"));
+    let settings = Settings::load_default();
+    let mut args = unified_file_args(&settings, &file, title.unwrap_or(stem), false);
+    if let (Some(t), Tool::Internal) = (title, tools::pick_udiff_viewer(&settings, false)) {
+        args.push(format!("/title:{t}"));
     }
-    if let Err(e) = koopagit_core::process::spawn_detached(&mut cmd) {
-        eprintln!("koopagit: {e}");
+    if let Err(text) = spawn_unified(&args) {
+        msgbox::ask_async("KoopaGit", &text, &["OK"], |_| {});
     }
+}
+
+/// The command line that shows the patch file `patch` in the unified-diff
+/// viewer (`StartUnifiedDiffViewer`): the external `DiffViewer` with `%1` and
+/// `%title`, or KoopaGitUDiff (`koopagit-merge /diff:<patch>`).
+pub(crate) fn unified_file_args(
+    settings: &Settings,
+    patch: &Path,
+    title: &str,
+    alternative: bool,
+) -> Vec<String> {
+    match tools::pick_udiff_viewer(settings, alternative) {
+        Tool::External(cmd) => tools::expand_udiff_command(&cmd, &patch.to_string_lossy(), title),
+        Tool::Internal => vec![
+            sibling_exe("koopagit-merge").to_string_lossy().into_owned(),
+            format!("/diff:{}", patch.to_string_lossy()),
+        ],
+    }
+}
+
+/// Starts the unified-diff viewer on a patch file, without waiting for it.
+/// `Err` holds the "Could not start diff viewer!" text for the caller to show.
+pub fn start_unified_file(
+    settings: &Settings,
+    patch: &Path,
+    title: &str,
+    alternative: bool,
+) -> Result<(), String> {
+    spawn_unified(&unified_file_args(settings, patch, title, alternative))
+}
+
+/// Starts a unified-diff viewer command line without waiting for it. `Err`
+/// holds the "Could not start diff viewer!" text.
+fn spawn_unified(args: &[String]) -> Result<(), String> {
+    let Some((exe, rest)) = args.split_first() else {
+        return Ok(());
+    };
+    koopagit_core::process::spawn_detached(std::process::Command::new(exe).args(rest))
+        .map_err(|e| format!("Could not start diff viewer!\n\n{exe}\n\n{e}"))
+}
+
+/// [`start_unified_file`] from a dialog: a failure shows in a message box
+/// that does not block the dialog's event loop.
+pub(crate) fn start_unified_file_async(settings: &Settings, patch: &Path, title: &str) {
+    if let Err(text) = start_unified_file(settings, patch, title, false) {
+        msgbox::ask_async("KoopaGit", &text, &["OK"], |_| {});
+    }
+}
+
+/// Shows diff text made in this process: in the external `DiffViewer`
+/// through a temp file `<name>.<nnn>.diff`, or in KoopaGitUDiff in-process.
+pub(crate) fn show_unified_text(
+    settings: &Settings,
+    name: &str,
+    title: &str,
+    text: &str,
+    alternative: bool,
+) -> DialogResult {
+    if tools::pick_udiff_viewer(settings, alternative) == Tool::Internal {
+        return viewers::run_udiff(title, text);
+    }
+    let (patch, mut file) = koopagit_core::tempfiles::new_file(name, ".diff")?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    drop(file);
+    if let Err(e) = start_unified_file(settings, &patch, title, alternative) {
+        msgbox::error("KoopaGit", &e);
+    }
+    Ok(())
+}
+
+/// The temp-file name of a diff of `rel`: its file name, or `diff` for a
+/// whole revision.
+fn udiff_name(rel: &str) -> &str {
+    Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("diff")
 }
 
 /// `<path>: <shorthash>` title of a revision.
@@ -348,7 +428,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s, e], Some(&rel))?;
-            viewers::run_udiff(&format!("{rel}: {s}..{e}"), &text)?;
+            let title = format!("{rel}: {s}..{e}");
+            show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         } else {
             let left = repo.extract_blob(s, &rel)?;
             let right = repo.extract_blob(e, &rel)?;
@@ -369,7 +450,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     if let (Some(s), None) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s], Some(&rel))?;
-            viewers::run_udiff(&wt_title(&rel), &text)?;
+            let title = wt_title(&rel);
+            show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         } else {
             let Some((right, right_title)) = wt_side(&path, &rel) else {
                 return Ok(0);
@@ -389,7 +471,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     }
     if unified {
         let text = unified_text(repo, &["HEAD"], Some(&rel))?;
-        viewers::run_udiff(&wt_title(&rel), &text)?;
+        let title = wt_title(&rel);
+        show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         return Ok(0);
     }
     diff_with_head(ctx, &path, &rel, alternative, line)?;
@@ -461,7 +544,13 @@ pub fn prevdiff(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     };
     if inv.has("unified") {
         let text = unified_text(repo, &[prev], Some(&rel))?;
-        viewers::run_udiff(&wt_title(&rel), &text)?;
+        show_unified_text(
+            &ctx.settings,
+            udiff_name(&rel),
+            &wt_title(&rel),
+            &text,
+            inv.has("alternative"),
+        )?;
         return Ok(0);
     }
     let left = repo.extract_blob(prev, &rel)?;
@@ -520,7 +609,13 @@ pub fn showcompare(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     } else {
         format!("{rev1}..{rev2}")
     };
-    viewers::run_udiff(&title, &text)?;
+    show_unified_text(
+        &ctx.settings,
+        udiff_name(&rel),
+        &title,
+        &text,
+        inv.has("alternative"),
+    )?;
     Ok(0)
 }
 
@@ -1260,6 +1355,26 @@ mod tests {
         let err =
             create_patch(&p("gone.txt"), &p("m.txt"), &p("e.diff"), u32::MAX, None).unwrap_err();
         assert!(err.contains("gone.txt"), "{err}");
+    }
+
+    #[test]
+    fn unified_viewer_command_lines() {
+        let mut s = Settings::default();
+        let patch = Path::new("/t/a b.diff");
+        let internal = unified_file_args(&s, patch, "a.txt", false);
+        assert_eq!(internal.len(), 2);
+        assert!(internal[0].contains("koopagit-merge"), "{internal:?}");
+        assert_eq!(internal[1], "/diff:/t/a b.diff");
+        s.set("DiffViewer", r#"viewer --title "%title""#);
+        assert_eq!(
+            unified_file_args(&s, patch, "a.txt: abc", false),
+            ["viewer", "--title", "a.txt: abc", "/t/a b.diff"]
+        );
+        assert_eq!(
+            unified_file_args(&s, patch, "x", true),
+            internal,
+            "the alternative switch picks the built-in viewer"
+        );
     }
 
     #[test]
