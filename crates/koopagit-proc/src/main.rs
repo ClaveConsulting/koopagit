@@ -228,11 +228,7 @@ fn main() -> ExitCode {
         .into_iter()
         .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
         .collect();
-    let probe = if paths.is_empty() {
-        vec![cwd.clone()]
-    } else {
-        paths.clone()
-    };
+    let probe = probe_paths(&paths, invocation.get_path("bkpath"), &cwd);
     // `/submodule` treats the first path as a file, so a submodule folder
     // opens its superproject (TortoiseProc.cpp:303).
     let submodule_parent = probe
@@ -373,6 +369,20 @@ fn ask_config_problem(text: &str, folder: &Path) {
 
 const EDIT_LOCAL: &str = "&Edit .git/config";
 const EDIT_GLOBAL: &str = "Edit &global .gitconfig";
+
+/// Where to look for the repository: the `/path:` values; with none, `/bkpath:`
+/// (the folder a window was opened on) and then the current directory.
+fn probe_paths(paths: &[PathBuf], bkpath: Option<PathBuf>, cwd: &Path) -> Vec<PathBuf> {
+    if !paths.is_empty() {
+        return paths.to_vec();
+    }
+    bkpath
+        .filter(|b| !b.as_os_str().is_empty())
+        .map(|b| if b.is_absolute() { b } else { cwd.join(b) })
+        .into_iter()
+        .chain([cwd.to_owned()])
+        .collect()
+}
 
 fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogResult<i32> {
     use koopagit_dialogs as d;
@@ -521,6 +531,36 @@ mod tests {
         for name in RESERVED {
             assert!(!COMMANDS.iter().any(|(n, _)| n == name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_bkpath_only_invocation_finds_the_repository_at_bkpath() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        koopagit_core::git_cli::Git::new(repo_dir.path())
+            .run(["init", "-q"])
+            .unwrap();
+        // The current directory is outside any repository.
+        let cwd = tempfile::tempdir().unwrap();
+        let inv = Invocation::new("subupdate").with("bkpath", repo_dir.path());
+        let probe = probe_paths(&[], inv.get_path("bkpath"), cwd.path());
+        assert_eq!(probe, [repo_dir.path().to_owned(), cwd.path().to_owned()]);
+        let found = probe.iter().find_map(|p| Repo::discover(p).ok()).unwrap();
+        assert_eq!(
+            found.workdir().canonicalize().unwrap(),
+            repo_dir.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn paths_win_over_bkpath_and_the_current_directory_is_the_last_resort() {
+        let cwd = Path::new("/cwd");
+        let one = [PathBuf::from("/p")];
+        assert_eq!(probe_paths(&one, Some("/bk".into()), cwd), one);
+        assert_eq!(probe_paths(&[], None, cwd), [PathBuf::from("/cwd")]);
+        assert_eq!(
+            probe_paths(&[], Some("rel".into()), cwd),
+            [PathBuf::from("/cwd/rel"), PathBuf::from("/cwd")]
+        );
     }
 
     #[test]
