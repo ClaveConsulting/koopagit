@@ -340,6 +340,152 @@ impl MergeDoc {
             .map(|i| i + 1)
     }
 
+    /// The number of chars in merged line `i`.
+    pub fn line_chars(&self, i: usize) -> usize {
+        self.merged_text(i).chars().count()
+    }
+
+    /// Deletes the text between `from` and `to` (in either order) and
+    /// inserts `text`, in which CRLF and LF both break lines. One undo step,
+    /// which records `caret` as the caret before it. Gives the caret after
+    /// the inserted text.
+    ///
+    /// A conflicted line acts as an empty line: typing on it makes it a text
+    /// line, and deleting it removes it. A changed line is a UTF-8 line,
+    /// marked edited. The line that holds the end of the replaced text keeps
+    /// that end's terminator, and the lines before it get the usual one. A
+    /// line whose text and terminator stay as they were keeps its bytes. All
+    /// the lines go into the chunk of the first replaced line; the other
+    /// chunks lose the replaced lines.
+    pub fn replace(&mut self, from: Pos, to: Pos, text: &str, caret: Pos) -> Pos {
+        let mut pieces: Vec<&str> = text.split('\n').collect();
+        let last = pieces.len() - 1;
+        for piece in &mut pieces[..last] {
+            *piece = piece.strip_suffix('\r').unwrap_or(piece);
+        }
+        let n = self.merged_len();
+        if n == 0 {
+            // No line to type on: the lines go into the first chunk, and the
+            // last of them has no terminator, as an empty file's only line.
+            if text.is_empty() {
+                return Pos::default();
+            }
+            if self.chunks.is_empty() {
+                self.chunks.push(Chunk {
+                    kind: ChunkKind::Unchanged,
+                    base: 0..0,
+                    mine: 0..0,
+                    theirs: 0..0,
+                });
+                self.merged.push(Vec::new());
+                self.row_starts.push(0);
+                self.line_starts.push(0);
+            }
+            let new = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, t)| self.edited_line(t, if i == last { Eol::None } else { self.usual }))
+                .collect();
+            let after = Pos {
+                line: last,
+                ch: pieces[last].chars().count(),
+            };
+            let splice = Splice {
+                chunk: 0,
+                at: 0,
+                old: Vec::new(),
+                new,
+            };
+            self.push_step(vec![splice], caret, after);
+            return after;
+        }
+        let clamp = |p: Pos| {
+            let line = p.line.min(n - 1);
+            Pos {
+                line,
+                ch: p.ch.min(self.line_chars(line)),
+            }
+        };
+        let (from, to) = (clamp(from.min(to)), clamp(from.max(to)));
+        if from == to && text.is_empty() {
+            return from;
+        }
+        let head: String = self.merged_text(from.line).chars().take(from.ch).collect();
+        let tail: String = self.merged_text(to.line).chars().skip(to.ch).collect();
+        let mut texts: Vec<String> = pieces.iter().map(|t| (*t).to_owned()).collect();
+        texts[0].insert_str(0, &head);
+        let after = Pos {
+            line: from.line + last,
+            ch: texts[last].chars().count(),
+        };
+        texts[last].push_str(&tail);
+        let first_old = self.merged_line(from.line).clone();
+        let last_old = self.merged_line(to.line).clone();
+        let end_eol = match &last_old {
+            MLine::Text { line, .. } => line.eol,
+            MLine::Conflicted => self.usual,
+        };
+        let keeps = |old: &MLine, text: &str, eol: Eol| matches!(old, MLine::Text { line, .. } if line.text == text && line.eol == eol);
+        let mut first_kept = false;
+        let new: Vec<MLine> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let eol = if i == last { end_eol } else { self.usual };
+                if i == 0 && keeps(&first_old, t, eol) {
+                    first_kept = true;
+                    first_old.clone()
+                } else if i == last
+                    && !(first_kept && from.line == to.line)
+                    && keeps(&last_old, t, eol)
+                {
+                    last_old.clone()
+                } else {
+                    self.edited_line(t, eol)
+                }
+            })
+            .collect();
+        let (ca, cb) = (self.chunk_of_line(from.line), self.chunk_of_line(to.line));
+        let mut splices = Vec::new();
+        let mut new = Some(new);
+        for c in ca..=cb {
+            let start = self.line_starts[c];
+            let at = if c == ca { from.line - start } else { 0 };
+            let end = if c == cb {
+                to.line - start + 1
+            } else {
+                self.merged[c].len()
+            };
+            let old = self.merged[c][at..end].to_vec();
+            let new = new.take().unwrap_or_default();
+            if old != new {
+                splices.push(Splice {
+                    chunk: c,
+                    at,
+                    old,
+                    new,
+                });
+            }
+        }
+        if !splices.is_empty() {
+            self.push_step(splices, caret, after);
+        }
+        after
+    }
+
+    /// A line typed by the user: UTF-8 bytes of `text`, marked edited.
+    fn edited_line(&self, text: &str, eol: Eol) -> MLine {
+        MLine::Text {
+            line: Line {
+                text: text.to_owned(),
+                bytes: text.as_bytes().to_vec(),
+                encoding: Encoding::Utf8,
+                eol,
+            },
+            edited: true,
+        }
+    }
+
     /// Replaces the merged lines of `chunk` by the side's lines. One undo step.
     pub fn use_block(&mut self, chunk: usize, how: Use) {
         let new = self.use_lines(chunk, how, 0..usize::MAX);
@@ -882,6 +1028,143 @@ mod tests {
         assert_eq!(
             d.to_bytes(false).unwrap(),
             b"\xEF\xBB\xBFa\xE9\r\nt\r\nm\r\nz"
+        );
+    }
+
+    fn p(line: usize, ch: usize) -> Pos {
+        Pos { line, ch }
+    }
+
+    fn chunk_texts(d: &MergeDoc, c: usize) -> Vec<&str> {
+        d.merged(c).iter().map(MLine::text).collect()
+    }
+
+    fn edited(d: &MergeDoc, i: usize) -> bool {
+        matches!(d.merged_line(i), MLine::Text { edited: true, .. })
+    }
+
+    #[test]
+    fn typing_on_a_conflicted_line_makes_it_a_text_line() {
+        let mut d = doc();
+        assert_eq!(d.replace(p(3, 0), p(3, 0), "xy", p(3, 0)), p(3, 2));
+        assert_eq!(texts(&d), ["a", "B", "c", "xy", "?", "e", "F", "g", "h"]);
+        assert!(edited(&d, 3) && !d.is_resolved(3));
+        assert_eq!(d.replace(p(4, 0), p(4, 0), "z", p(4, 0)), p(4, 1));
+        assert!(d.is_resolved(3) && !d.has_conflicts());
+        assert_eq!(text(&d, false), "a\nB\nc\nxy\nz\ne\nF\ng\nh\n");
+        assert_eq!(d.undo(), Some(p(4, 0)));
+        assert_eq!(d.first_conflict(), Some(5));
+        assert_eq!(d.undo(), Some(p(3, 0)));
+        assert_eq!(texts(&d), ["a", "B", "c", "?", "?", "e", "F", "g", "h"]);
+        assert!(!d.is_modified());
+        assert_eq!(d.redo(), Some(p(3, 2)));
+        assert_eq!(d.merged_text(3), "xy");
+    }
+
+    #[test]
+    fn deleting_conflicted_lines_removes_them() {
+        let mut d = doc();
+        // From the end of "c" to the second conflicted line: both go.
+        assert_eq!(d.replace(p(2, 1), p(4, 0), "", p(4, 0)), p(2, 1));
+        assert_eq!(texts(&d), ["a", "B", "c", "e", "F", "g", "h"]);
+        assert!(d.is_resolved(3) && !edited(&d, 2));
+        // The conflict keeps its rows on the sides.
+        assert_eq!(d.chunk_rows(3), 3..5);
+        assert_eq!(d.row(3).merged, None);
+        assert_eq!(d.undo(), Some(p(4, 0)));
+        assert_eq!(texts(&d), ["a", "B", "c", "?", "?", "e", "F", "g", "h"]);
+        assert_eq!(d.redo(), Some(p(2, 1)));
+        assert!(!d.has_conflicts());
+    }
+
+    #[test]
+    fn a_deletion_across_chunks_keeps_the_joined_line_in_the_first() {
+        let mut d = doc();
+        // From the first conflicted line to the start of "e".
+        assert_eq!(d.replace(p(3, 0), p(5, 0), "", p(3, 0)), p(3, 0));
+        assert_eq!(texts(&d), ["a", "B", "c", "e", "F", "g", "h"]);
+        assert_eq!(chunk_texts(&d, 3), ["e"]);
+        assert!(chunk_texts(&d, 4).is_empty());
+        // "e" kept its bytes: it is not edited.
+        assert!(!edited(&d, 3));
+        // Joining two lines in different chunks.
+        assert_eq!(d.replace(p(2, 1), p(3, 0), "-", p(2, 1)), p(2, 2));
+        assert_eq!(texts(&d), ["a", "B", "c-e", "F", "g", "h"]);
+        assert_eq!(chunk_texts(&d, 2), ["c-e"]);
+        assert!(chunk_texts(&d, 3).is_empty() && edited(&d, 2));
+        d.undo();
+        d.undo();
+        assert_eq!(texts(&d), ["a", "B", "c", "?", "?", "e", "F", "g", "h"]);
+    }
+
+    #[test]
+    fn a_line_break_splits_a_line_and_new_lines_get_the_usual_terminator() {
+        let mut d = MergeDoc::from_bytes(b"x\n", b"abcd\r\nz", b"x\n", &DiffOptions::default());
+        assert_eq!(d.replace(p(0, 2), p(0, 2), "\n", p(0, 2)), p(1, 0));
+        assert_eq!(texts(&d), ["ab", "cd", "z"]);
+        assert!(edited(&d, 0) && edited(&d, 1) && !edited(&d, 2));
+        assert_eq!(d.to_bytes(false).unwrap(), b"ab\r\ncd\r\nz");
+        // CRLF and LF in the text both break lines.
+        assert_eq!(d.replace(p(1, 0), p(1, 0), "1\r\n2\n", p(1, 0)), p(3, 0));
+        assert_eq!(texts(&d), ["ab", "1", "2", "cd", "z"]);
+        // A line break at the end of the last line.
+        assert_eq!(d.replace(p(4, 1), p(4, 1), "\n", p(4, 1)), p(5, 0));
+        assert_eq!(d.to_bytes(false).unwrap(), b"ab\r\n1\r\n2\r\ncd\r\nz\r\n");
+        // A line break at a line's end leaves that line untouched.
+        let mut e = doc();
+        assert_eq!(e.replace(p(0, 1), p(0, 1), "\n", p(0, 1)), p(1, 0));
+        assert_eq!(texts(&e)[..3], ["a", "", "B"]);
+        assert!(!edited(&e, 0) && edited(&e, 1));
+        assert_eq!(e.undo(), Some(p(0, 1)));
+        assert_eq!(e.redo(), Some(p(1, 0)));
+    }
+
+    #[test]
+    fn a_deletion_inside_a_chunk_joins_lines() {
+        let mut d = MergeDoc::from_bytes(b"", b"one\ntwo\nthree\n", b"", &DiffOptions::default());
+        // Positions in either order; a char past the end is the end.
+        assert_eq!(d.replace(p(2, 2), p(0, 1), "", p(2, 2)), p(0, 1));
+        assert_eq!(texts(&d), ["oree"]);
+        assert_eq!(d.line_chars(0), 4);
+        assert_eq!(d.replace(p(0, 9), p(0, 9), "!", p(0, 4)), p(0, 5));
+        assert_eq!(d.to_bytes(false).unwrap(), b"oree!\n");
+        // Nothing to delete and nothing to insert: no step.
+        let undo = d.can_undo();
+        d.undo();
+        assert_eq!(d.replace(p(0, 1), p(0, 1), "", p(0, 1)), p(0, 1));
+        assert!(undo && d.can_redo());
+    }
+
+    #[test]
+    fn typing_into_an_empty_document() {
+        let mut d = MergeDoc::from_bytes(b"", b"", b"", &DiffOptions::default());
+        assert_eq!(d.row_count(), 0);
+        assert_eq!(d.replace(p(0, 0), p(0, 0), "a\nb", p(0, 0)), p(1, 1));
+        assert_eq!(texts(&d), ["a", "b"]);
+        assert_eq!(d.to_bytes(false).unwrap(), b"a\nb");
+        assert_eq!(d.row_count(), 2);
+        d.undo();
+        assert_eq!(d.merged_len(), 0);
+        assert_eq!(d.to_bytes(false).unwrap(), b"");
+    }
+
+    #[test]
+    fn an_edited_line_is_converted_to_the_files_encoding() {
+        let mut d = MergeDoc::from_bytes(
+            b"caf\xE9\nx\n",
+            b"caf\xE9\nx\n",
+            b"caf\xE9\nx\n",
+            &DiffOptions::default(),
+        );
+        d.replace(p(1, 1), p(1, 1), "é", p(1, 1));
+        assert_eq!(d.to_bytes(false).unwrap(), b"caf\xE9\nx\xE9\n");
+        d.replace(p(1, 0), p(1, 0), "ł", p(1, 0));
+        assert_eq!(
+            d.to_bytes(false),
+            Err(SaveError::Unencodable {
+                line: 2,
+                encoding: Encoding::Windows1252
+            })
         );
     }
 }

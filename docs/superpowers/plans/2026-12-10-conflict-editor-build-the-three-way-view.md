@@ -28,6 +28,14 @@ builds. `conflict::Choice`, `chosen`, `render` and `viewers::merge_files` stay u
 - `replace` takes the caret before the edit as a fourth parameter, since the step records it.
   Block commands record the start of the first chunk they change as the caret before and after.
 - `to_bytes(false)` writes a conflicted line left over as an empty line (it acts as one).
+- "An edited line keeps its terminator": when a line is split, the line holding the old line's
+  end keeps its terminator and the lines before it get the usual one, so Enter at the end of a
+  last line without a terminator gives a final newline, not an extra one. A changed line whose
+  text and terminator end up as before keeps its bytes. Typing into a document with no merged
+  line puts the lines into the first chunk (an empty one is made when there is no chunk).
+- The whole-file commands take a `Side { Theirs, Mine }`, not `Use`, since the spec has only
+  "use theirs' whole file" and "use mine's whole file". `merge3::merge3_files` runs `merge3` on
+  three `TextFile`s through `keys`.
 
 ## Global constraints
 
