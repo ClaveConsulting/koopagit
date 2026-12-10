@@ -545,7 +545,6 @@ fn dialogs1() -> Vec<Opt> {
         ),
         check("Abbreviate renamings", "AbbreviateRenamings", false),
         check("Symbolize ref names", "SymbolizeRefNames", false),
-        check("Enable log cache", "EnableLogCache", true),
         check("Enable Gravatar", "EnableGravatar", false),
         text(
             "Gravatar URL:",

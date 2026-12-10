@@ -157,12 +157,65 @@ pub(crate) fn kind(a: Action) -> i32 {
     }
 }
 
-/// Path column text: renames show `new (from old)`.
+/// Path column text: renames show `new (from old)`, or the short form
+/// with `AbbreviateRenamings`.
 pub fn path_text(e: &StatusEntry) -> String {
+    path_text_with(e, abbreviate_renamings())
+}
+
+fn path_text_with(e: &StatusEntry, abbreviate: bool) -> String {
     match &e.old_path {
+        Some(old) if abbreviate => abbreviated_rename(old, &e.path),
         Some(old) => format!("{} (from {old})", e.path),
         None => e.path.clone(),
     }
+}
+
+/// `AbbreviateRenamings`, read once per process as upstream's
+/// `GitStatusListCtrl` reads it.
+fn abbreviate_renamings() -> bool {
+    static ABBREVIATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ABBREVIATE.get_or_init(|| {
+        koopagit_core::settings::Settings::load_default().bool("AbbreviateRenamings", false)
+    })
+}
+
+/// A rename in upstream's short form (`CTGitPath::GetAbbreviatedRename`):
+/// the common leading part that ends in `/`, then `{old => new}`, then the
+/// common trailing part that starts with `/`; `old => new` with neither.
+pub fn abbreviated_rename(old: &str, new: &str) -> String {
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let mut prefix = 0;
+    for (i, (a, b)) in o.iter().zip(n).enumerate() {
+        if a != b {
+            break;
+        }
+        if *a == b'/' {
+            prefix = i + 1;
+        }
+    }
+    let mut suffix = 0;
+    let (mut i, mut j) = (o.len(), n.len());
+    while i > prefix && j > prefix {
+        i -= 1;
+        j -= 1;
+        if o[i] != n[j] {
+            break;
+        }
+        if o[i] == b'/' {
+            suffix = o.len() - i;
+        }
+    }
+    if prefix == 0 && suffix == 0 {
+        return format!("{old} => {new}");
+    }
+    format!(
+        "{}{{{} => {}}}{}",
+        &new[..prefix],
+        &old[prefix..old.len() - suffix],
+        &new[prefix..new.len() - suffix],
+        &new[new.len() - suffix..]
+    )
 }
 
 pub fn extension(path: &str) -> String {
@@ -267,6 +320,38 @@ pub fn statistics_line(items: &[Item], numstat: &HashMap<String, (u32, u32)>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abbreviated_renames() {
+        assert_eq!(
+            abbreviated_rename("long/path/to/file.txt", "long/path/for/file.txt"),
+            "long/path/{to => for}/file.txt"
+        );
+        assert_eq!(
+            abbreviated_rename("dir/a.txt", "dir/b.txt"),
+            "dir/{a.txt => b.txt}"
+        );
+        assert_eq!(abbreviated_rename("a/x.txt", "b/x.txt"), "{a => b}/x.txt");
+        assert_eq!(abbreviated_rename("a.txt", "b.txt"), "a.txt => b.txt");
+        assert_eq!(
+            abbreviated_rename("src/a/mod.rs", "src/b/c/mod.rs"),
+            "src/{a => b/c}/mod.rs"
+        );
+        // A shared name start that does not end in `/` is not a prefix.
+        assert_eq!(abbreviated_rename("foo1/x", "foo2/x"), "{foo1 => foo2}/x");
+    }
+
+    #[test]
+    fn rename_path_text() {
+        let e = StatusEntry {
+            path: "dir/b.txt".into(),
+            old_path: Some("dir/a.txt".into()),
+            staged: Some(koopagit_core::status::Action::Renamed),
+            unstaged: None,
+        };
+        assert_eq!(path_text_with(&e, false), "dir/b.txt (from dir/a.txt)");
+        assert_eq!(path_text_with(&e, true), "dir/{a.txt => b.txt}");
+    }
 
     fn item(path: &str, unstaged: Action, is_dir: bool) -> Item {
         Item {
