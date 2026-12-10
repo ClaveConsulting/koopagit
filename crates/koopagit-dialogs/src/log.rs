@@ -188,16 +188,40 @@ impl LabelFilter {
     }
 }
 
-/// The text of the message pane.
-pub fn details_text(e: &LogEntry, date: &DateFormat, notes: Option<&str>) -> String {
+/// How the message pane shows a commit.
+#[derive(Debug, Clone, Default)]
+pub struct DetailsOptions {
+    /// `AsteriskLogPrefix`: `* ` before the subject and before "Notes:".
+    pub asterisk: bool,
+    pub date: DateFormat,
+}
+
+/// The text of the message pane: `describe` is `git describe`'s answer
+/// (`ShowDescribe`), `rev_no` the branch revision number
+/// (`ShowBranchRevisionNumber`).
+pub fn details_text(
+    e: &LogEntry,
+    o: &DetailsOptions,
+    notes: Option<&str>,
+    describe: Option<&str>,
+    rev_no: Option<u32>,
+) -> String {
     if is_wc(e) {
         return "Working tree changes\n".to_owned();
     }
-    let date = date.format_local(e.author.time);
-    let mut s = format!(
-        "SHA-1: {}\nAuthor: {} <{}>\nDate: {date}\n",
-        e.id, e.author.name, e.author.email
-    );
+    let date = o.date.format_local(e.author.time);
+    let mut s = format!("SHA-1: {}", e.id);
+    if let Some(n) = rev_no {
+        s.push_str(&format!(", Branch RevNo: {n}"));
+    }
+    s.push('\n');
+    if let Some(d) = describe.map(str::trim).filter(|d| !d.is_empty()) {
+        s.push_str(&format!("Describe: {d}\n"));
+    }
+    s.push_str(&format!(
+        "Author: {} <{}>\nDate: {date}\n",
+        e.author.name, e.author.email
+    ));
     if e.committer.name != e.author.name || e.committer.email != e.author.email {
         s.push_str(&format!(
             "Committer: {} <{}>\n",
@@ -208,15 +232,117 @@ pub fn details_text(e: &LogEntry, date: &DateFormat, notes: Option<&str>) -> Str
         let short: Vec<&str> = e.parents.iter().map(|p| &p[..p.len().min(8)]).collect();
         s.push_str(&format!("Parent: {}\n", short.join(", ")));
     }
+    let star = if o.asterisk { "* " } else { "" };
     s.push('\n');
+    s.push_str(star);
     s.push_str(e.message.trim_end());
     s.push('\n');
     if let Some(n) = notes.filter(|n| !n.trim().is_empty()) {
-        s.push_str("\nNotes:\n");
+        s.push_str(&format!("\n{star}Notes:\n"));
         s.push_str(n.trim_end());
         s.push('\n');
     }
     s
+}
+
+/// The message pane's text, and the same text without the asterisk prefix
+/// for "Copy all information to clipboard".
+struct Details {
+    opts: DetailsOptions,
+    plain: RefCell<String>,
+}
+
+impl Details {
+    fn show(
+        &self,
+        d: &LogDialog,
+        e: &LogEntry,
+        notes: Option<&str>,
+        describe: Option<&str>,
+        rev_no: Option<u32>,
+    ) {
+        d.set_details(details_text(e, &self.opts, notes, describe, rev_no).into());
+        let plain = DetailsOptions {
+            asterisk: false,
+            ..self.opts.clone()
+        };
+        *self.plain.borrow_mut() = details_text(e, &plain, notes, describe, rev_no);
+    }
+
+    fn clear(&self, d: &LogDialog) {
+        d.set_details("".into());
+        self.plain.borrow_mut().clear();
+    }
+}
+
+/// `git describe`'s options (Dialogs 1, "Describe").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescribeOptions {
+    /// `DescribeStrategy`: 0 annotated tags only, 1 `--tags`, 2 `--all`.
+    pub strategy: u32,
+    /// `DescribeOnlyFollowFirstParent`.
+    pub first_parent: bool,
+    /// `DescribeAbbreviatedSize`.
+    pub abbrev: u32,
+    /// `DescribeAlwaysLong`.
+    pub long: bool,
+}
+
+impl DescribeOptions {
+    pub fn from_settings(s: &koopagit_core::settings::Settings) -> DescribeOptions {
+        DescribeOptions {
+            strategy: s.dword("DescribeStrategy", 0),
+            first_parent: s.bool("DescribeOnlyFollowFirstParent", false),
+            abbrev: s.dword("DescribeAbbreviatedSize", 7),
+            long: s.bool("DescribeAlwaysLong", false),
+        }
+    }
+}
+
+/// `git describe`'s options, before `--end-of-options <id>`.
+pub fn describe_args(o: &DescribeOptions) -> Vec<String> {
+    let mut a = Vec::new();
+    match o.strategy {
+        1 => a.push("--tags".to_owned()),
+        2 => a.push("--all".to_owned()),
+        _ => {}
+    }
+    if o.first_parent {
+        a.push("--first-parent".to_owned());
+    }
+    a.push(format!("--abbrev={}", o.abbrev));
+    if o.long {
+        a.push("--long".to_owned());
+    }
+    a
+}
+
+/// `git describe <options> --end-of-options <id>`; `None` when it fails
+/// (no tag is reachable, for example).
+fn describe(repo: &Repo, o: &DescribeOptions, id: &str) -> Option<String> {
+    let mut args = vec!["describe".to_owned()];
+    args.extend(describe_args(o));
+    args.extend(["--end-of-options".to_owned(), id.to_owned()]);
+    let out = repo.git().run(args).ok()?;
+    let out = out.trim();
+    (!out.is_empty()).then(|| out.to_owned())
+}
+
+/// The number of first-parent commits up to `id`, `None` when git fails.
+fn branch_rev_no(repo: &Repo, id: &str) -> Option<u32> {
+    repo.git()
+        .run([
+            "rev-list",
+            "--count",
+            "--first-parent",
+            "--end-of-options",
+            id,
+            "--",
+        ])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The log font (`LogFontName`, `LogFontSize` in points): always in the
@@ -743,6 +869,10 @@ struct LogReq {
     /// The file to keep showing when the new list still has it.
     keep_file: Option<String>,
     opts: diff::DiffOptions,
+    /// `ShowDescribe`'s options, when it is on.
+    describe: Option<DescribeOptions>,
+    /// `ShowBranchRevisionNumber` is on and the row's node is in lane 0.
+    rev_count: bool,
     trace: Trace,
 }
 
@@ -774,6 +904,11 @@ enum LogMsg {
         /// The merge-combined paths of a single merge commit.
         merge_paths: HashSet<String>,
         notes: Option<String>,
+        /// `git describe`'s answer, when asked and it succeeded.
+        describe: Option<String>,
+        /// The branch revision number: `None` when not asked, `Some(None)`
+        /// when git failed.
+        rev_no: Option<Option<u32>>,
         keep: Option<usize>,
         trace: Trace,
     },
@@ -827,6 +962,8 @@ impl LogWorker {
                         files: LogFiles::Changes(Vec::new()),
                         merge_paths: HashSet::new(),
                         notes: None,
+                        describe: None,
+                        rev_no: None,
                         keep: None,
                         trace: r.trace,
                     });
@@ -854,9 +991,15 @@ impl LogWorker {
                     mark_merged(&mut list, &merge_paths);
                     LogFiles::Changes(list)
                 };
-                let notes = match r.picked.as_slice() {
-                    [p] if !p.wc => repo.git().run(["notes", "show", &p.id]).ok(),
-                    _ => None,
+                let (notes, describe, rev_no) = match r.picked.as_slice() {
+                    [p] if !p.wc => (
+                        repo.git().run(["notes", "show", &p.id]).ok(),
+                        r.describe
+                            .as_ref()
+                            .and_then(|o| self::describe(repo, o, &p.id)),
+                        r.rev_count.then(|| branch_rev_no(repo, &p.id)),
+                    ),
+                    _ => (None, None, None),
                 };
                 r.trace.stage("files resolved");
                 let paths: Vec<(String, String)> = match &files {
@@ -894,6 +1037,8 @@ impl LogWorker {
                     files,
                     merge_paths,
                     notes,
+                    describe,
+                    rev_no,
                     keep,
                     trace: r.trace.clone(),
                 });
@@ -1613,6 +1758,17 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     }
     let date_format = DateFormat::from_settings(&settings);
     apply_log_font(&dlg, &settings);
+    let details = Rc::new(Details {
+        opts: DetailsOptions {
+            asterisk: settings.bool("AsteriskLogPrefix", true),
+            date: date_format.clone(),
+        },
+        plain: RefCell::default(),
+    });
+    let show_describe = settings
+        .bool("ShowDescribe", false)
+        .then(|| DescribeOptions::from_settings(&settings));
+    let show_rev_no = settings.bool("ShowBranchRevisionNumber", false);
     apply_graph_settings(&dlg, &settings);
     let diff_by_double_click = settings.bool("DiffByDoubleClickInLog", false);
     let labels_key = |k: &str| format!(r"LogDialog\{k}\{wd_key}");
@@ -1967,7 +2123,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let selecting = selecting.clone();
         let pending = pending.clone();
         let workdir = workdir.clone();
-        let date_format = date_format.clone();
+        let details = details.clone();
         Rc::new(LatestWorker::spawn(
             move || LogWorker {
                 repo: Repo::discover_including_bare(&workdir).ok(),
@@ -1982,6 +2138,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         files,
                         merge_paths,
                         notes,
+                        describe,
+                        rev_no,
                         keep,
                         trace,
                     } => {
@@ -2032,7 +2190,17 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         if let Some(e) = &current
                             && single
                         {
-                            d.set_details(details_text(e, &date_format, notes.as_deref()).into());
+                            details.show(
+                                &d,
+                                e,
+                                notes.as_deref(),
+                                describe.as_deref(),
+                                rev_no.flatten(),
+                            );
+                            if rev_no == Some(None) {
+                                d.set_notice_error(true);
+                                d.set_notice_text("Could not get rev count".into());
+                            }
                         }
                         let version = match &pair {
                             Some(RevPair {
@@ -2210,7 +2378,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let worker = worker.clone();
         let pane = pane.clone();
         let pending = pending.clone();
-        let date_format = date_format.clone();
+        let details = details.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
@@ -2238,7 +2406,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 st.history.push_back(id);
             }
             let Some(e) = current.and_then(|c| st.entry(c).cloned()) else {
-                d.set_details("".into());
+                details.clear(&d);
                 files_model.set_vec(Vec::new());
                 st.files.clear();
                 st.merge_paths.clear();
@@ -2255,7 +2423,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 return;
             };
             // Notes arrive with the files.
-            d.set_details(details_text(&e, &date_format, None).into());
+            details.show(&d, &e, None, None, None);
             trace.stage("selection");
             let picked = compact_picked(&st.sel, |r| st.entry(r));
             let keep_file = files_menu
@@ -2279,6 +2447,11 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 head: st.head.clone(),
                 keep_file,
                 opts: crate::diffpane::pane_options(&d, diff::DiffOptions::default()),
+                describe: show_describe,
+                rev_count: show_rev_no
+                    && current
+                        .and_then(|c| st.graph.get(c))
+                        .is_some_and(|g| g.node == 0),
                 trace,
             };
             drop(st);
@@ -3147,11 +3320,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let state = state.clone();
         let actions = actions.clone();
         let weak = dlg.as_weak();
+        let details = details.clone();
         dlg.on_message_menu_action(move |id| {
             let Some(d) = weak.upgrade() else { return };
             match id {
                 2 => {
-                    let text = d.get_details().to_string();
+                    // Copied text never has the asterisk prefix.
+                    let text = details.plain.borrow().clone();
                     if !crate::clipboard::copy(&text) {
                         d.set_copy_text(text.into());
                     }
@@ -4186,16 +4361,40 @@ mod tests {
             system_locale: false,
             ..DateFormat::default()
         };
-        let d = details_text(&e, &iso, Some("Reviewed"));
+        let plain = DetailsOptions {
+            asterisk: false,
+            date: iso.clone(),
+        };
+        let d = details_text(&e, &plain, Some("Reviewed"), None, None);
         assert!(d.starts_with(&format!(
             "SHA-1: 0123456789abcdef\nAuthor: Ann <a@x>\nDate: {}\n",
             iso.format_local(0)
         )));
-        assert!(d.contains("Parent: fedcba98\n"));
+        assert!(d.contains("Parent: fedcba98\n\nSubject\n"));
         assert!(d.ends_with("Body\n\nNotes:\nReviewed\n"));
+        // AsteriskLogPrefix: before the subject and before "Notes:".
+        let star = DetailsOptions {
+            asterisk: true,
+            date: iso.clone(),
+        };
+        let d = details_text(&e, &star, Some("Reviewed"), None, None);
+        assert!(d.contains("Parent: fedcba98\n\n* Subject\n\nBody\n"));
+        assert!(d.ends_with("Body\n\n* Notes:\nReviewed\n"));
+        let d = details_text(&e, &star, None, None, None);
+        assert!(d.ends_with("* Subject\n\nBody\n"));
+        // Describe and the branch revision number.
+        let d = details_text(&e, &plain, None, Some("v1-3-g0123456\n"), Some(42));
+        assert!(d.starts_with(
+            "SHA-1: 0123456789abcdef, Branch RevNo: 42\nDescribe: v1-3-g0123456\nAuthor: Ann <a@x>\n"
+        ));
+        let d = details_text(&e, &plain, None, Some(""), None);
+        assert!(d.starts_with("SHA-1: 0123456789abcdef\nAuthor: "));
         let wc = wc_entry("fedcba98", "Ann", "a@x");
         assert!(is_wc(&wc));
-        assert_eq!(details_text(&wc, &iso, None), "Working tree changes\n");
+        assert_eq!(
+            details_text(&wc, &star, None, None, None),
+            "Working tree changes\n"
+        );
         let f = LabelFilter {
             tags: false,
             local: true,
@@ -4204,6 +4403,63 @@ mod tests {
         };
         assert!(!f.shows(RefKind::Tag));
         assert!(f.shows(RefKind::CurrentBranch));
+    }
+
+    #[test]
+    fn describe_args_follow_the_settings() {
+        let o = DescribeOptions {
+            strategy: 0,
+            first_parent: false,
+            abbrev: 7,
+            long: false,
+        };
+        assert_eq!(describe_args(&o), ["--abbrev=7"]);
+        assert_eq!(
+            describe_args(&DescribeOptions { strategy: 1, ..o }),
+            ["--tags", "--abbrev=7"]
+        );
+        assert_eq!(
+            describe_args(&DescribeOptions { strategy: 2, ..o }),
+            ["--all", "--abbrev=7"]
+        );
+        assert_eq!(
+            describe_args(&DescribeOptions {
+                first_parent: true,
+                abbrev: 12,
+                long: true,
+                ..o
+            }),
+            ["--first-parent", "--abbrev=12", "--long"]
+        );
+        let s = koopagit_core::settings::Settings::default();
+        assert_eq!(DescribeOptions::from_settings(&s), o);
+    }
+
+    #[test]
+    fn describe_and_rev_count_run_git() {
+        let (dir, ids) = repo_with_commits(3);
+        let repo = Repo::discover(dir.path()).unwrap();
+        let o = DescribeOptions {
+            strategy: 0,
+            first_parent: false,
+            abbrev: 7,
+            long: false,
+        };
+        // No tag is reachable.
+        assert_eq!(describe(&repo, &o, &ids[0]), None);
+        Git::new(dir.path())
+            .run(["tag", "-a", "-m", "t", "v1", &ids[2]])
+            .unwrap();
+        assert_eq!(
+            describe(&repo, &o, &ids[0]),
+            Some(format!("v1-2-g{}", &ids[0][..7]))
+        );
+        assert_eq!(branch_rev_no(&repo, &ids[0]), Some(3));
+        assert_eq!(branch_rev_no(&repo, &ids[2]), Some(1));
+        assert_eq!(
+            branch_rev_no(&repo, "0000000000000000000000000000000000000000"),
+            None
+        );
     }
 
     /// A repository with `n` commits, each adding `f<i>.txt`; returns it

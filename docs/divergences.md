@@ -129,6 +129,7 @@ platform forces a change.
 | Message column width | Every column has a saved width, and the list scrolls sideways. | The Message column takes the width the other columns leave, and its width is not saved. | The list has no horizontal scrolling. |
 | Reset columns question | Asked in a message box. | Asked in the notice bar, with Yes and No. | Slint does not nest modal event loops. |
 | Dates with the system locale | The Windows user's date and time formats (Control Panel). | The standard formats of the system locale's name, from glibc's locale data; the long date is `<weekday>, <day> <month> <year>`. | One portable implementation for three platforms. |
+| Describe and branch revision number | Computed on the UI thread; a failed count shows a message box. | Computed on the Log's worker; a failed count shows "Could not get rev count" in the notice bar. | The list stays responsive on large repositories. |
 
 ## Reflog, refs, rebase and viewer menus
 
