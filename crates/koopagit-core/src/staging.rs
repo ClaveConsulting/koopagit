@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use crate::commit::CommitRow;
 use crate::git_cli::chunk_args;
 use crate::status::Action;
-use crate::textfile::{self, Line};
+use crate::textfile::{self, Eol, Line};
 use crate::{Repo, Result};
 
 /// What a patch line is, by upstream's parser states.
@@ -244,11 +244,14 @@ impl Patch {
     }
 }
 
-/// One hunk to write: its index and its lines after the `Position`, each
-/// with the first byte to write in place of its own (`None` keeps it).
+/// One written line: its index, the first byte to write in place of its
+/// own and the line end to write in place of its own (`None` keeps them).
+type Out = (usize, Option<u8>, Option<Eol>);
+
+/// One hunk to write: its index and its lines after the `Position`.
 struct Written {
     hunk: usize,
-    lines: Vec<(usize, Option<u8>)>,
+    lines: Vec<Out>,
     old_count: u32,
     new_count: u32,
 }
@@ -308,15 +311,16 @@ fn write(p: &Patch, written: Vec<Written>) -> Option<Vec<u8>> {
             out.extend_from_slice(tail);
             out.extend_from_slice(line.eol.bytes());
         }
-        for (i, first) in w.lines {
+        for (i, first, eol) in w.lines {
+            let line = &p.lines[i];
             match first {
                 Some(c) => {
                     out.push(c);
-                    out.extend_from_slice(&p.lines[i].bytes[1..]);
-                    out.extend_from_slice(p.lines[i].eol.bytes());
+                    out.extend_from_slice(line.bytes.get(1..).unwrap_or_default());
                 }
-                None => p.write_line(&mut out, i),
+                None => out.extend_from_slice(&line.bytes),
             }
+            out.extend_from_slice(eol.unwrap_or(line.eol).bytes());
         }
     }
     Some(out)
@@ -332,7 +336,7 @@ pub fn hunks_patch(p: &Patch, first: usize, last: usize) -> Option<Vec<u8>> {
         .filter(|(_, h)| touched(h, first, last))
         .map(|(n, h)| Written {
             hunk: n,
-            lines: (h.start + 1..=h.end).map(|i| (i, None)).collect(),
+            lines: (h.start + 1..=h.end).map(|i| (i, None, None)).collect(),
             old_count: h.old_count,
             new_count: h.new_count,
         })
@@ -343,8 +347,10 @@ pub fn hunks_patch(p: &Patch, first: usize, last: usize) -> Option<Vec<u8>> {
 /// The file headers and the hunks the lines `first..=last` touch, with only
 /// the selected `+` and `-` lines as changes. Staging drops an unselected
 /// `+` line and turns an unselected `-` line into context; unstaging does
-/// the reverse. A marker goes with the line above it. A hunk with no
-/// selected change is left out; `None` when none is left.
+/// the reverse. A marker goes with the line above it, except where that
+/// line is no longer the last line of the side the patch changes (see
+/// [`end_newlines`]). A hunk with no selected change is left out; `None`
+/// when none is left.
 pub fn lines_patch(p: &Patch, first: usize, last: usize, dir: Direction) -> Option<Vec<u8>> {
     let (keep_unselected, drop_unselected) = match dir {
         Direction::Stage => (LineKind::Removed, LineKind::Added),
@@ -368,13 +374,13 @@ pub fn lines_patch(p: &Patch, first: usize, last: usize, dir: Direction) -> Opti
             let selected = (first..=last).contains(&i);
             match kind {
                 LineKind::Context => {
-                    w.lines.push((i, None));
+                    w.lines.push((i, None, None));
                     w.old_count += 1;
                     w.new_count += 1;
                     kept = true;
                 }
                 LineKind::Added | LineKind::Removed if selected => {
-                    w.lines.push((i, None));
+                    w.lines.push((i, None, None));
                     if kind == LineKind::Added {
                         w.new_count += 1;
                     } else {
@@ -384,7 +390,7 @@ pub fn lines_patch(p: &Patch, first: usize, last: usize, dir: Direction) -> Opti
                     kept = true;
                 }
                 k if k == keep_unselected => {
-                    w.lines.push((i, Some(b' ')));
+                    w.lines.push((i, Some(b' '), None));
                     w.old_count += 1;
                     w.new_count += 1;
                     kept = true;
@@ -393,16 +399,74 @@ pub fn lines_patch(p: &Patch, first: usize, last: usize, dir: Direction) -> Opti
                 _ => {
                     // A "no newline" marker.
                     if kept {
-                        w.lines.push((i, None));
+                        w.lines.push((i, None, None));
                     }
                 }
             }
         }
         if any {
+            w.lines = end_newlines(p, w.lines, dir);
             written.push(w);
         }
     }
     write(p, written)
+}
+
+fn is_marker(p: &Patch, o: &Out) -> bool {
+    matches!(
+        p.kinds[o.0],
+        LineKind::NoNewlineOld | LineKind::NoNewlineNew | LineKind::NoNewlineBoth
+    )
+}
+
+/// Only the last line of a file can lack its newline. Staging writes the
+/// new side and unstaging the old one (applied with `-R`); a line of that
+/// side that kept its "no newline" marker but is no longer its side's last
+/// line gets its newline back, in the hunk's usual line end. A `+` (stage)
+/// or `-` (unstage) line loses its marker and takes that line end. A context line becomes a `-` and
+/// a `+` line, and only the other side keeps the marker. The counts stay.
+fn end_newlines(p: &Patch, lines: Vec<Out>, dir: Direction) -> Vec<Out> {
+    let side = match dir {
+        Direction::Stage => b'+',
+        Direction::Unstage => b'-',
+    };
+    let first = |o: &Out| o.1.or_else(|| p.lines[o.0].bytes.first().copied());
+    let on_side =
+        |o: &Out| !is_marker(p, o) && matches!(first(o), Some(b) if b == b' ' || b == side);
+    let Some(last) = lines.iter().rposition(on_side) else {
+        return lines;
+    };
+    let usual = if lines
+        .iter()
+        .any(|o| !is_marker(p, o) && p.lines[o.0].eol == Eol::CrLf)
+    {
+        Eol::CrLf
+    } else {
+        Eol::Lf
+    };
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    let mut n = 0;
+    while n < lines.len() {
+        let o = lines[n];
+        let marker = lines.get(n + 1).copied().filter(|m| is_marker(p, m));
+        match marker {
+            Some(m) if n < last && on_side(&o) => {
+                if first(&o) == Some(side) {
+                    out.push((o.0, o.1, Some(usual)));
+                } else if dir == Direction::Stage {
+                    out.extend([(o.0, Some(b'-'), o.2), m, (o.0, Some(b'+'), Some(usual))]);
+                } else {
+                    out.extend([(o.0, Some(b'-'), Some(usual)), (o.0, Some(b'+'), o.2), m]);
+                }
+                n += 2;
+            }
+            _ => {
+                out.push(o);
+                n += 1;
+            }
+        }
+    }
+    out
 }
 
 /// A row's staging state: what its three-state check box shows.
@@ -787,18 +851,26 @@ index 0000000..3333333
             s(&lines_patch(&p, 5, 5, Direction::Stage).unwrap()),
             "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,1 @@\n a\n-b\n\\ No newline at end of file\n"
         );
-        // It follows a line turned into context, and is dropped with a dropped line.
+        // A line turned into context that is no longer the last line of
+        // the side the patch writes gets its newline there: staging only
+        // `+B` stages "a\nb\nB", not "a\nbB".
         assert_eq!(
             s(&lines_patch(&p, 7, 8, Direction::Stage).unwrap()),
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n a\n b\n\\ No newline at end of file\n+B\n\\ No newline at end of file\n"
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+B\n\\ No newline at end of file\n"
         );
+        // Unstaging only `-b` from an index "a\nB" gives "a\nb\nB": the `-b`
+        // line loses its marker, the context line keeps its own.
         assert_eq!(
             s(&lines_patch(&p, 5, 5, Direction::Unstage).unwrap()),
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,2 @@\n a\n-b\n\\ No newline at end of file\n B\n\\ No newline at end of file\n"
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,2 @@\n a\n-b\n B\n\\ No newline at end of file\n"
+        );
+        // A context line that is still the last line keeps its marker.
+        let last = Patch::parse(
+            b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n\\ No newline at end of file\n",
         );
         assert_eq!(
-            s(&lines_patch(&p, 7, 7, Direction::Unstage).unwrap()),
-            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,2 @@\n a\n+B\n\\ No newline at end of file\n"
+            s(&lines_patch(&last, 5, 5, Direction::Stage).unwrap()),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,3 @@\n a\n+A\n b\n\\ No newline at end of file\n"
         );
     }
 
@@ -1029,5 +1101,64 @@ index 0000000..3333333
     #[test]
     fn stages_one_of_two_hunks_of_a_crlf_file() {
         stage_one_of_two_hunks("\r\n");
+    }
+
+    /// The last line has no newline: staging only the added line, then
+    /// unstaging only the removed line, never joins two lines in the index.
+    fn stage_lines_at_a_missing_final_newline(eol: &str) {
+        use crate::git_cli::Git;
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("core.autocrlf", "false"),
+        ] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, format!("x{eol}a")).unwrap();
+        git.run(["add", "--", "f.txt"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        std::fs::write(&path, format!("x{eol}b")).unwrap();
+        let blob = || {
+            git.output_bytes_with_input(["cat-file", "blob", ":f.txt"], b"")
+                .unwrap()
+                .stdout
+        };
+        let run = |dir: Direction, kind: LineKind| {
+            let mut a = staging_diff_args(dir, "HEAD");
+            a.extend(["--".to_owned(), "f.txt".to_owned()]);
+            let p = Patch::parse(&git.output_bytes_with_input(a, b"").unwrap().stdout);
+            let line = p.kinds.iter().position(|&k| k == kind).unwrap();
+            let patch = lines_patch(&p, line, line, dir).unwrap();
+            let out = git
+                .output_bytes_with_input(apply_args(dir), &patch)
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&patch),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // Stage only `+b`: the index holds both lines, each whole.
+        run(Direction::Stage, LineKind::Added);
+        assert_eq!(blob(), format!("x{eol}a{eol}b").into_bytes());
+        // Stage the rest, then unstage only `-a`: `a` comes back before `b`.
+        git.run(["add", "--", "f.txt"]).unwrap();
+        run(Direction::Unstage, LineKind::Removed);
+        assert_eq!(blob(), format!("x{eol}a{eol}b").into_bytes());
+    }
+
+    #[test]
+    fn stages_lines_at_a_missing_final_newline() {
+        stage_lines_at_a_missing_final_newline("\n");
+    }
+
+    #[test]
+    fn stages_lines_at_a_missing_final_newline_crlf() {
+        stage_lines_at_a_missing_final_newline("\r\n");
     }
 }

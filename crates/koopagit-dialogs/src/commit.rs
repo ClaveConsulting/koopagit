@@ -707,6 +707,18 @@ fn restage(
     }
 }
 
+/// The rows a check box click on row `clicked` acts on in staging mode:
+/// every selected row when the clicked row is selected, else that row.
+fn click_targets(clicked: usize, selected: &[usize]) -> Vec<usize> {
+    if selected.contains(&clicked) {
+        let mut rows = selected.to_vec();
+        rows.sort_unstable();
+        rows
+    } else {
+        vec![clicked]
+    }
+}
+
 /// The pane mode's direction: 1 stages, 2 unstages.
 fn mode_direction(mode: i32) -> Option<Direction> {
     match mode {
@@ -1400,9 +1412,18 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     };
     {
         let toggle_rows = toggle_rows.clone();
+        let weak = dlg.as_weak();
+        let list_menu = Rc::downgrade(&list_menu);
         dlg.on_row_toggled(move |i, checked| {
-            if let Ok(i) = usize::try_from(i) {
-                toggle_rows(&[i], checked);
+            let Ok(i) = usize::try_from(i) else { return };
+            // Staging mode: a click on a selected row's check box stages or
+            // unstages every selected row, as upstream does.
+            let staging = weak.upgrade().is_some_and(|d| d.get_staging_support());
+            match list_menu.upgrade() {
+                Some(menu) if staging => {
+                    toggle_rows(&click_targets(i, &menu.selected_rows()), checked)
+                }
+                _ => toggle_rows(&[i], checked),
             }
         });
     }
@@ -2516,6 +2537,13 @@ mod tests {
         assert!(req.stageable);
         let req = staging_patch_req(&items, &[1], Direction::Unstage, "HEAD").unwrap();
         assert!(!req.stageable);
+    }
+
+    #[test]
+    fn a_click_on_a_selected_row_acts_on_the_selection() {
+        assert_eq!(click_targets(2, &[4, 2, 0]), [0, 2, 4]);
+        assert_eq!(click_targets(3, &[4, 2, 0]), [3]);
+        assert_eq!(click_targets(1, &[]), [1]);
     }
 
     #[test]
