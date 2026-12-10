@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use crate::format::colorref_rgb;
 use koopagit_core::Repo;
 use koopagit_core::bugtraq::BugTraq;
 use koopagit_core::compare::{Picked, RevPair, Side, revision_pair};
@@ -98,11 +99,6 @@ pub fn graph_paths(row: &GraphRow, row_height: f32) -> Vec<(usize, String)> {
         }
     }
     paths
-}
-
-/// `COLORREF` (`0x00BBGGRR`) to RGB.
-fn colorref_rgb(c: u32) -> [u8; 3] {
-    [c as u8, (c >> 8) as u8, (c >> 16) as u8]
 }
 
 /// Dark-mode variant of a fixed colour: HSL lightness inverted, hue and

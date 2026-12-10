@@ -343,10 +343,19 @@ export struct BlameRow {
     commit: string,
     author: string,
     date: string,
+    // The line's path in its commit.
+    filename: string,
+    orig-line: string,
     text: string,
-    // Alternating group shading per commit run.
-    shade: bool,
+    // The line's commit in a list of the blame's commits.
+    commit-index: int,
+    // The commit, author, date and file name are drawn on this row.
     first-of-group: bool,
+    // The age colour of the text column on a light and a dark background.
+    age-light: color,
+    age-dark: color,
+    // False for "Not Committed Yet" lines, which get no age colour.
+    aged: bool,
 }
 
 export component BlameViewer inherits KoopaWindow {
@@ -354,6 +363,16 @@ export component BlameViewer inherits KoopaWindow {
     in property <[BlameRow]> rows;
     in property <string> status-text;
     in-out property <int> current: -1;
+    // The current line's commit: every line of it is highlighted.
+    out property <int> current-commit: root.current >= 0 && root.current < root.rows.length ? root.rows[root.current].commit-index : -1;
+    // The View menu's column toggles and "Color by age, continuous".
+    in-out property <bool> show-author: true;
+    in-out property <bool> show-date: false;
+    in-out property <bool> show-filename: false;
+    in-out property <bool> show-orig-line: false;
+    in-out property <bool> color-age: true;
+    // Width of the file name column in characters.
+    in property <int> filename-cols: 1;
     callback activated(int);
     callback selected(int);
     pure callback line-menu(int) -> [MenuBlock];
@@ -389,8 +408,9 @@ export component BlameViewer inherits KoopaWindow {
                 background: Theme.diff-bg;
                 list := ListView {
                 for row[i] in root.rows: Rectangle {
+                    property <bool> highlighted: root.current-commit >= 0 && row.commit-index == root.current-commit;
                     height: ViewerStyle.row-height;
-                    background: i == root.current ? Theme.selection : row.shade ? Theme.diff-pad-stripe : transparent;
+                    background: highlighted ? Theme.selection : transparent;
                     DynMenuArea {
                         blocks() => { return root.line-menu(i); }
                         chosen(id) => { root.line-menu-action(i, id); }
@@ -407,14 +427,34 @@ export component BlameViewer inherits KoopaWindow {
                         }
                     }
                     HorizontalLayout {
-                        spacing: 6px;
                         padding-left: 4px;
-                        MonoText { text: row.first-of-group ? row.commit : ""; width: ViewerStyle.col(9); color: Theme.link; }
-                        MonoText { text: row.first-of-group ? row.author : ""; width: ViewerStyle.col(18); }
-                        MonoText { text: row.first-of-group ? row.date : ""; width: ViewerStyle.col(17); color: Theme.diff-lno; }
-                        MonoText { text: row.line-no; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
-                        Rectangle { width: 1px; background: Theme.diff-sep; }
-                        MonoText { text: row.text; horizontal-stretch: 1; min-width: 0px; }
+                        spacing: 6px;
+                        // The blame columns keep the window background.
+                        HorizontalLayout {
+                            spacing: 6px;
+                            MonoText { text: row.first-of-group ? row.commit : ""; width: ViewerStyle.col(9); color: Theme.link; }
+                            if root.show-author: MonoText { text: row.first-of-group ? row.author : ""; width: ViewerStyle.col(18); overflow: elide; }
+                            if root.show-date: MonoText { text: row.first-of-group ? row.date : ""; width: ViewerStyle.col(17); color: Theme.diff-lno; }
+                            if root.show-filename: MonoText { text: row.first-of-group ? row.filename : ""; width: ViewerStyle.col(root.filename-cols); overflow: elide; }
+                            if root.show-orig-line: MonoText { text: row.orig-line; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
+                        }
+                        // The text column: line number, separator and text, on
+                        // the age colour (upstream colours the text area).
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            background: highlighted || !root.color-age || !row.aged ? transparent : Theme.dark ? row.age-dark : row.age-light;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                MonoText { text: row.line-no; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
+                                Rectangle { width: 1px; background: Theme.diff-sep; }
+                                MonoText { text: row.text; horizontal-stretch: 1; min-width: 0px; }
+                            }
+                        }
+                    }
+                    if i == root.current: Rectangle {
+                        border-width: 1px;
+                        border-color: ViewerStyle.current-border;
                     }
                 }
             }
