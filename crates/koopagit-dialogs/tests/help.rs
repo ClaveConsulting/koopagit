@@ -323,6 +323,14 @@ fn button_rows(failures: &mut Vec<String>, covered: &mut Vec<&'static str>) {
     row!(
         failures,
         covered,
+        SubmoduleUpdateDialog,
+        "HIDD_SUBMODULE_UPDATE",
+        "tgit-dug-submodules.html",
+        BUTTON
+    );
+    row!(
+        failures,
+        covered,
         SendMailDialog,
         "HIDD_SENDMAIL",
         "tgit-dug-patch.html",

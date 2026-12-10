@@ -194,6 +194,11 @@ platform forces a change.
 | Worktree lock reason | libgit2 lock without a reason. | `git worktree lock` (no reason prompt either). | Same behaviour via the CLI. |
 | Submodule Add | PuTTY key. | Not offered. | PuTTY is Windows-only. |
 | Submodule Add `--force` | Quirk: `--force` replaces `-b <branch>`. | Kept. | Parity. |
+| Submodule Update path list | A multi-select list box; a click toggles the row's highlight. | A row with a check box per path, as in Delete remote tags. Same behaviour. | A highlight-only toggle list is a custom Slint widget, and a highlight reads as focus. |
+| Submodule Update, a submodule below two selected folders | Listed once for each matching folder, so twice. | Listed once. | A duplicate row has no use and would pass the path twice to git. |
+| Submodule Update, list source | libgit2 submodule list, which also counts paths found only in `HEAD` or `.git/config`. | Gitlinks in the index and paths in the working tree's `.gitmodules`, read with `gix`. | `git submodule update` skips the other paths anyway. |
+| Submodule Update, sort order | `StrCmpLogicalW`, unless the `NoStrCmpLogical` policy is set. | The same natural order, ignoring case, always. | No Windows policy on other systems. |
+| Submodule Sync with no selected folder | Runs nothing; the progress dialog opens empty. | Runs one `git submodule sync` for the whole superproject. | Callers that pass only `/bkpath:` would otherwise get an empty progress window. The context menu passes folders and gets upstream's command lines. |
 | Repository Browser tree | Native tree view; revision chosen through the log dialog; drag & drop out of the browser. | Indented folder list with expand arrows; revision typed or picked from branches/tags; no drag & drop. | Slint has no tree view or drag-out; no log picker yet. |
 | Repository Browser "Open with..." | Windows "Open with" dialog. | Same as Open (default application). | No portable "open with" chooser. |
 | Recycle bin | Revert and Clean move files to the recycle bin (`RevertWithRecycleBin`). | Same, using the platform trash (`trash` crate). Clean's recycle mode runs `git clean -n` and trashes the listed paths (also inside submodules when "Submodules" is checked). | — |

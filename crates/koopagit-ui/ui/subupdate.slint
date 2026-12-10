@@ -1,0 +1,132 @@
+// CSubmoduleUpdateDlg (IDD_SUBMODULE_UPDATE, "Submodule Update").
+import { Button, CheckBox, GroupBox, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { TriCheck } from "remote_widgets.slint";
+import { RefCheckRow } from "refbrowse.slint";
+import { KoopaWindow } from "window.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
+import { Theme } from "theme.slint";
+
+export component SubmoduleUpdateDialog inherits KoopaWindow {
+    in property <string> dialog-title: "Submodule Update - KoopaGit";
+    in-out property <[RefCheckRow]> paths;
+    // 0 unchecked, 1 checked, 2 mixed.
+    in-out property <int> select-state: 0;
+    in property <bool> ok-enabled: false;
+    in property <bool> whole-project-enabled: false;
+    in-out property <bool> whole-project;
+    in-out property <bool> do-init: true;
+    in-out property <bool> recursive;
+    in-out property <bool> force;
+    in-out property <bool> no-fetch;
+    in-out property <bool> merge;
+    in-out property <bool> rebase;
+    in-out property <bool> remote;
+    callback toggled(int, bool);
+    callback select-all-clicked();
+    callback whole-project-toggled(bool);
+    callback ok();
+    callback cancel();
+
+    title: root.dialog-title;
+    preferred-width: 520px;
+    preferred-height: 440px;
+    min-width: 420px;
+    min-height: 340px;
+
+    forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_SUBMODULE_UPDATE";
+    keys := DialogKeys {
+        help-topic: root.help-topic;
+        ok-enabled: root.ok-enabled;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
+        // IDD_SUBMODULE_UPDATE access keys.
+        access-key(k) => {
+            if (k == "a") { select-check.take-focus(); select-check.toggle(); return true; }
+            if (k == "w") {
+                if (root.whole-project-enabled) {
+                    root.whole-project = !root.whole-project;
+                    root.whole-project-toggled(root.whole-project);
+                    whole-check.focus();
+                }
+                return true;
+            }
+            if (k == "i") { root.do-init = !root.do-init; init-check.focus(); return true; }
+            if (k == "r") { root.recursive = !root.recursive; recursive-check.focus(); return true; }
+            if (k == "f") { root.force = !root.force; force-check.focus(); return true; }
+            if (k == "n") { root.no-fetch = !root.no-fetch; nofetch-check.focus(); return true; }
+            if (k == "m") { root.merge = !root.merge; merge-check.focus(); return true; }
+            if (k == "b") { root.rebase = !root.rebase; rebase-check.focus(); return true; }
+            if (k == "t") { root.remote = !root.remote; remote-check.focus(); return true; }
+            false
+        }
+        VerticalBox {
+            HorizontalLayout {
+                spacing: 6px;
+                vertical-stretch: 1;
+                Text { text: "Path:"; vertical-alignment: top; width: 36px; }
+                Rectangle {
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: Theme.panel-radius;
+                    background: Theme.surface;
+                    clip: Theme.modern;
+                    ListView {
+                        for p[i] in root.paths: CheckBox {
+                            height: 22px;
+                            text: p.text;
+                            checked: p.checked;
+                            toggled => { root.toggled(i, self.checked); }
+                        }
+                    }
+                }
+            }
+            GroupBox {
+                title: "Submodule Update Options";
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        init-check := CheckBox { text: "Initialize submodules (--init)"; checked <=> root.do-init; }
+                        recursive-check := CheckBox { text: "Recursive"; checked <=> root.recursive; }
+                        force-check := CheckBox { text: "Force"; checked <=> root.force; }
+                        remote-check := CheckBox { text: "Remote tracking branch"; checked <=> root.remote; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        nofetch-check := CheckBox { text: "No fetch"; checked <=> root.no-fetch; }
+                        merge-check := CheckBox { text: "Merge"; checked <=> root.merge; }
+                        rebase-check := CheckBox { text: "Rebase"; checked <=> root.rebase; }
+                    }
+                }
+            }
+            HorizontalBox {
+                padding: 0;
+                VerticalLayout {
+                    spacing: 4px;
+                    select-check := TriCheck {
+                        text: "Select/deselect all";
+                        state <=> root.select-state;
+                        toggled(s) => { root.select-all-clicked(); }
+                    }
+                    whole-check := CheckBox {
+                        text: "Whole Project";
+                        enabled: root.whole-project-enabled;
+                        checked <=> root.whole-project;
+                        toggled => { root.whole-project-toggled(self.checked); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: end;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Button { text: "OK"; primary: true; enabled: root.ok-enabled; clicked => { root.ok(); } }
+                        Button { text: "Cancel"; clicked => { root.cancel(); } }
+                        HelpButton { topic: root.help-topic; }
+                    }
+                }
+            }
+        }
+    }
+}

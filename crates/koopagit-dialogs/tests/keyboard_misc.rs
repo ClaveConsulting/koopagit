@@ -743,3 +743,51 @@ fn submodule_diff_escape_f5_and_shift() {
     press(dlg.window(), K::Escape);
     assert_eq!(close.get(), 1);
 }
+
+// ---------------------------------------------------------------- Submodule Update
+
+#[test]
+fn submodule_update_keys() {
+    init();
+    let dlg = SubmoduleUpdateDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let (ok, on_ok) = counter();
+    let (cancel, on_cancel) = counter();
+    let (select_all, on_select_all) = counter();
+    dlg.on_ok(on_ok);
+    dlg.on_cancel(on_cancel);
+    dlg.on_select_all_clicked(on_select_all);
+    dlg.show().unwrap();
+    // OK is disabled until a row is checked.
+    press(dlg.window(), K::Return);
+    assert_eq!(ok.get(), 0);
+    dlg.set_ok_enabled(true);
+    press(dlg.window(), K::Return);
+    assert_eq!(ok.get(), 1);
+    // Alt+I, R, F, N, M, B and T toggle the options.
+    assert!(dlg.get_do_init());
+    alt(dlg.window(), "i");
+    assert!(!dlg.get_do_init());
+    alt(dlg.window(), "r");
+    assert!(dlg.get_recursive());
+    alt(dlg.window(), "f");
+    assert!(dlg.get_force());
+    alt(dlg.window(), "n");
+    assert!(dlg.get_no_fetch());
+    alt(dlg.window(), "m");
+    assert!(dlg.get_merge());
+    alt(dlg.window(), "b");
+    assert!(dlg.get_rebase());
+    alt(dlg.window(), "t");
+    assert!(dlg.get_remote());
+    // Alt+W needs a path filter; Alt+A is Select/deselect all.
+    alt(dlg.window(), "w");
+    assert!(!dlg.get_whole_project());
+    dlg.set_whole_project_enabled(true);
+    alt(dlg.window(), "w");
+    assert!(dlg.get_whole_project());
+    alt(dlg.window(), "a");
+    assert_eq!(select_all.get(), 1);
+    press(dlg.window(), K::Escape);
+    assert_eq!(cancel.get(), 1);
+}

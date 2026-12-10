@@ -220,3 +220,60 @@ Labels: LLRC (`Open with...`, `View revision in alternative editor`, `Compare
 with &working tree`, `Blame`, `Save revision &to...`, `R&evert to this revision`,
 `Copy SHA-1 to clipboard`), RC:3947 (`&Open`), RC:4133 (`Mark for comparison`),
 RC:4365, shell `IDS_MENULOG` `Show &log`, `IDS_MENUDIFFNOW` `Diff with "%s"`.
+
+## 9. Submodule Update (`/command:subupdate`) and Submodule Sync (`/command:subsync`)
+
+Upstream: `TP/SubmoduleUpdateDlg.cpp`, `TP/Commands/SubmoduleCommand.cpp`
+(`SubmoduleUpdateCommand`, `SubmoduleSyncCommand`), `Git/GitAdminDir.cpp:31-53`
+(`GetSuperProjectRoot`), `Git/MassiveGitTaskBase.cpp:209-234` (`ConvertToCmdList`).
+
+**Which repository.** Start folder = `/bkpath:`, else the first `/path:` cut at its last
+separator (even when it is a folder). Walking up from there, the first folder with a `.git`
+entry (folder or file) is the candidate; it is the superproject root only when it also holds
+`.gitmodules`. Otherwise the message "Could not find Super-project" (`IDS_ERR_NOTFOUND_SUPER_PRJECT`,
+RC:4047, caption "TortoiseGit") is shown and the command fails. The command runs in the root.
+The path filter is every `/path:` folder relative to the root; the root itself, folders outside it
+and files are dropped.
+
+**Dialog.** Template `IDD_SUBMODULE_UPDATE`, caption **"Submodule Update"** (RC:1892-1913), resizable,
+size and position remembered as `SubmoduleUpdateDlg`. Top: label `Path:` and a multi-select list box of
+submodule paths. Group `Submodule Update Options`: left `Initialize submodules (--init)` (`&Initialize`),
+`&Recursive`, `&Force`, `Remote &tracking branch`; right `No &fetch`, `&Merge`, `Rebase` (`B`). Bottom left:
+`Select/deselect &all` (`BS_AUTO3STATE`) and `&Whole Project`. Bottom right: OK (default) and Cancel; no Help
+button. Alt keys: A, W, I, R, F, N, M, B, T.
+
+**Window title.** `<root>`, or, with `Whole Project` unchecked and a non-empty filter, `<root>\<first filter
+path>` plus `, ...` for more than one filter path; rebuilt when `Whole Project` changes.
+
+**List.** Every submodule of the superproject, or, with `Whole Project` unchecked and a non-empty
+filter, those whose path starts with `<filter path>/` (a folder is not listed by its own path; a
+submodule below two filter folders is listed twice). Sorted with `StrCmpLogicalW`. A failure shows
+"Could not get submodule list." plus the error.
+
+**Preselection.** The wanted paths are `/selectedpath:` (`\` read as `/`), else
+`History\SubmoduleUpdatePath\<WD>` split at `|` without empty parts. No wanted path checks every row;
+otherwise exactly the rows equal to a wanted path. The list fills when the dialog opens and again on each
+`Whole Project` change, which discards check marks the user set by hand. `Select/deselect all` shows
+unchecked, checked or mixed from the rows; a click on unchecked checks every row, a click on checked or
+mixed unchecks every row. OK is enabled only with at least one checked row.
+
+**Whole Project.** Enabled only with a non-empty filter. Read from and written to
+`TortoiseProc\ShowWholeProject\<WD>` (default 0), saved at each change; the Commit dialog shares the key.
+
+**Options** (`TortoiseProc\SubmoduleUpdate\<WD>\<name>`): `init` 1, `recursive` 0, `force` 0, `nofetch` 0,
+`merge` 0, `rebase` 0, `remote` 0. Plain check boxes with no mutual exclusion (`DDX_Check`, no click
+handlers). OK writes all seven keys and the checked paths joined with `|` to
+`History\SubmoduleUpdatePath\<WD>`.
+
+**Command line.** `git submodule update --progress` then, in this order and only when checked, `--init
+--recursive --force --no-fetch --merge --rebase --remote`. With every row checked there are no paths.
+Otherwise `-- <checked paths in list order>`, split over several commands by `ConvertToCmdList` when
+they do not fit, each with the whole prefix. With Merge and Rebase both checked git uses the last flag.
+Progress title `<root> - Submodule Update`. After a successful run, when `BISECT_START` exists in the
+git folder, the progress dialog offers `Bisect good`, `Bisect bad`, `Bisect skip` and `Bisect reset`
+(`/command:bisect /good|/bad|/skip|/reset /path:<root>`).
+
+**Submodule Sync.** No dialog. In the root, one command for each `/path:` that is a folder: the root gives
+`git submodule sync`, another folder gives `git submodule sync -- <folder relative to the root>`. No
+`--recursive`. With no folder upstream runs nothing. (The Sync dialog's Submodule button, §2.4 of
+`spec-settings-remote.md`, is a different code path.)
