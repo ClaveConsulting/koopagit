@@ -236,8 +236,8 @@ Controls in layout order:
 The button shows as pressed while any of these is active. None of the six is saved: every Log opens with all of them off (`LogDlg.h:235-250`). "Follow renames" leaves every all-branch mode, unchecks and disables "All Branches", disables "Show Whole Project", greys out "All", "All basic refs" and "All local branches" in the ref label menu, and hides the Graph column. The order option comes from `LogOrderBy`: 1 (the default) `--topo-order`, 2 `--date-order`, 3 `--author-date-order`, anything else none.
 
 **View menu** (:3418-3524):
-- `H&ide Unrelated Changed Paths`, `&Gray Unrelated Changed Paths` (gray is the default, :291)
-- `Show &Unversioned Files`
+- `H&ide Unrelated Changed Paths`, `&Gray Unrelated Changed Paths` (gray is the default, :291). They are one setting: every Log opens with Gray, a click on the checked entry turns it off, and it is never saved (:295). It applies when exactly one row is selected, "Show Whole Project" is unchecked and the Log was opened for paths. Hide leaves the unrelated files out of the changed-files list; Gray draws them in the muted colour. Unversioned files are never hidden or grayed.
+- `Show &Unversioned Files`: starts from `AddBeforeCommit` (default TRUE, the Commit dialog's checkbox) and is written back on close. With the working-tree row alone selected, the list adds the working tree's unversioned files.
 - submenu `&Labels` → `&Tags`, `&Local branches`, `&Remote branches`, `Other refs` (each per-repo reg, default TRUE)
 - `G&ravatar` (reg `EnableGravatar`, default FALSE)
 - `View Patch` (auto-on with git config `tgit.logshowpatch`)

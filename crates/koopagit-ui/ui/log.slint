@@ -147,6 +147,14 @@ export component LogDialog inherits KoopaWindow {
     in property <length> files-font-size;
     // DrawTagsBranchesOnRightSide: the Message cell shows the text first, then the labels.
     in property <bool> labels-right;
+    // View > Hide / Gray Unrelated Changed Paths: one setting (at most one is
+    // checked), Gray when the Log opens, never saved.
+    in-out property <bool> hide-unrelated: false;
+    in-out property <bool> gray-unrelated: true;
+    // View > Show Unversioned Files (AddBeforeCommit).
+    in-out property <bool> show-unversioned: true;
+    // A View entry that changes the changed-files list.
+    callback view-files-changed();
     in property <[FileRow]> files;
     // The file list's current row (Rust selects the shown file).
     in-out property <int> files-current: -1;
@@ -966,11 +974,34 @@ export component LogDialog inherits KoopaWindow {
         }
     }
     view-popup := PopupWindow {
-        x: root.width - 240px;
-        y: root.height - 210px;
+        x: root.width - 260px;
+        y: root.height - 330px;
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
+                CheckBox {
+                    text: "Hide Unrelated Changed Paths";
+                    checked <=> root.hide-unrelated;
+                    toggled => {
+                        if (self.checked) { root.gray-unrelated = false; }
+                        root.view-files-changed();
+                    }
+                }
+                CheckBox {
+                    text: "Gray Unrelated Changed Paths";
+                    checked <=> root.gray-unrelated;
+                    toggled => {
+                        if (self.checked) { root.hide-unrelated = false; }
+                        root.view-files-changed();
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.border; }
+                CheckBox {
+                    text: "Show Unversioned Files";
+                    checked <=> root.show-unversioned;
+                    toggled => { root.view-files-changed(); }
+                }
+                Rectangle { height: 1px; background: Theme.border; }
                 Text { text: "Labels"; font-weight: 600; }
                 CheckBox { text: "Tags"; checked <=> root.show-tags; toggled => { root.labels-changed(); } }
                 CheckBox { text: "Local branches"; checked <=> root.show-local-branches; toggled => { root.labels-changed(); } }

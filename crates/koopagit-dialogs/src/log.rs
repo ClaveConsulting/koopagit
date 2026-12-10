@@ -245,6 +245,60 @@ pub fn details_text(
     s
 }
 
+/// One of the Log's paths, for "Hide/Gray Unrelated Changed Paths".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFilter {
+    /// Repository-relative, with `/` separators.
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// Whether `path` (or `old_path`, for a rename or copy) lies in the Log's
+/// paths: it is one of them, or under one that is a folder.
+pub fn is_related(path: &str, old_path: Option<&str>, filter: &[PathFilter]) -> bool {
+    let inside = |p: &str| {
+        filter.iter().any(|f| {
+            let base = f.path.trim_end_matches('/');
+            p == base
+                || (f.is_dir
+                    && (base.is_empty()
+                        || p.strip_prefix(base)
+                            .is_some_and(|rest| rest.starts_with('/'))))
+        })
+    };
+    inside(path) || old_path.is_some_and(inside)
+}
+
+/// "Hide/Gray Unrelated Changed Paths" for one file list request.
+#[derive(Debug, Clone, Default)]
+struct Unrelated {
+    /// 0 off, 1 hide, 2 gray.
+    mode: u8,
+    /// The Log's paths; empty when the setting does not apply.
+    filter: Arc<Vec<PathFilter>>,
+}
+
+impl Unrelated {
+    /// Whether a file is unrelated; unversioned files never are.
+    fn unrelated(&self, path: &str, old_path: Option<&str>, unversioned: bool) -> bool {
+        self.mode != 0
+            && !self.filter.is_empty()
+            && !unversioned
+            && !is_related(path, old_path, &self.filter)
+    }
+}
+
+/// View > Hide (1) or Gray (2) Unrelated Changed Paths, or neither (0).
+fn hide_paths(d: &LogDialog) -> u8 {
+    if d.get_hide_unrelated() {
+        1
+    } else if d.get_gray_unrelated() {
+        2
+    } else {
+        0
+    }
+}
+
 /// The message pane's text, and the same text without the asterisk prefix
 /// for "Copy all information to clipboard".
 struct Details {
@@ -873,6 +927,10 @@ struct LogReq {
     describe: Option<DescribeOptions>,
     /// `ShowBranchRevisionNumber` is on and the row's node is in lane 0.
     rev_count: bool,
+    /// View > Hide/Gray Unrelated Changed Paths.
+    unrelated: Unrelated,
+    /// View > Show Unversioned Files.
+    unversioned: bool,
     trace: Trace,
 }
 
@@ -909,6 +967,8 @@ enum LogMsg {
         /// The branch revision number: `None` when not asked, `Some(None)`
         /// when git failed.
         rev_no: Option<Option<u32>>,
+        /// Per listed file: shown grayed (an unrelated changed path).
+        grayed: Vec<bool>,
         keep: Option<usize>,
         trace: Trace,
     },
@@ -964,6 +1024,7 @@ impl LogWorker {
                         notes: None,
                         describe: None,
                         rev_no: None,
+                        grayed: Vec::new(),
                         keep: None,
                         trace: r.trace,
                     });
@@ -977,10 +1038,14 @@ impl LogWorker {
                     Some(merge) if !wc_only => repo.merged_paths(merge).unwrap_or_default(),
                     _ => HashSet::new(),
                 };
-                let files = if wc_only {
+                let status_options = if r.unversioned {
+                    StatusOptions::with_unversioned()
+                } else {
+                    StatusOptions::default()
+                };
+                let mut files = if wc_only {
                     LogFiles::Status(
-                        repo.status(StatusOptions::default(), &[])
-                            .unwrap_or_default(),
+                        repo.status(status_options, &[]).unwrap_or_default(),
                         // A git failure leaves the line-count columns empty.
                         repo.numstat("HEAD").unwrap_or_default(),
                     )
@@ -1000,6 +1065,31 @@ impl LogWorker {
                         r.rev_count.then(|| branch_rev_no(repo, &p.id)),
                     ),
                     _ => (None, None, None),
+                };
+                // Hide unrelated files before the file to show is picked.
+                let u = &r.unrelated;
+                let is_unversioned =
+                    |f: &StatusEntry| f.action() == koopagit_core::status::Action::Unversioned;
+                if u.mode == 1 {
+                    match &mut files {
+                        LogFiles::Status(list, _) => list.retain(|f| {
+                            !u.unrelated(&f.path, f.old_path.as_deref(), is_unversioned(f))
+                        }),
+                        LogFiles::Changes(list) => {
+                            list.retain(|f| !u.unrelated(&f.path, f.old_path.as_deref(), false))
+                        }
+                    }
+                }
+                let grayed: Vec<bool> = match &files {
+                    _ if u.mode != 2 => Vec::new(),
+                    LogFiles::Status(list, _) => list
+                        .iter()
+                        .map(|f| u.unrelated(&f.path, f.old_path.as_deref(), is_unversioned(f)))
+                        .collect(),
+                    LogFiles::Changes(list) => list
+                        .iter()
+                        .map(|f| u.unrelated(&f.path, f.old_path.as_deref(), false))
+                        .collect(),
                 };
                 r.trace.stage("files resolved");
                 let paths: Vec<(String, String)> = match &files {
@@ -1039,6 +1129,7 @@ impl LogWorker {
                     notes,
                     describe,
                     rev_no,
+                    grayed,
                     keep,
                     trace: r.trace.clone(),
                 });
@@ -1415,6 +1506,8 @@ struct State {
     visible: Vec<usize>,
     head: Option<String>,
     files: Vec<StatusEntry>,
+    /// Per entry of `files`: shown grayed (an unrelated changed path).
+    files_grayed: Vec<bool>,
     /// The line counts of `files` (for the header sort).
     files_numstat: HashMap<String, (u32, u32)>,
     /// Paths of `files` that are merge-combined rows (`MERGE_MASK`).
@@ -1846,6 +1939,16 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         _ => None,
     };
     dlg.set_follow_enabled(file_log.is_some());
+    // The Log's paths, for "Hide/Gray Unrelated Changed Paths".
+    let path_filter: Arc<Vec<PathFilter>> = Arc::new(
+        rel.iter()
+            .map(|r| PathFilter {
+                path: r.clone(),
+                is_dir: workdir.join(r).is_dir(),
+            })
+            .collect(),
+    );
+    dlg.set_show_unversioned(settings.bool("AddBeforeCommit", true));
     let setup = Setup {
         workdir: workdir.clone(),
         rel: rel.clone(),
@@ -1869,6 +1972,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         visible: Vec::new(),
         head: repo.head_id()?,
         files: Vec::new(),
+        files_grayed: Vec::new(),
         files_numstat: HashMap::new(),
         merge_paths: HashSet::new(),
         pair: None,
@@ -2099,11 +2203,20 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 if let Some(c) = st.changes.as_mut() {
                     apply_order(c, &order);
                 }
+                apply_order(&mut st.files_grayed, &order);
             }
             files_model.set_vec(
                 log_file_items(&st.files)
                     .iter()
-                    .map(|i| menu.row(i, &st.files_numstat))
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let mut row = menu.row(item, &st.files_numstat);
+                        // An unrelated changed path stays grayed.
+                        if st.files_grayed.get(i) == Some(&true) {
+                            row.kind = 7;
+                        }
+                        row
+                    })
                     .collect::<Vec<_>>(),
             );
             if multi.get()
@@ -2161,6 +2274,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         notes,
                         describe,
                         rev_no,
+                        mut grayed,
                         keep,
                         trace,
                     } => {
@@ -2191,14 +2305,24 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                             if let Some(c) = changes.as_mut() {
                                 apply_order(c, &order);
                             }
+                            apply_order(&mut grayed, &order);
                             keep = keep.map(|r| order.iter().position(|&o| o == r).unwrap_or(r));
                         }
                         let rows: Vec<crate::FileRow> = log_file_items(&entries)
                             .iter()
-                            .map(|i| files_menu.row(i, &numstat))
+                            .enumerate()
+                            .map(|(i, item)| {
+                                let mut row = files_menu.row(item, &numstat);
+                                // An unrelated changed path, grayed.
+                                if grayed.get(i) == Some(&true) {
+                                    row.kind = 7;
+                                }
+                                row
+                            })
                             .collect();
                         files_model.set_vec(rows);
                         st.files = entries;
+                        st.files_grayed = grayed;
                         st.files_numstat = numstat;
                         st.merge_paths = merge_paths;
                         st.changes = changes;
@@ -2400,6 +2524,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let pane = pane.clone();
         let pending = pending.clone();
         let details = details.clone();
+        let path_filter = path_filter.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
@@ -2469,6 +2594,15 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 keep_file,
                 opts: crate::diffpane::pane_options(&d, diff::DiffOptions::default()),
                 describe: show_describe,
+                unrelated: Unrelated {
+                    mode: hide_paths(&d),
+                    filter: if st.sel.len() == 1 && !d.get_whole_project() {
+                        path_filter.clone()
+                    } else {
+                        Arc::default()
+                    },
+                },
+                unversioned: d.get_show_unversioned(),
                 rev_count: show_rev_no
                     && current
                         .and_then(|c| st.graph.get(c))
@@ -2881,6 +3015,12 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let Some(d) = weak.upgrade() else { return };
             save_fields(&d, FilterFields::from_bits(FilterFields::ALL_BITS));
         });
+    }
+    // View > Hide/Gray Unrelated Changed Paths and Show Unversioned Files
+    // reload the selection's file list.
+    {
+        let show_selection = show_selection.clone();
+        dlg.on_view_files_changed(move || show_selection());
     }
     {
         // Labels change which ref chips a row shows; with Compressed Graph
@@ -3620,6 +3760,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             dlg.get_show_remote_branches(),
         );
         settings.set_bool(&labels_key("ShowOtherRefs"), dlg.get_show_other_refs());
+        // View > Show Unversioned Files shares the Commit dialog's key.
+        settings.set_bool("AddBeforeCommit", dlg.get_show_unversioned());
         // `CColumnManager::WriteSettings` in `OnDestroy`.
         columns.borrow().write(&mut settings);
         let _ = settings.save();
@@ -3902,6 +4044,7 @@ mod tests {
             after: After::SelectFirst,
             head: None,
             files: Vec::new(),
+            files_grayed: Vec::new(),
             files_numstat: HashMap::new(),
             merge_paths: HashSet::new(),
             pair: None,
@@ -4245,6 +4388,7 @@ mod tests {
             after: After::SelectFirst,
             head: Some(head.clone()),
             files: Vec::new(),
+            files_grayed: Vec::new(),
             files_numstat: HashMap::new(),
             merge_paths: HashSet::new(),
             pair: None,
@@ -4456,6 +4600,27 @@ mod tests {
         };
         assert!(!f.shows(RefKind::Tag));
         assert!(f.shows(RefKind::CurrentBranch));
+    }
+
+    #[test]
+    fn related_paths() {
+        let f = |path: &str, is_dir: bool| PathFilter {
+            path: path.into(),
+            is_dir,
+        };
+        let filter = [f("src/foo.c", false), f("docs", true)];
+        assert!(is_related("src/foo.c", None, &filter));
+        assert!(!is_related("src/foo.cpp", None, &filter));
+        assert!(is_related("docs/a/b.md", None, &filter));
+        assert!(is_related("docs", None, &filter));
+        assert!(!is_related("docs2/x", None, &filter));
+        assert!(!is_related("src/bar.c", None, &filter));
+        // A rename whose old path matches.
+        assert!(is_related("src/bar.c", Some("src/foo.c"), &filter));
+        assert!(is_related("x.md", Some("docs/x.md"), &filter));
+        // A folder given with a trailing slash.
+        assert!(is_related("lib/a.rs", None, &[f("lib/", true)]));
+        assert!(!is_related("a", None, &[]));
     }
 
     #[test]

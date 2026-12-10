@@ -132,6 +132,7 @@ platform forces a change.
 | Dates with the system locale | The Windows user's date and time formats (Control Panel). | The standard formats of the system locale's name, from glibc's locale data; the long date is `<weekday>, <day> <month> <year>`. | One portable implementation for three platforms. |
 | Describe and branch revision number | Computed on the UI thread; a failed count shows a message box. | Computed on the Log's worker; a failed count shows "Could not get rev count" in the notice bar. | The list stays responsive on large repositories. |
 | Symbolized upstream labels | A line arrow is drawn before `/`. | The character `↑`. | Labels are text chips. |
+| Unrelated changed paths | A file path is compared by prefix only, so `foo.c` also matches `foo.cpp`. | A file is related when it is one of the Log's paths, or lies under one of them that is a folder. | The prefix match marks unrelated files as related. |
 
 ## Reflog, refs, rebase and viewer menus
 

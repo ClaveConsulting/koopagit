@@ -13,7 +13,8 @@ export struct FileRow {
     status: string,
     added: string,
     removed: string,
-    // Colour class: 0 normal, 1 added, 2 deleted/missing, 3 modified, 4 conflict, 5 renamed, 6 unversioned
+    // Colour class: 0 normal, 1 added, 2 deleted/missing, 3 modified, 4 conflict, 5 renamed, 6 unversioned,
+    // 7 grayed (the Log's unrelated changed paths)
     kind: int,
     // Filename, Last Modified, Size and LFS Lock Owner cells.
     filename: string,
@@ -251,7 +252,7 @@ export component FileList inherits Rectangle {
         return id == 0
             ? (row.kind == 1 ? Colors.added : row.kind == 2 ? Colors.deleted
                 : row.kind == 3 ? Colors.modified : row.kind == 4 ? Colors.conflict
-                : row.kind == 5 ? Colors.renamed : row.kind == 6 ? Colors.muted : Palette.foreground)
+                : row.kind == 5 ? Colors.renamed : row.kind == 6 || row.kind == 7 ? Colors.muted : Palette.foreground)
             : id == 2 ? (Theme.modern ? Theme.muted : Palette.foreground)
             : id == 4 ? Theme.plus : id == 5 ? Theme.minus : Palette.foreground;
     }
