@@ -30,6 +30,7 @@ pub mod gitrun;
 pub mod gravatar;
 pub mod help;
 pub mod listprogress;
+pub mod lfs;
 pub mod msgbox;
 pub mod osopen;
 pub mod output;

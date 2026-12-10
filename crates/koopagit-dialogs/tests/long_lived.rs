@@ -95,6 +95,7 @@ fn a_success_whose_check_holds_ends_as_a_failure(repo: &std::path::Path) {
         end: EndRules {
             fail_if: Some((Check::OnBranch, "Has merge conflict")),
             notice: None,
+            ..EndRules::default()
         },
         title: "Test".to_owned(),
         git: koopagit_core::git_cli::Git::new(repo),

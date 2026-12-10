@@ -147,6 +147,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn parses_git_lfs_output() {
         let json = r#"[
             {"id":"1","path":"a/b.bin","owner":{"name":"Ann"},"locked_at":"2024-01-01T10:00:00Z"},

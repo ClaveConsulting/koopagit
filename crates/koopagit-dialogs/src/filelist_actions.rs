@@ -1746,11 +1746,25 @@ impl FileListMenu {
             }
             A::LfsLock | A::LfsUnlock => {
                 let lock = action == A::LfsLock;
-                self.progress(
-                    if lock { "LFS Lock" } else { "LFS Unlock" },
-                    listops::lfs_lock(lock, false, &rels),
-                    vec![],
+                let title = format!(
+                    "{} - {}",
+                    env.title,
+                    if lock { "LFS Lock" } else { "LFS Unlock" }
                 );
+                let job = crate::lfs::lock_job(
+                    self.git(),
+                    title,
+                    &env.workdir,
+                    lock,
+                    false,
+                    &rels,
+                    CloseOnEnd::IfNoOptions,
+                );
+                let refresh = self.refresh_later();
+                match crate::progress::start(job, move |_| refresh()) {
+                    Ok(d) => keep_alive(d),
+                    Err(e) => eprintln!("koopagit: {e}"),
+                }
             }
             A::RevertToRev | A::RevertToParent => {
                 let Some(cv) = env.current_version.clone() else {
