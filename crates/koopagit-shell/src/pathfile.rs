@@ -38,13 +38,18 @@ pub fn use_pathfile(inv: &Invocation, dir: &Path) -> std::io::Result<Invocation>
 /// path's bytes followed by one NUL byte.
 pub fn write_pathfile(dir: &Path, paths: &[PathBuf]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
+    let file = new_temp_path(dir);
+    std::fs::write(&file, encode(paths))?;
+    Ok(file)
+}
+
+/// A new temp file name in `dir`: `git<pid>-<nanos>.tmp`.
+pub fn new_temp_path(dir: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let file = dir.join(format!("git{}-{nanos}.tmp", std::process::id()));
-    std::fs::write(&file, encode(paths))?;
-    Ok(file)
+    dir.join(format!("git{}-{nanos}.tmp", std::process::id()))
 }
 
 #[cfg(windows)]

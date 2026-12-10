@@ -847,6 +847,13 @@ pub enum Action {
     ForgetDiff,
     /// "Diff with <stored>": start the launcher, then forget the remembered path.
     DiffRemembered(Invocation),
+    /// "Review/apply single patch" with a patch on the clipboard: the extension
+    /// writes the clipboard's patch to a temp file and starts the merge viewer
+    /// with `/diff:<file>`, then `/patchpath:<dir>` and `/wc` as given.
+    ApplyClipboardPatch {
+        patchpath: Option<PathBuf>,
+        wc: bool,
+    },
 }
 
 /// The modifier keys held when an entry is clicked.
@@ -1173,23 +1180,26 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
         S::Lfs => return lfs_submenu(sel),
         S::ApplyPatch => {
             let first = sel.first()?;
-            let mut args = Vec::new();
+            let patchpath = sel.folder.clone().filter(|_| flags & FOLDERINGIT != 0);
+            let wc = flags & INVERSIONEDFOLDER != 0;
             if flags & PATCHFILE != 0 {
                 let mut diff = OsString::from("/diff:");
                 diff.push(first);
-                args.push(diff);
-                if flags & FOLDERINGIT != 0
-                    && let Some(f) = &sel.folder
-                {
+                let mut args = vec![diff];
+                if let Some(f) = patchpath {
                     args.push(format!("/patchpath:{}", f.to_string_lossy()).into());
                 }
-                if flags & INVERSIONEDFOLDER != 0 {
+                if wc {
                     args.push("/wc".into());
                 }
+                Action::LaunchMerge(args)
+            } else if flags & PATCHINCLIPBOARD != 0 {
+                Action::ApplyClipboardPatch { patchpath, wc }
             } else {
-                args.push(format!("/patchpath:{}", first.to_string_lossy()).into());
+                Action::LaunchMerge(vec![
+                    format!("/patchpath:{}", first.to_string_lossy()).into(),
+                ])
             }
-            Action::LaunchMerge(args)
         }
         S::None => Action::Launch(inv),
     };
@@ -1602,6 +1612,44 @@ mod tests {
         // Ctrl wins over Shift.
         assert_eq!(node.action_for(BOTH), Some(&Action::ForgetDiff));
         assert_eq!(Node::Separator.action_for(CTRL), None);
+    }
+
+    fn apply_patch(flags: ItemFlags, item: &str) -> Action {
+        let mut s = sel(flags);
+        s.items = vec![PathBuf::from(item)];
+        s.folder = Some(PathBuf::from("/repo"));
+        let m = build(&s, &MenuSettings::default());
+        let node = find(&m.submenu, "Review/apply single patch...");
+        node.action_for(Keys::default()).unwrap().clone()
+    }
+
+    #[test]
+    fn apply_patch_uses_a_patch_from_the_clipboard() {
+        let flags = EXTENDED | ONLYONE | PATCHINCLIPBOARD | INVERSIONEDFOLDER;
+        assert_eq!(
+            apply_patch(flags, "/repo/a.txt"),
+            Action::ApplyClipboardPatch {
+                patchpath: None,
+                wc: true
+            }
+        );
+        assert_eq!(
+            apply_patch(flags | FOLDERINGIT, "/repo/a.txt"),
+            Action::ApplyClipboardPatch {
+                patchpath: Some(PathBuf::from("/repo")),
+                wc: true
+            }
+        );
+        // A selected patch file wins over the clipboard.
+        assert_eq!(
+            apply_patch(flags | PATCHFILE, "/repo/x.diff"),
+            Action::LaunchMerge(vec!["/diff:/repo/x.diff".into(), "/wc".into()])
+        );
+        // Without either: the selected item is the patch path.
+        assert_eq!(
+            apply_patch(EXTENDED | ONLYONE, "/repo/a.txt"),
+            Action::LaunchMerge(vec!["/patchpath:/repo/a.txt".into()])
+        );
     }
 
     #[test]

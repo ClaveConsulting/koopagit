@@ -34,6 +34,18 @@ pub fn invoke_args(action: &Action) -> Vec<OsString> {
         Action::DiffRemembered(inv) => std::iter::once("diff-remembered".into())
             .chain(inv.to_args())
             .collect(),
+        Action::ApplyClipboardPatch { patchpath, wc } => {
+            let mut args: Vec<OsString> = vec!["apply-clipboard-patch".into()];
+            if let Some(dir) = patchpath {
+                let mut a = OsString::from("/patchpath:");
+                a.push(dir);
+                args.push(a);
+            }
+            if *wc {
+                args.push("/wc".into());
+            }
+            args
+        }
     }
 }
 
@@ -90,15 +102,27 @@ pub fn menu_json(menu: &ContextMenu) -> String {
         .render()
 }
 
+/// What the file manager reports when it asks for a menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MenuQuery {
+    /// Shift was held as the menu opened.
+    pub extended: bool,
+    /// The clipboard holds TortoiseGit's patch format (`TGIT_UNIFIEDDIFF`).
+    pub patch_in_clipboard: bool,
+    /// The clipboard holds copied files (`CF_HDROP`).
+    pub paths_in_clipboard: bool,
+}
+
 /// The full menu query an extension performs (`QueryContextMenu` early exits
 /// included): `NoContextPaths`, paths inside `.git`, and
 /// `HideMenusForUnversionedItems` produce an empty menu.
 pub fn query_menu(
     items: &[PathBuf],
     background: Option<&Path>,
-    extended: bool,
+    query: MenuQuery,
     settings: &Settings,
 ) -> ContextMenu {
+    let extended = query.extended;
     use crate::flags::*;
     use koopagit_core::settings::keys;
 
@@ -116,7 +140,12 @@ pub fn query_menu(
     {
         return ContextMenu::default();
     }
-    let mut sel = crate::selection::analyse(items, background, extended);
+    let opts = crate::selection::AnalyseOptions {
+        extended,
+        patch_in_clipboard: query.patch_in_clipboard,
+        paths_in_clipboard: query.paths_in_clipboard,
+    };
+    let mut sel = crate::selection::analyse(items, background, opts);
     if !settings.string(DIFF_LATER_KEY, "").is_empty() {
         sel.flags |= HASDIFFLATER;
     }
@@ -216,11 +245,42 @@ pub fn invoke_with(
             settings.remove(DIFF_LATER_KEY);
             settings.save().map_err(|e| e.to_string())
         }
+        "apply-clipboard-patch" => Err(
+            "apply-clipboard-patch: the patch comes from the clipboard; \
+             the helper reads it from standard input"
+                .to_owned(),
+        ),
         _ => Err(format!(
             "invoke: unknown action '{}'",
             kind.to_string_lossy()
         )),
     }
+}
+
+/// Applies a patch taken from the clipboard (`InvokeCommand`'s ApplyPatch with
+/// `ITEMIS_PATCHINCLIPBOARD`): keeps the bytes up to the first NUL, writes
+/// them to a new temp file in `temp_dir`, and starts the merge viewer with
+/// `/diff:<file>` followed by `args`. KoopaGitMerge deletes the file when its
+/// window closes. An empty patch is an error and starts nothing.
+pub fn apply_clipboard_patch(
+    patch: &[u8],
+    args: &[OsString],
+    temp_dir: &Path,
+    merge_exe: &Path,
+) -> Result<(), String> {
+    let end = patch.iter().position(|&b| b == 0).unwrap_or(patch.len());
+    let patch = &patch[..end];
+    if patch.is_empty() {
+        return Err("the clipboard holds an empty patch".to_owned());
+    }
+    std::fs::create_dir_all(temp_dir).map_err(|e| e.to_string())?;
+    let file = crate::pathfile::new_temp_path(temp_dir);
+    std::fs::write(&file, patch).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut diff = OsString::from("/diff:");
+    diff.push(&file);
+    let args: Vec<OsString> = std::iter::once(diff).chain(args.iter().cloned()).collect();
+    spawn_detached(merge_exe, &args)
+        .map_err(|e| format!("failed to start {}: {e}", merge_exe.display()))
 }
 
 /// Starts the launcher with `args` (a `/command:` invocation), passing many
@@ -299,10 +359,20 @@ mod tests {
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "a").unwrap();
         let mut s = Settings::default();
-        let json = menu_json(&query_menu(std::slice::from_ref(&file), None, false, &s));
+        let json = menu_json(&query_menu(
+            std::slice::from_ref(&file),
+            None,
+            Default::default(),
+            &s,
+        ));
         assert!(json.contains(r#""label":"Diff later""#), "{json}");
         s.set(DIFF_LATER_KEY, "/x/b.txt");
-        let json = menu_json(&query_menu(std::slice::from_ref(&file), None, false, &s));
+        let json = menu_json(&query_menu(
+            std::slice::from_ref(&file),
+            None,
+            Default::default(),
+            &s,
+        ));
         assert!(
             json.contains(r#""label":"Diff with \"/x/b.txt\"""#),
             "{json}"
@@ -380,6 +450,80 @@ mod tests {
         invoke_with(&args, &mut s, &exe, &exe).unwrap();
         wait_for_args(&out);
         assert_eq!(s.string(DIFF_LATER_KEY, ""), "/x/b.txt");
+    }
+
+    #[test]
+    fn clipboard_patch_invoke_arrays() {
+        let wc = Action::ApplyClipboardPatch {
+            patchpath: Some(PathBuf::from("/w")),
+            wc: true,
+        };
+        assert_eq!(
+            invoke_args(&wc),
+            ["apply-clipboard-patch", "/patchpath:/w", "/wc"]
+        );
+        let bare = Action::ApplyClipboardPatch {
+            patchpath: None,
+            wc: false,
+        };
+        assert_eq!(invoke_args(&bare), ["apply-clipboard-patch"]);
+        // `invoke` has no patch bytes to apply.
+        let mut s = Settings::default();
+        assert!(invoke(&invoke_args(&bare), &mut s).is_err());
+    }
+
+    #[test]
+    fn query_menu_passes_the_clipboard_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let query = MenuQuery {
+            extended: true,
+            patch_in_clipboard: true,
+            paths_in_clipboard: false,
+        };
+        let menu = query_menu(
+            std::slice::from_ref(&file),
+            None,
+            query,
+            &Settings::default(),
+        );
+        assert!(menu_json(&menu).contains(r#""invoke":["apply-clipboard-patch"]"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_clipboard_patch_writes_the_bytes_before_the_nul() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("args.out");
+        let exe = fake_exe(dir.path(), &out);
+        let temp = dir.path().join("temp");
+        let args: Vec<OsString> = vec!["/patchpath:/w".into(), "/wc".into()];
+        apply_clipboard_patch(b"--- a\n+++ b\n\0junk", &args, &temp, &exe).unwrap();
+        let got = wait_for_args(&out);
+        let got: Vec<&[u8]> = got.split(|&b| b == 0).filter(|a| !a.is_empty()).collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        let file = PathBuf::from(
+            String::from_utf8(got[0].to_vec())
+                .unwrap()
+                .strip_prefix("/diff:")
+                .unwrap(),
+        );
+        assert_eq!(file.parent(), Some(temp.as_path()));
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("git") && name.ends_with(".tmp"), "{name}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"--- a\n+++ b\n");
+        assert_eq!(got[1..], [b"/patchpath:/w".as_slice(), b"/wc"]);
+    }
+
+    #[test]
+    fn an_empty_clipboard_patch_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("temp");
+        let missing = dir.path().join("no-such-viewer");
+        assert!(apply_clipboard_patch(b"", &[], &temp, &missing).is_err());
+        assert!(apply_clipboard_patch(b"\0rest", &[], &temp, &missing).is_err());
+        assert!(!temp.exists() || std::fs::read_dir(&temp).unwrap().next().is_none());
     }
 
     /// The launcher gets the exact bytes of a non-UTF-8 path.
