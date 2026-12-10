@@ -469,7 +469,7 @@ fn run_filter(
             return None;
         }
         let (paths, notes) = cache.as_ref().map_or((None, None), |c| c.get(i));
-        if is_wc(e) || matcher.matches(e, paths, notes) {
+        if is_wc(e) || matcher.matches(e, paths, notes, None) {
             visible.push(i);
         }
     }
@@ -1762,6 +1762,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     refnames: d.get_filter_refs(),
                     paths: d.get_filter_paths(),
                     notes: d.get_filter_notes(),
+                    ..FilterFields::default()
                 },
                 case_sensitive: d.get_filter_case(),
                 regex: d.get_filter_regex(),
