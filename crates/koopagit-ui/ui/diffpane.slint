@@ -32,6 +32,47 @@ export global ViewerStyle {
     out property <color> added-char-bg: Theme.diff-add-char;
 }
 
+// Accelerators of the viewer windows (docs/spec/spec-keyboard.md §4). Keys are
+// matched as chord strings: `ViewerKeys.chord(e) == "Ctrl+Shift+" + Key.F9`.
+export global ViewerKeys {
+    // Exact modifiers + lower-cased key text (Ctrl is ⌘ on macOS).
+    public pure function chord(e: KeyEvent) -> string {
+        (e.modifiers.control ? "Ctrl+" : "") + (e.modifiers.shift ? "Shift+" : "") + (e.modifiers.alt ? "Alt+" : "") + e.text.to-lowercase()
+    }
+    // Upstream these move the Scintilla/TortoiseGitMerge caret. The KoopaGit
+    // views have no caret, so they scroll; Home/End act like Ctrl+Home/End.
+    public pure function scrolls(k: string) -> bool {
+        k == Key.UpArrow || k == Key.DownArrow || k == Key.PageUp || k == Key.PageDown
+            || k == Key.Home || k == Key.End || k == "Ctrl+" + Key.Home || k == "Ctrl+" + Key.End
+    }
+    public pure function ends(k: string) -> bool {
+        k == Key.End || k == "Ctrl+" + Key.End
+    }
+    // New content-y of a scroll view with rows `step` tall for a key that `scrolls`.
+    public pure function scrolled(k: string, y: length, visible: length, content: length, step: length) -> length {
+        max(min(0px, visible - content), min(0px,
+            k == Key.UpArrow ? y + step
+            : k == Key.DownArrow ? y - step
+            : k == Key.PageUp ? y + visible
+            : k == Key.PageDown ? y - visible
+            : k == Key.Home || k == "Ctrl+" + Key.Home ? 0px
+            : k == Key.End || k == "Ctrl+" + Key.End ? -content
+            : y))
+    }
+    // TortoiseGitMerge: ID_NAVIGATE_NEXTDIFFERENCE / ID_NAVIGATE_PREVIOUSDIFFERENCE.
+    public pure function next-difference(k: string) -> bool {
+        k == Key.F7 || k == Key.F11 || k == "Ctrl+" + Key.DownArrow || k == "Alt+" + Key.DownArrow
+    }
+    public pure function previous-difference(k: string) -> bool {
+        k == "Shift+" + Key.F7 || k == "Shift+" + Key.F11 || k == "Ctrl+" + Key.F11
+            || k == "Ctrl+" + Key.UpArrow || k == "Alt+" + Key.UpArrow
+    }
+    // TortoiseGitMerge: ID_APP_EXIT.
+    public pure function merge-exit(k: string) -> bool {
+        k == Key.Escape || k == "Ctrl+q" || k == "Ctrl+w"
+    }
+}
+
 // Syntax colours by `TokenClass` (koopagit-core highlight): VS Code Dark Modern
 // and Light Modern; Dark Modern whenever the effective
 // background is dark (Classic on a dark OS palette included), else Light Modern.
