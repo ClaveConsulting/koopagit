@@ -282,6 +282,29 @@ fn blame_keys_move_copy_and_exit() {
 }
 
 #[test]
+fn blame_highlights_the_current_lines_commit() {
+    init();
+    let dlg = BlameViewer::new().unwrap();
+    let rows: Vec<BlameRow> = [0, 0, 1, 0]
+        .into_iter()
+        .map(|c| BlameRow {
+            commit_index: c,
+            ..BlameRow::default()
+        })
+        .collect();
+    dlg.set_rows(ModelRc::new(VecModel::from(rows)));
+    // Nothing is highlighted before a line is current.
+    assert_eq!(dlg.get_current_commit(), -1);
+    dlg.set_current(2);
+    assert_eq!(dlg.get_current_commit(), 1);
+    dlg.set_current(3);
+    assert_eq!(dlg.get_current_commit(), 0);
+    // Upstream's defaults for the View menu.
+    assert!(dlg.get_show_author() && !dlg.get_show_date() && dlg.get_color_age());
+    assert!(dlg.get_detect_0() && !dlg.get_ignore_whitespace() && !dlg.get_first_parent());
+}
+
+#[test]
 fn viewer_style_takes_the_configured_font() {
     use koopagit_core::settings::Settings;
     init();

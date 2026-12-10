@@ -373,6 +373,23 @@ export component BlameViewer inherits KoopaWindow {
     in-out property <bool> color-age: true;
     // Width of the file name column in characters.
     in property <int> filename-cols: 1;
+    // The View menu's blame options: "Detect moved or copied lines" as one
+    // flag per level (exactly one is set), "Ignore whitespace" and "Only
+    // consider first parents on blame".
+    in-out property <bool> detect-0: true;
+    in-out property <bool> detect-1;
+    in-out property <bool> detect-2;
+    in-out property <bool> detect-3;
+    in-out property <bool> detect-4;
+    in-out property <bool> ignore-whitespace;
+    in-out property <bool> first-parent;
+    // File > Settings...: the KoopaGitBlame settings page.
+    callback open-settings();
+    // A View column toggle or "Color by age" changed: 0 author, 1 date,
+    // 2 file name, 3 original line number, 4 colour by age.
+    callback view-changed(int);
+    // A blame option changed: the detect level is in `detect-<n>`.
+    callback options-changed();
     callback activated(int);
     callback selected(int);
     pure callback line-menu(int) -> [MenuBlock];
@@ -386,6 +403,50 @@ export component BlameViewer inherits KoopaWindow {
     min-width: 500px;
     min-height: 240px;
     forward-focus: keys;
+
+    function choose-detect(level: int) {
+        root.detect-0 = level == 0;
+        root.detect-1 = level == 1;
+        root.detect-2 = level == 2;
+        root.detect-3 = level == 3;
+        root.detect-4 = level == 4;
+        root.options-changed();
+    }
+
+    // IDR_TORTOISE_GIT_BLAME_MAINFRAME's File, Edit and View menus, with the
+    // items KoopaGit has.
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem { title: "Settings..."; activated => { root.open-settings(); } }
+            MenuSeparator { }
+            MenuItem { title: "Exit"; activated => { root.close-viewer(); } }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem { title: "Copy"; activated => { root.copy(); } }
+        }
+        Menu {
+            title: "View";
+            MenuItem { title: "Show author"; checkable: true; checked <=> root.show-author; activated => { root.view-changed(0); } }
+            MenuItem { title: "Show date"; checkable: true; checked <=> root.show-date; activated => { root.view-changed(1); } }
+            MenuItem { title: "Show file name"; checkable: true; checked <=> root.show-filename; activated => { root.view-changed(2); } }
+            MenuItem { title: "Show original line number"; checkable: true; checked <=> root.show-orig-line; activated => { root.view-changed(3); } }
+            MenuSeparator { }
+            Menu {
+                title: "Detect moved or copied lines";
+                MenuItem { title: "Disabled"; checkable: true; checked <=> root.detect-0; activated => { root.choose-detect(0); } }
+                MenuItem { title: "Within file"; checkable: true; checked <=> root.detect-1; activated => { root.choose-detect(1); } }
+                MenuItem { title: "From modified files"; checkable: true; checked <=> root.detect-2; activated => { root.choose-detect(2); } }
+                MenuItem { title: "At file creation"; checkable: true; checked <=> root.detect-3; activated => { root.choose-detect(3); } }
+                MenuItem { title: "From existing files"; checkable: true; checked <=> root.detect-4; activated => { root.choose-detect(4); } }
+            }
+            MenuItem { title: "Ignore whitespace"; checkable: true; checked <=> root.ignore-whitespace; activated => { root.options-changed(); } }
+            MenuItem { title: "Only consider first parents on blame"; checkable: true; checked <=> root.first-parent; activated => { root.options-changed(); } }
+            MenuSeparator { }
+            MenuItem { title: "Color by age, continuous"; checkable: true; checked <=> root.color-age; activated => { root.view-changed(4); } }
+        }
+    }
 
     // IDR_TORTOISE_GIT_BLAME_MAINFRAME accelerators. The caret keys move the
     // current line, which stands in for the Scintilla caret.

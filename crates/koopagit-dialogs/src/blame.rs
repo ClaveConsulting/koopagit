@@ -3,10 +3,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
-use koopagit_core::blame::{Blame, BlameOptions, is_uncommitted};
+use koopagit_core::blame::{
+    Blame, BlameOptions, DetectMoved, KEY_DETECT, KEY_FIRST_PARENT, KEY_IGNORE_WS, is_uncommitted,
+};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -205,9 +208,14 @@ pub fn blame_rows(
 /// What the window's callbacks share; a new blame replaces it.
 struct State {
     blame: Blame,
+    /// The options `blame` ran with, but the revision.
+    options: BlameOptions,
     view: BlameView,
     tab: usize,
     colors: AgeColors,
+    settings: Settings,
+    /// Counts the blame runs, so a run a later choice made stale is dropped.
+    generation: u64,
 }
 
 impl State {
@@ -231,15 +239,116 @@ fn show_view(d: &BlameViewer, v: &BlameView) {
     d.set_color_age(v.color_age);
 }
 
+/// Shows the View menu's blame options.
+fn show_options(d: &BlameViewer, o: &BlameOptions) {
+    let level = o.detect.index();
+    d.set_detect_0(level == 0);
+    d.set_detect_1(level == 1);
+    d.set_detect_2(level == 2);
+    d.set_detect_3(level == 3);
+    d.set_detect_4(level == 4);
+    d.set_ignore_whitespace(o.ignore_whitespace);
+    d.set_first_parent(o.first_parent);
+}
+
+/// The detect level of the View menu's flags: the first one set.
+pub fn detect_level(flags: [bool; 5]) -> DetectMoved {
+    DetectMoved::from_index(flags.iter().position(|&f| f).unwrap_or(0) as u32)
+}
+
+/// The column toggles and colour choice the window shows.
+fn window_view(d: &BlameViewer) -> BlameView {
+    BlameView {
+        author: d.get_show_author(),
+        date: d.get_show_date(),
+        filename: d.get_show_filename(),
+        orig_line: d.get_show_orig_line(),
+        color_age: d.get_color_age(),
+    }
+}
+
+/// Writes the View menu's toggles to their keys.
+pub fn store_view(s: &mut Settings, v: &BlameView) {
+    s.set_bool(KEY_SHOW_AUTHOR, v.author);
+    s.set_bool(KEY_SHOW_DATE, v.date);
+    s.set_bool(KEY_SHOW_FILENAME, v.filename);
+    s.set_bool(KEY_SHOW_ORIG_LINE, v.orig_line);
+    s.set_bool(KEY_COLOR_AGE, v.color_age);
+}
+
+/// Writes the View menu's blame options to the keys the settings page shows.
+pub fn store_options(s: &mut Settings, o: &BlameOptions) {
+    s.set(KEY_DETECT, o.detect.index());
+    s.set_bool(KEY_IGNORE_WS, o.ignore_whitespace);
+    s.set_bool(KEY_FIRST_PARENT, o.first_parent);
+}
+
+/// The current row after a new blame of `len` lines: the same line number,
+/// clamped to the new length; none stays none.
+pub fn keep_line(current: i32, len: usize) -> i32 {
+    if current < 0 || len == 0 {
+        -1
+    } else {
+        current.min(len as i32 - 1)
+    }
+}
+
+/// Runs the blame again with `state`'s options on a worker. The status line
+/// says `Blaming...` until it ends; a stale result is dropped, an error keeps
+/// the old rows.
+fn reblame(
+    d: &BlameViewer,
+    state: &Rc<RefCell<State>>,
+    workdir: &Path,
+    rel: &str,
+    rev: Option<&str>,
+) {
+    let (generation, opts) = {
+        let mut st = state.borrow_mut();
+        st.generation += 1;
+        (
+            st.generation,
+            BlameOptions {
+                rev: rev.map(str::to_owned),
+                ..st.options.clone()
+            },
+        )
+    };
+    d.set_status_text("Blaming...".into());
+    let (workdir, rel) = (workdir.to_owned(), rel.to_owned());
+    let weak = d.as_weak();
+    let state = state.clone();
+    crate::worker::background(
+        move || Repo::discover(&workdir).and_then(|r| r.blame(&rel, &opts)),
+        move |result| {
+            let Some(d) = weak.upgrade() else { return };
+            if state.borrow().generation != generation {
+                return;
+            }
+            match result {
+                Ok(blame) => {
+                    let mut st = state.borrow_mut();
+                    st.blame = blame;
+                    show(&d, &st);
+                    d.set_current(keep_line(d.get_current(), st.blame.lines.len()));
+                    d.set_status_text(format!("{} line(s)", st.blame.lines.len()).into());
+                }
+                Err(e) => d.set_status_text(e.to_string().into()),
+            }
+        },
+    );
+}
+
 /// TortoiseGitBlame for a repository-relative path. Double-click opens the log
 /// at the line's commit.
 pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>) -> DialogResult {
     let settings = Settings::load_default();
+    let options = BlameOptions::from_settings(&settings);
     let blame = repo.blame(
         rel,
         &BlameOptions {
             rev: rev.map(str::to_owned),
-            ..BlameOptions::from_settings(&settings)
+            ..options.clone()
         },
     )?;
     let dlg = BlameViewer::new()?;
@@ -264,12 +373,69 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
         tab: crate::diffpane::tab_setting(&settings, KEY_TAB_SIZE),
         view: BlameView::from_settings(&settings),
         colors: AgeColors::from_settings(&settings),
+        options,
         blame,
+        settings,
+        generation: 0,
     }));
     {
         let st = state.borrow();
         show(&dlg, &st);
+        show_options(&dlg, &st.options);
         dlg.set_status_text(format!("{} line(s)", st.blame.lines.len()).into());
+    }
+    {
+        let weak = dlg.as_weak();
+        let state = state.clone();
+        dlg.on_view_changed(move |_| {
+            let Some(d) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let view = window_view(&d);
+            let regroup = view.filename != st.view.filename || view.orig_line != st.view.orig_line;
+            st.view = view;
+            store_view(&mut st.settings, &view);
+            let _ = st.settings.save();
+            // The file name and original line columns change the groups;
+            // the others only what the window shows.
+            if regroup {
+                d.set_rows(ModelRc::new(VecModel::from(st.rows())));
+            }
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let state = state.clone();
+        let workdir = repo.workdir().to_owned();
+        let (rel, rev) = (rel.to_owned(), rev.map(str::to_owned));
+        dlg.on_options_changed(move || {
+            let Some(d) = weak.upgrade() else { return };
+            {
+                let mut st = state.borrow_mut();
+                st.options.detect = detect_level([
+                    d.get_detect_0(),
+                    d.get_detect_1(),
+                    d.get_detect_2(),
+                    d.get_detect_3(),
+                    d.get_detect_4(),
+                ]);
+                st.options.ignore_whitespace = d.get_ignore_whitespace();
+                st.options.first_parent = d.get_first_parent();
+                let o = st.options.clone();
+                store_options(&mut st.settings, &o);
+                let _ = st.settings.save();
+            }
+            reblame(&d, &state, &workdir, &rel, rev.as_deref());
+        });
+    }
+    {
+        let workdir = repo.workdir().to_owned();
+        dlg.on_open_settings(move || {
+            spawn_launcher(
+                &Invocation::new("settings")
+                    .with_paths([workdir.clone()])
+                    .with("page", "blame"),
+            );
+        });
     }
     {
         let weak = dlg.as_weak();
@@ -523,6 +689,52 @@ mod tests {
         );
         let c = AgeColors::from_settings(&s);
         assert_eq!((c.new_light, c.old_dark), ([255, 0, 0], [0, 0, 0]));
+    }
+
+    #[test]
+    fn view_and_options_are_stored_where_they_are_read() {
+        let mut s = Settings::default();
+        let v = BlameView {
+            author: false,
+            date: true,
+            filename: true,
+            orig_line: false,
+            color_age: false,
+        };
+        store_view(&mut s, &v);
+        assert_eq!(BlameView::from_settings(&s), v);
+        assert_eq!(s.get(KEY_SHOW_AUTHOR), Some("0"));
+        assert_eq!(s.get(KEY_SHOW_DATE), Some("1"));
+        let o = BlameOptions {
+            detect: DetectMoved::AtFileCreation,
+            ignore_whitespace: true,
+            first_parent: true,
+            ..BlameOptions::default()
+        };
+        store_options(&mut s, &o);
+        assert_eq!(s.get(KEY_DETECT), Some("3"));
+        let back = BlameOptions::from_settings(&s);
+        assert_eq!(
+            (back.detect, back.ignore_whitespace, back.first_parent),
+            (DetectMoved::AtFileCreation, true, true)
+        );
+    }
+
+    #[test]
+    fn detect_level_and_kept_line() {
+        assert_eq!(detect_level([false; 5]), DetectMoved::Disabled);
+        assert_eq!(
+            detect_level([false, false, true, false, false]),
+            DetectMoved::FromModifiedFiles
+        );
+        assert_eq!(
+            detect_level([false, false, false, false, true]),
+            DetectMoved::FromExistingFiles
+        );
+        assert_eq!(keep_line(-1, 10), -1);
+        assert_eq!(keep_line(4, 10), 4);
+        assert_eq!(keep_line(40, 10), 9);
+        assert_eq!(keep_line(3, 0), -1);
     }
 
     /// a (time 300) lines 1 and 2 from x and y; b (time 100) line 3;
