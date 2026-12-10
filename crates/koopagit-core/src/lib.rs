@@ -35,6 +35,7 @@ pub mod startup;
 pub mod state;
 pub mod status;
 pub mod subdiff;
+pub mod submodule;
 pub mod tempfiles;
 pub mod textfile;
 pub mod tools;
