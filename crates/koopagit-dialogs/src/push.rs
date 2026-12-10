@@ -8,6 +8,10 @@ use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::remote::{ALL_REMOTES, remote_choices};
 use slint::{ComponentHandle, Model};
 
+use koopagit_core::afterfetch::{Answer, push_all_branches_store, push_all_branches_stored};
+use koopagit_core::settings::Settings;
+
+use crate::msgbox;
 use crate::progress::{PostAction, ProgressJob, When};
 use crate::refbrowse::{PICK_HEAD, PICK_REMOTE, PICK_TAG};
 use crate::remote_util::{
@@ -27,6 +31,33 @@ struct State {
     pending: Ask,
     confirmed: Vec<Ask>,
     job: Option<ProgressJob>,
+}
+
+/// Root-level key of the remembered "push all branches" answer.
+const PUSH_ALL_BRANCHES_KEY: &str = "PushAllBranches";
+
+/// Whether a ticked "Don't show this message again" skips the push-all question.
+fn all_branches_remembered(s: &Settings) -> bool {
+    push_all_branches_stored(s.dword(PUSH_ALL_BRANCHES_KEY, 0))
+}
+
+/// The push-all box's answer: whether to push, and the value to store
+/// (`PushDlg.cpp:423-431`: a ticked box stores `IDYES` even on No).
+fn all_branches_answer(button: Option<usize>, checked: bool) -> (bool, Option<u32>) {
+    let answer = if button == Some(0) {
+        Answer::Yes
+    } else {
+        Answer::No
+    };
+    (
+        answer == Answer::Yes,
+        push_all_branches_store(checked, Some(answer)),
+    )
+}
+
+/// `ShowBranchRevisionNumber` (Settings > Dialogs 1, default off).
+fn show_revision_number(s: &Settings) -> bool {
+    s.bool("ShowBranchRevisionNumber", false)
 }
 
 fn recurse_from_config(v: Option<String>) -> i32 {
@@ -392,7 +423,7 @@ fn refresh(d: &PushDialog, snap: &Snapshot) {
     *snap.choices.borrow_mut() = choices;
 }
 
-fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
+fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Rc<Snapshot>) {
     let Some(repo) = snap.repo() else { return };
     let confirmed = state.borrow().confirmed.clone();
     let use_url = d.get_use_url();
@@ -421,14 +452,29 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
     }
     let local = d.get_local().trim().to_owned();
     let remote_branch = d.get_remote_branch().trim().to_owned();
-    if all_branches && !confirmed.contains(&Ask::AllBranches) {
-        notice(
-            d,
-            state,
-            Ask::AllBranches,
+    if all_branches
+        && !confirmed.contains(&Ask::AllBranches)
+        && !all_branches_remembered(&snap.settings.borrow())
+    {
+        let weak = d.as_weak();
+        let state = state.clone();
+        let snap = snap.clone();
+        msgbox::ask_async_with_check(
+            "KoopaGit",
             "Do you really want to push all local branches?",
             &["Yes", "No"],
-            false,
+            1,
+            Some(msgbox::DONT_SHOW_AGAIN),
+            move |button, checked| {
+                let (proceed, store) = all_branches_answer(button, checked);
+                if let Some(v) = store {
+                    msgbox::store_answer(PUSH_ALL_BRANCHES_KEY, v);
+                }
+                if proceed && let Some(d) = weak.upgrade() {
+                    state.borrow_mut().confirmed.push(Ask::AllBranches);
+                    try_ok(&d, &state, &snap);
+                }
+            },
         );
         return;
     }
@@ -544,6 +590,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
         save(&mut s);
     }
 
+    let show_revision_number = show_revision_number(&snap.settings.borrow());
     let mut commands_list = Vec::new();
     for remote in destinations.iter().filter(|r| !r.is_empty()) {
         let o = PushOptions {
@@ -566,7 +613,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
             recurse_submodules: recurse(d.get_recurse_submodules()),
             configured_recurse_submodules: recurse(snap.configured_recurse),
             push_option: d.get_push_option().trim().to_owned(),
-            show_revision_number: false,
+            show_revision_number,
         };
         commands_list.extend(commands::push(&o));
     }
@@ -601,4 +648,39 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
         close_on_end: CloseOnEnd::Manual,
     });
     let _ = d.hide();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_all_answer_proceeds_on_yes_and_stores_yes_when_ticked() {
+        assert_eq!(all_branches_answer(Some(0), false), (true, None));
+        assert_eq!(all_branches_answer(Some(0), true), (true, Some(6)));
+        // No with the box ticked stores Yes anyway and stops (PushDlg.cpp:426-430).
+        assert_eq!(all_branches_answer(Some(1), true), (false, Some(6)));
+        assert_eq!(all_branches_answer(Some(1), false), (false, None));
+        // A closed box counts as No.
+        assert_eq!(all_branches_answer(None, false), (false, None));
+        assert_eq!(all_branches_answer(None, true), (false, Some(6)));
+    }
+
+    #[test]
+    fn push_all_question_skipped_only_for_a_stored_yes() {
+        let mut s = koopagit_core::settings::Settings::default();
+        assert!(!all_branches_remembered(&s));
+        s.set(PUSH_ALL_BRANCHES_KEY, 7u32);
+        assert!(!all_branches_remembered(&s));
+        s.set(PUSH_ALL_BRANCHES_KEY, 6u32);
+        assert!(all_branches_remembered(&s));
+    }
+
+    #[test]
+    fn show_branch_revision_number_defaults_off() {
+        let mut s = koopagit_core::settings::Settings::default();
+        assert!(!show_revision_number(&s));
+        s.set_bool("ShowBranchRevisionNumber", true);
+        assert!(show_revision_number(&s));
+    }
 }
