@@ -114,8 +114,9 @@ pub struct MenuQuery {
 }
 
 /// The full menu query an extension performs (`QueryContextMenu` early exits
-/// included): `NoContextPaths`, paths inside `.git`, and
-/// `HideMenusForUnversionedItems` produce an empty menu.
+/// included). Items matching `NoContextPaths` or inside `.git` are skipped, and
+/// so is a matching background folder; the menu is empty when nothing remains,
+/// for a background inside `.git`, and by `HideMenusForUnversionedItems`.
 pub fn query_menu(
     items: &[PathBuf],
     background: Option<&Path>,
@@ -127,17 +128,21 @@ pub fn query_menu(
     use koopagit_core::settings::keys;
 
     let no_context = settings.string(keys::NO_CONTEXT_PATHS, "");
-    let all: Vec<&Path> = items
+    let excluded = |p: &Path| crate::pathfilter::is_no_context_path(&no_context, p);
+    let in_git_dir = |p: &Path| p.components().any(|c| c.as_os_str() == ".git");
+    // `Initialize`: an item that is not allowed is skipped, the others keep
+    // their order. A background folder that is not allowed is dropped, but one
+    // inside `.git` gives no menu at all (spec-shell §1.1 exit 8).
+    if background.is_some_and(in_git_dir) {
+        return ContextMenu::default();
+    }
+    let items: Vec<PathBuf> = items
         .iter()
-        .map(PathBuf::as_path)
-        .chain(background)
+        .filter(|p| !excluded(p) && !in_git_dir(p))
+        .cloned()
         .collect();
-    if all.is_empty()
-        || all.iter().any(|p| {
-            crate::pathfilter::is_no_context_path(&no_context, p)
-                || p.components().any(|c| c.as_os_str() == ".git")
-        })
-    {
+    let background = background.filter(|p| !excluded(p));
+    if items.is_empty() && background.is_none() {
         return ContextMenu::default();
     }
     let opts = crate::selection::AnalyseOptions {
@@ -146,7 +151,7 @@ pub fn query_menu(
         paths_in_clipboard: query.paths_in_clipboard,
         simple_context: settings.dword(keys::SIMPLE_CONTEXT, 0) != 0,
     };
-    let mut sel = crate::selection::analyse(items, background, opts);
+    let mut sel = crate::selection::analyse(&items, background, opts);
     if !settings.string(DIFF_LATER_KEY, "").is_empty() {
         sel.flags |= HASDIFFLATER;
     }
@@ -352,6 +357,51 @@ mod tests {
             !log.contains("shiftInvoke") && !log.contains("ctrlInvoke"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn no_context_paths_skip_only_the_matching_items() {
+        use koopagit_core::settings::keys;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let mut s = Settings::default();
+        s.set(keys::NO_CONTEXT_PATHS, b.to_string_lossy());
+        // `b` is dropped: the menu is that of `a` alone, with ONLYONE.
+        let menu = query_menu(&[a.clone(), b.clone()], None, Default::default(), &s);
+        let json = menu_json(&menu);
+        let remember = format!(r#""invoke":["remember-diff","{}"]"#, a.display());
+        assert!(json.contains(&remember), "{json}");
+        // Only matching items: nothing is left.
+        let menu = query_menu(std::slice::from_ref(&b), None, Default::default(), &s);
+        assert_eq!(menu, ContextMenu::default());
+        // A matching background folder alone gives an empty menu ...
+        s.set(keys::NO_CONTEXT_PATHS, format!("{}/", dir.path().display()));
+        let menu = query_menu(&[], Some(dir.path()), Default::default(), &s);
+        assert_eq!(menu, ContextMenu::default());
+        // ... and is dropped when items remain.
+        let other = tempfile::tempdir().unwrap();
+        let c = other.path().join("c.txt");
+        std::fs::write(&c, "c").unwrap();
+        let menu = query_menu(
+            std::slice::from_ref(&c),
+            Some(dir.path()),
+            Default::default(),
+            &s,
+        );
+        let remember = format!(r#""invoke":["remember-diff","{}"]"#, c.display());
+        assert!(menu_json(&menu).contains(&remember));
+        // A background inside `.git` still gives an empty menu.
+        let git = dir.path().join(".git");
+        let menu = query_menu(
+            std::slice::from_ref(&c),
+            Some(&git),
+            Default::default(),
+            &Settings::default(),
+        );
+        assert_eq!(menu, ContextMenu::default());
     }
 
     #[test]
