@@ -31,6 +31,7 @@ use crate::filelist_actions::{
 };
 use crate::filelist_columns::{ColumnConfig, apply_order};
 use crate::filelist_menu::PopMask;
+use crate::format::DateFormat;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
 use crate::logcolumns::{Availability, ColumnState, LogColumn};
@@ -188,11 +189,11 @@ impl LabelFilter {
 }
 
 /// The text of the message pane.
-pub fn details_text(e: &LogEntry, relative: bool, notes: Option<&str>) -> String {
+pub fn details_text(e: &LogEntry, date: &DateFormat, notes: Option<&str>) -> String {
     if is_wc(e) {
         return "Working tree changes\n".to_owned();
     }
-    let date = format_date(e.author.time, e.author.offset, relative);
+    let date = date.format_local(e.author.time);
     let mut s = format!(
         "SHA-1: {}\nAuthor: {} <{}>\nDate: {date}\n",
         e.id, e.author.name, e.author.email
@@ -218,11 +219,22 @@ pub fn details_text(e: &LogEntry, relative: bool, notes: Option<&str>) -> String
     s
 }
 
-fn format_date(time: i64, offset: i32, relative: bool) -> String {
-    if relative {
-        crate::format::relative_time(time, crate::format::now())
-    } else {
-        crate::format::short_datetime(time, offset)
+/// The log font (`LogFontName`, `LogFontSize` in points): always in the
+/// message pane, and in the revision list and the changed-files list when
+/// `LogFontForLogCtrl` and `LogFontForFileListCtrl` ask for it.
+fn apply_log_font(dlg: &LogDialog, settings: &koopagit_core::settings::Settings) {
+    let (family, points) =
+        crate::diffpane::font_setting(settings, "LogFontName", "LogFontSize", "Cascadia Code", 9.0);
+    let px = points * 4.0 / 3.0;
+    dlg.set_message_font_family(family.clone().into());
+    dlg.set_message_font_size(px);
+    if settings.bool("LogFontForLogCtrl", false) {
+        dlg.set_list_font_family(family.clone().into());
+        dlg.set_list_font_size(px);
+    }
+    if settings.bool("LogFontForFileListCtrl", false) {
+        dlg.set_files_font_family(family.into());
+        dlg.set_files_font_size(px);
     }
 }
 
@@ -1089,7 +1101,8 @@ pub fn drop_gap(widths: &[Option<f32>], content: f32, x: f32) -> usize {
 /// time) from the loaded entries, the visible list and the loaded graph.
 struct LogRows {
     state: Rc<RefCell<State>>,
-    relative: bool,
+    /// `LogDateFormat`, `UseSystemLocaleForDates`, `RelativeTimes`.
+    date: DateFormat,
     row_height: std::cell::Cell<f32>,
     notify: slint::ModelNotify,
     /// The shown columns: only their fields are filled.
@@ -1189,7 +1202,7 @@ impl Model for LogRows {
             date: if is_wc(e) {
                 SharedString::default()
             } else {
-                format_date(e.author.time, e.author.offset, self.relative).into()
+                self.date.format_local(e.author.time).into()
             },
             sha: e.id[..e.id.len().min(8)].to_string().into(),
             is_head: st.head.as_deref() == Some(e.id.as_str()),
@@ -1204,7 +1217,7 @@ impl Model for LogRows {
             commit_name: field(LogColumn::CommitName, &|| e.committer.name.clone()),
             commit_email: field(LogColumn::CommitEmail, &|| e.committer.email.clone()),
             commit_date: field(LogColumn::CommitDate, &|| {
-                format_date(e.committer.time, e.committer.offset, self.relative)
+                self.date.format_local(e.committer.time)
             }),
             bug_id: field(LogColumn::BugId, &|| {
                 st.bugtraq
@@ -1598,7 +1611,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     if let LogLimit::Since(t) = limit {
         dlg.set_date_from(logtools::format_ymd(t).into());
     }
-    let relative = settings.bool("RelativeTimes", false);
+    let date_format = DateFormat::from_settings(&settings);
+    apply_log_font(&dlg, &settings);
     apply_graph_settings(&dlg, &settings);
     let diff_by_double_click = settings.bool("DiffByDoubleClickInLog", false);
     let labels_key = |k: &str| format!(r"LogDialog\{k}\{wd_key}");
@@ -1722,7 +1736,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let marks: Rc<RefCell<Marks>> = Rc::default();
     let rows_model = Rc::new(LogRows {
         state: state.clone(),
-        relative,
+        date: date_format.clone(),
         row_height: std::cell::Cell::new(dlg.global::<crate::Theme>().get_row_height()),
         notify: Default::default(),
         columns: columns.clone(),
@@ -1953,6 +1967,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let selecting = selecting.clone();
         let pending = pending.clone();
         let workdir = workdir.clone();
+        let date_format = date_format.clone();
         Rc::new(LatestWorker::spawn(
             move || LogWorker {
                 repo: Repo::discover_including_bare(&workdir).ok(),
@@ -2017,7 +2032,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         if let Some(e) = &current
                             && single
                         {
-                            d.set_details(details_text(e, relative, notes.as_deref()).into());
+                            d.set_details(details_text(e, &date_format, notes.as_deref()).into());
                         }
                         let version = match &pair {
                             Some(RevPair {
@@ -2195,6 +2210,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let worker = worker.clone();
         let pane = pane.clone();
         let pending = pending.clone();
+        let date_format = date_format.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
@@ -2239,7 +2255,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 return;
             };
             // Notes arrive with the files.
-            d.set_details(details_text(&e, relative, None).into());
+            d.set_details(details_text(&e, &date_format, None).into());
             trace.stage("selection");
             let picked = compact_picked(&st.sel, |r| st.entry(r));
             let keep_file = files_menu
@@ -2553,7 +2569,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             .first()
             .cloned()
             .unwrap_or_else(|| workdir.clone()),
-        relative_dates: relative,
+        date: Some(date_format),
         reload: reload.clone(),
         find: {
             let weak = dlg.as_weak();
@@ -4022,7 +4038,7 @@ mod tests {
         let marks: Rc<RefCell<Marks>> = Rc::default();
         let rows = LogRows {
             state: state.clone(),
-            relative: false,
+            date: DateFormat::default(),
             row_height: std::cell::Cell::new(ROW),
             notify: Default::default(),
             columns: columns.clone(),
@@ -4166,15 +4182,20 @@ mod tests {
                 name: "v1".into(),
             }],
         };
-        let d = details_text(&e, false, Some("Reviewed"));
-        assert!(
-            d.starts_with("SHA-1: 0123456789abcdef\nAuthor: Ann <a@x>\nDate: 1970-01-01 00:00\n")
-        );
+        let iso = DateFormat {
+            system_locale: false,
+            ..DateFormat::default()
+        };
+        let d = details_text(&e, &iso, Some("Reviewed"));
+        assert!(d.starts_with(&format!(
+            "SHA-1: 0123456789abcdef\nAuthor: Ann <a@x>\nDate: {}\n",
+            iso.format_local(0)
+        )));
         assert!(d.contains("Parent: fedcba98\n"));
         assert!(d.ends_with("Body\n\nNotes:\nReviewed\n"));
         let wc = wc_entry("fedcba98", "Ann", "a@x");
         assert!(is_wc(&wc));
-        assert_eq!(details_text(&wc, false, None), "Working tree changes\n");
+        assert_eq!(details_text(&wc, &iso, None), "Working tree changes\n");
         let f = LabelFilter {
             tags: false,
             local: true,

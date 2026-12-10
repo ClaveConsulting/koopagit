@@ -128,6 +128,7 @@ platform forces a change.
 | Actions column | Five icons for modified, added, deleted, renamed and conflicted, with a tooltip that names them. | The letters M, A, D, R and C in the file list's status colours, without a tooltip. | KoopaGit has no such icons, and Slint list rows have no per-cell tooltip. |
 | Message column width | Every column has a saved width, and the list scrolls sideways. | The Message column takes the width the other columns leave, and its width is not saved. | The list has no horizontal scrolling. |
 | Reset columns question | Asked in a message box. | Asked in the notice bar, with Yes and No. | Slint does not nest modal event loops. |
+| Dates with the system locale | The Windows user's date and time formats (Control Panel). | The standard formats of the system locale's name, from glibc's locale data; the long date is `<weekday>, <day> <month> <year>`. | One portable implementation for three platforms. |
 
 ## Reflog, refs, rebase and viewer menus
 

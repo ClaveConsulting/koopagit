@@ -134,6 +134,15 @@ export component LogDialog inherits KoopaWindow {
     in property <[LogRow]> rows;
     in-out property <int> current-row: -1;
     in property <string> details;
+    // The log font (LogFontName / LogFontSize): always in the message pane;
+    // in the revision list (LogFontForLogCtrl) and the changed-files list
+    // (LogFontForFileListCtrl) only when set. Empty and 0 keep the theme font.
+    in property <string> message-font-family: "Cascadia Code";
+    in property <length> message-font-size: 12px;
+    in property <string> list-font-family;
+    in property <length> list-font-size;
+    in property <string> files-font-family;
+    in property <length> files-font-size;
     in property <[FileRow]> files;
     // The file list's current row (Rust selects the shown file).
     in-out property <int> files-current: -1;
@@ -645,7 +654,8 @@ export component LogDialog inherits KoopaWindow {
                                             width: parent.width;
                                             height: parent.height;
                                             text: row.sha;
-                                            font-family: "monospace";
+                                            font-family: root.list-font-family != "" ? root.list-font-family : "monospace";
+                                            font-size: root.list-font-size;
                                             color: Theme.modern ? Theme.muted : Palette.foreground;
                                           }
                                           if c.id == 4: ActionsCell {
@@ -664,6 +674,8 @@ export component LogDialog inherits KoopaWindow {
                                             }
                                             Cell {
                                                 text: row.message;
+                                                font-family: root.list-font-family;
+                                                font-size: root.list-font-size;
                                                 font-weight: row.is-head ? (Theme.modern ? 600 : 700) : 400;
                                                 font-italic: row.wc;
                                                 color: row.wc && Theme.modern ? Theme.muted : Palette.foreground;
@@ -675,6 +687,8 @@ export component LogDialog inherits KoopaWindow {
                                             text: c.id == 6 ? row.author : c.id == 7 ? row.date : c.id == 8 ? row.email
                                                 : c.id == 9 ? row.commit-name : c.id == 10 ? row.commit-email
                                                 : c.id == 11 ? row.commit-date : c.id == 12 ? row.bug-id : row.svn-rev;
+                                            font-family: root.list-font-family;
+                                            font-size: root.list-font-size;
                                             color: Theme.modern && (c.id == 7 || c.id == 11) ? Theme.muted : Palette.foreground;
                                           }
                                         }
@@ -718,6 +732,8 @@ export component LogDialog inherits KoopaWindow {
                                     y: parent.pad-y;
                                     width: parent.visible-width - 2 * parent.pad-x;
                                     text: root.details;
+                                    font-family: root.message-font-family;
+                                    font-size: root.message-font-size;
                                     read-only: true;
                                     single-line: false;
                                     wrap: word-wrap;
@@ -741,6 +757,8 @@ export component LogDialog inherits KoopaWindow {
                         vertical-stretch: 1;
                         min-height: 80px;
                         rows: root.files;
+                        font-family: root.files-font-family;
+                        font-size: root.files-font-size;
                         current <=> root.files-current;
                         checkable: false;
                         list-id: 1;

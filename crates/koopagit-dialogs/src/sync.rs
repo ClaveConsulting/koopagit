@@ -771,7 +771,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             workdir: workdir.clone(),
             file: None,
             log_path: workdir.clone(),
-            relative_dates: false,
+            date: None,
             reload: {
                 let refresh = refresh.clone();
                 Rc::new(move || refresh())
