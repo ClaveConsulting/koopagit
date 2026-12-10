@@ -414,6 +414,58 @@ fn revision_graph_keys() {
     assert_eq!(exited.get(), 1);
 }
 
+fn scroll(w: &slint::Window, held: slint::platform::Key, dx: f32, dy: f32) {
+    use slint::platform::WindowEvent;
+    let position = slint::LogicalPosition::new(300.0, 300.0);
+    w.dispatch_event(WindowEvent::PointerMoved { position });
+    w.dispatch_event(WindowEvent::KeyPressed { text: held.into() });
+    w.dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: dx,
+        delta_y: dy,
+    });
+    w.dispatch_event(WindowEvent::KeyReleased { text: held.into() });
+}
+
+#[test]
+fn revision_graph_zoom_keys_and_wheel() {
+    init();
+    let dlg = RevisionGraphDialog::new().unwrap();
+    dlg.set_graph_width(3000.0);
+    dlg.set_graph_height(3000.0);
+    dlg.show().unwrap();
+    let w = dlg.window();
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    assert!(close(dlg.get_zoom(), 1.0));
+    ctrl(w, "=");
+    assert!(close(dlg.get_zoom(), 1.25));
+    chord(w, [K::Control, K::Shift], "+");
+    assert!(close(dlg.get_zoom(), 1.5625));
+    ctrl(w, "-");
+    assert!(close(dlg.get_zoom(), 1.25));
+    // Alt with the key does not zoom.
+    chord(w, [K::Control, K::Alt], "-");
+    assert!(close(dlg.get_zoom(), 1.25));
+    // The range stops at 4.0 and 0.2.
+    for _ in 0..20 {
+        ctrl(w, "=");
+    }
+    assert!(close(dlg.get_zoom(), 4.0));
+    for _ in 0..30 {
+        ctrl(w, "-");
+    }
+    assert!(close(dlg.get_zoom(), 0.2));
+    dlg.set_zoom(1.0);
+    // Wheel away from the user zooms in, toward the user zooms out.
+    scroll(w, K::Control, 0.0, 120.0);
+    assert!(close(dlg.get_zoom(), 1.25));
+    scroll(w, K::Control, 0.0, -120.0);
+    assert!(close(dlg.get_zoom(), 1.0));
+    // Shift+wheel scrolls sideways and leaves the zoom alone.
+    scroll(w, K::Shift, 0.0, -120.0);
+    assert!(close(dlg.get_zoom(), 1.0));
+}
+
 #[test]
 fn worktree_list_keys() {
     init();

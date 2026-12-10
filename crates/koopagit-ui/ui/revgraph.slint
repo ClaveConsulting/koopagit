@@ -62,6 +62,10 @@ export component RevisionGraphDialog inherits KoopaWindow {
         view.content-y = max(min(0px, view.visible-height - view.content-height), min(0px, view.content-y - dy));
     }
 
+    // One step and one range for the View menu, the keys and the wheel.
+    function zoom-in() { root.zoom = min(4.0, root.zoom * 1.25); }
+    function zoom-out() { root.zoom = max(0.2, root.zoom / 1.25); }
+
     changed zoom => { root.viewport-changed(); }
 
     title: root.dialog-title;
@@ -80,8 +84,8 @@ export component RevisionGraphDialog inherits KoopaWindow {
         }
         Menu {
             title: "View";
-            MenuItem { title: "Zoom in"; activated => { root.zoom = min(4.0, root.zoom * 1.25); } }
-            MenuItem { title: "Zoom out"; activated => { root.zoom = max(0.2, root.zoom / 1.25); } }
+            MenuItem { title: "Zoom in"; activated => { root.zoom-in(); } }
+            MenuItem { title: "Zoom out"; activated => { root.zoom-out(); } }
             MenuItem { title: "Zoom to 100%"; activated => { root.zoom = 1.0; } }
             MenuItem { title: "Fit height"; activated => { root.zoom-fit(1); } }
             MenuItem { title: "Fit width"; activated => { root.zoom-fit(2); } }
@@ -129,6 +133,11 @@ export component RevisionGraphDialog inherits KoopaWindow {
         KeyBinding { keys: @keys(RightArrow); activated => { root.scroll-by(20px, 0px); } }
         KeyBinding { keys: @keys(PageUp); activated => { root.scroll-by(0px, -view.visible-height / 2); } }
         KeyBinding { keys: @keys(PageDown); activated => { root.scroll-by(0px, view.visible-height / 2); } }
+        // Ctrl-+ / Ctrl-- of the View menu; `=` because `+` needs Shift on most keyboards.
+        KeyBinding { keys: @keys(Control + "+"); activated => { root.zoom-in(); } }
+        KeyBinding { keys: @keys(Control + "="); activated => { root.zoom-in(); } }
+        KeyBinding { keys: @keys(Control + Shift + "+"); activated => { root.zoom-in(); } }
+        KeyBinding { keys: @keys(Control + "-"); activated => { root.zoom-out(); } }
         KeyBinding { keys: @keys(F5); activated => { root.reload(); } }
         VerticalLayout {
             view := ScrollView {
@@ -137,6 +146,27 @@ export component RevisionGraphDialog inherits KoopaWindow {
                 vertical-stretch: 1;
                 content-width: max(self.width, root.graph-width * root.zoom + 40px);
                 content-height: max(self.height, root.graph-height * root.zoom + 40px);
+                // Behind the nodes: Ctrl+wheel zooms, Shift+wheel scrolls sideways
+                // (RevisionGraphWnd.cpp:963-990). Other wheel events reach the scroll view.
+                TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    scroll-event(e) => {
+                        if (e.modifiers.control) {
+                            if (e.delta-y > 0) { root.zoom-in(); }
+                            else if (e.delta-y < 0) { root.zoom-out(); }
+                            return accept;
+                        }
+                        if (e.modifiers.shift) {
+                            if (e.delta-x == 0) { root.scroll-by(e.delta-y * -1, 0px); }
+                            else { root.scroll-by(0px, e.delta-x * -1); }
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 Path {
                     x: 20px;
                     y: 20px;
