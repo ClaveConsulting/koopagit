@@ -1280,18 +1280,20 @@ mod tests {
         .unwrap();
         assert_eq!(a.label, "Handle submodules");
         assert!(matches!(a.when, When::Success));
+        // Path::join uses the platform's separator ("\\" on Windows).
+        let path = |rel: &str| format!("/path:{}", Path::new("/r").join(rel).display());
         assert_eq!(
             args(&a.invocation),
             [
                 "/command:diff".to_owned(),
                 format!("/endrev:{zero}"),
-                "/path:/r/lib/a".to_owned(),
+                path("lib/a"),
                 "/startrev:HEAD~1".to_owned(),
                 "/submodule".to_owned(),
             ]
         );
         assert_eq!(a.more.len(), 1);
-        assert!(args(&a.more[0]).contains(&"/path:/r/b".to_owned()));
+        assert!(args(&a.more[0]).contains(&path("b")));
     }
 
     #[test]
