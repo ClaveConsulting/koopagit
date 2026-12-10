@@ -1141,9 +1141,91 @@ pub fn conflict_exit_code(choices: &[Choice]) -> i32 {
     i32::from(choices.contains(&Choice::Unresolved))
 }
 
+/// What the conflict editor resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictSource {
+    /// A file with conflict markers; it is also the save target.
+    Markers(PathBuf),
+    /// Three files (`/base /mine /theirs` without `/merged`); the save target
+    /// is `mine`.
+    Files {
+        base: PathBuf,
+        mine: PathBuf,
+        theirs: PathBuf,
+    },
+}
+
+impl ConflictSource {
+    /// The file Save writes.
+    pub fn target(&self) -> &Path {
+        match self {
+            ConflictSource::Markers(p) => p,
+            ConflictSource::Files { mine, .. } => mine,
+        }
+    }
+}
+
+/// Merges three files with `git merge-file -p --diff3` (run in the mine
+/// file's folder), giving the merge with diff3 conflict markers. `labels`
+/// are the mine, base and theirs marker labels. Exit codes 0 to 127 are the
+/// conflict count; any other is git's error.
+pub fn merge_files(
+    base: &Path,
+    mine: &Path,
+    theirs: &Path,
+    labels: [&str; 3],
+) -> Result<Vec<u8>, String> {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    let (base, mine, theirs) = (abs(base), abs(mine), abs(theirs));
+    let dir = mine.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["merge-file".into(), "-p".into(), "--diff3".into()];
+    for l in labels {
+        args.push("-L".into());
+        args.push(l.into());
+    }
+    args.extend([
+        mine.into_os_string(),
+        base.into_os_string(),
+        theirs.into_os_string(),
+    ]);
+    let out = koopagit_core::git_cli::Git::new(dir)
+        .command(args)
+        .map_err(|e| e.to_string())?
+        .output()
+        .map_err(|e| format!("git merge-file: {e}"))?;
+    match out.status.code() {
+        Some(0..=127) => Ok(out.stdout),
+        _ => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if err.is_empty() {
+                format!("git merge-file failed ({})", out.status)
+            } else {
+                err
+            })
+        }
+    }
+}
+
+/// Whether the conflict editor has something to save. For a marker file
+/// (`target: None`): some block has a choice. For three merged files, against
+/// the bytes of the target: the result, once every block is resolved,
+/// differs from them; before that, some block has a choice.
+pub fn conflict_edits(file: &ConflictFile, choices: &[Choice], target: Option<&[u8]>) -> bool {
+    let chosen = choices.iter().any(|c| *c != Choice::Unresolved);
+    match target {
+        None => chosen,
+        Some(t) => match conflict::render(file, choices) {
+            Some(result) => result != t,
+            None => chosen,
+        },
+    }
+}
+
 /// Titles and options for the conflict editor.
 pub struct ConflictArgs {
-    pub merged: PathBuf,
+    pub source: ConflictSource,
+    pub base_title: String,
     pub theirs_title: String,
     pub mine_title: String,
     pub merged_title: String,
@@ -1169,12 +1251,26 @@ pub fn run_conflict(mut args: ConflictArgs) -> DialogResult<i32> {
 }
 
 fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
-    let file = Rc::new(conflict::parse(
-        &std::fs::read(&args.merged).unwrap_or_default(),
-    ));
+    let target = args.source.target().to_owned();
+    // For three files, the target's bytes as last saved: the window is
+    // modified while the result differs from them.
+    let (bytes, target_bytes) = match &args.source {
+        ConflictSource::Markers(p) => (std::fs::read(p).unwrap_or_default(), None),
+        ConflictSource::Files { base, mine, theirs } => {
+            let labels = [
+                args.mine_title.as_str(),
+                args.base_title.as_str(),
+                args.theirs_title.as_str(),
+            ];
+            let merged = merge_files(base, mine, theirs, labels)?;
+            (merged, Some(std::fs::read(mine).unwrap_or_default()))
+        }
+    };
+    let target_bytes = Rc::new(RefCell::new(target_bytes));
+    let file = Rc::new(conflict::parse(&bytes));
     // The temp-folder rule of the two-way view is not applied: the target is
     // a working-tree file, and a repository may live in the temp folder.
-    let opened_read_only = args.read_only || !writable_on_disk(&args.merged);
+    let opened_read_only = args.read_only || !writable_on_disk(&target);
     let read_only = file.read_only.is_some() || opened_read_only;
     let count = file
         .segments
@@ -1215,14 +1311,15 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         let file = file.clone();
         let choices = choices.clone();
         let save_required = save_required.clone();
+        let target_bytes = target_bytes.clone();
         move || {
             let Some(d) = weak.upgrade() else { return };
             let ch = choices.borrow();
             d.set_merged_text(merged_preview(&file, &ch).into());
             let open = ch.iter().filter(|c| **c == Choice::Unresolved).count();
             d.set_status_text(conflict_status(count, open, &file, opened_read_only).into());
-            let (can_save, modified) =
-                conflict_flags(read_only, open, open < count, save_required.get());
+            let edits = conflict_edits(&file, &ch, target_bytes.borrow().as_deref());
+            let (can_save, modified) = conflict_flags(read_only, open, edits, save_required.get());
             d.set_can_save(can_save);
             d.set_modified(modified);
         }
@@ -1391,10 +1488,11 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
         let weak = dlg.as_weak();
         let file = file.clone();
         let choices = choices.clone();
-        let merged = args.merged.clone();
+        let merged = target.clone();
         let ask = ask.clone();
         let closing = closing.clone();
         let save_required = save_required.clone();
+        let target_bytes = target_bytes.clone();
         dlg.on_save(move || {
             let Some(d) = weak.upgrade() else { return };
             if let Some(why) = cannot_save(&file, opened_read_only) {
@@ -1408,18 +1506,27 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
             let Some(text) = conflict::render(&file, &choices.borrow()) else {
                 return;
             };
-            match std::fs::write(&merged, text) {
+            match std::fs::write(&merged, &text) {
                 Ok(()) => {
                     save_required.set(false);
                     d.set_modified(false);
                     d.set_notice_error(false);
-                    d.set_notice_text(
-                        format!(
-                            "{} saved. Mark the file as resolved?",
-                            merged.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                        .into(),
-                    );
+                    let name = merged.file_name().unwrap_or_default().to_string_lossy();
+                    // Three files: mine is not a conflicted file in a
+                    // repository, so there is no resolve question; the window
+                    // stays open as after "Not now".
+                    let mut target = target_bytes.borrow_mut();
+                    if let Some(t) = target.as_mut() {
+                        *t = text;
+                        if closing.get() {
+                            let _ = d.hide();
+                            return;
+                        }
+                        d.set_notice_text(format!("{name} saved.").into());
+                        d.set_notice_buttons(ModelRc::default());
+                        return;
+                    }
+                    d.set_notice_text(format!("{name} saved. Mark the file as resolved?").into());
                     d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
                         SharedString::from("Mark as resolved"),
                         SharedString::from("Not now"),
@@ -1459,7 +1566,7 @@ fn conflict_window(args: ConflictArgs) -> DialogResult<i32> {
     };
     {
         let weak = dlg.as_weak();
-        let merged = args.merged.clone();
+        let merged = target.clone();
         dlg.on_notice_clicked(move |i| {
             let Some(d) = weak.upgrade() else { return };
             d.set_notice_text(SharedString::new());
@@ -2170,6 +2277,89 @@ mod tests {
             conflict_status(1, 1, &f, true),
             "1 conflict(s), 1 unresolved. KoopaGitMerge cannot save this file: it was opened read-only."
         );
+    }
+
+    fn three_files(base: &str, mine: &str, theirs: &str) -> (tempfile::TempDir, [PathBuf; 3]) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let files = [p("base.txt"), p("mine.txt"), p("theirs.txt")];
+        for (f, text) in files.iter().zip([base, mine, theirs]) {
+            std::fs::write(f, text).unwrap();
+        }
+        (dir, files)
+    }
+
+    #[test]
+    fn three_files_without_merged_merge_cleanly() {
+        let (_dir, [base, mine, theirs]) = three_files("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n");
+        let out = merge_files(&base, &mine, &theirs, ["Mine", "Base", "Theirs"]).unwrap();
+        assert_eq!(out, b"A\nb\nC\n");
+        let file = conflict::parse(&out);
+        assert!(
+            !file
+                .segments
+                .iter()
+                .any(|s| matches!(s, Segment::Conflict(_)))
+        );
+        // The result differs from mine, so the window counts as modified.
+        let mine_bytes = std::fs::read(&mine).unwrap();
+        assert!(conflict_edits(&file, &[], Some(&mine_bytes)));
+        assert!(!conflict_edits(&file, &[], Some(b"A\nb\nC\n")));
+        // A marker file with no choice made has no edits.
+        assert!(!conflict_edits(&file, &[], None));
+        let source = ConflictSource::Files {
+            base: base.clone(),
+            mine: mine.clone(),
+            theirs,
+        };
+        assert_eq!(source.target(), mine.as_path(), "the save writes into mine");
+    }
+
+    #[test]
+    fn three_files_without_merged_keep_the_conflict_and_its_base() {
+        let (_dir, [base, mine, theirs]) = three_files("a\nb\n", "a\nM\n", "a\nT\n");
+        let out = merge_files(&base, &mine, &theirs, ["Mine", "Base", "Theirs"]).unwrap();
+        let file = conflict::parse(&out);
+        let blocks: Vec<&Conflict> = file
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Conflict(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks.len(), 1);
+        let c = blocks[0];
+        let texts = |l: &[Line]| l.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&c.ours), ["M"]);
+        assert_eq!(texts(c.base.as_deref().unwrap()), ["b"]);
+        assert_eq!(texts(&c.theirs), ["T"]);
+        assert_eq!(
+            (c.ours_label.as_str(), c.theirs_label.as_str()),
+            ("Mine", "Theirs")
+        );
+        let mine_bytes = std::fs::read(&mine).unwrap();
+        // Unresolved and untouched: nothing to save; a choice is an edit.
+        assert!(!conflict_edits(
+            &file,
+            &[Choice::Unresolved],
+            Some(&mine_bytes)
+        ));
+        assert!(!conflict_edits(&file, &[Choice::Mine], Some(&mine_bytes)));
+        assert!(conflict_edits(&file, &[Choice::Theirs], Some(&mine_bytes)));
+        // Markers: a choice is an edit, as before.
+        assert!(conflict_edits(&file, &[Choice::Mine], None));
+        assert_eq!(
+            ConflictSource::Markers(mine.clone()).target(),
+            mine.as_path()
+        );
+    }
+
+    #[test]
+    fn merging_a_missing_file_fails_with_gits_error() {
+        let (dir, [base, mine, _]) = three_files("a\n", "a\n", "a\n");
+        let err = merge_files(&base, &mine, &dir.path().join("gone"), ["M", "B", "T"]).unwrap_err();
+        assert!(!err.is_empty());
     }
 
     #[test]

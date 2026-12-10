@@ -12,7 +12,7 @@ use koopagit_core::settings::Settings;
 use koopagit_core::subdiff;
 use koopagit_core::tools::{self, Tool};
 
-use crate::viewers::{self, ConflictArgs, DiffArgs};
+use crate::viewers::{self, ConflictArgs, ConflictSource, DiffArgs};
 use crate::{Context, DialogResult, msgbox, spawn_launcher};
 
 /// Path of a sibling executable (`koopagit-merge`) next to the running one.
@@ -646,21 +646,33 @@ pub fn merge_app(args: &MergeArgs) -> DialogResult<i32> {
         res?;
         return Ok(0);
     }
-    match (mode, base, mine) {
-        (MergeMode::ThreeWay, _, _) if args.merged.is_some() => {
-            let merged = args.merged.clone().unwrap_or_default();
+    match (mode, base, mine, theirs) {
+        (MergeMode::ThreeWay, Some(b), Some(m), Some(t)) => {
+            // Without /merged the merged file is mine (`LoadViews`).
+            let (source, merged) = match &args.merged {
+                Some(g) => (ConflictSource::Markers(g.clone()), g.clone()),
+                None => (
+                    ConflictSource::Files {
+                        base: b.clone(),
+                        mine: m.clone(),
+                        theirs: t.clone(),
+                    },
+                    m.clone(),
+                ),
+            };
             viewers::run_conflict(ConflictArgs {
+                source,
+                base_title: name(&args.base_name, base),
                 theirs_title: name(&args.theirs_name, theirs),
                 mine_title: name(&args.mine_name, mine),
-                merged_title: name(&args.merged_name, &Some(merged.clone())),
-                merged,
+                merged_title: name(&args.merged_name, &Some(merged)),
                 cleanup,
                 read_only: args.read_only,
                 save_required: args.save_required,
                 save_required_on_conflicts: args.save_required_on_conflicts,
             })
         }
-        (MergeMode::ThreeWay | MergeMode::TwoWay, Some(b), Some(m)) => {
+        (MergeMode::TwoWay, Some(b), Some(m), _) => {
             let res = viewers::run_diff(DiffArgs {
                 left: b.clone(),
                 right: m.clone(),
