@@ -23,6 +23,8 @@ pub mod keys {
     pub const CONTEXT_MENU_EXT_ENTRIES_HIGH: &str = "ContextMenuExtEntriesHigh";
     pub const HIDE_MENUS_FOR_UNVERSIONED: &str = "HideMenusForUnversionedItems";
     pub const NO_CONTEXT_PATHS: &str = "NoContextPaths";
+    /// DWORD, default 0: a selected folder gets no status lookup in the menu.
+    pub const SIMPLE_CONTEXT: &str = "SimpleContext";
     pub const CACHE_TYPE: &str = "CacheType";
     pub const OVERLAY_EXCLUDE_LIST: &str = "OverlayExcludeList";
     pub const OVERLAY_INCLUDE_LIST: &str = "OverlayIncludeList";

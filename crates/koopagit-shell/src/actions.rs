@@ -144,6 +144,7 @@ pub fn query_menu(
         extended,
         patch_in_clipboard: query.patch_in_clipboard,
         paths_in_clipboard: query.paths_in_clipboard,
+        simple_context: settings.dword(keys::SIMPLE_CONTEXT, 0) != 0,
     };
     let mut sel = crate::selection::analyse(items, background, opts);
     if !settings.string(DIFF_LATER_KEY, "").is_empty() {

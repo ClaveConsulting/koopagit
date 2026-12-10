@@ -140,6 +140,8 @@ pub struct AnalyseOptions {
     pub patch_in_clipboard: bool,
     /// The clipboard holds copied files (`CF_HDROP`).
     pub paths_in_clipboard: bool,
+    /// `SimpleContext`: a selected folder gets no status lookup.
+    pub simple_context: bool,
 }
 
 /// Flags and paths for a selection. `items` are the selected files/folders;
@@ -175,7 +177,11 @@ pub fn analyse(items: &[PathBuf], background: Option<&Path>, opts: AnalyseOption
                 // Sets INVERSIONEDFOLDER: the parent lies in this work tree, or
                 // for a work-tree root, the search runs in the submodule check.
                 flags |= admin_dir_mask(first, is_dir, &found);
-                let status = if is_dir {
+                // `SimpleContext`: a folder inside a work tree counts as
+                // normal without asking for its status.
+                let status = if is_dir && opts.simple_context {
+                    Ok(WcStatus::Normal)
+                } else if is_dir {
                     found.repo.folder_status(first)
                 } else {
                     found.repo.path_status(first)
@@ -286,6 +292,7 @@ mod tests {
         extended: true,
         patch_in_clipboard: false,
         paths_in_clipboard: false,
+        simple_context: false,
     };
 
     fn repo() -> tempfile::TempDir {
@@ -353,6 +360,39 @@ mod tests {
         );
         let none = analyse(std::slice::from_ref(&file), None, AnalyseOptions::default()).flags;
         assert_eq!(none & (PATCHINCLIPBOARD | PATHINCLIPBOARD), 0);
+    }
+
+    #[test]
+    fn simple_context_skips_a_selected_folders_status() {
+        let dir = repo();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("u")).unwrap();
+        std::fs::write(root.join("u/f"), "").unwrap();
+        let simple = AnalyseOptions {
+            simple_context: true,
+            ..Default::default()
+        };
+        let flags = analyse(&[root.join("u")], None, simple).flags;
+        assert_eq!(
+            flags & (INGIT | NORMAL | FOLDERINGIT),
+            INGIT | NORMAL | FOLDERINGIT,
+            "{flags:#x}"
+        );
+        // Without it the folder is not versioned (FOLDERINGIT comes from the
+        // admin-dir mask either way).
+        let flags = analyse(&[root.join("u")], None, AnalyseOptions::default()).flags;
+        assert_eq!(flags & (INGIT | NORMAL), 0, "{flags:#x}");
+        // A file still gets its status.
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        let flags = analyse(&[root.join("new.txt")], None, simple).flags;
+        assert_eq!(flags & (INGIT | NORMAL), 0, "{flags:#x}");
+        // The setting reaches the analysis through query_menu.
+        let mut settings = koopagit_core::settings::Settings::default();
+        settings.set(koopagit_core::settings::keys::SIMPLE_CONTEXT, 1u32);
+        let menu =
+            crate::actions::query_menu(&[root.join("u")], None, Default::default(), &settings);
+        let json = crate::actions::menu_json(&menu);
+        assert!(!json.contains("Add to ignore list"), "{json}");
     }
 
     #[test]

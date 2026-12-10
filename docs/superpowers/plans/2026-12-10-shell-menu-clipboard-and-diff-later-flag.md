@@ -18,6 +18,10 @@ no "Enable drag context menu" check box.
 - `PATCHINCLIPBOARD` is set only "with items", but `analyse` today puts the background folder in
   `sel.folder` too. The rule is applied on `items` after the `NoContextPaths` filter (Part 7).
 
+- The spec's `SimpleContext` test says an untracked folder without the setting has neither
+  `INGIT` nor `FOLDERINGIT`. In the tree the admin-dir mask already gives every folder in a work
+  tree `FOLDERINGIT` (the empty-folder test asserts it). The test checks `INGIT` and `NORMAL`.
+
 ## Global constraints
 
 - TortoiseGit is the spec. Every divergence goes in `docs/divergences.md`, Shell integration table.
