@@ -808,6 +808,17 @@ mod tests {
             let path = dir.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Another test thread forking while the file was open for writing
+            // makes exec fail with "Text file busy", and `probe` caches that.
+            // Wait until the script can run before probing it.
+            for _ in 0..100 {
+                match Command::new(&path).output() {
+                    Err(e) if e.raw_os_error() == Some(26) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20))
+                    }
+                    _ => break,
+                }
+            }
             path
         };
         let hello = script("hello", "echo hello");
