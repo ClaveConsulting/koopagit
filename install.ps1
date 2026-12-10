@@ -24,6 +24,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\install.ps1 -Check
 .EXAMPLE
 .\install.ps1 -Uninstall
+.EXAMPLE
+.\install.ps1 -Update
+Update the existing installation with its current settings, without asking
+(what `koopagit update` runs).
 #>
 [CmdletBinding()]
 param(
@@ -33,6 +37,8 @@ param(
     [switch]$Uninstall,
     # Use the recommended setup without asking.
     [switch]$Yes,
+    # Update the existing installation with its current settings, without asking.
+    [switch]$Update,
     # Register the (experimental) Explorer extension without asking.
     [switch]$Explorer,
     # Install location.
@@ -57,6 +63,8 @@ $Crates = 'koopagit-proc', 'koopagit-merge', 'koopagit-askpass', 'koopagit-explo
 $ProgramFilesDest = "$env:ProgramFiles\KoopaGit"
 $UserDest = "$env:LOCALAPPDATA\Programs\KoopaGit"
 $DestGiven = $PSBoundParameters.ContainsKey('Dest')
+# -Update never asks: it acts as -Yes everywhere.
+if ($Update) { $Yes = [switch]$true }
 
 # ---------------------------------------------------------------- terminal
 
@@ -639,12 +647,16 @@ function Invoke-Checks {
 
 # ---------------------------------------------------------------- setup
 
-# The recommended setup; Customize changes these.
+# The recommended setup; Customize changes these. With -Update, the existing
+# setup instead: the installed folder, and no PATH change.
 function Set-Recommended {
     $installed = Get-InstalledDest
     $script:Dest = if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest }
+    if ($Update -and -not (Test-Path (Join-Path $script:Dest 'koopagit-proc.exe'))) {
+        Fail 'KoopaGit is not installed; run the installer without -Update'
+    }
     $script:Register = [bool]$Explorer -or (Test-ExplorerRegistered)
-    $script:AddPath = -not (Test-OnUserPath $script:Dest)
+    $script:AddPath = (-not $Update) -and -not (Test-OnUserPath $script:Dest)
 }
 
 # What the prepare step will install, in words.

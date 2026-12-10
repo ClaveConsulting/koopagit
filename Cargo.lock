@@ -3585,6 +3585,7 @@ dependencies = [
  "clap",
  "koopagit-core",
  "koopagit-dialogs",
+ "tempfile",
 ]
 
 [[package]]

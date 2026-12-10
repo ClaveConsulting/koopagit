@@ -73,7 +73,10 @@ If Finder doesn't show KoopaGit, turn it on in **System Settings → General →
 Login Items & Extensions → Finder**. To limit Finder's badges and menus to
 some folders, list them one per line in `~/.config/koopagit/finder-roots`.
 
-**Update:** run the same command again.
+**Update:** run `koopagit update`. It fetches the latest `main` into the source checkout your
+installation was built from, and runs that checkout's installer with `--update`. Your install
+location, `koopagit` command and file-manager integration stay as they are. Running the install
+command again also works.
 
 **Check** what's installed and what's missing, without changing anything,
 or **uninstall**:
@@ -97,6 +100,7 @@ options. The installer then builds that clone instead of downloading one.
 | `--check` / `-Check` | Report what's installed and what's missing |
 | `--uninstall` / `-Uninstall` | Remove KoopaGit (asks before deleting your settings) |
 | `--yes` / `-Yes` | Install with the recommended setup without asking |
+| `--update` / `-Update` | Update the existing installation with its current settings, without asking |
 | `-Explorer` (Windows only) | Register the Explorer extension without asking |
 | `-Dest <folder>` (Windows only) | Install somewhere other than `C:\Program Files\KoopaGit` |
 

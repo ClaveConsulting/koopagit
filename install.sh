@@ -11,6 +11,8 @@
 #   ./install.sh --check         only report what is installed and what is missing
 #   ./install.sh --uninstall     remove KoopaGit
 #   ./install.sh --yes           use the recommended setup without asking
+#   ./install.sh --update        update the existing installation with its current
+#                                settings, without asking (what `koopagit update` runs)
 #
 # Outside a checkout it clones the sources into $KOOPAGIT_SRC
 # (default: ~/.local/src/koopagit), so it also works as
@@ -27,9 +29,11 @@ CRATES="koopagit-shell koopagit-proc koopagit-merge koopagit-askpass"
 
 mode=install
 assume_yes=0
+update=0
 for arg in "$@"; do
     case $arg in
         -y | --yes) assume_yes=1 ;;
+        --update) update=1 assume_yes=1 ;;
         --check) mode=check ;;
         --uninstall) mode=uninstall ;;
         -h | --help)
@@ -728,7 +732,18 @@ run_checks() {
 
 # ---------------------------------------------------------------- setup
 
-# The recommended setup; Customize changes these.
+# Whether an installation exists for --update to update.
+is_installed() {
+    if [ "$os" = macos ]; then
+        [ -n "${KOOPAGIT_APPS_DIR:-}" ] && [ -d "$KOOPAGIT_APPS_DIR/KoopaGit.app" ] && return 0
+        [ -n "$installed_app" ]
+    else
+        [ -x "$cargo_bin/koopagit-proc" ]
+    fi
+}
+
+# The recommended setup; Customize changes these. With --update, the existing
+# setup instead: no PATH changes, and only the integration already installed.
 recommend() {
     bin_dir=${KOOPAGIT_BIN_DIR:-$HOME/.local/bin}
     fix_path=
@@ -742,7 +757,15 @@ recommend() {
         else
             apps_dir=$HOME/Applications
         fi
-        on_path "$bin_dir" || fix_path=$bin_dir
+        [ "$update" = 1 ] || on_path "$bin_dir" || fix_path=$bin_dir
+    elif [ "$update" = 1 ]; then
+        # The existing koopagit link points into $cargo_bin, so it keeps working.
+        with_nautilus=0 link_cmd=0 env_d=0 restart_nautilus=0
+        if [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/koopagit_nautilus.py" ]; then
+            with_nautilus=1
+            pgrep -x nautilus >/dev/null 2>&1 && restart_nautilus=1
+        fi
+        if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/environment.d/koopagit.conf" ]; then env_d=1; fi
     else
         with_nautilus=0 link_cmd=1 env_d=0 restart_nautilus=0
         if ! is_missing nautilus; then
@@ -1194,6 +1217,9 @@ fi
 # 1. Check
 screen 1 "Checking your system"
 run_checks
+if [ "$update" = 1 ] && ! is_installed; then
+    die "KoopaGit is not installed; run the installer without --update"
+fi
 recommend
 
 # 2. Setup
