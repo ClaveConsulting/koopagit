@@ -15,6 +15,8 @@ pub struct BlameCommit {
     pub author_time: i64,
     /// Offset in seconds, parsed from `author-tz` (`+0130`).
     pub author_offset: i32,
+    /// `committer-time`, the order `git log` lists commits in.
+    pub committer_time: i64,
     pub summary: String,
     /// Path of the file in that commit (differs after renames).
     pub filename: String,
@@ -27,6 +29,9 @@ pub struct BlameLine {
     pub orig_line: usize,
     pub final_line: usize,
     pub content: String,
+    /// The line's path in its commit (differs after renames, or for a line
+    /// copied from another file).
+    pub filename: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,14 +54,25 @@ fn parse_tz(tz: &str) -> i32 {
 pub fn parse_porcelain(out: &str) -> Blame {
     let mut blame = Blame::default();
     let mut current: Option<(String, usize, usize)> = None;
+    // The `filename` header of the current group, if it has one: git repeats
+    // it for a commit only when its lines come from more than one path.
+    let mut group_file: Option<String> = None;
     for line in out.lines() {
         if let Some(content) = line.strip_prefix('\t') {
             if let Some((id, orig, fin)) = current.take() {
+                let filename = group_file.take().unwrap_or_else(|| {
+                    blame
+                        .commits
+                        .get(&id)
+                        .map(|c| c.filename.clone())
+                        .unwrap_or_default()
+                });
                 blame.lines.push(BlameLine {
                     commit: id,
                     orig_line: orig,
                     final_line: fin,
                     content: content.to_owned(),
+                    filename,
                 });
             }
             continue;
@@ -76,6 +92,7 @@ pub fn parse_porcelain(out: &str) -> Blame {
                     ..Default::default()
                 });
             current = Some((key.to_owned(), orig, fin));
+            group_file = None;
             continue;
         }
         let Some((id, _, _)) = &current else { continue };
@@ -87,8 +104,15 @@ pub fn parse_porcelain(out: &str) -> Blame {
             "author-mail" => c.author_mail = value.trim_matches(['<', '>']).to_owned(),
             "author-time" => c.author_time = value.parse().unwrap_or(0),
             "author-tz" => c.author_offset = parse_tz(value),
+            "committer-time" => c.committer_time = value.parse().unwrap_or(0),
             "summary" => c.summary = value.to_owned(),
-            "filename" => c.filename = unquote_path(value),
+            "filename" => {
+                let f = unquote_path(value);
+                if c.filename.is_empty() {
+                    c.filename = f.clone();
+                }
+                group_file = Some(f);
+            }
             "boundary" => c.boundary = true,
             _ => {}
         }
@@ -148,6 +172,33 @@ impl DetectMoved {
             Self::FromExistingFiles => 4,
         }
     }
+}
+
+impl Blame {
+    /// The rank of each commit in the blame, 0 the newest: by committer time
+    /// descending, then by id. The all-zero id ("Not Committed Yet") has none.
+    pub fn age_order(&self) -> HashMap<String, usize> {
+        let mut commits: Vec<&BlameCommit> = self
+            .commits
+            .values()
+            .filter(|c| !is_uncommitted(&c.id))
+            .collect();
+        commits.sort_by(|a, b| {
+            b.committer_time
+                .cmp(&a.committer_time)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        commits
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.clone(), i))
+            .collect()
+    }
+}
+
+/// The all-zero id git gives lines that are "Not Committed Yet".
+pub fn is_uncommitted(id: &str) -> bool {
+    id.bytes().all(|b| b == b'0')
 }
 
 /// Blame options matching the TortoiseGitBlame settings page.
@@ -269,6 +320,47 @@ mod tests {
     }
 
     #[test]
+    fn lines_take_their_group_file_name() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let out = format!(
+            "{a} 1 1 1\nauthor A\ncommitter-time 50\nsummary s\nfilename one.txt\n\tx\n\
+             {b} 1 2 1\nauthor B\ncommitter-time 60\nsummary t\nfilename new.txt\n\ty\n\
+             {a} 7 3 1\nfilename two.txt\n\tz\n\
+             {b} 2 4\n\tw\n"
+        );
+        let bl = parse_porcelain(&out);
+        let files: Vec<&str> = bl.lines.iter().map(|l| l.filename.as_str()).collect();
+        assert_eq!(files, ["one.txt", "new.txt", "two.txt", "new.txt"]);
+        assert_eq!(bl.commits[&a].filename, "one.txt");
+        assert_eq!(bl.commits[&a].committer_time, 50);
+        assert_eq!(bl.commits[&b].committer_time, 60);
+    }
+
+    #[test]
+    fn age_order_is_newest_first() {
+        let commit = |id: String, t: i64| BlameCommit {
+            id,
+            committer_time: t,
+            ..Default::default()
+        };
+        let mut bl = Blame::default();
+        for c in [
+            commit("c".repeat(40), 10),
+            commit("b".repeat(40), 30),
+            commit("a".repeat(40), 10),
+            commit("0".repeat(40), 99),
+        ] {
+            bl.commits.insert(c.id.clone(), c);
+        }
+        let order = bl.age_order();
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[&"b".repeat(40)], 0);
+        assert_eq!(order[&"a".repeat(40)], 1);
+        assert_eq!(order[&"c".repeat(40)], 2);
+        assert!(!order.contains_key(&"0".repeat(40)));
+    }
+
+    #[test]
     fn unquotes_the_filename() {
         let sha = "a".repeat(40);
         let out = format!("{sha} 1 1 1\nauthor Ann\nfilename \"a\\\"b.txt\"\n\tx\n");
@@ -284,6 +376,7 @@ mod tests {
         repo.git().run(["commit", "-qm", "umlaut"]).unwrap();
         let b = repo.blame("ü.txt", &BlameOptions::default()).unwrap();
         assert_eq!(b.commits[&b.lines[0].commit].filename, "ü.txt");
+        assert_eq!(b.lines[0].filename, "ü.txt");
     }
 
     #[test]
