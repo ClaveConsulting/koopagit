@@ -15,7 +15,7 @@ use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
 use koopagit_shell::actions::MenuQuery;
 use koopagit_shell::expiring::Expiring;
-use koopagit_shell::menu::{Action, ContextMenu, Keys, Node, SUBMENU_LABEL, strip_accelerators};
+use koopagit_shell::menu::{Action, ContextMenu, Keys, Node, strip_accelerators};
 use koopagit_shell::overlay::{Overlay, OverlaySet, OverlaySettings, overlay_for_path};
 use koopagit_shell::pathfile;
 use windows::Win32::Foundation::HGLOBAL;
@@ -555,7 +555,7 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
             nodes.extend(menu.top.iter().cloned());
             if !menu.submenu.is_empty() {
                 nodes.push(Node::Submenu {
-                    label: SUBMENU_LABEL.to_owned(),
+                    label: menu.submenu_label.clone(),
                     children: menu.submenu.clone(),
                 });
             }
@@ -886,6 +886,7 @@ pub unsafe extern "system" fn DllMain(instance: HINSTANCE, reason: u32, _: *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koopagit_shell::menu::SUBMENU_LABEL;
 
     fn item(label: &str) -> Node {
         Node::item(label, "", Action::LaunchMerge(Vec::new()))

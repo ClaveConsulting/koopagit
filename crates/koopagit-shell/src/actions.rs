@@ -16,7 +16,7 @@ use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
 
 use crate::json::Value;
-use crate::menu::{Action, ContextMenu, DIFF_LATER_KEY, Node, SUBMENU_LABEL, strip_accelerators};
+use crate::menu::{Action, ContextMenu, DIFF_LATER_KEY, Node, strip_accelerators};
 
 /// The `invoke` arguments that perform `action`.
 pub fn invoke_args(action: &Action) -> Vec<OsString> {
@@ -93,7 +93,7 @@ pub fn menu_json(menu: &ContextMenu) -> String {
         .with(
             "submenu",
             Value::object()
-                .with("label", strip_accelerators(SUBMENU_LABEL))
+                .with("label", strip_accelerators(&menu.submenu_label))
                 .with(
                     "children",
                     menu.submenu.iter().map(node_json).collect::<Vec<_>>(),

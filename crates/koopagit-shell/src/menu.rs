@@ -919,12 +919,25 @@ impl Node {
 }
 
 /// The menu to insert into the file manager's context menu.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMenu {
     /// Entries placed directly in the file manager's menu (already `Git `-prefixed).
     pub top: Vec<Node>,
-    /// Entries of the "KoopaGit" submenu (named [`SUBMENU_LABEL`]).
+    /// Entries of the "KoopaGit" submenu.
     pub submenu: Vec<Node>,
+    /// The submenu's caption: [`SUBMENU_LABEL`], without its access key when
+    /// `ShellMenuAccelerators` is off.
+    pub submenu_label: String,
+}
+
+impl Default for ContextMenu {
+    fn default() -> Self {
+        ContextMenu {
+            top: Vec::new(),
+            submenu: Vec::new(),
+            submenu_label: SUBMENU_LABEL.to_owned(),
+        }
+    }
 }
 
 pub const SUBMENU_LABEL: &str = "&KoopaGit";
@@ -937,6 +950,8 @@ pub struct MenuSettings {
     pub hidden: u64,
     /// Path remembered by "Diff later".
     pub diff_later: Option<PathBuf>,
+    /// `ShellMenuAccelerators`: access keys on the top-level entries.
+    pub accelerators: bool,
 }
 
 impl Default for MenuSettings {
@@ -946,6 +961,7 @@ impl Default for MenuSettings {
             extended_only: bits::DEFAULT_EXT,
             hidden: 0,
             diff_later: None,
+            accelerators: true,
         }
     }
 }
@@ -971,6 +987,7 @@ impl MenuSettings {
             ),
             hidden: pair("ContextMenuEntriesMaskLow", "ContextMenuEntriesMaskHigh", 0),
             diff_later: (!diff_later.is_empty()).then(|| PathBuf::from(diff_later)),
+            accelerators: s.dword(keys::SHELL_MENU_ACCELERATORS, 1) != 0,
         }
     }
 }
@@ -1056,6 +1073,16 @@ pub fn build(sel: &Selection, ms: &MenuSettings) -> ContextMenu {
             menu.submenu.push(node);
         }
         entry_added = true;
+    }
+    if !ms.accelerators {
+        // Upstream removes them from the top level and the submenu caption;
+        // labels inside the submenu keep theirs.
+        menu.submenu_label = remove_access_keys(SUBMENU_LABEL);
+        for node in &mut menu.top {
+            if let Node::Item { label, .. } | Node::Submenu { label, .. } = node {
+                *label = remove_access_keys(label);
+            }
+        }
     }
     menu
 }
@@ -1340,6 +1367,23 @@ pub fn strip_accelerators(label: &str) -> String {
             }
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// Removes the access keys from a label that stays in a menu with access keys
+/// (`ShellMenuAccelerators=0`): a single `&` is dropped, and `&&` stays `&&`,
+/// so the menu still shows a literal `&`.
+pub fn remove_access_keys(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            out.push(c);
+        } else if chars.peek() == Some(&'&') {
+            out.push_str("&&");
+            chars.next();
         }
     }
     out
@@ -1650,6 +1694,39 @@ mod tests {
             apply_patch(EXTENDED | ONLYONE, "/repo/a.txt"),
             Action::LaunchMerge(vec!["/patchpath:/repo/a.txt".into()])
         );
+    }
+
+    #[test]
+    fn accelerators_off_removes_top_level_access_keys() {
+        let flags = INGIT | INVERSIONEDFOLDER | FOLDER | FOLDERINGIT | WCROOT | ONLYONE | NORMAL;
+        let mut s = sel(flags);
+        s.branch = Some("a&b".into());
+        let on = build(&s, &MenuSettings::default());
+        assert_eq!(on.submenu_label, SUBMENU_LABEL);
+        let ms = MenuSettings {
+            accelerators: false,
+            ..Default::default()
+        };
+        let off = build(&s, &ms);
+        assert_eq!(off.submenu_label, "KoopaGit");
+        let top: Vec<&str> = off
+            .top
+            .iter()
+            .map(|n| match n {
+                Node::Item { label, .. } => label.as_str(),
+                _ => "",
+            })
+            .collect();
+        // `&C` loses its marker, the branch's `&&` stays.
+        assert_eq!(top, ["Git Sync...", "Git Commit -> \"a&&b\"..."]);
+        // Submenu labels keep theirs.
+        assert_eq!(off.submenu, on.submenu);
+        assert_eq!(remove_access_keys("&a&&b&"), "a&&b");
+        assert_eq!(ContextMenu::default().submenu_label, SUBMENU_LABEL);
+        let mut st = Settings::default();
+        assert!(MenuSettings::from_settings(&st).accelerators);
+        st.set(keys::SHELL_MENU_ACCELERATORS, 0u32);
+        assert!(!MenuSettings::from_settings(&st).accelerators);
     }
 
     #[test]
