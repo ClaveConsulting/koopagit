@@ -14,7 +14,7 @@ use koopagit_core::Repo;
 use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
 use koopagit_shell::expiring::Expiring;
-use koopagit_shell::menu::{Action, ContextMenu, Node, SUBMENU_LABEL, strip_accelerators};
+use koopagit_shell::menu::{ContextMenu, Keys, Node, SUBMENU_LABEL, strip_accelerators};
 use koopagit_shell::overlay::{Overlay, OverlaySet, OverlaySettings, overlay_for_path};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
@@ -31,6 +31,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMF_VERBSONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
@@ -245,7 +248,8 @@ fn marker() -> usize {
 /// One command of the inserted menu, at offset `idCmdFirst + index`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MenuEntry {
-    action: Action,
+    /// The clicked item, with its Shift and Ctrl actions ([`Node::action_for`]).
+    item: Node,
     /// The label without accelerators (`GCS_VERB*`, string `InvokeCommand`).
     verb: String,
     /// The status-bar text (`GCS_HELPTEXT*`).
@@ -370,17 +374,13 @@ fn insert_nodes(
                     continue;
                 }
             }
-            Node::Item {
-                label,
-                help,
-                action,
-            } => {
+            Node::Item { label, help, .. } => {
                 let id = first_id + entries.len() as u32;
                 if id > last_id {
                     break;
                 }
                 entries.push(MenuEntry {
-                    action: action.clone(),
+                    item: node.clone(),
                     verb: strip_accelerators(label),
                     help: if help.is_empty() {
                         DEFAULT_HELP.to_owned()
@@ -442,6 +442,11 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     unsafe { link.GetPath(&mut buf, std::ptr::null_mut(), 0) }.ok()?;
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+/// Whether `key` is held down now.
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16) & 0x8000 != 0
 }
 
 /// The verb `InvokeCommand` was called with, or `None` for a command offset.
@@ -532,7 +537,13 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
                     Some(verb) => state.entries.iter().find(|e| e.verb == verb),
                     None => state.entries.get(info.lpVerb.0 as usize),
                 };
-                entry.ok_or(E_INVALIDARG)?.action.clone()
+                // Upstream reads the keys at the click (`GetAsyncKeyState`).
+                let keys = Keys {
+                    shift: key_down(VK_SHIFT),
+                    ctrl: key_down(VK_CONTROL),
+                };
+                let entry = entry.ok_or(E_INVALIDARG)?;
+                entry.item.action_for(keys).ok_or(E_INVALIDARG)?.clone()
             };
             let dir = module_dir();
             let mut settings = Settings::load_default();
@@ -817,13 +828,10 @@ pub unsafe extern "system" fn DllMain(instance: HINSTANCE, reason: u32, _: *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koopagit_shell::menu::Action;
 
     fn item(label: &str) -> Node {
-        Node::Item {
-            label: label.to_owned(),
-            help: String::new(),
-            action: Action::LaunchMerge(Vec::new()),
-        }
+        Node::item(label, "", Action::LaunchMerge(Vec::new()))
     }
 
     fn sample_nodes() -> Vec<Node> {
@@ -872,11 +880,11 @@ mod tests {
     fn insert_nodes_records_verbs_and_help() {
         let menu = unsafe { CreatePopupMenu() }.unwrap();
         let nodes = vec![
-            Node::Item {
-                label: "Git &Commit -> \"main\"...".to_owned(),
-                help: "Commit your changes".to_owned(),
-                action: Action::LaunchMerge(Vec::new()),
-            },
+            Node::item(
+                "Git &Commit -> \"main\"...",
+                "Commit your changes",
+                Action::LaunchMerge(Vec::new()),
+            ),
             Node::Submenu {
                 label: SUBMENU_LABEL.to_owned(),
                 children: vec![item("Show &log")],

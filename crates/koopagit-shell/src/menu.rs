@@ -843,8 +843,22 @@ pub enum Action {
     LaunchMerge(Vec<OsString>),
     /// "Diff later": remember this path (stored in the `DiffLater` setting).
     RememberDiffPath(PathBuf),
+    /// "Diff later" with Ctrl held: forget the remembered path.
+    ForgetDiff,
+    /// "Diff with <stored>": start the launcher, then forget the remembered path.
+    DiffRemembered(Invocation),
 }
 
+/// The modifier keys held when an entry is clicked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keys {
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+// A menu holds a few dozen nodes, built once per right-click: boxing the
+// item's three actions would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Item {
@@ -852,13 +866,49 @@ pub enum Node {
         label: String,
         /// Status-bar help text.
         help: String,
+        /// What a click without Shift or Ctrl does.
         action: Action,
+        /// What a click with Shift held does, when it differs.
+        shift_action: Option<Action>,
+        /// What a click with Ctrl held does, when it differs.
+        ctrl_action: Option<Action>,
     },
     Submenu {
         label: String,
         children: Vec<Node>,
     },
     Separator,
+}
+
+impl Node {
+    /// An item whose action does not depend on the keys held.
+    pub fn item(label: impl Into<String>, help: impl Into<String>, action: Action) -> Node {
+        Node::Item {
+            label: label.into(),
+            help: help.into(),
+            action,
+            shift_action: None,
+            ctrl_action: None,
+        }
+    }
+
+    /// The action a click with `keys` held performs (`InvokeCommand`'s
+    /// `GetAsyncKeyState` tests): Ctrl first, then Shift, else the default.
+    /// `None` for a separator or a submenu.
+    pub fn action_for(&self, keys: Keys) -> Option<&Action> {
+        let Node::Item {
+            action,
+            shift_action,
+            ctrl_action,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let ctrl = ctrl_action.as_ref().filter(|_| keys.ctrl);
+        let shift = shift_action.as_ref().filter(|_| keys.shift);
+        Some(ctrl.or(shift).unwrap_or(action))
+    }
 }
 
 /// The menu to insert into the file manager's context menu.
@@ -1009,10 +1059,14 @@ fn prefix_git(node: Node) -> Node {
             label,
             help,
             action,
+            shift_action,
+            ctrl_action,
         } => Node::Item {
             label: format!("Git {label}"),
             help,
             action,
+            shift_action,
+            ctrl_action,
         },
         Node::Submenu { label, children } => Node::Submenu {
             label: format!("Git {label}"),
@@ -1049,6 +1103,9 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
     let flags = sel.flags;
     let mut label = row.label.to_owned();
     let mut inv = launch(row, sel);
+    let mut shift_action = None;
+    let mut ctrl_action = None;
+    let alternative = |inv: &Invocation| inv.clone().with_switch("alternative");
     let action = match row.special {
         S::Commit => {
             if sel.is_submodule {
@@ -1074,29 +1131,26 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
                     .with("path", sel.items[0].as_os_str())
                     .with("path2", sel.items[1].as_os_str());
             }
-            if flags & EXTENDED != 0 {
-                inv = inv.with_switch("alternative");
-            }
+            // Shift at the click picks the alternative diff tool.
+            shift_action = Some(Action::Launch(alternative(&inv)));
             Action::Launch(inv)
         }
         S::PrevDiff | S::ConflictEditor => {
-            if flags & EXTENDED != 0 {
-                inv = inv.with_switch("alternative");
-            }
+            shift_action = Some(Action::Launch(alternative(&inv)));
             Action::Launch(inv)
         }
         S::DiffLater => {
             let first = sel.first()?.to_owned();
-            match &ms.diff_later {
+            // Ctrl at the click forgets the stored path, as upstream.
+            ctrl_action = Some(Action::ForgetDiff);
+            match ms.diff_later.as_ref().filter(|_| flags & HASDIFFLATER != 0) {
                 Some(stored) => {
                     label = format!("Diff with \"{}\"", compact_path(stored, 39));
-                    let mut inv = Invocation::new("diff")
+                    let inv = Invocation::new("diff")
                         .with("path", first.as_os_str())
                         .with("path2", stored.as_os_str());
-                    if flags & EXTENDED != 0 {
-                        inv = inv.with_switch("alternative");
-                    }
-                    Action::Launch(inv)
+                    shift_action = Some(Action::DiffRemembered(alternative(&inv)));
+                    Action::DiffRemembered(inv)
                 }
                 None => Action::RememberDiffPath(first),
             }
@@ -1143,6 +1197,8 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
         label,
         help: row.help.to_owned(),
         action,
+        shift_action,
+        ctrl_action,
     })
 }
 
@@ -1171,19 +1227,15 @@ fn ignore_submenu(row: &Row, sel: &Selection) -> Option<Node> {
     if flags & ONLYONE != 0 {
         let item = &sel.items[0];
         let name = item.file_name()?.to_string_lossy().into_owned();
-        children.push(Node::Item {
-            label: name,
-            help: row.help.to_owned(),
-            action: Action::Launch(base.clone()),
-        });
+        children.push(Node::item(name, row.help, Action::Launch(base.clone())));
         if !koopagit_core::repo::is_tree_dir(item)
             && let Some(ext) = item.extension()
         {
-            children.push(Node::Item {
-                label: format!("*.{}", ext.to_string_lossy()),
-                help: row.help.to_owned(),
-                action: Action::Launch(base.with_switch("onlymask")),
-            });
+            children.push(Node::item(
+                format!("*.{}", ext.to_string_lossy()),
+                row.help,
+                Action::Launch(base.with_switch("onlymask")),
+            ));
         }
     } else {
         let n = sel.items.len();
@@ -1203,16 +1255,12 @@ fn ignore_submenu(row: &Row, sel: &Selection) -> Option<Node> {
                 format!("Ignore {count} items by &extension"),
             )
         };
-        children.push(Node::Item {
-            label: by_name,
-            help: row.help.to_owned(),
-            action: Action::Launch(base.clone()),
-        });
-        children.push(Node::Item {
-            label: by_ext,
-            help: row.help.to_owned(),
-            action: Action::Launch(base.with_switch("onlymask")),
-        });
+        children.push(Node::item(by_name, row.help, Action::Launch(base.clone())));
+        children.push(Node::item(
+            by_ext,
+            row.help,
+            Action::Launch(base.with_switch("onlymask")),
+        ));
     }
     Some(Node::Submenu {
         label: row.label.to_owned(),
@@ -1241,10 +1289,12 @@ fn lfs_submenu(sel: &Selection) -> Option<Node> {
         label: "LFS".to_owned(),
         children: children
             .into_iter()
-            .map(|(label, cmd)| Node::Item {
-                label: label.to_owned(),
-                help: String::new(),
-                action: Action::Launch(Invocation::new(cmd).with_paths(all.clone())),
+            .map(|(label, cmd)| {
+                Node::item(
+                    label,
+                    "",
+                    Action::Launch(Invocation::new(cmd).with_paths(all.clone())),
+                )
             })
             .collect(),
     })
@@ -1444,19 +1494,114 @@ mod tests {
         assert!(labels(&m.submenu).contains(&"Sync...".to_owned()));
     }
 
+    /// The item whose label, without access keys, is `label`.
+    fn find<'a>(nodes: &'a [Node], label: &str) -> &'a Node {
+        nodes
+            .iter()
+            .find(|n| matches!(n, Node::Item { label: l, .. } if strip_accelerators(l) == label))
+            .unwrap_or_else(|| panic!("no item {label:?} in {:?}", labels(nodes)))
+    }
+
+    fn launch_args(action: Option<&Action>) -> Vec<OsString> {
+        match action {
+            Some(Action::Launch(inv) | Action::DiffRemembered(inv)) => inv.to_args(),
+            other => panic!("not a launch: {other:?}"),
+        }
+    }
+
+    const SHIFT: Keys = Keys {
+        shift: true,
+        ctrl: false,
+    };
+    const CTRL: Keys = Keys {
+        shift: false,
+        ctrl: true,
+    };
+    const BOTH: Keys = Keys {
+        shift: true,
+        ctrl: true,
+    };
+
     #[test]
-    fn diff_later_round_trip() {
+    fn diff_rows_choose_the_alternative_tool_at_the_click() {
+        for extended in [0, EXTENDED] {
+            let mut s = sel(INGIT | INVERSIONEDFOLDER | ONLYONE | CONFLICTED | extended);
+            s.items = vec![PathBuf::from("/repo/a.txt")];
+            let m = build(&s, &MenuSettings::default());
+            for (label, command) in [
+                ("Diff", "/command:diff"),
+                ("Diff with previous version", "/command:prevdiff"),
+                ("Edit conflicts", "/command:conflicteditor"),
+            ] {
+                let node = find(&m.submenu, label);
+                let plain = launch_args(node.action_for(Keys::default()));
+                assert_eq!(plain, [command, "/path:/repo/a.txt"], "{label}");
+                let alt = launch_args(node.action_for(SHIFT));
+                assert_eq!(alt, [command, "/alternative", "/path:/repo/a.txt"]);
+                // No Ctrl action: Ctrl alone gives the default.
+                assert_eq!(launch_args(node.action_for(CTRL)), plain);
+            }
+        }
+    }
+
+    #[test]
+    fn diff_later_without_a_stored_path() {
         let mut s = sel(INGIT | ONLYONE);
         s.items = vec![PathBuf::from("/repo/a.txt")];
         let m = build(&s, &MenuSettings::default());
-        assert!(m.submenu.iter().any(|n| matches!(n,
-            Node::Item { action: Action::RememberDiffPath(p), .. } if p == Path::new("/repo/a.txt"))));
+        let node = find(&m.submenu, "Diff later");
+        assert_eq!(
+            node.action_for(Keys::default()),
+            Some(&Action::RememberDiffPath(PathBuf::from("/repo/a.txt")))
+        );
+        assert_eq!(node.action_for(CTRL), Some(&Action::ForgetDiff));
+        assert_eq!(node.action_for(SHIFT), node.action_for(Keys::default()));
+        // HASDIFFLATER without a stored path behaves as "nothing stored".
+        let mut s2 = s.clone();
+        s2.flags |= HASDIFFLATER;
+        let m = build(&s2, &MenuSettings::default());
+        assert!(labels(&m.submenu).contains(&"Diff later".to_owned()));
+        // A stored path without HASDIFFLATER is not used either.
+        let ms = MenuSettings {
+            diff_later: Some(PathBuf::from("/x/b.txt")),
+            ..Default::default()
+        };
+        assert!(labels(&build(&s, &ms).submenu).contains(&"Diff later".to_owned()));
+    }
+
+    #[test]
+    fn diff_later_with_a_stored_path() {
+        let mut s = sel(INGIT | ONLYONE | HASDIFFLATER);
+        s.items = vec![PathBuf::from("/repo/a.txt")];
         let ms = MenuSettings {
             diff_later: Some(PathBuf::from("/x/b.txt")),
             ..Default::default()
         };
         let m = build(&s, &ms);
-        assert!(labels(&m.submenu).contains(&"Diff with \"/x/b.txt\"".to_owned()));
+        let node = find(&m.submenu, "Diff with \"/x/b.txt\"");
+        let Some(Action::DiffRemembered(_)) = node.action_for(Keys::default()) else {
+            panic!("{node:?}");
+        };
+        let want = ["/command:diff", "/path:/repo/a.txt", "/path2:/x/b.txt"];
+        assert_eq!(launch_args(node.action_for(Keys::default())), want);
+        assert!(matches!(
+            node.action_for(SHIFT),
+            Some(Action::DiffRemembered(_))
+        ));
+        let alt = launch_args(node.action_for(SHIFT));
+        assert_eq!(
+            alt,
+            [
+                "/command:diff",
+                "/alternative",
+                "/path:/repo/a.txt",
+                "/path2:/x/b.txt"
+            ]
+        );
+        assert_eq!(node.action_for(CTRL), Some(&Action::ForgetDiff));
+        // Ctrl wins over Shift.
+        assert_eq!(node.action_for(BOTH), Some(&Action::ForgetDiff));
+        assert_eq!(Node::Separator.action_for(CTRL), None);
     }
 
     #[test]

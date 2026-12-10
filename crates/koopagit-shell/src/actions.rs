@@ -3,9 +3,12 @@
 //!
 //! Every menu item carries an `invoke` array: the extension runs
 //! `koopagit-shell invoke <invoke...>` when the item is clicked, so the
-//! extension never needs to understand the action itself.
+//! extension never needs to understand the action itself. An item whose
+//! action depends on the keys held at the click also carries `shiftInvoke`
+//! and/or `ctrlInvoke`; the extension uses `ctrlInvoke` when Ctrl is held and
+//! it exists, else `shiftInvoke` when Shift is held and it exists, else `invoke`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -27,6 +30,10 @@ pub fn invoke_args(action: &Action) -> Vec<OsString> {
         Action::RememberDiffPath(p) => {
             vec!["remember-diff".into(), p.clone().into_os_string()]
         }
+        Action::ForgetDiff => vec!["forget-diff".into()],
+        Action::DiffRemembered(inv) => std::iter::once("diff-remembered".into())
+            .chain(inv.to_args())
+            .collect(),
     }
 }
 
@@ -37,6 +44,8 @@ fn node_json(node: &Node) -> Value {
             label,
             help,
             action,
+            shift_action,
+            ctrl_action,
         } => {
             let mut v = Value::object()
                 .with("kind", "item")
@@ -45,6 +54,13 @@ fn node_json(node: &Node) -> Value {
                 .with("invoke", invoke_args(action));
             if let Action::Launch(inv) = action {
                 v = v.with("command", inv.command.as_str());
+            }
+            // The extension picks one of these by the keys held at the click.
+            if let Some(a) = shift_action {
+                v = v.with("shiftInvoke", invoke_args(a));
+            }
+            if let Some(a) = ctrl_action {
+                v = v.with("ctrlInvoke", invoke_args(a));
             }
             v
         }
@@ -100,7 +116,10 @@ pub fn query_menu(
     {
         return ContextMenu::default();
     }
-    let sel = crate::selection::analyse(items, background, extended);
+    let mut sel = crate::selection::analyse(items, background, extended);
+    if !settings.string(DIFF_LATER_KEY, "").is_empty() {
+        sel.flags |= HASDIFFLATER;
+    }
     if settings.bool(keys::HIDE_MENUS_FOR_UNVERSIONED, false)
         && !extended
         && sel.flags & (INGIT | INVERSIONEDFOLDER | FOLDERINGIT | BAREREPO | INACCESSIBLE) == 0
@@ -179,20 +198,12 @@ pub fn invoke_with(
         return Err("invoke: missing action".to_owned());
     };
     match kind.to_str().unwrap_or_default() {
-        "launch" => {
-            let inv = Invocation::parse(rest.iter().cloned()).map_err(|e| e.to_string())?;
+        "launch" => launch(rest, proc_exe),
+        "diff-remembered" => {
             // "Diff with <stored>" consumes the remembered path.
-            if inv.command == "diff" {
-                let stored = settings.string(DIFF_LATER_KEY, "");
-                if !stored.is_empty() && inv.get_os("path2") == Some(OsStr::new(&stored)) {
-                    settings.remove(DIFF_LATER_KEY);
-                    settings.save().map_err(|e| e.to_string())?;
-                }
-            }
-            let inv = crate::pathfile::use_pathfile(&inv, &crate::pathfile::temp_dir())
-                .map_err(|e| e.to_string())?;
-            spawn_detached(proc_exe, &inv.to_args())
-                .map_err(|e| format!("failed to start {}: {e}", proc_exe.display()))
+            launch(rest, proc_exe)?;
+            settings.remove(DIFF_LATER_KEY);
+            settings.save().map_err(|e| e.to_string())
         }
         "merge-viewer" => spawn_detached(merge_exe, rest)
             .map_err(|e| format!("failed to start {}: {e}", merge_exe.display())),
@@ -210,6 +221,16 @@ pub fn invoke_with(
             kind.to_string_lossy()
         )),
     }
+}
+
+/// Starts the launcher with `args` (a `/command:` invocation), passing many
+/// paths through a path file.
+fn launch(args: &[OsString], proc_exe: &Path) -> Result<(), String> {
+    let inv = Invocation::parse(args.iter().cloned()).map_err(|e| e.to_string())?;
+    let inv = crate::pathfile::use_pathfile(&inv, &crate::pathfile::temp_dir())
+        .map_err(|e| e.to_string())?;
+    spawn_detached(proc_exe, &inv.to_args())
+        .map_err(|e| format!("failed to start {}: {e}", proc_exe.display()))
 }
 
 #[cfg(test)]
@@ -244,15 +265,55 @@ mod tests {
         assert!(invoke(&["bogus".into()], &mut s).is_err());
     }
 
-    /// The launcher gets the exact bytes of a non-UTF-8 path.
-    #[cfg(unix)]
     #[test]
-    fn launch_passes_non_utf8_paths_byte_for_byte() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
+    fn json_items_carry_shift_and_ctrl_arrays_only_when_present() {
+        let sel = Selection {
+            flags: INGIT | ONLYONE | HASDIFFLATER,
+            items: vec![PathBuf::from("/w/a.txt")],
+            folder: Some(PathBuf::from("/w")),
+            ..Default::default()
+        };
+        let ms = MenuSettings {
+            diff_later: Some(PathBuf::from("/x/b.txt")),
+            ..Default::default()
+        };
+        let json = menu_json(&build(&sel, &ms));
+        assert!(json.contains(
+            r#""invoke":["launch","/command:diff","/path:/w/a.txt"],"command":"diff","shiftInvoke":["launch","/command:diff","/alternative","/path:/w/a.txt"]}"#
+        ), "{json}");
+        assert!(json.contains(
+            r#""invoke":["diff-remembered","/command:diff","/path:/w/a.txt","/path2:/x/b.txt"],"shiftInvoke":["diff-remembered","/command:diff","/alternative","/path:/w/a.txt","/path2:/x/b.txt"],"ctrlInvoke":["forget-diff"]}"#
+        ), "{json}");
+        // A plain entry has neither.
+        let log = json.split(r#""label":"Show log""#).nth(1).unwrap();
+        let log = &log[..log.find('}').unwrap()];
+        assert!(
+            !log.contains("shiftInvoke") && !log.contains("ctrlInvoke"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn query_menu_sets_hasdifflater_from_the_setting() {
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("args.out");
-        let script = dir.path().join("fake-proc");
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let mut s = Settings::default();
+        let json = menu_json(&query_menu(std::slice::from_ref(&file), None, false, &s));
+        assert!(json.contains(r#""label":"Diff later""#), "{json}");
+        s.set(DIFF_LATER_KEY, "/x/b.txt");
+        let json = menu_json(&query_menu(std::slice::from_ref(&file), None, false, &s));
+        assert!(
+            json.contains(r#""label":"Diff with \"/x/b.txt\"""#),
+            "{json}"
+        );
+    }
+
+    /// A script that writes its NUL-separated arguments to `out` once.
+    #[cfg(unix)]
+    fn fake_exe(dir: &Path, out: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-exe");
         std::fs::write(
             &script,
             format!(
@@ -262,21 +323,81 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Waits for the fake executable's output and returns its arguments.
+    #[cfg(unix)]
+    fn wait_for_args(out: &Path) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !out.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::read(out).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_remembered_launches_and_forgets_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("args.out");
+        let exe = fake_exe(dir.path(), &out);
+        let mut s = Settings::load(&dir.path().join("s.ini")).unwrap();
+        s.set(DIFF_LATER_KEY, "/x/b.txt");
+        let args: Vec<OsString> = [
+            "diff-remembered",
+            "/command:diff",
+            "/path:/a",
+            "/path2:/x/b.txt",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        invoke_with(&args, &mut s, &exe, &exe).unwrap();
+        assert_eq!(
+            wait_for_args(&out),
+            b"/command:diff\0/path:/a\0/path2:/x/b.txt\0"
+        );
+        assert_eq!(s.string(DIFF_LATER_KEY, ""), "");
+        let reloaded = Settings::load(&dir.path().join("s.ini")).unwrap();
+        assert_eq!(reloaded.string(DIFF_LATER_KEY, ""), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_of_a_diff_keeps_the_stored_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("args.out");
+        let exe = fake_exe(dir.path(), &out);
+        let mut s = Settings::load(&dir.path().join("s.ini")).unwrap();
+        s.set(DIFF_LATER_KEY, "/x/b.txt");
+        let args: Vec<OsString> = ["launch", "/command:diff", "/path:/a", "/path2:/x/b.txt"]
+            .map(OsString::from)
+            .to_vec();
+        invoke_with(&args, &mut s, &exe, &exe).unwrap();
+        wait_for_args(&out);
+        assert_eq!(s.string(DIFF_LATER_KEY, ""), "/x/b.txt");
+    }
+
+    /// The launcher gets the exact bytes of a non-UTF-8 path.
+    #[cfg(unix)]
+    #[test]
+    fn launch_passes_non_utf8_paths_byte_for_byte() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("args.out");
+        let script = fake_exe(dir.path(), &out);
         let mut path = OsString::from("/path:");
         path.push(dir.path());
         path.push(OsStr::from_bytes(b"/caf\xe9.txt"));
         let mut s = Settings::load(&dir.path().join("s.ini")).unwrap();
         let args = ["launch".into(), "/command:log".into(), path.clone()];
         invoke_with(&args, &mut s, &script, &script).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !out.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the launcher never ran"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let got = std::fs::read(&out).unwrap();
+        let got = wait_for_args(&out);
         let mut want = b"/command:log\0".to_vec();
         want.extend(path.as_bytes());
         want.push(0);
