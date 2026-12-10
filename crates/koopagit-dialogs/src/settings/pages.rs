@@ -299,7 +299,7 @@ pub enum Special {
     Checklist(bool),
     /// Remote list on the left of the options.
     Remote,
-    /// Editable list of every stored value.
+    /// Upstream's fixed list of hidden values ([`ADVANCED`]).
     Advanced,
     /// Not implemented in KoopaGit.
     Stub,
@@ -1279,6 +1279,143 @@ fn udiff() -> Vec<Opt> {
         ),
     ]
 }
+
+/// The value type of an Advanced entry (`SettingsAdvanced.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvType {
+    /// Shown `true` / `false`, stored `1` / `0`.
+    Bool,
+    /// Shown and stored as a decimal number.
+    Dword,
+}
+
+/// One value of the Advanced page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvEntry {
+    pub name: &'static str,
+    pub kind: AdvType,
+    /// The default (`0` / `1` for a bool).
+    pub default: u32,
+    /// KoopaGit reads it; the others are shown as not available.
+    pub read: bool,
+}
+
+const fn adv(name: &'static str, kind: AdvType, default: u32, read: bool) -> AdvEntry {
+    AdvEntry {
+        name,
+        kind,
+        default,
+        read,
+    }
+}
+
+impl AdvEntry {
+    /// `value` as the page shows it.
+    pub fn show(&self, value: u32) -> String {
+        match self.kind {
+            AdvType::Bool => (value != 0).to_string(),
+            AdvType::Dword => value.to_string(),
+        }
+    }
+
+    /// Checks an edit as upstream does: `Ok(None)` for an empty text (remove
+    /// the value), `Ok(Some(v))` for a valid one, `Err(())` otherwise.
+    #[allow(clippy::result_unit_err)]
+    pub fn parse(&self, text: &str) -> Result<Option<u32>, ()> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        match self.kind {
+            AdvType::Bool => match text {
+                "true" => Ok(Some(1)),
+                "false" => Ok(Some(0)),
+                _ => Err(()),
+            },
+            AdvType::Dword if text.bytes().all(|b| b.is_ascii_digit()) => {
+                text.parse().map(Some).map_err(|_| ())
+            }
+            AdvType::Dword => Err(()),
+        }
+    }
+}
+
+/// The Advanced page: upstream's fixed set, in upstream's order, with its
+/// defaults (`SettingsAdvanced.cpp`). `ShortHashLengthForHyperLinkInLogMessage`
+/// defaults to git's short hash length upstream; KoopaGit's reader uses 7.
+pub const ADVANCED: &[AdvEntry] = &[
+    adv("AutoCompleteMinChars", AdvType::Dword, 3, false),
+    adv("AutocompleteParseMaxSize", AdvType::Dword, 300000, false),
+    adv("AutocompleteParseUnversioned", AdvType::Bool, 0, false),
+    adv("AutocompleteRemovesExtensions", AdvType::Bool, 0, false),
+    adv("BlockStatus", AdvType::Bool, 0, false),
+    adv("CacheTrayIcon", AdvType::Bool, 0, false),
+    adv("CacheSave", AdvType::Bool, 1, false),
+    adv("ConflictDontGuessBranchNames", AdvType::Bool, 0, false),
+    adv("CygwinHack", AdvType::Bool, 0, false),
+    adv("Debug", AdvType::Bool, 0, false),
+    adv("DebugOutputString", AdvType::Bool, 0, false),
+    adv("DialogTitles", AdvType::Dword, 0, false),
+    adv("DiffSimilarityIndexThreshold", AdvType::Dword, 50, false),
+    adv("DownloadAnimation", AdvType::Bool, 1, false),
+    adv("FetchVerbose", AdvType::Bool, 1, true),
+    adv("FullRowSelect", AdvType::Bool, 1, false),
+    adv("GroupTaskbarIconsPerRepo", AdvType::Dword, 3, false),
+    adv("GroupTaskbarIconsPerRepoOverlay", AdvType::Bool, 1, false),
+    adv("LogFontForFileListCtrl", AdvType::Bool, 0, false),
+    adv("LogFontForLogCtrl", AdvType::Bool, 0, false),
+    adv("LogTooManyItemsThreshold", AdvType::Dword, 1000, false),
+    adv("LogIncludeBoundaryCommits", AdvType::Bool, 0, false),
+    adv("LogIncludeWorkingTreeChanges", AdvType::Bool, 1, true),
+    adv(
+        "LogShowSuperProjectSubmodulePointer",
+        AdvType::Bool,
+        1,
+        false,
+    ),
+    adv("MaxRefHistoryItems", AdvType::Dword, 5, false),
+    adv("ModifyExplorerTitle", AdvType::Bool, 1, false),
+    adv("Msys2Hack", AdvType::Bool, 0, false),
+    adv("NamedRemoteFetchAll", AdvType::Bool, 1, true),
+    adv("NoSortLocalBranchesFirst", AdvType::Bool, 0, false),
+    adv("NumDiffWarning", AdvType::Dword, 10, true),
+    adv("OverlaysCaseSensitive", AdvType::Bool, 1, false),
+    adv("ProgressDlgLinesLimit", AdvType::Dword, 50000, false),
+    adv(
+        "ReaddUnselectedAddedFilesAfterCommit",
+        AdvType::Bool,
+        1,
+        false,
+    ),
+    adv(
+        "RefreshFileListAfterResolvingConflict",
+        AdvType::Bool,
+        1,
+        false,
+    ),
+    adv("RememberFileListPosition", AdvType::Bool, 1, false),
+    adv("SanitizeCommitMsg", AdvType::Bool, 1, false),
+    adv("ScintillaDirect2D", AdvType::Bool, 0, false),
+    adv("ShellMenuAccelerators", AdvType::Bool, 1, false),
+    adv(
+        "ShortHashLengthForHyperLinkInLogMessage",
+        AdvType::Dword,
+        7,
+        true,
+    ),
+    adv("ShowContextMenuIcons", AdvType::Bool, 1, false),
+    adv("ShowAppContextMenuIcons", AdvType::Bool, 1, false),
+    adv("ShowListBackgroundImage", AdvType::Bool, 1, false),
+    adv("ShowListFullPathTooltip", AdvType::Bool, 1, false),
+    adv("SquashDate", AdvType::Dword, 0, false),
+    adv("StyleCommitMessages", AdvType::Bool, 1, false),
+    adv("StyleGitOutput", AdvType::Bool, 1, false),
+    adv("TGitCacheCheckContentMaxSize", AdvType::Dword, 10240, false),
+    adv("UseCustomWordBreak", AdvType::Dword, 2, false),
+    adv("UseLibgit2", AdvType::Bool, 1, false),
+    adv("VersionCheck", AdvType::Bool, 1, false),
+    adv("VersionCheckPreview", AdvType::Bool, 0, false),
+    adv("Win8SpellChecker", AdvType::Bool, 0, false),
+];
 
 /// `COLORREF` (`0x00BBGGRR`) to `#RRGGBB`.
 pub fn colorref_to_hex(v: u32) -> String {

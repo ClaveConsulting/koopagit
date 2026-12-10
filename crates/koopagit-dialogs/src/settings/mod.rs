@@ -1040,21 +1040,49 @@ impl State {
         );
     }
 
+    /// The value an Advanced entry has now: the stored one, or the default.
+    fn advanced_value(&self, e: &pages::AdvEntry) -> u32 {
+        self.settings.dword(e.name, e.default)
+    }
+
+    /// Upstream's Advanced values, each stored or at its default.
     fn advanced(&self) -> Vec<KvRow> {
-        self.settings
-            .keys()
-            .map(|k| KvRow {
-                key: k.into(),
-                value: self.settings.get(k).unwrap_or_default().into(),
+        pages::ADVANCED
+            .iter()
+            .map(|e| KvRow {
+                key: if e.read {
+                    e.name.into()
+                } else {
+                    format!("{}{}", e.name, pages::UNAVAILABLE).into()
+                },
+                value: e.show(self.advanced_value(e)).into(),
+                enabled: e.read,
             })
             .collect()
     }
 
-    fn edit_advanced(&mut self, i: usize, value: &str) {
-        let key = self.settings.keys().nth(i).map(str::to_owned);
-        if let Some(k) = key {
-            self.settings.set(&k, value);
-            self.reg_dirty = true;
+    /// An edit of Advanced entry `i`: an empty text removes the value, a
+    /// valid one is stored when it differs from the current value.
+    fn edit_advanced(&mut self, i: usize, text: &str) -> Result<(), String> {
+        let Some(e) = pages::ADVANCED.get(i) else {
+            return Ok(());
+        };
+        match e.parse(text.trim()) {
+            Err(()) => Err(format!("Invalid value for {}.", e.name)),
+            Ok(None) => {
+                if self.settings.get(e.name).is_some() {
+                    self.settings.remove(e.name);
+                    self.reg_dirty = true;
+                }
+                Ok(())
+            }
+            Ok(Some(v)) => {
+                if v != self.advanced_value(e) {
+                    self.settings.set(e.name, v);
+                    self.reg_dirty = true;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1970,10 +1998,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
     );
     on!(
         on_advanced_edited,
-        |st, i: i32, v: SharedString| {
-            st.edit_advanced(i as usize, v.as_str());
-            Ok(())
-        },
+        |st, i: i32, v: SharedString| { st.edit_advanced(i as usize, v.as_str()) },
         false
     );
     {
@@ -2428,6 +2453,59 @@ mod tests {
             st.cfg.get(ConfigScope::Local, "remote.third.tagopt", false),
             None
         );
+    }
+
+    #[test]
+    fn advanced_lists_upstreams_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, false);
+        goto(&mut st, "advanced");
+        let rows = st.advanced();
+        assert_eq!(rows.len(), 52);
+        let at = |name: &str| pages::ADVANCED.iter().position(|e| e.name == name).unwrap();
+        let row = |st: &State, name: &str| st.advanced()[at(name)].clone();
+        // Never stored: the default shows.
+        let r = row(&st, "NamedRemoteFetchAll");
+        assert_eq!(
+            (r.key.as_str(), r.value.as_str()),
+            ("NamedRemoteFetchAll", "true")
+        );
+        assert!(r.enabled);
+        assert_eq!(row(&st, "NumDiffWarning").value.as_str(), "10");
+        let off = row(&st, "CacheSave");
+        assert!(!off.enabled);
+        assert_eq!(off.key.as_str(), "CacheSave (not available in KoopaGit)");
+        assert!(!row(&st, "VersionCheck").enabled);
+
+        // A value equal to the current one is not stored.
+        st.edit_advanced(at("FetchVerbose"), "true").unwrap();
+        assert_eq!(st.settings.get("FetchVerbose"), None);
+        assert!(!st.dirty());
+        st.edit_advanced(at("FetchVerbose"), "false").unwrap();
+        assert_eq!(st.settings.get("FetchVerbose"), Some("0"));
+        st.edit_advanced(at("FetchVerbose"), "true").unwrap();
+        assert_eq!(st.settings.get("FetchVerbose"), Some("1"));
+        st.edit_advanced(at("NumDiffWarning"), "25").unwrap();
+        assert_eq!(
+            st.edit_advanced(at("NumDiffWarning"), "abc"),
+            Err("Invalid value for NumDiffWarning.".to_owned())
+        );
+        assert_eq!(
+            st.edit_advanced(at("FetchVerbose"), "yes"),
+            Err("Invalid value for FetchVerbose.".to_owned())
+        );
+        assert_eq!(row(&st, "NumDiffWarning").value.as_str(), "25");
+        st.apply().unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.dword("NumDiffWarning", 10), 25);
+        assert!(file.bool("FetchVerbose", false));
+
+        // An empty text removes the value, so the default applies.
+        st.edit_advanced(at("NumDiffWarning"), "").unwrap();
+        st.apply().unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.get("NumDiffWarning"), None);
+        assert_eq!(row(&st, "NumDiffWarning").value.as_str(), "10");
     }
 
     #[test]

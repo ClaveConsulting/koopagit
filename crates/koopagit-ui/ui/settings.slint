@@ -34,6 +34,8 @@ export struct CheckRow {
 export struct KvRow {
     key: string,
     value: string,
+    // false for a value KoopaGit does not read ("not available").
+    enabled: bool,
 }
 
 // Tri-state checkbox: 0 unchecked, 1 checked, 2 indeterminate ("not set").
@@ -545,6 +547,7 @@ export component SettingsDialog inherits KoopaWindow {
                                         Text { text: kv.key; width: 300px; vertical-alignment: center; overflow: elide; }
                                         LineEdit {
                                             text: kv.value;
+                                            enabled: kv.enabled;
                                             edited(t) => { root.advanced-edited(i, t); }
                                             accepted => { root.ok(); }
                                         }
