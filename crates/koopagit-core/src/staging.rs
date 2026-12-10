@@ -369,8 +369,7 @@ pub fn lines_patch(p: &Patch, first: usize, last: usize, dir: Direction) -> Opti
         };
         let mut any = false;
         let mut kept = true;
-        for i in h.start + 1..=h.end {
-            let kind = p.kinds[i];
+        for (i, &kind) in (h.start + 1..).zip(&p.kinds[h.start + 1..=h.end]) {
             let selected = (first..=last).contains(&i);
             match kind {
                 LineKind::Context => {
