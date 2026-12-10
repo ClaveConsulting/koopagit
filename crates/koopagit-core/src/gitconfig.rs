@@ -76,6 +76,102 @@ impl ConfigMap {
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
     }
+
+    /// Every entry as `(key, value)`, keys as `git config --list` prints them.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+/// Where the Project level of [`ProjectConfig`] comes from.
+#[derive(Debug, Clone)]
+pub enum ProjectSource {
+    /// `.tgitconfig` in the work tree.
+    File(PathBuf),
+    /// `HEAD:.tgitconfig` of a bare repository.
+    HeadBlob,
+}
+
+/// TortoiseGit's project properties (`ProjectProperties::ReadProps`): one
+/// lookup over the repository's own config, then `.tgitconfig`, then the
+/// merged rest (global, XDG, system).
+#[derive(Debug)]
+pub struct ProjectConfig {
+    git: Git,
+    envs: Vec<(OsString, OsString)>,
+    source: ProjectSource,
+    local: ConfigMap,
+    /// Read only when a key is missing from the local config.
+    project: std::cell::OnceCell<ConfigMap>,
+    effective: ConfigMap,
+}
+
+impl ProjectConfig {
+    /// Reads the Local and Effective maps of the repository `git` runs in.
+    pub fn read(git: Git, source: ProjectSource) -> Self {
+        Self::read_with_env(git, Vec::new(), source)
+    }
+
+    /// [`ProjectConfig::read`] with extra environment for every git call.
+    pub fn read_with_env(git: Git, envs: Vec<(OsString, OsString)>, source: ProjectSource) -> Self {
+        let mut pc = ProjectConfig {
+            git,
+            envs,
+            source,
+            local: ConfigMap::default(),
+            project: std::cell::OnceCell::new(),
+            effective: ConfigMap::default(),
+        };
+        pc.local = pc.list(&["config", "--local", "--list", "-z"]);
+        pc.effective = pc.list(&["config", "--list", "-z"]);
+        pc
+    }
+
+    /// One `git config ... --list -z`; empty when git fails.
+    fn list(&self, args: &[&str]) -> ConfigMap {
+        let Ok(mut cmd) = self.git.command(args.iter().copied()) else {
+            return ConfigMap::default();
+        };
+        cmd.envs(self.envs.iter().map(|(k, v)| (k, v)));
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                ConfigMap::parse(&crate::git_cli::decode(out.stdout))
+            }
+            _ => ConfigMap::default(),
+        }
+    }
+
+    /// The Project map, read on first use. Empty when there is no project file.
+    pub fn project(&self) -> &ConfigMap {
+        self.project.get_or_init(|| match &self.source {
+            ProjectSource::File(f) if f.exists() => {
+                let f = crate::git_cli::path_arg(f);
+                self.list(&["config", "--file", &f, "--list", "-z"])
+            }
+            ProjectSource::File(_) => ConfigMap::default(),
+            ProjectSource::HeadBlob => {
+                self.list(&["config", "--blob", "HEAD:.tgitconfig", "--list", "-z"])
+            }
+        })
+    }
+
+    /// The first value of `key` found in Local, Project, Effective.
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.local
+            .get(key)
+            .or_else(|| self.project().get(key))
+            .or_else(|| self.effective.get(key))
+            .map(str::to_owned)
+    }
+
+    /// Like [`ProjectConfig::get`], but an empty value at a level counts as
+    /// missing there, and the result is trimmed.
+    pub fn non_empty(&self, key: &str) -> Option<String> {
+        self.local
+            .non_empty(key)
+            .or_else(|| self.project().non_empty(key))
+            .or_else(|| self.effective.non_empty(key))
+    }
 }
 
 /// `section.subsection.variable` with section and variable lower-cased, as
@@ -179,18 +275,20 @@ impl GitConfig {
     }
 
     /// The value of `key` at `scope`, or `None` when it is not set there.
-    /// For Effective, `.tgitconfig` is consulted below the local config when
-    /// `honor_project` is set (Dialogs 3 / Issue Tracker pages).
+    /// For Effective with `honor_project` (Dialogs 3 / Issue Tracker pages)
+    /// the order is [`ProjectConfig`]'s: Local, then `.tgitconfig`, then the rest.
     pub fn get(&self, scope: ConfigScope, key: &str, honor_project: bool) -> Option<String> {
+        if scope == ConfigScope::Effective && honor_project && self.has_repo() {
+            return self
+                .get(ConfigScope::Local, key, false)
+                .or_else(|| self.get(ConfigScope::Project, key, false))
+                .or_else(|| self.get(ConfigScope::Effective, key, false));
+        }
         let mut args = vec!["config".to_owned()];
         args.extend(self.scope_args(scope).ok()?);
         args.extend(["--get".to_owned(), key.to_owned()]);
         match self.output(&args) {
             Ok(out) if out.success() => Some(out.stdout.trim_end_matches('\n').to_owned()),
-            _ if scope == ConfigScope::Effective && honor_project => {
-                // Local and global win over the project file; only fall back to it.
-                self.get(ConfigScope::Project, key, false)
-            }
             _ => None,
         }
     }
@@ -299,6 +397,17 @@ impl GitConfig {
                         .map(PathBuf::from)
                 }),
         }
+    }
+
+    /// The project properties of the work tree, read with this config's
+    /// environment. `None` without a repository.
+    pub fn project_config(&self) -> Option<ProjectConfig> {
+        let file = self.project_file()?;
+        Some(ProjectConfig::read_with_env(
+            self.git.clone(),
+            self.envs.clone(),
+            ProjectSource::File(file),
+        ))
     }
 
     /// `git config --show-origin -l` ("View effective config").
@@ -523,13 +632,14 @@ mod tests {
     }
 
     /// The Settings dialog's rule: a level's map, and for Effective with
-    /// `honor_project` the project map below it.
+    /// `honor_project` Local, then the project map, then Effective.
     fn batched(cfg: &GitConfig, scope: ConfigScope, key: &str, honor: bool) -> Option<String> {
-        let v = cfg.list(scope).get(key).map(str::to_owned);
-        if v.is_none() && scope == ConfigScope::Effective && honor {
-            return cfg.list(ConfigScope::Project).get(key).map(str::to_owned);
+        if scope == ConfigScope::Effective && honor {
+            return [ConfigScope::Local, ConfigScope::Project, scope]
+                .into_iter()
+                .find_map(|s| cfg.list(s).get(key).map(str::to_owned));
         }
-        v
+        cfg.list(scope).get(key).map(str::to_owned)
     }
 
     #[test]
@@ -585,6 +695,72 @@ mod tests {
             }
         }
         assert_eq!(cfg.list(ConfigScope::Effective).get("sec.twice"), Some("2"));
+    }
+
+    #[test]
+    fn project_config_order_local_project_global() {
+        let (_dir, cfg) = isolated();
+        for (scope, v) in [
+            (ConfigScope::Local, "L"),
+            (ConfigScope::Project, "P"),
+            (ConfigScope::Global, "G"),
+        ] {
+            cfg.set(scope, "a.all", v).unwrap();
+        }
+        cfg.set(ConfigScope::Project, "a.pg", "P").unwrap();
+        cfg.set(ConfigScope::Global, "a.pg", "G").unwrap();
+        cfg.set(ConfigScope::Global, "a.g", "G").unwrap();
+        cfg.set(ConfigScope::Local, "a.empty", "").unwrap();
+        cfg.set(ConfigScope::Project, "a.empty", " P ").unwrap();
+        let pc = cfg.project_config().unwrap();
+        assert_eq!(pc.get("a.all").as_deref(), Some("L"));
+        assert_eq!(pc.get("a.pg").as_deref(), Some("P"));
+        assert_eq!(pc.get("a.g").as_deref(), Some("G"));
+        assert_eq!(pc.get("a.none"), None);
+        assert_eq!(pc.get("a.empty").as_deref(), Some(""));
+        assert_eq!(pc.non_empty("a.empty").as_deref(), Some("P"));
+        for key in ["a.all", "a.pg", "a.g", "a.none", "a.empty"] {
+            assert_eq!(
+                cfg.get(ConfigScope::Effective, key, true),
+                pc.get(key),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_config_of_a_bare_repository_reads_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let git = Git::new(&src);
+        git.run(["init", "-q"]).unwrap();
+        let bare = dir.path().join("bare.git");
+        let global = dir.path().join("global.gitconfig");
+        std::fs::write(&global, "").unwrap();
+        let envs: Vec<(OsString, OsString)> = vec![
+            ("GIT_CONFIG_GLOBAL".into(), global.clone().into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ];
+        let read =
+            || ProjectConfig::read_with_env(Git::new(&bare), envs.clone(), ProjectSource::HeadBlob);
+        git.run(["clone", "-q", "--bare", ".", "../bare.git"])
+            .unwrap();
+        assert_eq!(read().project(), &ConfigMap::default());
+        std::fs::write(src.join(".tgitconfig"), "[tgit]\n\tlogminsize = 9\n").unwrap();
+        git.run(["add", ".tgitconfig"]).unwrap();
+        git.run([
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "-qm",
+            "p",
+        ])
+        .unwrap();
+        git.run(["push", "-q", "../bare.git", "HEAD"]).unwrap();
+        assert_eq!(read().get("tgit.logminsize").as_deref(), Some("9"));
     }
 
     #[test]

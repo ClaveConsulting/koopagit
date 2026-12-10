@@ -243,13 +243,15 @@ impl State {
     }
 
     /// The value of `key` at `scope`, as [`GitConfig::get`] returns it:
-    /// for Effective with `honor_project`, `.tgitconfig` below the rest.
+    /// for Effective with `honor_project`, Local, then `.tgitconfig`, then
+    /// the rest, the order the Commit dialog reads project properties in.
     fn config_value(&mut self, scope: ConfigScope, key: &str, honor: bool) -> Option<String> {
-        let v = self.level(scope).get(key).map(str::to_owned);
-        if v.is_none() && scope == ConfigScope::Effective && honor {
-            return self.level(ConfigScope::Project).get(key).map(str::to_owned);
+        if scope == ConfigScope::Effective && honor && self.in_repo {
+            return [ConfigScope::Local, ConfigScope::Project, scope]
+                .into_iter()
+                .find_map(|s| self.level(s).get(key).map(str::to_owned));
         }
-        v
+        self.level(scope).get(key).map(str::to_owned)
     }
 
     /// Forgets every level after a write; the next read loads it again.
@@ -296,6 +298,7 @@ impl State {
         // Effective on a page that honors `.tgitconfig` reads it again too.
         self.config.remove(&scope);
         if scope == ConfigScope::Effective && self.git.get(&page).is_some_and(|g| g.honor_project) {
+            self.config.remove(&ConfigScope::Local);
             self.config.remove(&ConfigScope::Project);
         }
         self.load_git(page);

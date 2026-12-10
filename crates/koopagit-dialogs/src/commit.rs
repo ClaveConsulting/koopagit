@@ -791,6 +791,8 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     let show_unversioned = ctx.settings.bool("AddBeforeCommit", true);
     let has_head = repo.head_id()?.is_some();
     let merge_active = repo.merge_active();
+    // `tgit.*` project properties: local config, then `.tgitconfig`, then the rest.
+    let project = repo.project_config();
 
     dlg.set_dialog_title(
         crate::window_title(
@@ -1040,12 +1042,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         let model = model.clone();
         let list_menu = list_menu.clone();
         let weak = dlg.as_weak();
-        let min_size = repo
-            .git()
-            .run(["config", "--get", "tgit.logminsize"])
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0usize);
+        let min_size = log_min_size(&project);
         Rc::new(move |rebuild: bool| {
             let Some(d) = weak.upgrade() else { return };
             let st = state.borrow();
@@ -1676,10 +1673,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         has_head,
         name: name.clone(),
         email: email.clone(),
-        warn_no_signoff: repo
-            .git()
-            .run(["config", "--bool", "--get", "tgit.warnnosignedoffby"])
-            .is_ok_and(|v| v.trim() == "true"),
+        warn_no_signoff: warn_no_signed_off_by(&project),
         strip_comments: ctx.settings.bool(keys::STRIP_COMMENTED_LINES, false),
         merge_active,
         detached: has_head && repo.current_branch()?.is_none(),
@@ -2286,9 +2280,44 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
     let _ = d.hide();
 }
 
+/// `tgit.logminsize`: the minimum message length, 0 when unset or not a number.
+fn log_min_size(project: &koopagit_core::gitconfig::ProjectConfig) -> usize {
+    project
+        .get("tgit.logminsize")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// `tgit.warnnosignedoffby`: true only for a git true value.
+fn warn_no_signed_off_by(project: &koopagit_core::gitconfig::ProjectConfig) -> bool {
+    project
+        .get("tgit.warnnosignedoffby")
+        .and_then(|v| koopagit_core::gitconfig::parse_bool(&v))
+        == Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tgit_keys_in_the_project_file_are_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        let repo = koopagit_core::Repo::discover(dir.path()).unwrap();
+        assert_eq!(log_min_size(&repo.project_config()), 0);
+        assert!(!warn_no_signed_off_by(&repo.project_config()));
+        std::fs::write(
+            dir.path().join(".tgitconfig"),
+            "[tgit]\n\tlogminsize = 12\n\twarnnosignedoffby = yes\n",
+        )
+        .unwrap();
+        assert_eq!(log_min_size(&repo.project_config()), 12);
+        assert!(warn_no_signed_off_by(&repo.project_config()));
+        git.run(["config", "tgit.logminsize", "x"]).unwrap();
+        assert_eq!(log_min_size(&repo.project_config()), 0, "local wins");
+    }
 
     fn item(path: &str) -> Item {
         Item {

@@ -1,10 +1,7 @@
 //! Issue tracker integration properties (`bugtraq.*`, `ProjectProperties`):
 //! the commit dialog's Bug-ID field.
 
-use std::cell::OnceCell;
-
 use crate::Repo;
-use crate::gitconfig::ConfigMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BugTraq {
@@ -187,36 +184,11 @@ fn truthy(v: &str, default: bool) -> bool {
 }
 
 impl Repo {
-    /// Reads `bugtraq.*` (effective config, including `.tgitconfig`): one
-    /// `git config --list -z`, and one more for `.tgitconfig` the first time
-    /// a key is empty in the effective config.
+    /// Reads `bugtraq.*` through [`Repo::project_config`]: the local config,
+    /// then `.tgitconfig`, then global and system.
     pub fn bugtraq(&self) -> BugTraq {
-        let effective = self.config_list();
-        let project_file = self.workdir().join(".tgitconfig");
-        let project: OnceCell<ConfigMap> = OnceCell::new();
-        let get = |k: &str| {
-            if let Some(v) = effective.non_empty(k) {
-                return v;
-            }
-            if !project_file.exists() {
-                return String::new();
-            }
-            project
-                .get_or_init(|| {
-                    self.git()
-                        .run([
-                            "config",
-                            "--file",
-                            &crate::git_cli::path_arg(&project_file),
-                            "--list",
-                            "-z",
-                        ])
-                        .map(|out| ConfigMap::parse(&out))
-                        .unwrap_or_default()
-                })
-                .non_empty(k)
-                .unwrap_or_default()
-        };
+        let pc = self.project_config();
+        let get = |k: &str| pc.non_empty(k).unwrap_or_default();
         let label = get("bugtraq.label");
         BugTraq {
             url: get("bugtraq.url"),
