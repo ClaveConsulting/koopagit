@@ -292,16 +292,7 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
         },
         ("dropmove", Some(ctx)) => d::extras::dropmove(ctx),
         ("dropcopyadd", Some(ctx)) => d::extras::dropcopyadd(ctx),
-        ("about", _) => {
-            msgbox::info(
-                "About KoopaGit",
-                &format!(
-                    "KoopaGit {}\n\nA cross-platform clone of TortoiseGit.",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            );
-            Ok(0)
-        }
+        ("about", _) => d::about::run(),
         (other, _) => {
             msgbox::error(
                 "KoopaGit",

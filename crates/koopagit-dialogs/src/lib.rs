@@ -4,6 +4,7 @@
 // recompile the generated code.
 pub use koopagit_ui::*;
 
+pub mod about;
 pub mod applypatch;
 pub mod askpass;
 pub mod clone;
