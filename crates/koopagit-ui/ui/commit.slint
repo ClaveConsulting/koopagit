@@ -83,7 +83,8 @@ export component CommitDialog inherits KoopaWindow {
     callback commit();
     callback cancel();
     // Message editor context menu.
-    pure callback message-menu() -> [MenuBlock];
+    // `has-selection`: text is selected in the message editor.
+    pure callback message-menu(bool) -> [MenuBlock];
     callback message-menu-action(int);
     public function message-cut() { msg.cut(); }
     public function message-copy() { msg.copy(); }
@@ -232,7 +233,7 @@ export component CommitDialog inherits KoopaWindow {
                         // The message editor's context menu (CSciEdit + CCommitDlg entries).
                         DynMenuArea {
                             vertical-stretch: 1;
-                            blocks() => { return root.message-menu(); }
+                            blocks() => { return root.message-menu(msg.anchor-position-byte-offset != msg.cursor-position-byte-offset); }
                             chosen(id) => { root.message-menu-action(id); }
                             // A ContextMenuArea is not a layout: size the editor to it, or it collapses.
                             editor-frame := Panel {

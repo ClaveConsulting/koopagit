@@ -3,6 +3,8 @@
 import { Button, CheckBox, LineEdit, TextEdit, GroupBox, VerticalBox, HorizontalBox, ComboBox, SpinBox, ListView, Palette } from "std-widgets.slint";
 import { ChooseVersion, Radio } from "choose.slint";
 import { NoticeBar } from "msgbox.slint";
+import { MessageEdit } from "common.slint";
+import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys, SpaceActivate, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
@@ -389,6 +391,14 @@ export component MergeDialog inherits KoopaWindow {
     in property <string> notice-text;
     callback ok();
     callback cancel();
+    // The message box's context menu; `has-selection`: text is selected.
+    pure callback message-menu(bool) -> [MenuBlock];
+    callback message-menu-action(int);
+    public function message-cut() { message-edit.cut(); }
+    public function message-copy() { message-edit.copy(); }
+    public function message-paste() { message-edit.paste(); }
+    public function message-select-all() { message-edit.select-all(); }
+    public function message-focus() { message-edit.focus(); }
     title: root.dialog-title;
     min-width: 520px;
     preferred-height: 620px;
@@ -520,10 +530,19 @@ export component MergeDialog inherits KoopaWindow {
             GroupBox {
                 title: "Merge Message";
                 vertical-stretch: 1;
-                message-edit := TextEdit {
-                    text <=> root.message;
-                    enabled: !root.squash;
+                DynMenuArea {
                     min-height: 80px;
+                    // Offered only while the box is enabled (not with Squash).
+                    enabled: !root.squash;
+                    blocks() => { return root.message-menu(message-edit.has-selection); }
+                    chosen(id) => { root.message-menu-action(id); }
+                    message-edit := MessageEdit {
+                        // A ContextMenuArea is not a layout: size the editor to it.
+                        width: parent.width;
+                        height: parent.height;
+                        text <=> root.message;
+                        enabled: !root.squash;
+                    }
                 }
             }
             NoticeBar {
