@@ -15,6 +15,9 @@ menu entries, Gravatar, and honours the Dialogs 1 display settings that are save
   `short_datetime`.
 - The spec names no home for the SVN Rev parser. It goes in `logcolumns.rs` beside the cell
   helpers, as `svn_rev(message) -> String`.
+- `git diff-tree --stdin` names no commit whose diff is empty, so the spec's arguments would
+  give an empty commit the failure mark. `actions_args` adds `--always`, so such a commit gets
+  an empty set.
 - `relative_time` stays for the other dialogs, as the spec says; `LogActions` gains a
   `date: Option<DateFormat>` used by the Log's "Copy to clipboard", replacing `relative_dates`.
 

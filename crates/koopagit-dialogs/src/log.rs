@@ -1372,6 +1372,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     dlg.set_all_branches_state(all_branches_state(&mode));
     // `LogOrderBy`: 1 topo (the default), 2 date, 3 author date, else none.
     let order = LogOrder::from_setting(settings.dword("LogOrderBy", 1));
+    // `UseMailmap`: the walk maps every author and committer.
+    let mailmap = settings.bool("UseMailmap", true);
 
     let now = crate::format::now();
     let limit = match inv.get("limit") {
@@ -2200,6 +2202,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 follow,
                 full_history: d.get_full_history(),
                 order,
+                mailmap,
                 paths: if d.get_whole_project() {
                     Vec::new()
                 } else {
