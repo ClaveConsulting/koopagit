@@ -89,7 +89,7 @@ impl Repo {
                         .run([
                             "config",
                             "--file",
-                            &project_file.to_string_lossy(),
+                            &crate::git_cli::path_arg(&project_file),
                             "--list",
                             "-z",
                         ])
@@ -168,8 +168,7 @@ mod tests {
             .unwrap();
         git.run(["config", "bugtraq.url", ""]).unwrap();
         git.run(["config", "bugtraq.label", " Ticket: "]).unwrap();
-        let project = repo.workdir().join(".tgitconfig");
-        let project = project.to_string_lossy();
+        let project = crate::git_cli::path_arg(&repo.workdir().join(".tgitconfig"));
         for (k, v) in [
             ("bugtraq.url", "http://x/%BUGID%"),
             ("bugtraq.message", "Project #%BUGID%"),

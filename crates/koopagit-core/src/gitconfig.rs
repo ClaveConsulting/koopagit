@@ -142,7 +142,7 @@ impl GitConfig {
                 let f = self
                     .project_file()
                     .ok_or_else(|| Error::InvalidCommandLine("no repository".into()))?;
-                vec!["--file".into(), f.to_string_lossy().into_owned()]
+                vec!["--file".into(), crate::git_cli::path_arg(&f)]
             }
             ConfigScope::Global => vec!["--global".into()],
             ConfigScope::System => vec!["--system".into()],
