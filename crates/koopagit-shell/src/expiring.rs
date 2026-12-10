@@ -27,6 +27,11 @@ impl<K: PartialEq, V> Expiring<K, V> {
     pub fn put(&mut self, key: K, value: V, now: Instant) {
         self.entry = Some((key, value, now));
     }
+
+    /// Drops the entry, so the next lookup misses.
+    pub fn clear(&mut self) {
+        self.entry = None;
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +83,15 @@ mod tests {
         cache.put("b", 2, t);
         assert_eq!(cache.get(&"a", t), None);
         assert_eq!(cache.get(&"b", t), Some(&2));
+    }
+
+    #[test]
+    fn clear_empties_a_filled_cache() {
+        let t = Instant::now();
+        let mut cache = Expiring::new(TTL);
+        cache.put("a", 1, t);
+        cache.clear();
+        assert_eq!(cache.get(&"a", t), None);
     }
 
     #[test]
