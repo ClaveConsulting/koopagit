@@ -1,5 +1,6 @@
 //! The Log's View menu: Hide/Gray Unrelated Changed Paths and Show
-//! Unversioned Files act on the changed-files list (one test per binary: the
+//! Unversioned Files act on the changed-files list, and Gravatar fetches
+//! nothing while unchecked (one test per binary: the
 //! testing backend's event loop can be set up once per process).
 
 mod common;
@@ -23,8 +24,11 @@ fn files(d: &LogDialog) -> Vec<(String, i32)> {
 }
 
 fn open(wd: PathBuf, paths: Vec<PathBuf>) -> LogDialog {
-    let dlg =
-        log::open_for_test_with(wd, paths, Invocation::new("log"), Settings::default()).unwrap();
+    open_with(wd, paths, Settings::default())
+}
+
+fn open_with(wd: PathBuf, paths: Vec<PathBuf>, settings: Settings) -> LogDialog {
+    let dlg = log::open_for_test_with(wd, paths, Invocation::new("log"), settings).unwrap();
     dlg.show().unwrap();
     let weak = dlg.as_weak();
     assert!(
@@ -112,5 +116,28 @@ fn unrelated_paths_and_unversioned_files() {
     d.set_show_unversioned(false);
     d.invoke_view_files_changed();
     wait_files(&d, &[("top.txt", 3)]);
+    d.hide().unwrap();
+    drop(d);
+
+    // Gravatar is unchecked by default: selecting a commit fetches nothing.
+    // The address is a closed local port, so a request never leaves the
+    // machine.
+    let requests =
+        || koopagit_dialogs::gravatar::REQUESTS.load(std::sync::atomic::Ordering::SeqCst);
+    let mut s = Settings::default();
+    s.set("GravatarUrl", "http://127.0.0.1:9/%HASH%");
+    let d = open_with(wd.clone(), Vec::new(), s);
+    assert!(!d.get_show_gravatar());
+    d.invoke_row_pressed(row_of(&d, "both"), false, false);
+    wait_files(&d, &[("docs/a.md", 3), ("top.txt", 3)]);
+    settle_for(800);
+    assert_eq!(requests(), 0);
+    // Checked: the selected commit's picture is asked for; the failed
+    // download leaves the box blank.
+    d.set_show_gravatar(true);
+    d.invoke_gravatar_toggled();
+    assert!(spin_until(move || requests() == 1));
+    settle_for(300);
+    assert_eq!(d.get_gravatar().size().width, 0);
     d.hide().unwrap();
 }

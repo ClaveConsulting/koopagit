@@ -22,7 +22,9 @@ use koopagit_core::settings::{keys, workdir_key};
 use koopagit_core::state::RepoState;
 use koopagit_core::status::{StatusEntry, StatusOptions};
 use koopagit_core::trace::Trace;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::filelist::Item;
@@ -287,6 +289,9 @@ impl Unrelated {
             && !is_related(path, old_path, &self.filter)
     }
 }
+
+/// Shows the Gravatar of a single selected entry, or blanks the box.
+type ShowGravatar = dyn Fn(&LogDialog, Option<&LogEntry>);
 
 /// View > Hide (1) or Gray (2) Unrelated Changed Paths, or neither (0).
 fn hide_paths(d: &LogDialog) -> u8 {
@@ -1949,6 +1954,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             .collect(),
     );
     dlg.set_show_unversioned(settings.bool("AddBeforeCommit", true));
+    // View > Gravatar: per repository, starting from EnableGravatar (LD:81-95).
+    let gravatar_key = format!(r"LogDialog\ShowGravatar\{wd_key}");
+    dlg.set_show_gravatar(if settings.get(&gravatar_key).is_some() {
+        settings.bool(&gravatar_key, false)
+    } else {
+        settings.bool("EnableGravatar", false)
+    });
     let setup = Setup {
         workdir: workdir.clone(),
         rel: rel.clone(),
@@ -2511,6 +2523,65 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     let ref_history_key = format!(r"History\LogRefs\{wd_key}");
     let ref_history = Rc::new(RefCell::new(settings.history(&ref_history_key, "ref")));
 
+    // The Gravatar picture of the single selected commit's author, fetched on
+    // its own worker only while View > Gravatar is checked.
+    let gravatar: Rc<ShowGravatar> = {
+        let template = settings
+            .get("GravatarUrl")
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(crate::gravatar::DEFAULT_URL)
+            .to_owned();
+        let md5 = settings.bool("GravatarUseMD5", false);
+        let weak = dlg.as_weak();
+        let picture_worker = Rc::new(LatestWorker::spawn(
+            || (),
+            move |_: &mut (), email: String, emit: &Emit<Option<SharedPixelBuffer<Rgba8Pixel>>>| {
+                let picture = crate::gravatar::fetch(&email, &template, md5, &|| emit.is_stale());
+                emit.send(picture);
+            },
+            move |picture: Option<SharedPixelBuffer<Rgba8Pixel>>| {
+                if let Some(d) = weak.upgrade() {
+                    d.set_gravatar(picture.map(slint::Image::from_rgba8).unwrap_or_default());
+                }
+            },
+        ));
+        // The email asked for last; the same one is not fetched again.
+        let asked: Rc<RefCell<Option<String>>> = Rc::default();
+        Rc::new(move |d: &LogDialog, e: Option<&LogEntry>| {
+            let email = e
+                .filter(|e| d.get_show_gravatar() && !is_wc(e))
+                .map(|e| e.author.email.trim().to_owned())
+                .filter(|m| !m.is_empty());
+            let mut asked = asked.borrow_mut();
+            if email == *asked {
+                return;
+            }
+            match &email {
+                // While a new picture loads, the previous one stays.
+                Some(m) => picture_worker.submit(m.clone()),
+                None => {
+                    picture_worker.cancel();
+                    d.set_gravatar(slint::Image::default());
+                }
+            }
+            *asked = email;
+        })
+    };
+    {
+        let state = state.clone();
+        let gravatar = gravatar.clone();
+        let weak = dlg.as_weak();
+        dlg.on_gravatar_toggled(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let st = state.borrow();
+            let e = (st.sel.len() == 1)
+                .then(|| st.sel.current().and_then(|c| st.entry(c)))
+                .flatten();
+            gravatar(&d, e);
+        });
+    }
+
     // Reflects the selection in the model, shows the current row's details
     // and asks the worker for the selection's files and diff.
     let show_selection = {
@@ -2525,6 +2596,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let pending = pending.clone();
         let details = details.clone();
         let path_filter = path_filter.clone();
+        let gravatar = gravatar.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
             menu_cache.invalidate();
@@ -2553,6 +2625,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             }
             let Some(e) = current.and_then(|c| st.entry(c).cloned()) else {
                 details.clear(&d);
+                gravatar(&d, None);
                 files_model.set_vec(Vec::new());
                 st.files.clear();
                 st.merge_paths.clear();
@@ -2570,6 +2643,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             };
             // Notes arrive with the files.
             details.show(&d, &e, None, None, None);
+            gravatar(&d, (st.sel.len() == 1).then_some(&e));
             trace.stage("selection");
             let picked = compact_picked(&st.sel, |r| st.entry(r));
             let keep_file = files_menu
@@ -3760,6 +3834,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             dlg.get_show_remote_branches(),
         );
         settings.set_bool(&labels_key("ShowOtherRefs"), dlg.get_show_other_refs());
+        settings.set_bool(
+            &format!(r"LogDialog\ShowGravatar\{wd_key}"),
+            dlg.get_show_gravatar(),
+        );
         // View > Show Unversioned Files shares the Commit dialog's key.
         settings.set_bool("AddBeforeCommit", dlg.get_show_unversioned());
         // `CColumnManager::WriteSettings` in `OnDestroy`.

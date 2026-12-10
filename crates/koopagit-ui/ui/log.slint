@@ -155,6 +155,11 @@ export component LogDialog inherits KoopaWindow {
     in-out property <bool> show-unversioned: true;
     // A View entry that changes the changed-files list.
     callback view-files-changed();
+    // View > Gravatar (LogDialog\ShowGravatar\<repo>, from EnableGravatar):
+    // the author's picture beside the message pane.
+    in-out property <bool> show-gravatar;
+    in property <image> gravatar;
+    callback gravatar-toggled();
     in property <[FileRow]> files;
     // The file list's current row (Rust selects the shown file).
     in-out property <int> files-current: -1;
@@ -767,6 +772,7 @@ export component LogDialog inherits KoopaWindow {
                                     root.message-menu-action(id);
                                 }
                             }
+                            HorizontalLayout {
                             ScrollView {
                                 content-height: max(self.visible-height, msg-input.preferred-height + 2 * self.pad-y);
                                 content-width: self.visible-width;
@@ -784,6 +790,17 @@ export component LogDialog inherits KoopaWindow {
                                     wrap: word-wrap;
                                     color: Palette.foreground;
                                 }
+                            }
+                            // The Gravatar box: 80 × 80 px, top-aligned with the pane.
+                            if root.show-gravatar: VerticalLayout {
+                                alignment: start;
+                                Image {
+                                    width: 80px;
+                                    height: 80px;
+                                    source: root.gravatar;
+                                    image-fit: fill;
+                                }
+                            }
                             }
                         }
                     }
@@ -975,7 +992,7 @@ export component LogDialog inherits KoopaWindow {
     }
     view-popup := PopupWindow {
         x: root.width - 260px;
-        y: root.height - 330px;
+        y: root.height - 370px;
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
@@ -1007,6 +1024,12 @@ export component LogDialog inherits KoopaWindow {
                 CheckBox { text: "Local branches"; checked <=> root.show-local-branches; toggled => { root.labels-changed(); } }
                 CheckBox { text: "Remote branches"; checked <=> root.show-remote-branches; toggled => { root.labels-changed(); } }
                 CheckBox { text: "Other refs"; checked <=> root.show-other-refs; toggled => { root.labels-changed(); } }
+                Rectangle { height: 1px; background: Theme.border; }
+                CheckBox {
+                    text: "Gravatar";
+                    checked <=> root.show-gravatar;
+                    toggled => { root.gravatar-toggled(); }
+                }
             }
         }
     }

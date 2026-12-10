@@ -133,6 +133,7 @@ platform forces a change.
 | Describe and branch revision number | Computed on the UI thread; a failed count shows a message box. | Computed on the Log's worker; a failed count shows "Could not get rev count" in the notice bar. | The list stays responsive on large repositories. |
 | Symbolized upstream labels | A line arrow is drawn before `/`. | The character `↑`. | Labels are text chips. |
 | Unrelated changed paths | A file path is compared by prefix only, so `foo.c` also matches `foo.cpp`. | A file is related when it is one of the Log's paths, or lies under one of them that is a folder. | The prefix match marks unrelated files as related. |
+| Gravatar download | Downloaded with WinInet. | Downloaded by running `curl`; no picture when `curl` is missing. It uses curl's proxy environment variables, not the Network page. | No HTTP library in the build, and `curl` ships with Windows 10 and later, macOS and most Linux systems. |
 
 ## Reflog, refs, rebase and viewer menus
 

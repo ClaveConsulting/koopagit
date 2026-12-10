@@ -22,6 +22,10 @@ regex = "1"
 # Date formats with the system locale (`UseSystemLocaleForDates`): glibc locale data built in.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
 sys-locale = "0.3"
+# Gravatar: the email hash, and decoding the downloaded picture.
+sha2 = "0.10"
+md-5 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 
 # Not used directly: caps the zbus Slint uses. Slint 1.18.1 treats a missing D-Bus
 # session bus (WSLg, bare compositors) as normal only for zbus < 5.19's error variants;

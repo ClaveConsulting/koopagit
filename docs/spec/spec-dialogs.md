@@ -239,7 +239,7 @@ The button shows as pressed while any of these is active. None of the six is sav
 - `H&ide Unrelated Changed Paths`, `&Gray Unrelated Changed Paths` (gray is the default, :291). They are one setting: every Log opens with Gray, a click on the checked entry turns it off, and it is never saved (:295). It applies when exactly one row is selected, "Show Whole Project" is unchecked and the Log was opened for paths. Hide leaves the unrelated files out of the changed-files list; Gray draws them in the muted colour. Unversioned files are never hidden or grayed.
 - `Show &Unversioned Files`: starts from `AddBeforeCommit` (default TRUE, the Commit dialog's checkbox) and is written back on close. With the working-tree row alone selected, the list adds the working tree's unversioned files.
 - submenu `&Labels` → `&Tags`, `&Local branches`, `&Remote branches`, `Other refs` (each per-repo reg, default TRUE)
-- `G&ravatar` (reg `EnableGravatar`, default FALSE)
+- `G&ravatar`: saved per repository under `LogDialog\ShowGravatar\<repo>`; when that key is missing it starts from `EnableGravatar` (default FALSE) (:81-95). While checked, an 80 × 80 px picture of the single selected commit's author sits to the right of the message pane, from `GravatarUrl` (`%HASH%` is the SHA-256 of the trimmed, lower-cased email, or MD5 with `GravatarUseMD5`), cached on disk for 7 days. While unchecked nothing is fetched.
 - `View Patch` (auto-on with git config `tgit.logshowpatch`)
 
 **Defaults**:
