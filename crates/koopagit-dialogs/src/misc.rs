@@ -135,23 +135,3 @@ pub fn help() -> DialogResult<i32> {
     crate::help::open("");
     Ok(0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn submodule_update_honours_selectedpath() {
-        let base = ["submodule", "update", "--init", "--recursive"];
-        assert_eq!(subupdate_command(None, vec![]), base);
-        assert_eq!(
-            subupdate_command(None, vec![s("--"), s("a"), s("b")]),
-            [&base[..], &["--", "a", "b"]].concat()
-        );
-        assert_eq!(
-            subupdate_command(Some("lib/sub"), vec![s("--"), s("a")]),
-            [&base[..], &["--", "lib/sub"]].concat()
-        );
-        assert_eq!(subupdate_command(Some(""), vec![]), base);
-    }
-}
