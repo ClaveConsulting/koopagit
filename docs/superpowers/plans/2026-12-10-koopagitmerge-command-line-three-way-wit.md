@@ -22,10 +22,11 @@ as `ShowPatch`, and `ReviewPatch` without one and `Open` show today's usage box,
   choice and not all are resolved, or every block is resolved and the rendered bytes differ from
   the target's bytes. So a clean merge that changes mine is modified at once, and a conflicting
   merge opened and closed untouched asks nothing.
-- "One rule decides whether the target can be edited": the three-way view uses the same
-  `target_writable` on its save target (`/merged`, else mine). A target that fails it gives the
-  "it was opened read-only" note. KoopaGit's own three-way caller passes a working-tree file as
-  `/merged`, so nothing it opens changes.
+- "One rule decides whether the target can be edited": the three-way view applies the switch
+  and the on-disk read-only flag of its save target (`/merged`, else mine), and not the
+  temp-folder rule. Its target is a working-tree file, and today's conflict editor saves into a
+  repository that lives in the temp folder; the temp rule would take that away. A target that is
+  not writable gives the "it was opened read-only" note.
 - `pick::save_file` gains a `filters` parameter (the spec's "optional filter"); the existing
   callers pass `&[]`.
 

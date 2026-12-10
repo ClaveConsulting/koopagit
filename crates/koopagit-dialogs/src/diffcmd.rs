@@ -12,7 +12,7 @@ use koopagit_core::settings::Settings;
 use koopagit_core::subdiff;
 use koopagit_core::tools::{self, Tool};
 
-use crate::viewers::{self, ConflictArgs};
+use crate::viewers::{self, ConflictArgs, DiffArgs};
 use crate::{Context, DialogResult, msgbox, spawn_launcher};
 
 /// Path of a sibling executable (`koopagit-merge`) next to the running one.
@@ -655,16 +655,22 @@ pub fn merge_app(args: &MergeArgs) -> DialogResult<i32> {
                 merged_title: name(&args.merged_name, &Some(merged.clone())),
                 merged,
                 cleanup,
+                read_only: args.read_only,
+                save_required: args.save_required,
+                save_required_on_conflicts: args.save_required_on_conflicts,
             })
         }
         (MergeMode::ThreeWay | MergeMode::TwoWay, Some(b), Some(m)) => {
-            let res = viewers::run_diff(
-                b,
-                m,
-                &name(&args.base_name, base),
-                &name(&args.mine_name, mine),
-                args.line,
-            );
+            let res = viewers::run_diff(DiffArgs {
+                left: b.clone(),
+                right: m.clone(),
+                left_title: name(&args.base_name, base),
+                right_title: name(&args.mine_name, mine),
+                line: args.line,
+                merged: args.merged.clone(),
+                read_only: args.read_only,
+                save_required: args.save_required,
+            });
             remove(&cleanup);
             res?;
             Ok(0)
