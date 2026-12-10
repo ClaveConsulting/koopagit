@@ -108,6 +108,20 @@ pub fn start_merge(
     switches: &[&str],
     wtroot: &Path,
 ) {
+    let (args, _) = merge_command(settings, files, names, alternative, switches, wtroot);
+    spawn(&args);
+}
+
+/// The command line [`start_merge`] runs, and whether it is an external tool
+/// (true) rather than KoopaGitMerge.
+fn merge_command(
+    settings: &Settings,
+    files: MergeFiles<'_>,
+    names: MergeNames<'_>,
+    alternative: bool,
+    switches: &[&str],
+    wtroot: &Path,
+) -> (Vec<String>, bool) {
     match tools::pick_merge_tool(settings, files.merged, alternative) {
         Tool::Internal => {
             let mut args = vec![
@@ -122,11 +136,11 @@ pub fn start_merge(
                 format!("/mergedname:{}", names.merged),
             ];
             args.extend(switches.iter().map(|s| format!("/{s}")));
-            spawn(&args);
+            (args, false)
         }
         Tool::External(cmd) => {
             let s = |p: &Path| p.to_string_lossy().into_owned();
-            spawn(&tools::expand_command(
+            let args = tools::expand_command(
                 &cmd,
                 &[
                     ("base", &s(files.base)),
@@ -140,7 +154,8 @@ pub fn start_merge(
                     ("wtroot", &s(wtroot)),
                 ],
                 &["base", "theirs", "mine", "merged"],
-            ));
+            );
+            (args, true)
         }
     }
 }
@@ -509,8 +524,12 @@ pub fn showcompare(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     Ok(0)
 }
 
-/// `/command:conflicteditor`: extract BASE/LOCAL/REMOTE stages and open the
-/// merge tool (external, or koopagit-merge's conflict editor).
+/// `/command:conflicteditor` (`CAppUtils::ConflictEdit`). A delete/modify
+/// conflict asks whether to keep or delete the file. Otherwise the BASE, LOCAL
+/// and REMOTE stages are extracted and the merge tool opens: KoopaGitMerge
+/// detached, or an external tool that this process waits for
+/// (`StartExtMerge`), then removes the stage files and applies
+/// `MergeBlockTrustBehavior`.
 pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     let Some(path) = ctx.paths.first().cloned() else {
         return Ok(1);
@@ -528,9 +547,21 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         );
         return Ok(1);
     }
+    let stages = tools::parse_conflict_stages(&unmerged);
+    if stages.is_delete_conflict() {
+        // "Abort" is the default button.
+        let answer = msgbox::ask_default(
+            "KoopaGit",
+            &delete_conflict_text(&rel, stages),
+            &delete_conflict_buttons(stages),
+            2,
+        );
+        let choice = DeleteConflictChoice::from_answer(answer);
+        return Ok(report(resolve_delete_conflict(repo, &rel, choice)));
+    }
     let (base, mine, theirs) = repo.extract_stages(&rel)?;
     let mname = format!("Merged: {rel}");
-    start_merge(
+    let (args, external) = merge_command(
         &ctx.settings,
         MergeFiles {
             base: &base,
@@ -548,6 +579,169 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         &["saverequired", "deletebasetheirsmineonclose"],
         repo.workdir(),
     );
+    if !external {
+        spawn(&args);
+        return Ok(0);
+    }
+    let block_trust = ctx.settings.dword("MergeBlockTrustBehavior", 0);
+    Ok(run_external_merge(repo, &rel, &path, &args, block_trust))
+}
+
+/// Shows git's output of a failed command and gives exit code 1.
+fn report(res: Result<i32, String>) -> i32 {
+    res.unwrap_or_else(|text| {
+        msgbox::error("KoopaGit", &text);
+        1
+    })
+}
+
+/// Runs one git command; `Err` holds git's output when it fails.
+fn run_git(repo: &Repo, args: &[String]) -> Result<(), String> {
+    match repo.git().output(args) {
+        Ok(o) if o.success() => Ok(()),
+        Ok(o) => {
+            let text = [o.stderr.trim(), o.stdout.trim()]
+                .into_iter()
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(if text.is_empty() {
+                format!("git {} failed.", args.join(" "))
+            } else {
+                text
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Starts the external merge tool, waits for it, then [`after_external_merge`].
+/// This process shows no window while it waits, and its caller is another process.
+fn run_external_merge(
+    repo: &Repo,
+    rel: &str,
+    merged: &Path,
+    args: &[String],
+    block_trust: u32,
+) -> i32 {
+    let Some((exe, rest)) = args.split_first() else {
+        tools::remove_merge_temp_files(merged);
+        return 1;
+    };
+    let child = match std::process::Command::new(exe).args(rest).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            msgbox::error(
+                "KoopaGit",
+                &format!("Could not start external merge program!\n\n{exe}\n\n{e}"),
+            );
+            tools::remove_merge_temp_files(merged);
+            return 1;
+        }
+    };
+    let Ok(waiter) = koopagit_core::process::reap(child) else {
+        // The tool runs on, unwatched: its input files must stay.
+        return 0;
+    };
+    let exit_ok = waiter
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|status| status.success());
+    let ask = || {
+        msgbox::ask_default(
+            "KoopaGit",
+            &format!("Was the merge of\n{rel}\nsuccessful?"),
+            &["&Resolved", "&No"],
+            1,
+        ) == Some(0)
+    };
+    report(after_external_merge(
+        repo,
+        rel,
+        merged,
+        block_trust,
+        exit_ok,
+        ask,
+    ))
+}
+
+/// What `StartExtMerge` does once the external tool has exited: removes the
+/// stage files, then resolves (`git add -f`), asks with `ask` (true means
+/// "Resolved"), or leaves the file, as [`tools::after_merge`] decides.
+/// `Err` holds git's output of a failed `git add`.
+pub(crate) fn after_external_merge(
+    repo: &Repo,
+    rel: &str,
+    merged: &Path,
+    block_trust: u32,
+    exit_ok: bool,
+    ask: impl FnOnce() -> bool,
+) -> Result<i32, String> {
+    tools::remove_merge_temp_files(merged);
+    let resolve = match tools::after_merge(block_trust, exit_ok) {
+        tools::AfterMerge::Resolve => true,
+        tools::AfterMerge::Ask => ask(),
+        tools::AfterMerge::Leave => false,
+    };
+    if resolve {
+        for cmd in koopagit_core::fileops::resolve(&[rel.to_owned()]) {
+            run_git(repo, &cmd)?;
+        }
+    }
+    Ok(0)
+}
+
+/// The answer to the delete/modify question (`CDeleteConflictDlg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteConflictChoice {
+    /// "Modified" or "Created": `git add -- <file>`.
+    Keep,
+    /// "Delete": `git rm -- <file>`.
+    Delete,
+    /// "Abort", or the box was closed.
+    Abort,
+}
+
+impl DeleteConflictChoice {
+    /// The button of [`delete_conflict_buttons`] that was clicked.
+    pub(crate) fn from_answer(answer: Option<usize>) -> Self {
+        match answer {
+            Some(0) => Self::Keep,
+            Some(1) => Self::Delete,
+            _ => Self::Abort,
+        }
+    }
+}
+
+/// The text of the delete/modify question, with the state of each side.
+pub(crate) fn delete_conflict_text(rel: &str, stages: tools::ConflictStages) -> String {
+    format!(
+        "Delete/modify merge conflict\n{rel}\n\nMine: {}\nTheirs: {}",
+        tools::conflict_side_state(stages.mine, stages.base),
+        tools::conflict_side_state(stages.theirs, stages.base),
+    )
+}
+
+/// "Modified" (or "Created" without a base stage), "Delete" and "Abort".
+pub(crate) fn delete_conflict_buttons(stages: tools::ConflictStages) -> [&'static str; 3] {
+    let keep = if stages.base { "Modified" } else { "Created" };
+    [keep, "Delete", "Abort"]
+}
+
+/// Carries out the answer to the delete/modify question. "Abort" gives 1 and
+/// changes nothing. `Err` holds git's output of a failed command.
+pub(crate) fn resolve_delete_conflict(
+    repo: &Repo,
+    rel: &str,
+    choice: DeleteConflictChoice,
+) -> Result<i32, String> {
+    let verb = match choice {
+        DeleteConflictChoice::Keep => "add",
+        DeleteConflictChoice::Delete => "rm",
+        DeleteConflictChoice::Abort => return Ok(1),
+    };
+    run_git(repo, &[verb.to_owned(), "--".to_owned(), rel.to_owned()])?;
     Ok(0)
 }
 
@@ -821,6 +1015,169 @@ mod tests {
         assert_eq!(
             delete_on_close(root.path(), &[&none, &none, &none], &patch, true),
             [patch.clone().unwrap()]
+        );
+    }
+
+    /// A repository whose `a.txt` is in a merge conflict: both sides change it,
+    /// or (`delete`) the merged branch deletes it.
+    fn conflict_repo(delete: bool) -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        git.run(["commit", "-qm", "base"]).unwrap();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        if delete {
+            git.run(["rm", "-q", "a.txt"]).unwrap();
+        } else {
+            std::fs::write(dir.path().join("a.txt"), "theirs\n").unwrap();
+        }
+        git.run(["commit", "-qam", "side"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "ours\n").unwrap();
+        git.run(["commit", "-qam", "main"]).unwrap();
+        assert!(!git.output(["merge", "side"]).unwrap().success());
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    fn unmerged(repo: &Repo) -> bool {
+        !repo
+            .git()
+            .run(["ls-files", "-u", "--", "a.txt"])
+            .unwrap()
+            .is_empty()
+    }
+
+    #[test]
+    fn trusted_exit_code_resolves_and_removes_the_stage_files() {
+        let (_dir, repo) = conflict_repo(false);
+        let merged = repo.workdir().join("a.txt");
+        let (b, m, t) = repo.extract_stages("a.txt").unwrap();
+        let asked = std::cell::Cell::new(false);
+        let res = after_external_merge(&repo, "a.txt", &merged, 2, true, || {
+            asked.set(true);
+            false
+        });
+        assert_eq!(res, Ok(0));
+        assert!(!asked.get());
+        assert!(!unmerged(&repo));
+        for f in [&b, &m, &t] {
+            assert!(!f.exists(), "{}", f.display());
+        }
+    }
+
+    #[test]
+    fn untrusted_merge_leaves_the_conflict_but_removes_the_stage_files() {
+        let (_dir, repo) = conflict_repo(false);
+        let merged = repo.workdir().join("a.txt");
+        let (b, m, t) = repo.extract_stages("a.txt").unwrap();
+        let res = after_external_merge(&repo, "a.txt", &merged, 0, true, || {
+            panic!("block-trust 0 never asks")
+        });
+        assert_eq!(res, Ok(0));
+        assert!(unmerged(&repo));
+        for f in [&b, &m, &t] {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        // Value 1 asks; "No" leaves the conflict, "Resolved" resolves it.
+        assert_eq!(
+            after_external_merge(&repo, "a.txt", &merged, 1, false, || false),
+            Ok(0)
+        );
+        assert!(unmerged(&repo));
+        assert_eq!(
+            after_external_merge(&repo, "a.txt", &merged, 1, false, || true),
+            Ok(0)
+        );
+        assert!(!unmerged(&repo));
+    }
+
+    #[test]
+    fn delete_modify_question_text_and_buttons() {
+        let stages = tools::ConflictStages {
+            base: true,
+            mine: true,
+            theirs: false,
+        };
+        assert_eq!(
+            delete_conflict_text("d/a.txt", stages),
+            "Delete/modify merge conflict\nd/a.txt\n\nMine: Modified\nTheirs: Deleted"
+        );
+        assert_eq!(
+            delete_conflict_buttons(stages),
+            ["Modified", "Delete", "Abort"]
+        );
+        let no_base = tools::ConflictStages {
+            base: false,
+            mine: false,
+            theirs: true,
+        };
+        assert_eq!(
+            delete_conflict_buttons(no_base),
+            ["Created", "Delete", "Abort"]
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(Some(0)),
+            DeleteConflictChoice::Keep
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(Some(1)),
+            DeleteConflictChoice::Delete
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(Some(2)),
+            DeleteConflictChoice::Abort
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(None),
+            DeleteConflictChoice::Abort
+        );
+    }
+
+    #[test]
+    fn delete_modify_choices() {
+        let (_dir, repo) = conflict_repo(true);
+        assert_eq!(
+            resolve_delete_conflict(&repo, "a.txt", DeleteConflictChoice::Abort),
+            Ok(1)
+        );
+        assert!(unmerged(&repo));
+
+        assert_eq!(
+            resolve_delete_conflict(&repo, "a.txt", DeleteConflictChoice::Delete),
+            Ok(0)
+        );
+        assert!(!unmerged(&repo));
+        assert!(!repo.workdir().join("a.txt").exists());
+        assert!(
+            repo.git()
+                .run(["ls-files", "--", "a.txt"])
+                .unwrap()
+                .is_empty()
+        );
+
+        let (_dir, repo) = conflict_repo(true);
+        assert_eq!(
+            resolve_delete_conflict(&repo, "a.txt", DeleteConflictChoice::Keep),
+            Ok(0)
+        );
+        assert!(!unmerged(&repo));
+        assert!(repo.workdir().join("a.txt").exists());
+        assert!(
+            !repo
+                .git()
+                .run(["ls-files", "--", "a.txt"])
+                .unwrap()
+                .is_empty()
         );
     }
 

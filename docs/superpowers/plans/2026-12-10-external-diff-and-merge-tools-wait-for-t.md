@@ -9,7 +9,7 @@
 - The spec says the Log's changed-files list "does not use `FileList`". It does (`log.slint`, `files := FileList`). The spec's outcome stands: the Log's call to `do_diff` passes `false`, and its `activated` handler takes the new Shift argument and ignores it, like every other `FileList` user.
 - Enter in a `FileList` reaches Rust through `FileListBridge.activate`, which routes to a `FileListHandler::activate`. The spec asks that `FileListBridge.activate` gets the Shift `bool`; so the trait method gets it as well, and every implementation takes it. Only the File Diff handler uses it.
 - The file-list "Resolve" actions run their git commands through `FileListMenu::progress`, which has no success hook. A variant that runs a closure after a successful job is added for the cleanup.
-- `koopagit_core::process::reap` drops the child when its thread cannot start. In that case the conflict editor cannot wait, so it leaves the stage files in place (removing them under a running tool would break it) and decides as for a failed wait.
+- `koopagit_core::process::reap` drops the child when its thread cannot start. In that case the conflict editor cannot wait, so it leaves the stage files and the conflict as they are (removing the files under a running tool would break it, and asking whether the merge worked makes no sense while the tool still runs).
 
 ## Global constraints
 
@@ -50,7 +50,7 @@ Interfaces: `merge_temp_path(&Path, &str) -> PathBuf`; `remove_merge_temp_files(
 Deliverable: `/command:conflicteditor` asks the delete/modify question for a conflict that lacks a side, and for an external tool waits for it, removes the stage files and applies `MergeBlockTrustBehavior`; the divergences are recorded.
 Spec: Design, "The conflict editor"; "Divergences"; Tests, the conflict-editor items of the `koopagit-dialogs` list.
 Files: `crates/koopagit-dialogs/src/diffcmd.rs`, `docs/divergences.md`.
-Interfaces: `after_external_merge(repo, rel, merged_abs, block_trust, exit_ok, ask: impl FnOnce() -> bool) -> DialogResult<i32>` (removes the files, decides, runs `git add -f`; reports a git failure with `msgbox::error`); `DeleteConflictChoice { Keep, Delete, Abort }` and `resolve_delete_conflict(repo, rel, choice) -> DialogResult<i32>`.
+Interfaces: `after_external_merge(repo, rel, merged_abs, block_trust, exit_ok, ask: impl FnOnce() -> bool) -> Result<i32, String>` (removes the files, decides, runs `git add -f`; `Err` is git's output, which the caller shows with `msgbox::error`); `DeleteConflictChoice { Keep, Delete, Abort }` and `resolve_delete_conflict(repo, rel, choice) -> Result<i32, String>`.
 
 ### Task 3: cleanup when a file is marked resolved
 
