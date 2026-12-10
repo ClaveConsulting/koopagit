@@ -136,9 +136,36 @@ impl Context {
     }
 }
 
+/// The `DialogTitles` setting and the work tree, set once per process by the
+/// launcher ([`set_title_mode`]). Unset means mode 0: full paths.
+static TITLE_MODE: std::sync::OnceLock<(u32, Option<PathBuf>)> = std::sync::OnceLock::new();
+
+/// Sets how window titles show a path (the `DialogTitles` setting): 1 shows it
+/// from the folder name of `root`, the found work tree. Only the first call
+/// counts.
+pub fn set_title_mode(dialog_titles: u32, root: Option<PathBuf>) {
+    let _ = TITLE_MODE.set((dialog_titles, root));
+}
+
 pub fn window_title(path: &Path, dialog: &str) -> String {
+    match TITLE_MODE.get() {
+        Some((mode, root)) => title_with_mode(path, dialog, *mode, root.as_deref()),
+        None => title_with_mode(path, dialog, 0, None),
+    }
+}
+
+fn title_with_mode(path: &Path, dialog: &str, mode: u32, root: Option<&Path>) -> String {
+    // The work tree is canonical; a path given through a link is not.
+    let canonical;
+    let path = match root {
+        Some(root) if mode == 1 && !path.starts_with(root) => {
+            canonical = path.canonicalize().ok();
+            canonical.as_deref().unwrap_or(path)
+        }
+        _ => path,
+    };
     let max = 80usize.saturating_sub(dialog.len());
-    let p = path.to_string_lossy();
+    let p = koopagit_core::startup::title_path(path, root, mode);
     let p = if p.chars().count() > max {
         let tail: String = p
             .chars()
@@ -150,7 +177,7 @@ pub fn window_title(path: &Path, dialog: &str) -> String {
             .collect();
         format!("...{tail}")
     } else {
-        p.into_owned()
+        p
     };
     format!("{p} - {dialog} - KoopaGit")
 }
@@ -200,6 +227,40 @@ mod tests {
         assert_eq!(a.parent(), Some(session.as_path()));
         assert_eq!(a.extension().unwrap(), "txt");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "two");
+    }
+
+    #[test]
+    fn dialog_titles_mode_shows_the_path_from_the_repository_folder() {
+        let root = Path::new("/home/me/proj");
+        let file = root.join("src");
+        assert_eq!(
+            title_with_mode(&file, "Log", 1, Some(root)),
+            format!(
+                "{} - Log - KoopaGit",
+                Path::new("proj").join("src").display()
+            )
+        );
+        assert_eq!(
+            title_with_mode(root, "Log", 1, Some(root)),
+            "proj - Log - KoopaGit"
+        );
+        assert_eq!(
+            title_with_mode(&file, "Log", 0, Some(root)),
+            format!("{} - Log - KoopaGit", file.display())
+        );
+        // A path that reaches the work tree through a link still counts.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(
+                title_with_mode(&link, "Commit", 1, Some(&real)),
+                "repo - Commit - KoopaGit"
+            );
+        }
     }
 
     #[test]

@@ -177,6 +177,10 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var(koopagit_core::git_cli::ASKPASS_ENV, helper) };
     }
 
+    koopagit_dialogs::set_title_mode(
+        settings.dword(koopagit_core::settings::keys::DIALOG_TITLES, 0),
+        repo.as_ref().map(|r| r.workdir().to_owned()),
+    );
     let result = match (needs, repo) {
         (Needs::WorkingTree, None) => {
             msgbox::error("KoopaGit", "No working directory found.");
