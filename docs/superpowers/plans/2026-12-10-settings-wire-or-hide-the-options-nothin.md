@@ -13,6 +13,13 @@ Colors, Git and Issue Tracker Config pages behave as TortoiseGit's.
 - `GitConfig::get(Effective, .., true)` today asks git for the merged value first and only then
   `.tgitconfig`. The build changes it to Local, then Project, then Effective (spec 1.1).
 - The Settings dialog's `config_value` mirrors the old order; it follows the new one.
+- Reader test (spec 3.9): several files put `#[cfg(test)]` on a single item before their real
+  code (`log.rs:44`), so the test cuts a file at its first `#[cfg(test)]` module, not line.
+- Reader test: git's own keys (`core.autocrlf`, `core.safecrlf`, `core.quotepath`) and the
+  proxy and SSH keys, which Settings Apply turns into `http.proxy` and `core.sshCommand`, have
+  no reader by name. A third table, `READ_ELSEWHERE`, names who uses them.
+- Reader test: `tgit.logwidthmarker`, `RevGraphUseLocalForCur` and `DiffViewer` have no reader
+  and are outside this item's list; they go into the "another item's" table.
 
 ## Global constraints
 
