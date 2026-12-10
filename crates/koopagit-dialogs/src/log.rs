@@ -1600,6 +1600,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let mut st = state.borrow_mut();
             let current = st.sel.current();
             d.set_current_row(current.map_or(-1, |c| c as i32));
+            d.set_message_menu_enabled(st.sel.len() == 1);
             if let Some(id) = current.and_then(|c| st.entry(c)).map(|e| e.id.clone())
                 && st.history.back() != Some(&id)
             {
@@ -2374,15 +2375,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     .current()
                     .and_then(|c| st.entry(c))
                     .is_some_and(|e| !is_wc(e));
-            let mut m = Menu::new();
-            m.raw(1, "Cop&y", has_selection);
-            m.sep();
-            m.raw(2, "Copy all information to clipboard", true);
-            if real_commit {
-                m.sep();
-                m.raw(3, "Edit &Notes", true);
+            match message_menu(st.sel.len(), real_commit, has_selection) {
+                Some(m) => to_model(&m.finish()),
+                None => ModelRc::default(),
             }
-            to_model(&m.finish())
         });
     }
     {
@@ -2785,11 +2781,54 @@ fn load_history(
     })
 }
 
+/// The message pane's menu (LogDlg.cpp:1522-1590). Upstream opens it only when
+/// exactly one row is selected.
+fn message_menu(selected: usize, real_commit: bool, has_text_selection: bool) -> Option<Menu> {
+    if selected != 1 {
+        return None;
+    }
+    let mut m = Menu::new();
+    m.raw(1, "Cop&y", has_text_selection);
+    m.sep();
+    m.raw(2, "Copy all information to clipboard", true);
+    if real_commit {
+        m.sep();
+        m.raw(3, "Edit &Notes", true);
+    }
+    Some(m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use koopagit_core::history::GraphLine;
     use koopagit_core::log::RefLabel;
+
+    #[test]
+    fn message_menu_needs_exactly_one_row() {
+        use crate::menus::Entry;
+        assert!(message_menu(0, false, false).is_none());
+        assert!(message_menu(2, true, true).is_none());
+        let items: Vec<(String, bool)> = message_menu(1, true, false)
+            .unwrap()
+            .finish()
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item(l) => Some((l.title.clone(), l.enabled)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("Cop&y".to_owned(), false),
+                ("Copy all information to clipboard".to_owned(), true),
+                ("Edit &Notes".to_owned(), true),
+            ]
+        );
+        let m = message_menu(1, false, true).unwrap().finish();
+        assert_eq!(m.len(), 1 + 1 + 1, "copy, separator, copy all");
+    }
 
     fn commit(id: &str, parents: &[&str], refs: Vec<RefLabel>) -> LogEntry {
         let sig = Signature {

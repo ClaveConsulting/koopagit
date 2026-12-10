@@ -626,6 +626,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
                 let refresh = refresh.clone();
                 Rc::new(move || refresh())
             },
+            // `LogMask::sync()` hides "Search log messages...", so this never runs.
             find: Rc::new(|| {}),
             show_text: Rc::new(|text: String| {
                 crate::logactions::confirm("Copy", &text, &["OK"], |_| {});

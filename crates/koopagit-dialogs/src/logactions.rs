@@ -725,9 +725,8 @@ impl LogActions {
                             git_error_text(&e)
                         )
                     })?;
-                    let made =
-                        koopagit_core::tempfiles::new_file(&id[..id.len().min(8)], ".patch")
-                            .and_then(|(path, mut f)| f.write_all(patch.as_bytes()).map(|_| path));
+                    let made = koopagit_core::tempfiles::new_file(&id[..id.len().min(8)], ".patch")
+                        .and_then(|(path, mut f)| f.write_all(patch.as_bytes()).map(|_| path));
                     files.push(made.map_err(|_| "Could not create temp file.".to_owned())?);
                 }
                 let last = files.pop().unwrap_or_default();
@@ -808,9 +807,7 @@ impl LogActions {
                 let msg_file = Repo::discover(&workdir)
                     .map(|r| r.git_dir().join("MERGE_MSG"))
                     .map_err(|e| e.to_string())?;
-                Ok(std::fs::read(msg_file)
-                    .map(decode)
-                    .unwrap_or_default())
+                Ok(std::fs::read(msg_file).map(decode).unwrap_or_default())
             },
             move |result| match result {
                 Ok(text) => {
@@ -831,7 +828,9 @@ impl LogActions {
         let text = format!("Failed revert\n{error}");
         let this = self.clone();
         if run.borrow().single {
-            confirm("KoopaGit", &text, &["OK"], move |_| this.revert_finish(&run));
+            confirm("KoopaGit", &text, &["OK"], move |_| {
+                this.revert_finish(&run)
+            });
             return;
         }
         confirm("KoopaGit", &text, &["&Skip", "A&bort"], move |choice| {
@@ -1612,10 +1611,7 @@ mod menu_fix_tests {
                 "--"
             ])
         );
-        assert_eq!(
-            merge_diff_args("E", ONLY_MERGED, Some(0))[4],
-            "--unified=0"
-        );
+        assert_eq!(merge_diff_args("E", ONLY_MERGED, Some(0))[4], "--unified=0");
         let extra = merge_diff_args("E", EXTRA_AFTER_MERGE, None);
         assert_eq!(extra, v(&["diff-tree", "--cc", "E"]));
         assert_eq!(merge_diff_args("E", EXTRA_AFTER_MERGE, Some(4)), extra);

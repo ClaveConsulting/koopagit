@@ -306,7 +306,7 @@ Sub-IDs are encoded as `cmd = ID | (k << 16)`. Shift held means the alternative 
 |---|---|
 | COMMIT | Commit dialog on the log path, then refresh (169-180) |
 | MERGE_ABORT | MergeAbort dialog (reset `--merge` / `--mixed` / `--hard`) (`AppUtils.cpp:3396`) (181-186) |
-| GNUDIFF1 | k=0 or 1: unified diff `parent1..E`; k=n: `parent_n..E`. 0xFFFF (All Parents): combined `git diff -m`-style (bMerge). 0xFFFE (Only Merged Files): `--cc` (bCombine). 0xFFFD (Show extra changes after merge): `git diff-tree --cc <E>` into TortoiseGitUDiff, or the message "no changes after merge". WC row: `HEAD..WC`. Follows renames when the log is for one file with follow on (187-274) |
+| GNUDIFF1 | k=0 or 1: unified diff `parent1..E`; k=n: `parent_n..E`. 0xFFFF (All Parents): `git diff-tree -r -p -m [--unified=<diff.context>] --stat --end-of-options <E> --`. 0xFFFE (Only Merged Files): the same with `-c` instead of `-m`. 0xFFFD (Show extra changes after merge): `git diff-tree --cc <E>` into TortoiseGitUDiff, or the message "No extra changes after merge" when the first line is not the hash or no second line follows. WC row: `HEAD..WC`. Follows renames when the log is for one file with follow on (187-274) |
 | GNUDIFF2 | Unified diff `<last>..<first>` (276-298) |
 | COMPARETWO | `CGitDiff::DiffCommit(path, first, last)`: the file-diff dialog, or TortoiseGitMerge for a single file (300-333) |
 | COMPARE | DiffCommit(WC, E) (335-369) |
@@ -342,7 +342,7 @@ Sub-IDs are encoded as `cmd = ID | (k << 16)`. Shift held means the alternative 
 | TOGGLE_ROLLUP | Toggle the collapse state of E and refresh (1069-1085) |
 | FINDENTRY | Opens the Find dialog (modeless) (1087-1103) |
 | MERGEREV | Merge dialog preset to the hovered ref, else E's first ref, else the hash (1104-1118) |
-| REVERTREV | Confirm (default No). For each selected commit: `git revert --no-edit --no-commit [-m k] <hash>` (`Git/Git.cpp:3354-3357`); the merge messages are concatenated into MERGE_MSG. Then a box with OK / Commit; Commit opens the Commit dialog (1119-1147, 50-117) |
+| REVERTREV | Confirm "Revert the selected commit(s)?" (default No). For each selected commit: `git revert --no-edit --no-commit [-m k] <hash>` (`Git/Git.cpp:3354-3357`); `-m k` only when one commit is selected and a "Parent n" entry chose k. After each revert the message git left in MERGE_MSG is collected (every reverted commit, merge or not), and the collected text is written to MERGE_MSG at the end. A failure shows "Failed revert" and git's error: OK for one commit, Skip / Abort for several. Then a box with OK / Commit; Commit opens the Commit dialog (1119-1147, 50-117) |
 | EDITNOTE | Notes input dialog: `git notes` add/remove (1148-1154) |
 
 ### 2.4 Clipboard formats (`CopySelectionToClipBoard`, LLB:2378-2490). Encoding: plain text, CRLF.
