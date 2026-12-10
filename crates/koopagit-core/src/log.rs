@@ -290,6 +290,29 @@ impl Repo {
         }
         Ok(entries)
     }
+
+    /// The commits `ids` (full hashes), in this order, with their ref labels
+    /// and the commit objects' parents (gix).
+    pub fn log_entries(&self, ids: &[String]) -> Result<Vec<LogEntry>> {
+        let labels = self.ref_labels()?;
+        let repo = self.gix();
+        let mut entries = Vec::with_capacity(ids.len());
+        for id in ids {
+            let oid = gix::ObjectId::from_hex(id.as_bytes()).map_err(Error::gix)?;
+            let commit = repo.find_commit(oid).map_err(Error::gix)?;
+            let decoded = commit.decode().map_err(Error::gix)?;
+            entries.push(LogEntry {
+                parents: decoded.parents().map(|p| p.to_string()).collect(),
+                author: signature(decoded.author().map_err(Error::gix)?, None)?,
+                committer: signature(decoded.committer().map_err(Error::gix)?, None)?,
+                subject: decoded.message_summary().to_str_lossy().into_owned(),
+                message: decoded.message.to_str_lossy().into_owned(),
+                refs: labels.get(id).cloned().unwrap_or_default(),
+                id: id.clone(),
+            });
+        }
+        Ok(entries)
+    }
 }
 
 /// The kinds of change a commit makes (the Log's Actions column), as bits.
@@ -890,6 +913,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(limited.len(), 1);
+    }
+
+    #[test]
+    fn log_entries_keeps_order_and_labels() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        git.run(["add", "b.txt"]).unwrap();
+        git.run(["commit", "-qm", "add b"]).unwrap();
+        let tip = repo.rev_parse("HEAD").unwrap();
+        let first = repo.rev_parse("HEAD~1").unwrap();
+        let entries = repo.log_entries(&[first.clone(), tip.clone()]).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            [first.as_str(), tip.as_str()]
+        );
+        assert_eq!(entries[0].subject, "initial");
+        assert_eq!(entries[1].parents, std::slice::from_ref(&first));
+        assert!(entries[1].refs.contains(&RefLabel {
+            kind: RefKind::CurrentBranch,
+            name: "main".into()
+        }));
+        assert!(entries[0].refs.is_empty());
     }
 }
 

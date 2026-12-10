@@ -8,6 +8,7 @@
 //! row is the oldest commit, which "Squash (with commit below)" can't target.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,14 +17,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use koopagit_core::Repo;
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
+use koopagit_core::log::{LogEntry, Signature};
 use koopagit_core::rebase::{
     self as engine, Plan, Progress, RebaseAction, Sequencer, Step, StepState, Stop,
 };
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::menus::ActionId;
-use crate::menus::rebase::{self as menu, RebaseMenuAction as M, RebaseMenuInput, cycle_action};
+use crate::log_menu::{self, LogAction, LogMask};
+use crate::logactions::LogActions;
+use crate::menus::rebase::cycle_action;
 use crate::refs::{check_user_data, string_model};
 use crate::rowsel::ListSel;
 use crate::worker::{Emit, LatestWorker};
@@ -84,6 +87,60 @@ pub fn set_all(steps: &mut [Step], code: i32, selected: &[usize], cherry_pick: b
         .filter(|r| !only_unselected || !selected.contains(r))
         .collect();
     set_rows(steps, &rows, action, cherry_pick);
+}
+
+/// The plan step (oldest first) of display row `row` (newest first) in a list of `n`.
+pub fn plan_index(row: usize, n: usize) -> usize {
+    n - 1 - row
+}
+
+/// Copies the actions of the pending display rows into the held sequencer's
+/// plan, so the next Continue or Skip replays them with the new actions.
+fn apply_to_plan(display: &[Step], plan: &mut [Step]) {
+    let n = display.len();
+    if plan.len() != n {
+        return;
+    }
+    for (row, step) in display.iter().enumerate() {
+        let p = &mut plan[plan_index(row, n)];
+        if p.id == step.id && p.state == StepState::Pending {
+            p.action = step.action;
+        }
+    }
+}
+
+/// A log entry made from a step, for a commit the dialog could not read.
+fn step_entry(s: &Step) -> LogEntry {
+    let sig = Signature {
+        name: s.author.clone(),
+        email: String::new(),
+        time: 0,
+        offset: 0,
+    };
+    LogEntry {
+        id: s.id.clone(),
+        parents: s.parents.clone(),
+        author: sig.clone(),
+        committer: sig,
+        subject: s.subject.clone(),
+        message: s.subject.clone(),
+        refs: Vec::new(),
+    }
+}
+
+/// The log entries of `steps`, keyed by id (one read for the whole list).
+fn read_entries(repo: &Repo, steps: &[Step]) -> HashMap<String, LogEntry> {
+    let ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+    repo.log_entries(&ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect()
+}
+
+/// The text "Search log messages..." matches in a Rebase row.
+fn find_text(s: &Step) -> String {
+    format!("{} {} {}", s.id, s.subject, s.author)
 }
 
 /// Moves the selected rows by one (or to the top/bottom with `to_end`),
@@ -159,6 +216,8 @@ struct Listed {
     key: ListKey,
     /// Display order: newest first.
     steps: Vec<Step>,
+    /// The steps' log entries, for the menu.
+    entries: HashMap<String, LogEntry>,
     condition: Condition,
 }
 
@@ -168,6 +227,7 @@ fn list_for(repo: Option<&Repo>, key: ListKey) -> Listed {
         return Listed {
             key,
             steps: Vec::new(),
+            entries: HashMap::new(),
             condition: Condition::Normal,
         };
     };
@@ -175,9 +235,11 @@ fn list_for(repo: Option<&Repo>, key: ListKey) -> Listed {
         .unwrap_or_default();
     steps.reverse();
     let condition = condition(repo, &key.branch, &key.upstream, key.force);
+    let entries = read_entries(repo, &steps);
     Listed {
         key,
         steps,
+        entries,
         condition,
     }
 }
@@ -608,6 +670,8 @@ struct State {
     /// The last commit list that matched the controls (rebase mode); `None`
     /// while a newer one is loading.
     listed: Option<Listed>,
+    /// Log entries of the steps, for the menu.
+    entries: HashMap<String, LogEntry>,
     seq: Option<Sequencer>,
     stage: Stage,
     stashed: Stashed,
@@ -691,6 +755,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     );
 
     let mut initial_steps = Vec::new();
+    let mut entries = HashMap::new();
     if cherry_pick {
         let revs: Vec<String> = inv
             .get("revs")
@@ -701,6 +766,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             .collect();
         initial_steps = engine::cherry_pick_steps(repo, &revs)?;
         initial_steps.reverse();
+        entries = read_entries(repo, &initial_steps);
     }
 
     let state = Rc::new(RefCell::new(State {
@@ -710,6 +776,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         upstreams,
         steps: initial_steps,
         listed: None,
+        entries,
         seq: None,
         stage: Stage::Choose,
         stashed: Stashed::No,
@@ -733,7 +800,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         model: model.clone(),
         weak: dlg.as_weak(),
         list_worker: std::cell::OnceCell::new(),
+        log_actions: std::cell::OnceCell::new(),
     });
+    let _ = ui.log_actions.set(log_actions(&ui));
     if !cherry_pick {
         let weak_ui = Rc::downgrade(&ui);
         let workdir = repo.workdir().to_owned();
@@ -869,6 +938,40 @@ struct Ui {
     weak: slint::Weak<RebaseDialog>,
     /// Computes the commit list (rebase mode).
     list_worker: std::cell::OnceCell<LatestWorker<ListKey>>,
+    /// Runs the shared log-list actions of the menu.
+    log_actions: std::cell::OnceCell<LogActions>,
+}
+
+/// The dialog's `LogActions`: the work tree, the list reload in the Choose
+/// stage, the notice bar for text, and the Find box.
+fn log_actions(ui: &Rc<Ui>) -> LogActions {
+    let workdir = ui.state.borrow().workdir.clone();
+    let reload_ui = Rc::downgrade(ui);
+    let text_ui = Rc::downgrade(ui);
+    let find_ui = Rc::downgrade(ui);
+    LogActions {
+        workdir: workdir.clone(),
+        file: None,
+        log_path: workdir,
+        date: None,
+        reload: Rc::new(move || {
+            if let Some(ui) = reload_ui.upgrade() {
+                ui.refresh_list();
+            }
+        }),
+        find: Rc::new(move || {
+            if let Some(ui) = find_ui.upgrade() {
+                ui.open_find();
+            }
+        }),
+        show_text: Rc::new(move |text: String| {
+            if let Some(ui) = text_ui.upgrade() {
+                ui.notice(Pending::None, &text, &["OK"], false);
+            }
+        }),
+        reflog: false,
+        copy_generation: Rc::default(),
+    }
 }
 
 impl Ui {
@@ -1020,6 +1123,7 @@ impl Ui {
         {
             let mut st = self.state.borrow_mut();
             st.steps = listed.steps.clone();
+            st.entries = listed.entries.clone();
             st.listed = Some(listed);
         }
         self.sel.reset(n, false);
@@ -1075,6 +1179,9 @@ impl Ui {
     }
 
     fn set_action(&self, code: i32) {
+        if !matches!(self.state.borrow().stage, Stage::Choose | Stage::Stopped) {
+            return;
+        }
         let selected = self.sel.sel.borrow().to_vec();
         let cp = self.state.borrow().cherry_pick;
         let mut st = self.state.borrow_mut();
@@ -1091,6 +1198,11 @@ impl Ui {
             }
         } else {
             set_rows(&mut st.steps, &selected, action_from(code), cp);
+        }
+        // At a stop the held sequencer takes the change before Continue or Skip.
+        let State { steps, seq, .. } = &mut *st;
+        if let Some(seq) = seq.as_mut() {
+            apply_to_plan(steps, &mut seq.plan.steps);
         }
         drop(st);
         self.paint();
@@ -1114,80 +1226,100 @@ impl Ui {
         self.paint();
     }
 
-    fn menu(&self, row: usize) -> Vec<crate::menus::Entry> {
-        let rows = self.sel.effective(row);
+    /// The selected rows' log entries, top to bottom.
+    fn rows_as_entries(&self) -> Vec<LogEntry> {
         let st = self.state.borrow();
-        let focused = st.steps.get(row);
-        menu::build(&RebaseMenuInput {
-            selected: rows,
-            row_count: st.steps.len(),
-            editable: st.stage == Stage::Choose,
-            focused_started: focused.is_some_and(|s| s.state != StepState::Pending),
-            focused_parents: focused.map_or(1, |s| s.parents.len()),
-            cherry_pick: st.cherry_pick,
-        })
+        st.steps
+            .iter()
+            .map(|s| {
+                st.entries
+                    .get(&s.id)
+                    .cloned()
+                    .unwrap_or_else(|| step_entry(s))
+            })
+            .collect()
+    }
+
+    /// The §2 log-list menu with the rebase mask (`CGitLogList` in `CRebaseDlg`).
+    fn menu(&self, row: usize) -> Vec<crate::menus::Entry> {
+        let rows = self.rows_as_entries();
+        let refs: Vec<&LogEntry> = rows.iter().collect();
+        let (stage, cherry_pick, started, workdir) = {
+            let st = self.state.borrow();
+            (
+                st.stage,
+                st.cherry_pick,
+                st.steps
+                    .get(row)
+                    .is_some_and(|s| s.state != StepState::Pending),
+                st.workdir.clone(),
+            )
+        };
+        let repo = Repo::discover(&workdir).ok();
+        let rs = repo.as_ref().map(|r| r.state()).unwrap_or_default();
+        let editable = matches!(stage, Stage::Choose | Stage::Stopped);
+        let mut inp = crate::log::menu_input_for(
+            &refs,
+            &self.sel.sel.borrow(),
+            rs.head.as_deref(),
+            &rs,
+            LogMask::rebase(editable),
+        );
+        inp.cherry_pick_mode = cherry_pick;
+        inp.rebase_row_started = started;
+        // A parent that is not a row: read its subject for the "Parent N" labels.
+        if let ([e], Some(repo)) = (inp.selected.as_mut_slice(), repo.as_ref())
+            && e.parents() > 1
+            && let Ok(parents) = repo.parent_summaries(&e.id)
+        {
+            e.parent_labels = parents
+                .iter()
+                .enumerate()
+                .map(|(k, (p, subject))| log_menu::parent_label(k + 1, subject, p))
+                .collect();
+        }
+        log_menu::build(&inp)
     }
 
     fn menu_action(&self, row: usize, id: i32) {
-        let Some(action) = M::from_id(id) else { return };
-        self.sel.right(row);
-        let rows = self.sel.effective(row);
-        let ids: Vec<String> = {
-            let st = self.state.borrow();
-            rows.iter()
-                .filter_map(|&r| st.steps.get(r).map(|s| s.id.clone()))
-                .collect()
-        };
-        let Some(id) = ids.first().cloned() else {
+        let Some((action, k)) = log_menu::decode(id) else {
             return;
         };
-        let workdir = self.state.borrow().workdir.clone();
-        let copy = |format: &str| {
-            let out = Git::new(&workdir)
-                .run(
-                    ["log", "--no-walk=unsorted", format]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .chain(ids.iter().cloned()),
-                )
-                .unwrap_or_default()
-                .replace('\n', "\r\n");
-            let _ = crate::clipboard::copy(out.trim_end());
-        };
+        self.sel.right(row);
         match action {
-            M::Pick => self.set_action(0),
-            M::Squash => self.set_action(1),
-            M::Edit => self.set_action(2),
-            M::Skip => self.set_action(3),
-            M::ShowLog => spawn_launcher(
-                &self
-                    .launch("log")
-                    .with("endrev", id.clone())
-                    .with("rev", id),
-            ),
-            M::UnifiedDiff => spawn_launcher(
-                &self
-                    .launch("showcompare")
-                    .with("revision1", format!("{id}^"))
-                    .with("revision2", id)
-                    .with_switch("unified"),
-            ),
-            M::CompareWithPrevious => spawn_launcher(
-                &self
-                    .launch("showcompare")
-                    .with("revision1", format!("{id}^"))
-                    .with("revision2", id),
-            ),
-            M::CreateBranch => spawn_launcher(&self.launch("branch").with("rev", id)),
-            M::CreateTag => spawn_launcher(&self.launch("tag").with("rev", id)),
-            M::Export => spawn_launcher(&self.launch("export").with("rev", id)),
-            M::CopyFull => {
-                copy("--format=Revision: %H%nAuthor: %an <%ae>%nDate: %ad%nMessage:%n%B")
+            LogAction::RebasePick => self.set_action(0),
+            LogAction::RebaseSquash => self.set_action(1),
+            LogAction::RebaseEdit => self.set_action(2),
+            LogAction::RebaseSkip => self.set_action(3),
+            _ => {
+                let rows = self.sel.effective(row);
+                let all = self.rows_as_entries();
+                let sel: Vec<LogEntry> = rows.iter().filter_map(|&r| all.get(r).cloned()).collect();
+                if let Some(a) = self.log_actions.get() {
+                    a.run(action, k, &sel);
+                }
             }
-            M::CopySha => copy("--format=%H"),
-            M::CopySubjects => copy("--format=* %s%n"),
-            M::CopyMessages => copy("--format=* %B%n"),
         }
+    }
+
+    /// "Search log messages...": the Find box over hash, subject and author.
+    fn open_find(&self) {
+        let ui = UI.with(|u| u.borrow().clone());
+        crate::findbox::open(move |text| {
+            let Some(ui) = ui.upgrade() else { return false };
+            let rows: Vec<String> = ui.state.borrow().steps.iter().map(find_text).collect();
+            let focused = ui.sel.sel.borrow().current();
+            let Some(r) = crate::findbox::find_next(&rows, focused, text) else {
+                return false;
+            };
+            ui.sel.sel.borrow_mut().select_only(r);
+            ui.sel.cache.invalidate();
+            ui.paint();
+            if let Some(d) = ui.dlg() {
+                d.invoke_scroll_to_row(r as i32);
+            }
+            true
+        });
     }
 
     fn go(&self) {
@@ -1228,6 +1360,7 @@ impl Ui {
         self.notice(Pending::None, "", &[], false);
         if let Some(d) = self.dlg() {
             d.set_editable(false);
+            d.set_actions_editable(false);
             d.set_message_editable(false);
             d.set_continue_enabled(false);
             d.set_skip_visible(false);
@@ -1392,6 +1525,7 @@ impl Ui {
         if let Some(d) = self.dlg() {
             d.set_abort_enabled(true);
             d.set_continue_enabled(stage != Stage::Aborted);
+            d.set_actions_editable(matches!(stage, Stage::Choose | Stage::Stopped));
         }
     }
 
@@ -1581,6 +1715,7 @@ impl Ui {
             st.stashed
         };
         d.set_editable(false);
+        d.set_actions_editable(false);
         d.set_progress(1.0);
         d.set_continue_text("Done".into());
         d.set_continue_enabled(true);
@@ -1916,6 +2051,22 @@ mod tests {
     }
 
     #[test]
+    fn pending_row_changes_reach_the_sequencer() {
+        // The plan is oldest first; the list shows the newest first.
+        let mut plan = vec![step("a", 1), step("b", 1), step("c", 1)];
+        plan[0].state = StepState::Done;
+        plan[1].state = StepState::Current;
+        let mut display: Vec<Step> = plan.iter().rev().cloned().collect();
+        assert_eq!(plan_index(0, 3), 2);
+        assert_eq!(plan_index(2, 3), 0);
+        set_rows(&mut display, &[0, 1, 2], RebaseAction::Skip, false);
+        apply_to_plan(&display, &mut plan);
+        assert_eq!(plan[2].action, RebaseAction::Skip, "row 0 is plan step 2");
+        assert_eq!(plan[1].action, RebaseAction::Pick, "the current step stays");
+        assert_eq!(plan[0].action, RebaseAction::Pick, "a done step stays");
+    }
+
+    #[test]
     fn moving_blocks() {
         let mut s = vec![step("a", 1), step("b", 1), step("c", 1), step("d", 1)];
         let ids = |s: &[Step]| s.iter().map(|x| x.id.clone()).collect::<Vec<_>>().join("");
@@ -2220,6 +2371,7 @@ mod tests {
         Listed {
             key,
             steps: (0..n).map(|i| step(&format!("c{i}"), 1)).collect(),
+            entries: HashMap::new(),
             condition,
         }
     }

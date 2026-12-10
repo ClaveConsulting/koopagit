@@ -133,8 +133,9 @@ impl LogMask {
         LogMask(m & !Self::bit(LogAction::CompareTwoCommitChanges))
     }
 
-    /// Rebase commit list (RebaseDlg.cpp:327-335, 1861-1865); `editable` while
-    /// choosing commits adds Pick/Squash/Edit/Skip and Log.
+    /// Rebase commit list (RebaseDlg.cpp:327-335, 1861-1865). Log ("Show log")
+    /// is always on, because TortoiseGit never clears it; `editable` (the
+    /// Choose and Stopped stages) adds Pick/Squash/Edit/Skip.
     pub fn rebase(editable: bool) -> Self {
         let mut m = Self::default_log().0;
         for a in [
@@ -149,13 +150,13 @@ impl LogMask {
         ] {
             m &= !Self::bit(a);
         }
+        m |= Self::bit(LogAction::Log);
         if editable {
             for a in [
                 LogAction::RebasePick,
                 LogAction::RebaseSquash,
                 LogAction::RebaseEdit,
                 LogAction::RebaseSkip,
-                LogAction::Log,
             ] {
                 m |= Self::bit(a);
             }
@@ -256,6 +257,9 @@ pub struct LogMenuInput {
     pub shift: bool,
     /// The list is the reflog (clipboard submenu differs).
     pub reflog: bool,
+    /// Rebase list: the focused row is Current or Done, so the rebase
+    /// actions are left out (`CRebaseDlg::OnContextMenu`).
+    pub rebase_row_started: bool,
 }
 
 impl Default for LogMenuInput {
@@ -278,6 +282,7 @@ impl Default for LogMenuInput {
             rollup_possible: false,
             shift: false,
             reflog: false,
+            rebase_row_started: false,
         }
     }
 }
@@ -302,11 +307,11 @@ pub fn build(inp: &LogMenuInput) -> Vec<Entry> {
     };
     let n = inp.selected.len();
     let mask = inp.mask;
-    let has = |a| mask.has(a);
     let wc = e.is_wc();
     let cur = inp.current_branch.clone().unwrap_or_else(|| "HEAD".into());
 
     // A. Rebase actions.
+    let has = |a| mask.has(a) && !(inp.rebase_row_started && is_rebase_action(a));
     let any_rebase = [
         LogAction::RebasePick,
         LogAction::RebaseSquash,
@@ -786,6 +791,16 @@ pub fn build(inp: &LogMenuInput) -> Vec<Entry> {
     m.finish()
 }
 
+fn is_rebase_action(a: LogAction) -> bool {
+    matches!(
+        a,
+        LogAction::RebasePick
+            | LogAction::RebaseSquash
+            | LogAction::RebaseEdit
+            | LogAction::RebaseSkip
+    )
+}
+
 fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
@@ -1190,6 +1205,113 @@ mod tests {
         assert!(labels(&build(&inp)).contains(&"Search log messages...".to_owned()));
         inp.mask = LogMask::sync();
         assert!(!labels(&build(&inp)).contains(&"Search log messages...".to_owned()));
+    }
+
+    #[test]
+    fn rebase_mask_keeps_log_after_start() {
+        let m = LogMask::rebase(false);
+        assert!(m.has(LogAction::Log));
+        assert!(!m.has(LogAction::RebasePick));
+        assert!(LogMask::rebase(true).has(LogAction::RebasePick));
+    }
+
+    fn rebase_input(selected: Vec<MenuCommit>) -> LogMenuInput {
+        LogMenuInput {
+            mask: LogMask::rebase(true),
+            ..input(selected)
+        }
+    }
+
+    #[test]
+    fn started_row_hides_rebase_actions() {
+        let mut inp = rebase_input(vec![commit("abcdef0123", 1)]);
+        inp.rebase_row_started = true;
+        let l = labels(&build(&inp));
+        assert_eq!(l[0], "Compare with working tree");
+        assert!(
+            !l.iter()
+                .any(|x| ["Pick", "Edit", "Skip"].contains(&x.as_str()))
+        );
+        assert!(!l.iter().any(|x| x.starts_with("Squash")));
+    }
+
+    #[test]
+    fn rebase_list_single_row() {
+        let l = labels(&build(&rebase_input(vec![commit("abcdef0123", 1)])));
+        assert_eq!(
+            l,
+            [
+                "Pick",
+                "Squash (with commit below)",
+                "Edit",
+                "Skip",
+                "---",
+                "Compare with working tree",
+                "Show changes as unified diff",
+                "Compare with previous revision",
+                "---",
+                "Show log...",
+                "Browse repository",
+                "Create Branch at this version...",
+                "Create Tag at this version...",
+                "Export this version...",
+                "Edit Notes",
+                "---",
+                "Format Patch...",
+                "---",
+                "[Copy to clipboard: Full data, Full commit data without changed paths, SHA-1, Authors (full), Author names, Author email addresses, Subjects, Messages]",
+                "Search log messages...",
+                "Show branches this commit is on",
+            ]
+        );
+    }
+
+    #[test]
+    fn rebase_list_merge_row_has_parent_submenus() {
+        let l = labels(&build(&rebase_input(vec![commit("abcdef0123", 2)])));
+        assert!(
+            !l.iter().any(|x| x.starts_with("Squash")),
+            "a merge is not squashed in rebase mode"
+        );
+        assert!(l.iter().any(|x| x.starts_with(
+            "[Unified diff with: All Parents, Only Merged Files, Show extra changes after merge, Parent 1:"
+        )));
+        assert!(l.iter().any(|x| x.starts_with(
+            "[Compare with previous revision: Parent 1: \"parent subject\" (p1aaaaaa), Parent 2:"
+        )));
+        assert!(!l.iter().any(|x| x.contains("Revert")));
+        // Cherry-pick mode squashes merges too.
+        let mut inp = rebase_input(vec![commit("abcdef0123", 2)]);
+        inp.cherry_pick_mode = true;
+        assert!(labels(&build(&inp)).contains(&"Squash (with commit below)".to_owned()));
+    }
+
+    #[test]
+    fn rebase_list_two_rows() {
+        let inp = LogMenuInput {
+            mask: LogMask::rebase(false),
+            ..input(vec![commit("aaaaaaaa11", 1), commit("bbbbbbbb22", 1)])
+        };
+        let l = labels(&build(&inp));
+        assert_eq!(
+            l,
+            [
+                "Compare revisions",
+                "Show changes as unified diff",
+                "Show log of bbbbbbbb..aaaaaaaa",
+                "Show log of aaaaaaaa..bbbbbbbb",
+                "Show log of bbbbbbbb...aaaaaaaa",
+                "Compare change sets",
+                "---",
+                "Format Patch...",
+                "---",
+                "Bisect start",
+                "---",
+                "[Copy to clipboard: Full data, Full commit data without changed paths, SHA-1, Authors (full), Author names, Author email addresses, Subjects, Messages]",
+                "Search log messages...",
+            ]
+        );
+        assert!(!l.iter().any(|x| x.starts_with("Cherry")));
     }
 
     #[test]

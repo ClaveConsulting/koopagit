@@ -40,6 +40,8 @@ export component RebaseDialog inherits KoopaWindow {
     in property <[RebaseRow]> rows;
     // The choose-commits stage: actions, order and options can be changed.
     in property <bool> editable: true;
+    // Pick / Squash / Edit / Skip can be changed: the Choose and Stopped stages.
+    in property <bool> actions-editable: true;
     in property <string> status-text;
     in property <float> progress;
     in property <string> continue-text: "Start Rebase";
@@ -81,6 +83,14 @@ export component RebaseDialog inherits KoopaWindow {
     callback skip();
     callback abort();
     callback notice-clicked(int);
+    // Scrolls the commit list so `row` is visible (the Find box).
+    public function scroll-to-row(row: int) {
+        if (row * Theme.row-height < -commit-view.content-y) {
+            commit-view.content-y = -row * Theme.row-height;
+        } else if ((row + 1) * Theme.row-height > -commit-view.content-y + commit-view.visible-height) {
+            commit-view.content-y = commit-view.visible-height - (row + 1) * Theme.row-height;
+        }
+    }
 
     title: root.dialog-title;
     preferred-width: 860px;
@@ -229,13 +239,14 @@ export component RebaseDialog inherits KoopaWindow {
                         }
                         if (e.text == Key.UpArrow) { root.key-step(-1, e.modifiers.shift); return accept; }
                         if (e.text == Key.DownArrow) { root.key-step(1, e.modifiers.shift); return accept; }
-                        if (!root.editable) { return reject; }
+                        if (!root.actions-editable) { return reject; }
                         if (e.text == " ") { root.set-action(4); return accept; }
                         let k = e.text.to-lowercase();
                         if (k == "p") { root.set-action(0); return accept; }
                         if (k == "s") { root.set-action(3); return accept; }
                         if (k == "q") { root.set-action(1); return accept; }
                         if (k == "e") { root.set-action(2); return accept; }
+                        if (!root.editable) { return reject; }
                         // Shift+U / Shift+D: to the top / bottom.
                         if (k == "u") { root.move-rows(-1, e.modifiers.shift); return accept; }
                         if (k == "d") { root.move-rows(1, e.modifiers.shift); return accept; }
@@ -258,7 +269,7 @@ export component RebaseDialog inherits KoopaWindow {
                                     HeaderCell { text: "Author"; width: 140px; }
                                 }
                             }
-                            ListView {
+                            commit-view := ListView {
                                 for row[i] in root.rows: Rectangle {
                                     height: Theme.row-height;
                                     RowBackground {
@@ -271,7 +282,7 @@ export component RebaseDialog inherits KoopaWindow {
                                         blocks() => { return root.menu-for(i); }
                                         chosen(id) => { root.menu-action(i, id); }
                                         TouchArea {
-                                            double-clicked => { if (root.editable) { root.set-action(4); } }
+                                            double-clicked => { if (root.actions-editable) { root.set-action(4); } }
                                             pointer-event(e) => {
                                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                                     commit-list.focus();

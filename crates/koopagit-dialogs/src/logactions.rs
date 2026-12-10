@@ -675,31 +675,7 @@ impl LogActions {
 
     /// One commit's clipboard fields; `extra` holds what `git` fetched.
     fn copy_commit(&self, e: &LogEntry, extra: Option<&CopyExtra>) -> CopyCommit {
-        let body = e
-            .message
-            .split_once('\n')
-            .map(|(_, b)| b.trim_start_matches('\n').to_owned())
-            .unwrap_or_default();
-        let extra = extra.cloned().unwrap_or_default();
-        let paths = if is_wc(e) { Vec::new() } else { extra.paths };
-        let (notes, tag_info) = (extra.notes, extra.tag_info);
-        let date = match &self.date {
-            Some(f) => f.format_local(e.author.time),
-            None => crate::format::short_datetime(e.author.time, e.author.offset),
-        };
-        CopyCommit {
-            id: e.id.clone(),
-            author_name: e.author.name.clone(),
-            author_email: e.author.email.clone(),
-            date,
-            subject: e.subject.clone(),
-            body,
-            notes,
-            tag_info,
-            paths,
-            refs: full_refs(e),
-            reflog_action: String::new(),
-        }
+        copy_commit(e, extra, self.date.as_ref())
     }
 
     /// Unified diff of a merge against all parents (`-m`), the combined diff
@@ -1165,6 +1141,61 @@ fn git_error_text(e: &koopagit_core::Error) -> String {
         }
         e => e.to_string(),
     }
+}
+
+/// One commit's clipboard fields (§2.4); `extra` holds what `git` fetched,
+/// `date` the Log's date format (`None`: the short local date and time).
+fn copy_commit(
+    e: &LogEntry,
+    extra: Option<&CopyExtra>,
+    date: Option<&crate::format::DateFormat>,
+) -> CopyCommit {
+    let body = e
+        .message
+        .split_once('\n')
+        .map(|(_, b)| b.trim_start_matches('\n').to_owned())
+        .unwrap_or_default();
+    let extra = extra.cloned().unwrap_or_default();
+    let paths = if is_wc(e) { Vec::new() } else { extra.paths };
+    let (notes, tag_info) = (extra.notes, extra.tag_info);
+    let date = match date {
+        Some(f) => f.format_local(e.author.time),
+        None => crate::format::short_datetime(e.author.time, e.author.offset),
+    };
+    CopyCommit {
+        id: e.id.clone(),
+        author_name: e.author.name.clone(),
+        author_email: e.author.email.clone(),
+        date,
+        subject: e.subject.clone(),
+        body,
+        notes,
+        tag_info,
+        paths,
+        refs: full_refs(e),
+        reflog_action: String::new(),
+    }
+}
+
+/// One commit in the §2.4 "Full data" clipboard form, with its changed
+/// paths, notes and tag text, read now (Blame's "Copy log to clipboard").
+pub fn full_copy_commit(workdir: &Path, e: &LogEntry) -> CopyCommit {
+    let needs = CopyNeeds::of(LogAction::CopyFull, false);
+    let tagged: Vec<String> = if e
+        .refs
+        .iter()
+        .any(|r| r.kind == koopagit_core::log::RefKind::Tag)
+    {
+        vec![e.id.clone()]
+    } else {
+        Vec::new()
+    };
+    let extra = if is_wc(e) {
+        HashMap::new()
+    } else {
+        fetch_copy_extra(workdir, std::slice::from_ref(&e.id), &tagged, needs)
+    };
+    copy_commit(e, extra.get(&e.id), None)
 }
 
 /// "Unified diff with" a merge's All Parents / Only Merged Files / extra

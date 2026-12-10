@@ -3971,6 +3971,7 @@ pub fn menu_input_for(
         rollup_possible: false,
         shift: false,
         reflog: false,
+        rebase_row_started: false,
     }
 }
 
