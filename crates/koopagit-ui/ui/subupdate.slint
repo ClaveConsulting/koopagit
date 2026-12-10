@@ -3,7 +3,7 @@ import { Button, CheckBox, GroupBox, ListView, VerticalBox, HorizontalBox } from
 import { TriCheck } from "remote_widgets.slint";
 import { RefCheckRow } from "refbrowse.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 
 export component SubmoduleUpdateDialog inherits KoopaWindow {
@@ -34,7 +34,9 @@ export component SubmoduleUpdateDialog inherits KoopaWindow {
     min-height: 340px;
 
     forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_SUBMODULE_UPDATE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok-enabled: root.ok-enabled;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
@@ -121,6 +123,7 @@ export component SubmoduleUpdateDialog inherits KoopaWindow {
                         spacing: 6px;
                         Button { text: "OK"; primary: true; enabled: root.ok-enabled; clicked => { root.ok(); } }
                         Button { text: "Cancel"; clicked => { root.cancel(); } }
+                        HelpButton { topic: root.help-topic; }
                     }
                 }
             }
