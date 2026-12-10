@@ -1,11 +1,11 @@
 //! `/command:log` — `CLogDlg` ("Log Messages").
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use koopagit_core::Repo;
@@ -25,9 +25,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::filelist::{self, Item};
-use crate::filelist_actions::{
-    FileListEnv, FileListHandler, FileListHost, FileListMenu, LateRefresh,
-};
+use crate::filelist_actions::{FileListEnv, FileListHandler, FileListHost, FileListMenu};
 use crate::filelist_menu::PopMask;
 use crate::log_menu::{self, LogAction, LogMask, LogMenuInput, MenuCommit, MenuRef};
 use crate::logactions::{self, LogActions, full_refs, is_wc};
@@ -253,21 +251,65 @@ struct Extra {
 /// How long typing in the filter box waits before filtering (`LOGFILTER_TIMER`).
 const FILTER_DELAY_MS: u64 = 1000;
 
+/// The most commit ids "Selection History" keeps; the oldest goes first.
+const SELECTION_HISTORY_MAX: usize = 1000;
+
 /// Commits per paths/notes `git` run: the most output held at once.
 const EXTRA_CHUNK: usize = 1000;
 
-/// Loads changed paths and notes for `ids`, [`EXTRA_CHUNK`] commits per run.
-fn load_extra(workdir: &Path, ids: &[String]) -> HashMap<String, Extra> {
-    load_extra_in(workdir, ids, EXTRA_CHUNK)
+/// One Statistics run: the list as it was when Statistics was clicked.
+struct StatsWork {
+    entries: Arc<Vec<LogEntry>>,
+    visible: Vec<usize>,
+    workdir: PathBuf,
 }
 
-fn load_extra_in(workdir: &Path, ids: &[String], chunk: usize) -> HashMap<String, Extra> {
-    let mut out = HashMap::new();
-    for part in ids.chunks(chunk) {
-        let part: Vec<&str> = part.iter().map(String::as_str).collect();
-        out.extend(load_extra_chunk(workdir, &part));
+#[derive(Debug, PartialEq)]
+enum StatsMsg {
+    /// `done` of `total` commits have their changed paths read.
+    Progress {
+        done: usize,
+        total: usize,
+    },
+    Done(logtools::Statistics),
+}
+
+/// Collects the changed paths of the visible commits, `chunk` per `git`
+/// run, then computes the statistics. Stops without a word when stale.
+fn stats_work(
+    req: StatsWork,
+    is_stale: &dyn Fn() -> bool,
+    send: &mut dyn FnMut(StatsMsg),
+    chunk: usize,
+) {
+    let rows: Vec<&LogEntry> = req
+        .visible
+        .iter()
+        .filter_map(|&i| req.entries.get(i))
+        .filter(|e| !is_wc(e))
+        .collect();
+    let total = rows.len();
+    let mut files: HashSet<Box<str>> = HashSet::new();
+    let mut done = 0;
+    for part in rows.chunks(chunk.max(1)) {
+        if is_stale() {
+            return;
+        }
+        let ids: Vec<&str> = part.iter().map(|e| e.id.as_str()).collect();
+        let extra = load_extra_chunk(&req.workdir, &ids);
+        for line in extra.values().flat_map(|x| x.paths.lines()) {
+            if !files.contains(line) {
+                files.insert(line.into());
+            }
+        }
+        drop(extra);
+        done += part.len();
+        send(StatsMsg::Progress { done, total });
     }
-    out
+    if is_stale() {
+        return;
+    }
+    send(StatsMsg::Done(logtools::statistics(&rows, files.len())));
 }
 
 /// Loads changed paths and notes for `ids` with one `git log --no-walk --stdin`;
@@ -571,15 +613,41 @@ impl FileListHandler for LogFilesRoute {
     }
 }
 
-/// Rows whose selected flag differs between two selections.
-fn changed_rows(old: &Selection, new: &Selection) -> Vec<usize> {
-    let mut rows: Vec<usize> = old
+/// The selected rows [`revision_pair`] reads, in list order: the
+/// working-tree row (always the first row), the first two selected commits
+/// and the last one. At most four, whatever the selection's size.
+fn compact_picked<'a>(
+    sel: &Selection,
+    entry: impl Fn(usize) -> Option<&'a LogEntry>,
+) -> Vec<Picked> {
+    let mut rows: Vec<usize> = Vec::with_capacity(4);
+    let mut commits = 0;
+    for r in sel.rows() {
+        if commits == 2 {
+            break;
+        }
+        let Some(e) = entry(r) else { continue };
+        if !is_wc(e) {
+            commits += 1;
+        }
+        rows.push(r);
+    }
+    if let Some(last) = sel
         .rows()
-        .filter(|r| !new.contains(*r))
-        .chain(new.rows().filter(|r| !old.contains(*r)))
-        .collect();
-    rows.sort_unstable();
-    rows
+        .rev()
+        .find(|&r| entry(r).is_some_and(|e| !is_wc(e)))
+        && !rows.contains(&last)
+    {
+        rows.push(last);
+    }
+    rows.into_iter()
+        .filter_map(entry)
+        .map(|e| Picked {
+            id: e.id.clone(),
+            parent: e.parents.first().cloned(),
+            wc: is_wc(e),
+        })
+        .collect()
 }
 
 /// The selected commits whose files and diff to show.
@@ -937,8 +1005,10 @@ struct State {
     sel: Selection,
     /// The selection the row flags show (only changed rows are updated).
     shown: Selection,
-    /// Visible rows visited, for "Selection History" jumps.
-    history: Vec<usize>,
+    /// Commit ids visited, oldest first, for "Selection History" jumps; the
+    /// working-tree row is its id, the empty string. Kept across filters and
+    /// reloads, at most [`SELECTION_HISTORY_MAX`].
+    history: VecDeque<String>,
     mode: RefMode,
     repo_state: RepoState,
     highlight: Option<String>,
@@ -970,6 +1040,9 @@ struct Setup {
     bare: bool,
     file_log: Option<PathBuf>,
 }
+
+/// A refresh bound after the closures that call it, held weakly.
+type WeakRefresh = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
 
 /// Saves the Log's settings once its window has closed.
 type Finish = Box<dyn FnOnce(&LogDialog)>;
@@ -1152,7 +1225,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         changes: None,
         sel: Selection::default(),
         shown: Selection::default(),
-        history: Vec::new(),
+        history: VecDeque::new(),
         mode,
         repo_state: repo.state(),
         // `/rev` may be any revision expression; select the commit it names.
@@ -1183,7 +1256,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     // Changed-files pane: file-list context menu with the LogDlg mask. Its
     // refresh re-reads the files of the selected commit (bound below, once
     // `show_selection` exists).
-    let files_refresh: LateRefresh = Rc::default();
+    // Holds `show_selection` weakly: it holds the file list, which holds
+    // this, so a strong reference would keep the Log alive forever.
+    let files_refresh: WeakRefresh = Rc::default();
     let files_menu = {
         let state = state.clone();
         let files_refresh = files_refresh.clone();
@@ -1211,7 +1286,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 }),
                 model: files_model.clone(),
                 refresh: Box::new(move || {
-                    let f = files_refresh.borrow().clone();
+                    let f = files_refresh.borrow().as_ref().and_then(Weak::upgrade);
                     if let Some(f) = f {
                         f();
                     }
@@ -1237,7 +1312,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     {
         let files_refresh = files_refresh.clone();
         changes_menu.set_reload(Rc::new(move || {
-            let f = files_refresh.borrow().clone();
+            let f = files_refresh.borrow().as_ref().and_then(Weak::upgrade);
             if let Some(f) = f {
                 f();
             }
@@ -1433,7 +1508,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 // the new selection again, keeping the picked file (by path)
                 // and the current options. A file request built from the old
                 // pair would supersede it and leave the old files showing.
-                let reload = files_refresh.borrow().clone();
+                let reload = files_refresh.borrow().as_ref().and_then(Weak::upgrade);
                 if let Some(reload) = reload {
                     reload();
                 }
@@ -1461,8 +1536,14 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         })
     };
     {
-        let show_file = show_file.clone();
-        files_menu.set_on_current(move |current| show_file(current));
+        // Weak: `show_file` holds the selection worker, whose results hold
+        // the file list. The diff pane's options callback keeps it alive.
+        let show_file = Rc::downgrade(&show_file);
+        files_menu.set_on_current(move |current| {
+            if let Some(show_file) = show_file.upgrade() {
+                show_file(current);
+            }
+        });
     }
     {
         // The pane toolbar's whitespace/case choices: diff the file again.
@@ -1508,7 +1589,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let trace = Trace::start("log select");
             let changed = {
                 let mut st = state.borrow_mut();
-                let changed = changed_rows(&st.shown, &st.sel);
+                let changed = st.shown.changed_rows(&st.sel);
                 st.shown = st.sel.clone();
                 changed
             };
@@ -1519,10 +1600,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let mut st = state.borrow_mut();
             let current = st.sel.current();
             d.set_current_row(current.map_or(-1, |c| c as i32));
-            if let Some(c) = current
-                && st.history.last() != Some(&c)
+            if let Some(id) = current.and_then(|c| st.entry(c)).map(|e| e.id.clone())
+                && st.history.back() != Some(&id)
             {
-                st.history.push(c);
+                if st.history.len() >= SELECTION_HISTORY_MAX {
+                    st.history.pop_front();
+                }
+                st.history.push_back(id);
             }
             let Some(e) = current.and_then(|c| st.entry(c).cloned()) else {
                 d.set_details("".into());
@@ -1543,16 +1627,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             // Notes arrive with the files.
             d.set_details(details_text(&e, relative, None).into());
             trace.stage("selection");
-            let picked: Vec<Picked> = st
-                .sel
-                .rows()
-                .filter_map(|r| st.entry(r))
-                .map(|e| Picked {
-                    id: e.id.clone(),
-                    parent: e.parents.first().cloned(),
-                    wc: is_wc(e),
-                })
-                .collect();
+            let picked = compact_picked(&st.sel, |r| st.entry(r));
             let keep_file = files_menu
                 .current_row()
                 .and_then(|i| st.files.get(i))
@@ -1571,7 +1646,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             worker.submit(LogWork::Selection(req));
         })
     };
-    *files_refresh.borrow_mut() = Some(show_selection.clone());
+    {
+        let refresh: Rc<dyn Fn()> = show_selection.clone();
+        *files_refresh.borrow_mut() = Some(Rc::downgrade(&refresh));
+    }
 
     // Installs the visible entries of history load `load`: a pending load
     // becomes the current one first; a result for any other load is
@@ -1860,6 +1938,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             })
         },
         reflog: false,
+        copy_generation: Rc::default(),
     });
 
     {
@@ -2112,41 +2191,49 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         });
     }
 
-    // Ref label menu (LogDlg.cpp:1368-1456).
+    // Ref label menu (LogDlg.cpp:1368-1456), built once per open: the menu
+    // asks for its model once per block.
+    let ref_menu_cache = Rc::new(MenuCache::default());
+    {
+        let ref_menu_cache = ref_menu_cache.clone();
+        dlg.on_ref_menu_opening(move || ref_menu_cache.invalidate());
+    }
     {
         let ref_history = ref_history.clone();
         let workdir = workdir.clone();
         dlg.on_ref_menu(move || {
-            let fetch_head = Git::new(&workdir)
-                .output(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
-                .is_ok_and(|o| o.success());
-            let branch = Repo::discover_including_bare(&workdir)
-                .ok()
-                .and_then(|r| r.current_branch().ok().flatten());
-            let mut m = Menu::new();
-            m.raw(1, "Browse References", true);
-            m.raw(
-                2,
-                match &branch {
-                    Some(b) => format!("HEAD -> \"{b}\""),
-                    None => "HEAD".to_owned(),
-                },
-                true,
-            );
-            m.raw(3, "FETCH_HEAD", fetch_head);
-            m.raw(4, "All", true);
-            m.raw(5, "All basic refs", true);
-            m.raw(6, "All local branches", true);
-            m.sep();
-            for (k, h) in ref_history.borrow().iter().enumerate() {
-                let label = if h.chars().count() > 150 {
-                    format!("{}...", h.chars().take(150).collect::<String>())
-                } else {
-                    h.clone()
-                };
-                m.raw(7 + k as i32, label, true);
-            }
-            to_model(&m.finish())
+            ref_menu_cache.get(0, || {
+                let fetch_head = Git::new(&workdir)
+                    .output(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
+                    .is_ok_and(|o| o.success());
+                let branch = Repo::discover_including_bare(&workdir)
+                    .ok()
+                    .and_then(|r| r.current_branch().ok().flatten());
+                let mut m = Menu::new();
+                m.raw(1, "Browse References", true);
+                m.raw(
+                    2,
+                    match &branch {
+                        Some(b) => format!("HEAD -> \"{b}\""),
+                        None => "HEAD".to_owned(),
+                    },
+                    true,
+                );
+                m.raw(3, "FETCH_HEAD", fetch_head);
+                m.raw(4, "All", true);
+                m.raw(5, "All basic refs", true);
+                m.raw(6, "All local branches", true);
+                m.sep();
+                for (k, h) in ref_history.borrow().iter().enumerate() {
+                    let label = if h.chars().count() > 150 {
+                        format!("{}...", h.chars().take(150).collect::<String>())
+                    } else {
+                        h.clone()
+                    };
+                    m.raw(7 + k as i32, label, true);
+                }
+                m.finish()
+            })
         });
     }
     // Switches the shown refs; a single range goes into the ref history.
@@ -2332,6 +2419,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let target = {
                 let st = state.borrow();
                 let Some(cur) = st.sel.current() else { return };
+                if cur >= st.visible.len() {
+                    return;
+                }
                 let rows: Vec<&LogEntry> = st.visible.iter().map(|&i| &st.entries[i]).collect();
                 if !text.is_empty() && kind <= 1 {
                     // Email jumps with text: search for that text instead.
@@ -2349,7 +2439,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         (cur + 1..rows.len()).find(|&i| hit(rows[i]))
                     }
                 } else {
-                    let hist: Vec<usize> = st.history.clone();
+                    let hist: Vec<&str> = st.history.iter().map(String::as_str).collect();
                     logtools::jump(&rows, cur, kind, up, &hist)
                 }
             };
@@ -2378,29 +2468,58 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         });
     }
 
-    // Statistics.
+    // Statistics: the changed paths are read on a worker, with progress in
+    // the status line. Closing the Log drops the worker and its request.
     {
+        let stats_worker: Rc<LatestWorker<StatsWork>> = {
+            let weak = dlg.as_weak();
+            let workdir = workdir.clone();
+            Rc::new(LatestWorker::spawn(
+                || (),
+                |_: &mut (), req: StatsWork, emit: &Emit<StatsMsg>| {
+                    stats_work(req, &|| emit.is_stale(), &mut |m| emit.send(m), EXTRA_CHUNK)
+                },
+                move |msg: StatsMsg| {
+                    let Some(d) = weak.upgrade() else { return };
+                    match msg {
+                        StatsMsg::Progress { done, total } => d.set_statistics_progress(
+                            format!("Collecting statistics... {done} of {total} commits").into(),
+                        ),
+                        StatsMsg::Done(s) => {
+                            d.set_statistics_progress("".into());
+                            if let Err(e) = show_statistics(&workdir, &s) {
+                                eprintln!("koopagit: {e}");
+                            }
+                        }
+                    }
+                },
+            ))
+        };
         let state = state.clone();
         let workdir = workdir.clone();
+        let weak = dlg.as_weak();
         dlg.on_statistics(move || {
-            let (entries, ids): (Vec<LogEntry>, Vec<String>) = {
-                let st = state.borrow();
-                let entries: Vec<LogEntry> = st
-                    .visible
-                    .iter()
-                    .map(|&i| st.entries[i].clone())
-                    .filter(|e| !is_wc(e))
-                    .collect();
-                let ids = entries.iter().map(|e| e.id.clone()).collect();
-                (entries, ids)
-            };
-            let extra = load_extra(&workdir, &ids);
-            let files: HashSet<&str> = extra.values().flat_map(|x| x.paths.lines()).collect();
-            let refs: Vec<&LogEntry> = entries.iter().collect();
-            let s = logtools::statistics(&refs, files.len());
-            if let Err(e) = show_statistics(&workdir, &s) {
-                eprintln!("koopagit: {e}");
+            let Some(d) = weak.upgrade() else { return };
+            if !d.get_statistics_progress().is_empty() {
+                return;
             }
+            let req = {
+                let st = state.borrow();
+                StatsWork {
+                    entries: st.entries.clone(),
+                    visible: st.visible.clone(),
+                    workdir: workdir.clone(),
+                }
+            };
+            let total = req
+                .visible
+                .iter()
+                .filter(|&&i| req.entries.get(i).is_some_and(|e| !is_wc(e)))
+                .count();
+            d.set_statistics_progress(
+                format!("Collecting statistics... 0 of {total} commits").into(),
+            );
+            stats_worker.submit(req);
         });
     }
     {
@@ -2490,15 +2609,28 @@ pub fn menu_input_for(
     rs: &RepoState,
     mask: LogMask,
 ) -> LogMenuInput {
-    let ids: HashMap<&str, &LogEntry> = rows
-        .iter()
-        .filter(|e| !is_wc(e))
-        .map(|e| (e.id.as_str(), *e))
-        .collect();
     let picked: Vec<usize> = sel.to_vec();
-    let selected: Vec<MenuCommit> = picked
+    let chosen: Vec<&LogEntry> = picked
         .iter()
-        .filter_map(|&r| rows.get(r))
+        .filter_map(|&r| rows.get(r).copied())
+        .collect();
+    // The subjects of the selected commits' parents, from one pass over the
+    // rows that stops once every parent is found.
+    let wanted: HashSet<&str> = chosen
+        .iter()
+        .flat_map(|e| e.parents.iter().map(String::as_str))
+        .collect();
+    let mut subjects: HashMap<&str, &str> = HashMap::with_capacity(wanted.len());
+    for e in rows {
+        if subjects.len() == wanted.len() {
+            break;
+        }
+        if !is_wc(e) && wanted.contains(e.id.as_str()) {
+            subjects.entry(e.id.as_str()).or_insert(e.subject.as_str());
+        }
+    }
+    let selected: Vec<MenuCommit> = chosen
+        .iter()
         .map(|e| MenuCommit {
             id: e.id.clone(),
             parent_labels: e
@@ -2506,10 +2638,7 @@ pub fn menu_input_for(
                 .iter()
                 .enumerate()
                 .map(|(k, p)| {
-                    let subject = ids
-                        .get(p.as_str())
-                        .map(|e| e.subject.as_str())
-                        .unwrap_or("");
+                    let subject = subjects.get(p.as_str()).copied().unwrap_or("");
                     log_menu::parent_label(k + 1, subject, p)
                 })
                 .collect(),
@@ -2521,7 +2650,8 @@ pub fn menu_input_for(
             rolled_up: false,
         })
         .collect();
-    let parent_of: HashMap<&str, &str> = rows
+    // `combine_ok` only asks about selected ids.
+    let parent_of: HashMap<&str, &str> = chosen
         .iter()
         .filter_map(|e| e.parents.first().map(|p| (e.id.as_str(), p.as_str())))
         .collect();
@@ -2679,6 +2809,177 @@ mod tests {
         }
     }
 
+    /// Rows: the working tree, then h, h1 .. h6 on one first-parent chain.
+    fn chain_rows() -> Vec<LogEntry> {
+        let mut rows = vec![wc_entry("h", "A", "a@example.com")];
+        let ids = ["h", "h1", "h2", "h3", "h4", "h5", "h6"];
+        for (k, id) in ids.iter().enumerate() {
+            let parents: Vec<&str> = ids.get(k + 1).into_iter().copied().collect();
+            rows.push(commit(id, &parents, Vec::new()));
+        }
+        rows
+    }
+
+    #[test]
+    fn compact_picked_gives_the_same_pair() {
+        let rows = chain_rows();
+        let full = |sel: &Selection| -> Vec<Picked> {
+            sel.rows()
+                .filter_map(|r| rows.get(r))
+                .map(|e| Picked {
+                    id: e.id.clone(),
+                    parent: e.parents.first().cloned(),
+                    wc: is_wc(e),
+                })
+                .collect()
+        };
+        let mut checked = 0;
+        for mask in 0u32..(1 << rows.len()) {
+            if mask.count_ones() > 6 {
+                continue;
+            }
+            for toggled in [false, true] {
+                let mut sel = Selection::default();
+                for r in (0..rows.len()).filter(|r| mask & (1 << r) != 0) {
+                    sel.click(
+                        r,
+                        Mods {
+                            toggle: true,
+                            range: false,
+                        },
+                    );
+                }
+                let (a, b) = (full(&sel), compact_picked(&sel, |r| rows.get(r)));
+                assert!(b.len() <= 4);
+                for head in [None, Some("h")] {
+                    assert_eq!(
+                        revision_pair(&a, toggled, sel.is_contiguous(), head),
+                        revision_pair(&b, toggled, sel.is_contiguous(), head),
+                        "rows {mask:b}"
+                    );
+                }
+                assert_eq!(
+                    matches!(a.as_slice(), [p] if p.wc),
+                    matches!(b.as_slice(), [p] if p.wc)
+                );
+                assert_eq!(
+                    matches!(a.as_slice(), [p] if !p.wc),
+                    matches!(b.as_slice(), [p] if !p.wc)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 200);
+    }
+
+    /// Today's map-based parent labels and `combine_ok`.
+    fn menu_reference(
+        rows: &[&LogEntry],
+        sel: &Selection,
+        head: Option<&str>,
+    ) -> (Vec<Vec<String>>, bool) {
+        let ids: HashMap<&str, &LogEntry> = rows
+            .iter()
+            .filter(|e| !is_wc(e))
+            .map(|e| (e.id.as_str(), *e))
+            .collect();
+        let selected: Vec<&LogEntry> = sel.rows().filter_map(|r| rows.get(r).copied()).collect();
+        let labels = selected
+            .iter()
+            .map(|e| {
+                e.parents
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| {
+                        let subject = ids
+                            .get(p.as_str())
+                            .map(|e| e.subject.as_str())
+                            .unwrap_or("");
+                        log_menu::parent_label(k + 1, subject, p)
+                    })
+                    .collect()
+            })
+            .collect();
+        let parent_of: HashMap<&str, &str> = rows
+            .iter()
+            .filter_map(|e| e.parents.first().map(|p| (e.id.as_str(), p.as_str())))
+            .collect();
+        let sel_ids: Vec<&str> = selected.iter().map(|e| e.id.as_str()).collect();
+        let ok = head.is_some_and(|h| logtools::combine_ok(&sel_ids, &parent_of, h));
+        (labels, ok)
+    }
+
+    #[test]
+    fn menu_input_matches_the_map_based_labels() {
+        let rows = chain_rows();
+        let refs: Vec<&LogEntry> = rows.iter().collect();
+        let sel = |rs: &[usize]| {
+            let mut s = Selection::default();
+            for &r in rs {
+                s.click(
+                    r,
+                    Mods {
+                        toggle: true,
+                        range: false,
+                    },
+                );
+            }
+            s
+        };
+        let cases = [
+            sel(&[1, 2, 3]), // HEAD, HEAD~1, HEAD~2: combinable
+            sel(&[2, 4]),    // parents visible
+            sel(&[7]),       // root commit: no parent
+            sel(&[0, 1]),    // working tree and HEAD
+            sel(&[1, 3]),
+        ];
+        for s in &cases {
+            let inp = menu_input_for(
+                &refs,
+                s,
+                Some("h"),
+                &RepoState::default(),
+                LogMask::default_log(),
+            );
+            let labels: Vec<Vec<String>> = inp
+                .selected
+                .iter()
+                .map(|c| c.parent_labels.clone())
+                .collect();
+            assert_eq!(
+                (labels, inp.combine_ok),
+                menu_reference(&refs, s, Some("h"))
+            );
+        }
+        // A parent that is not in the list.
+        let short: Vec<&LogEntry> = refs[..3].to_vec();
+        let s = sel(&[2]);
+        let inp = menu_input_for(
+            &short,
+            &s,
+            Some("h"),
+            &RepoState::default(),
+            LogMask::default_log(),
+        );
+        let labels: Vec<Vec<String>> = inp
+            .selected
+            .iter()
+            .map(|c| c.parent_labels.clone())
+            .collect();
+        assert_eq!(
+            (labels, inp.combine_ok),
+            menu_reference(&short, &s, Some("h"))
+        );
+        let inp = menu_input_for(
+            &refs,
+            &cases[0],
+            Some("h"),
+            &RepoState::default(),
+            LogMask::default_log(),
+        );
+        assert!(inp.combine_ok);
+    }
+
     #[test]
     fn log_rows_are_built_on_demand_from_the_state() {
         let head = "b".repeat(40);
@@ -2726,7 +3027,7 @@ mod tests {
             changes: None,
             sel: Selection::default(),
             shown: Selection::default(),
-            history: Vec::new(),
+            history: VecDeque::new(),
             mode: RefMode::Head,
             repo_state: RepoState::default(),
             highlight: None,
@@ -2777,25 +3078,6 @@ mod tests {
         assert_eq!(r.sha, "aaaaaaaa");
         assert_eq!(r.graph.row_count(), 0);
         assert_eq!(r.lanes, 0);
-    }
-
-    #[test]
-    fn changed_rows_is_the_symmetric_difference() {
-        let sel = |rows: &[usize]| {
-            let mut s = Selection::default();
-            for &r in rows {
-                s.click(
-                    r,
-                    Mods {
-                        toggle: true,
-                        range: false,
-                    },
-                );
-            }
-            s
-        };
-        assert_eq!(changed_rows(&sel(&[1, 2, 3]), &sel(&[2, 3, 4])), [1, 4]);
-        assert!(changed_rows(&sel(&[5]), &sel(&[5])).is_empty());
     }
 
     #[test]
@@ -2902,14 +3184,41 @@ mod tests {
     }
 
     #[test]
-    fn extra_loader_covers_every_chunk() {
-        let (dir, ids) = repo_with_commits(5);
-        let extra = load_extra_in(dir.path(), &ids, 2);
-        assert_eq!(extra.len(), 5);
-        for (i, id) in ids.iter().enumerate() {
-            assert_eq!(&*extra[id].paths, format!("f{}.txt", 4 - i));
+    fn statistics_worker_reports_progress_and_the_result() {
+        let (dir, ids) = repo_with_commits(3);
+        // The working-tree row first, as the Log lists it.
+        let mut entries = vec![wc_entry(&ids[0], "T", "t@x")];
+        for (k, id) in ids.iter().enumerate() {
+            let parents: Vec<&str> = ids.get(k + 1).into_iter().map(String::as_str).collect();
+            entries.push(commit(id, &parents, Vec::new()));
         }
-        assert_eq!(load_extra(dir.path(), &ids).len(), 5);
+        let entries = Arc::new(entries);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let files: HashSet<String> = load_extra_chunk(dir.path(), &refs)
+            .values()
+            .flat_map(|x| x.paths.lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        let rows: Vec<&LogEntry> = entries[1..].iter().collect();
+        let expected = logtools::statistics(&rows, files.len());
+        assert_eq!(expected.files_changed, 3);
+        let req = || StatsWork {
+            entries: entries.clone(),
+            visible: (0..entries.len()).collect(),
+            workdir: dir.path().to_owned(),
+        };
+        let mut sent = Vec::new();
+        stats_work(req(), &|| false, &mut |m| sent.push(m), 2);
+        assert_eq!(
+            sent,
+            [
+                StatsMsg::Progress { done: 2, total: 3 },
+                StatsMsg::Progress { done: 3, total: 3 },
+                StatsMsg::Done(expected),
+            ]
+        );
+        let mut sent = Vec::new();
+        stats_work(req(), &|| true, &mut |m| sent.push(m), 2);
+        assert!(sent.is_empty(), "a stale request sends nothing");
     }
 
     fn extra(paths: &str, notes: &str) -> Extra {

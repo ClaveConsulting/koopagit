@@ -11,47 +11,54 @@ use slint::platform::{Key, WindowEvent};
 pub use slint::platform::Key as K;
 
 /// Runs the event loop until `done` holds (or ten seconds pass), then returns
-/// whether it holds. Asks the loop to quit exactly once: the testing backend
-/// keeps quit requests queued, so a second one would end the next
-/// `run_event_loop` call at once. Panics if the loop ends early anyway.
+/// whether it holds. The loop runs at least once.
 pub fn spin_until(done: impl Fn() -> bool + 'static) -> bool {
     const TIMEOUT: Duration = Duration::from_secs(10);
     let start = Instant::now();
     let done = Rc::new(done);
-    let quit_requested = Rc::new(Cell::new(false));
-    let timer = slint::Timer::default();
-    {
+    let stop = {
         let done = done.clone();
-        let quit_requested = quit_requested.clone();
-        timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(5),
-            move || {
-                if quit_requested.get() {
-                    return;
-                }
-                if done() || start.elapsed() > TIMEOUT {
-                    quit_requested.set(true);
-                    let _ = slint::quit_event_loop();
-                }
-            },
-        );
-    }
-    slint::run_event_loop().unwrap();
-    let held = done();
-    assert!(
-        held || start.elapsed() >= TIMEOUT,
-        "the event loop quit before the condition held or the timeout ran out"
-    );
-    held
+        move || done() || start.elapsed() > TIMEOUT
+    };
+    run_until(stop);
+    done()
 }
 
 /// Runs the event loop for `ms` milliseconds so queued work can finish.
 pub fn settle_for(ms: u64) {
-    slint::Timer::single_shot(Duration::from_millis(ms), || {
-        let _ = slint::quit_event_loop();
-    });
-    slint::run_event_loop().unwrap();
+    let start = Instant::now();
+    run_until(move || start.elapsed() >= Duration::from_millis(ms));
+}
+
+/// Runs the event loop until `stop` holds, checking it every 5 ms. Each run
+/// asks the loop to quit once. Hiding the last window queues a quit too, and
+/// the testing backend keeps quit requests queued, so a run can end early or
+/// leave a quit that ends the next run at once. A run that ends before `stop`
+/// holds is started again.
+fn run_until(stop: impl Fn() -> bool + 'static) {
+    let stop = Rc::new(stop);
+    loop {
+        let quit_requested = Rc::new(Cell::new(false));
+        let timer = slint::Timer::default();
+        {
+            let stop = stop.clone();
+            let quit_requested = quit_requested.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(5),
+                move || {
+                    if !quit_requested.get() && stop() {
+                        quit_requested.set(true);
+                        let _ = slint::quit_event_loop();
+                    }
+                },
+            );
+        }
+        slint::run_event_loop().unwrap();
+        if stop() {
+            return;
+        }
+    }
 }
 
 /// Must run before the first window of a test thread is created.

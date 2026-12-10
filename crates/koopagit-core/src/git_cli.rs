@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use crate::{Error, Result};
@@ -212,6 +212,21 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
+        let out = self.output_bytes_with_input(args, input)?;
+        Ok(GitOutput {
+            code: out.status.code(),
+            stdout: decode(out.stdout),
+            stderr: decode(out.stderr),
+        })
+    }
+
+    /// Like [`Git::output_with_input`], with git's output as raw bytes, for
+    /// output that carries its own byte counts (`cat-file --batch`).
+    pub fn output_bytes_with_input<I, S>(&self, args: I, input: &[u8]) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
         let mut child = self
             .command(args)?
             .stdin(Stdio::piped())
@@ -229,11 +244,7 @@ impl Git {
             }
             child.wait_with_output()
         })?;
-        Ok(GitOutput {
-            code: out.status.code(),
-            stdout: decode(out.stdout),
-            stderr: decode(out.stderr),
-        })
+        Ok(out)
     }
 
     /// Runs `git <args>` and returns stdout, failing on a non-zero exit.

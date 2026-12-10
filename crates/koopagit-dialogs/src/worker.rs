@@ -17,6 +17,13 @@ thread_local! {
     static JOBS: RefCell<HashMap<u64, Box<dyn Any>>> = RefCell::new(HashMap::new());
 }
 
+/// The number of live [`LatestWorker`] result sinks on this thread, for
+/// tests that check a dialog releases its workers.
+#[doc(hidden)]
+pub fn live_sinks() -> usize {
+    SINKS.with(|s| s.borrow().len())
+}
+
 /// Runs `job` on a new thread, then `done` with its result on the UI thread.
 /// Call it on the UI thread. `done` should hold weak handles: it runs even
 /// when the window that started the job is gone.

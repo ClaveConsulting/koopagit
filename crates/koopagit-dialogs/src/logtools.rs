@@ -94,16 +94,34 @@ pub const JUMP_TYPES: [&str; 10] = [
 
 /// Finds the row to jump to from `current` (rows are `entries` in list order;
 /// "up" means towards row 0). Parent jumps go to that parent wherever it is;
-/// "(FF)" variants only follow the first-parent chain.
+/// "(FF)" variants only follow the first-parent chain. `history` holds the
+/// visited commit ids, oldest first; ids not in `entries` are skipped.
 pub fn jump(
     entries: &[&LogEntry],
     current: usize,
     kind: usize,
     up: bool,
-    history: &[usize],
+    history: &[&str],
 ) -> Option<usize> {
     let cur = entries.get(current)?;
-    let index_of = |id: &str| entries.iter().position(|e| e.id == id);
+    // The first row of each id, and of each first parent the first row
+    // whose first parent it is: what a `position` scan finds.
+    let index = || {
+        let mut m: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+        for (row, e) in entries.iter().enumerate() {
+            m.entry(e.id.as_str()).or_insert(row);
+        }
+        m
+    };
+    let child = || {
+        let mut m: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+        for (row, e) in entries.iter().enumerate() {
+            if let Some(p) = e.parents.first() {
+                m.entry(p.as_str()).or_insert(row);
+            }
+        }
+        m
+    };
     let has = |e: &LogEntry, k: RefKind| e.refs.iter().any(|r| r.kind == k);
     let is_branch = |e: &LogEntry| {
         e.refs.iter().any(|r| {
@@ -123,20 +141,20 @@ pub fn jump(
     let ff_scan = |pred: &dyn Fn(&LogEntry) -> bool| -> Option<usize> {
         if up {
             // Walk children along first parents towards newer commits.
-            let mut id = cur.id.clone();
+            let child = child();
+            let mut id = cur.id.as_str();
             loop {
-                let child = entries
-                    .iter()
-                    .position(|e| e.parents.first() == Some(&id))?;
-                if pred(entries[child]) {
-                    return Some(child);
+                let next = *child.get(id)?;
+                if pred(entries[next]) {
+                    return Some(next);
                 }
-                id = entries[child].id.clone();
+                id = entries[next].id.as_str();
             }
         } else {
+            let index = index();
             let mut e = *cur;
             loop {
-                let next = index_of(e.parents.first()?)?;
+                let next = *index.get(e.parents.first()?.as_str())?;
                 if pred(entries[next]) {
                     return Some(next);
                 }
@@ -148,19 +166,22 @@ pub fn jump(
         0 => scan(&|e| e.author.email == cur.author.email),
         1 => scan(&|e| e.committer.email == cur.committer.email),
         2 => scan(&|e| e.parents.len() > 1),
-        3 => index_of(cur.parents.first()?),
-        4 => index_of(cur.parents.get(1)?),
+        3 => index().get(cur.parents.first()?.as_str()).copied(),
+        4 => index().get(cur.parents.get(1)?.as_str()).copied(),
         5 => scan(&|e| has(e, RefKind::Tag)),
         6 => ff_scan(&|e| has(e, RefKind::Tag)),
         7 => scan(&is_branch),
         8 => ff_scan(&is_branch),
         9 => {
-            // Back through the selection history (up) or forward (down).
-            let pos = history.iter().rposition(|&r| r == current)?;
+            // Back through the selection history (up) or forward (down),
+            // to the first id still in the list.
+            let pos = history.iter().rposition(|&id| id == cur.id)?;
+            let index = index();
+            let found = |&id: &&str| index.get(id).copied();
             if up {
-                pos.checked_sub(1).map(|p| history[p])
+                history[..pos].iter().rev().find_map(found)
             } else {
-                history.get(pos + 1).copied()
+                history[pos + 1..].iter().find_map(found)
             }
         }
         _ => None,
@@ -321,8 +342,87 @@ mod tests {
             None,
             "a's first child chain: b, then c or f"
         );
-        assert_eq!(jump(&refs, 3, 9, true, &[0, 3]), Some(0));
-        assert_eq!(jump(&refs, 0, 9, false, &[0, 3]), Some(3));
+        assert_eq!(jump(&refs, 3, 9, true, &["m", "b"]), Some(0));
+        assert_eq!(jump(&refs, 0, 9, false, &["m", "b"]), Some(3));
+    }
+
+    /// One first-parent chain, newest first, each commit with a side parent
+    /// that is not in the list; labels on the newest and the oldest.
+    fn chain(n: usize, label: RefKind) -> Vec<LogEntry> {
+        let id = |i: usize| format!("c{i}");
+        (0..n)
+            .map(|i| {
+                let refs = if i == 0 || i + 1 == n {
+                    vec![RefLabel {
+                        kind: label,
+                        name: format!("r{i}"),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let parents: Vec<String> = if i + 1 == n {
+                    Vec::new()
+                } else {
+                    vec![id(i + 1), format!("side{i}")]
+                };
+                let p: Vec<&str> = parents.iter().map(String::as_str).collect();
+                e(&id(i), &p, "a@x", 0, refs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ff_jumps_on_a_long_chain() {
+        const N: usize = 50_000;
+        for (label, kind) in [(RefKind::Tag, 6), (RefKind::LocalBranch, 8)] {
+            let rows = chain(N, label);
+            let refs: Vec<&LogEntry> = rows.iter().collect();
+            assert_eq!(jump(&refs, 0, kind, false, &[]), Some(N - 1));
+            assert_eq!(jump(&refs, N - 1, kind, true, &[]), Some(0));
+        }
+    }
+
+    #[test]
+    fn ff_jumps_do_not_follow_second_parents() {
+        let tag = vec![RefLabel {
+            kind: RefKind::Tag,
+            name: "v1".into(),
+        }];
+        // m's second parent s is tagged; its first-parent chain has no tag.
+        let rows = [
+            e("m", &["b", "s"], "a@x", 30, vec![]),
+            e("s", &["a"], "a@x", 20, tag),
+            e("b", &["a"], "a@x", 10, vec![]),
+            e("a", &[], "a@x", 0, vec![]),
+        ];
+        let refs: Vec<&LogEntry> = rows.iter().collect();
+        assert_eq!(jump(&refs, 0, 6, false, &[]), None);
+    }
+
+    #[test]
+    fn selection_history_after_a_shorter_reload() {
+        let history = ["a", "b", "c", "d"];
+        let rows = [e("d", &[], "a@x", 0, vec![]), e("a", &[], "a@x", 0, vec![])];
+        let refs: Vec<&LogEntry> = rows.iter().collect();
+        assert_eq!(
+            jump(&refs, 0, 9, true, &history),
+            Some(1),
+            "up from d gives a"
+        );
+        assert_eq!(
+            jump(&refs, 1, 9, false, &history),
+            Some(0),
+            "down from a gives d"
+        );
+        let only_a = [e("a", &[], "a@x", 0, vec![])];
+        let refs: Vec<&LogEntry> = only_a.iter().collect();
+        assert_eq!(jump(&refs, 0, 9, true, &history), None);
+        assert_eq!(
+            jump(&refs, 5, 9, true, &history),
+            None,
+            "a row past the end"
+        );
+        assert_eq!(jump(&refs, 5, 6, false, &history), None);
     }
 
     #[test]
