@@ -7,6 +7,12 @@ Thin by design: every decision is made by the `koopagit-shell` helper.
   worker thread, so a slow helper never blocks Nautilus's main thread.
 - Clicking an item runs `koopagit-shell invoke <invoke...>`, which starts the
   launcher detached, so a crash or hang never affects Nautilus.
+- Nautilus's menu API carries no key state, so Shift and Ctrl are read from
+  GDK 4 (Nautilus 43+ runs GTK 4 in this process): Shift when the menu opens
+  shows the Shift-only entries (`--extended`), and the keys held at the click
+  pick `ctrlInvoke` / `shiftInvoke` over `invoke`. Where GDK cannot tell, the
+  menu is always extended (as upstream's Windows 11 menu) and a click runs
+  `invoke`.
 """
 
 import collections
@@ -18,7 +24,14 @@ import subprocess
 import time
 from urllib.parse import unquote_to_bytes, urlparse
 
+import gi
 from gi.repository import GLib, GObject, Nautilus
+
+try:
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk
+except (ImportError, ValueError):
+    Gdk = None
 
 HELPER = os.environ.get("KOOPAGIT_SHELL") or shutil.which("koopagit-shell") or "koopagit-shell"
 MENU_TIMEOUT = 5  # seconds; the menu runs on the main thread
@@ -148,9 +161,47 @@ def _invoke(args):
         pass
 
 
-def _activate(args):
-    """The "activate" handler of a menu item: runs the helper's invoke command."""
-    return lambda _item: _invoke(args)
+def _keys():
+    """(shift, ctrl) held now, or None when GDK cannot report the keyboard."""
+    if Gdk is None:
+        return None
+    try:
+        display = Gdk.Display.get_default()
+        seat = display.get_default_seat() if display is not None else None
+        keyboard = seat.get_keyboard() if seat is not None else None
+        if keyboard is None:
+            return None
+        state = keyboard.get_modifier_state()
+        return (
+            bool(state & Gdk.ModifierType.SHIFT_MASK),
+            bool(state & Gdk.ModifierType.CONTROL_MASK),
+        )
+    except Exception:  # noqa: BLE001 - any failure means "unknown"
+        return None
+
+
+def _extended_args():
+    """`--extended` when Shift is held, or always when the keys are unknown."""
+    keys = _keys()
+    return ["--extended"] if keys is None or keys[0] else []
+
+
+def _choose_invoke(node, keys):
+    """The invoke array of `node` for the keys held at the click: Ctrl first,
+    then Shift, else the default."""
+    if keys is not None:
+        shift, ctrl = keys
+        if ctrl and "ctrlInvoke" in node:
+            return node["ctrlInvoke"]
+        if shift and "shiftInvoke" in node:
+            return node["shiftInvoke"]
+    return node.get("invoke", [])
+
+
+def _activate(node):
+    """The "activate" handler of a menu item: runs the helper's invoke command
+    chosen by the keys held at the click."""
+    return lambda _item: _invoke(_choose_invoke(node, _keys()))
 
 
 class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoProvider):
@@ -220,7 +271,7 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
                     sub.append_item(child)
                 item.set_submenu(sub)
             else:
-                item.connect("activate", _activate(node.get("invoke", [])))
+                item.connect("activate", _activate(node))
             items.append(item)
         return items
 
@@ -248,10 +299,10 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
         paths = [p for p in (_local_path(f) for f in files) if p]
         if not paths or len(paths) != len(files):
             return []
-        return self._menu(["--stdin"], _path_list(paths))
+        return self._menu(_extended_args() + ["--stdin"], _path_list(paths))
 
     def get_background_items(self, folder):
         path = _local_path(folder)
         if not path:
             return []
-        return self._menu(["--background", path])
+        return self._menu(_extended_args() + ["--background", path])

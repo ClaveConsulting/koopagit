@@ -33,4 +33,6 @@ python3 -m unittest discover -s integrations/nautilus
 
 See `docs/divergences.md`: Nautilus shows emblems (several may stack, we add
 one) instead of overlay icons, has no menu separators, and the top-level vs
-"KoopaGit" submenu split follows the same `ContextMenuEntries` setting.
+"KoopaGit" submenu split follows the same `ContextMenuEntries` setting. Shift and Ctrl are read from GTK's keyboard
+state when the menu opens and when an entry is clicked; where GTK cannot report
+them, the menu always shows the Shift-only entries.
