@@ -131,6 +131,101 @@ pub fn expand_command(template: &str, vars: &[(&str, &str)], required: &[&str]) 
         .collect()
 }
 
+/// `GetMergeTempFile`: `<merged>.<KIND><ext>` next to the conflicted file
+/// (`a.txt` gives `a.txt.BASE.txt`, `Makefile` gives `Makefile.BASE`).
+pub fn merge_temp_path(merged_abs: &Path, kind: &str) -> PathBuf {
+    let ext = merged_abs
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    PathBuf::from(format!("{}.{kind}{ext}", merged_abs.to_string_lossy()))
+}
+
+/// `RemoveTempMergeFile`: deletes the BASE, LOCAL and REMOTE files of
+/// [`merge_temp_path`]; missing files are not an error.
+pub fn remove_merge_temp_files(merged_abs: &Path) {
+    for kind in ["BASE", "LOCAL", "REMOTE"] {
+        let _ = std::fs::remove_file(merge_temp_path(merged_abs, kind));
+    }
+}
+
+/// Which index stages a conflicted path has: 1 base, 2 mine, 3 theirs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConflictStages {
+    pub base: bool,
+    pub mine: bool,
+    pub theirs: bool,
+}
+
+impl ConflictStages {
+    /// A delete/modify conflict: one side has no stage (`ConflictEdit`).
+    pub fn is_delete_conflict(&self) -> bool {
+        !self.mine || !self.theirs
+    }
+}
+
+/// Reads the stages from `git ls-files -u -z -- <path>`: `\0`-separated
+/// entries of `<mode> <object> <stage>\t<path>`.
+pub fn parse_conflict_stages(ls_files_u_output: &str) -> ConflictStages {
+    let mut stages = ConflictStages::default();
+    for entry in ls_files_u_output.split('\0') {
+        let stage = entry
+            .split('\t')
+            .next()
+            .and_then(|meta| meta.split(' ').nth(2));
+        match stage {
+            Some("1") => stages.base = true,
+            Some("2") => stages.mine = true,
+            Some("3") => stages.theirs = true,
+            _ => {}
+        }
+    }
+    stages
+}
+
+/// What happens after an external merge tool exits (`StartExtMerge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterMerge {
+    /// Mark the file resolved (`git add -f`) without asking.
+    Resolve,
+    /// Ask "Was the merge of <file> successful?".
+    Ask,
+    /// Do nothing.
+    Leave,
+}
+
+/// `MergeBlockTrustBehavior`: 2 with a successful exit resolves, 1 asks,
+/// anything else leaves the file as it is. `exit_ok` is false for a non-zero
+/// exit code, a tool killed by a signal, or a failed wait.
+pub fn after_merge(block_trust: u32, exit_ok: bool) -> AfterMerge {
+    match block_trust {
+        2 if exit_ok => AfterMerge::Resolve,
+        1 => AfterMerge::Ask,
+        _ => AfterMerge::Leave,
+    }
+}
+
+/// `DescribeConflictFile`: the state of one side of a delete/modify conflict.
+pub fn conflict_side_state(present: bool, base: bool) -> &'static str {
+    match (present, base) {
+        (false, _) => "Deleted",
+        (true, true) => "Modified",
+        (true, false) => "Created",
+    }
+}
+
+/// `StartUnifiedDiffViewer`: the `DiffViewer` setting, with the `#` rule and
+/// the alternative switch. `Internal` means KoopaGitUDiff.
+pub fn pick_udiff_viewer(s: &Settings, alternative: bool) -> Tool {
+    resolve(s.string("DiffViewer", ""), alternative)
+}
+
+/// An external unified-diff viewer's command line: `%1` is the patch file,
+/// `%title` the title; ` %1` is appended when the template has no `%1`.
+pub fn expand_udiff_command(template: &str, patch: &str, title: &str) -> Vec<String> {
+    expand_command(template, &[("1", patch), ("title", title)], &["1"])
+}
+
 /// Temporary directory for extracted revisions.
 pub fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("koopagit");
@@ -191,12 +286,7 @@ impl Repo {
     /// the conflict does not have (no base in an add/add conflict) gives an
     /// empty file; any other failure removes it and returns [`Error::Extract`].
     pub fn extract_stage(&self, stage: u8, rel_path: &str, kind: &str) -> Result<PathBuf> {
-        let abs = self.workdir().join(rel_path);
-        let ext = abs
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let out = PathBuf::from(format!("{}.{kind}{ext}", abs.to_string_lossy()));
+        let out = merge_temp_path(&self.workdir().join(rel_path), kind);
         let file = std::fs::File::create(&out)?;
         let rev = format!(":{stage}");
         let missing = || {
@@ -497,6 +587,140 @@ mod tests {
         for f in [&b, &m, &t] {
             assert!(!f.exists(), "{}", f.display());
         }
+    }
+
+    #[test]
+    fn merge_temp_paths_keep_the_extension() {
+        assert_eq!(
+            merge_temp_path(Path::new("/w/a.txt"), "BASE"),
+            Path::new("/w/a.txt.BASE.txt")
+        );
+        assert_eq!(
+            merge_temp_path(Path::new("/w/Makefile"), "LOCAL"),
+            Path::new("/w/Makefile.LOCAL")
+        );
+    }
+
+    #[test]
+    fn removes_the_three_merge_temp_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let merged = dir.path().join("a.txt");
+        std::fs::write(&merged, "x").unwrap();
+        for kind in ["BASE", "LOCAL", "REMOTE"] {
+            std::fs::write(merge_temp_path(&merged, kind), "").unwrap();
+        }
+        remove_merge_temp_files(&merged);
+        for kind in ["BASE", "LOCAL", "REMOTE"] {
+            assert!(!merge_temp_path(&merged, kind).exists(), "{kind}");
+        }
+        assert!(merged.exists());
+        // Missing files are no error.
+        remove_merge_temp_files(&merged);
+    }
+
+    #[test]
+    fn parses_conflict_stages() {
+        let entries = |stages: &[u8]| {
+            stages
+                .iter()
+                .map(|s| format!("100644 0123456789abcdef0123456789abcdef01234567 {s}\ta b.txt\0"))
+                .collect::<String>()
+        };
+        let all = parse_conflict_stages(&entries(&[1, 2, 3]));
+        assert_eq!(
+            all,
+            ConflictStages {
+                base: true,
+                mine: true,
+                theirs: true
+            }
+        );
+        assert!(!all.is_delete_conflict());
+        let add_add = parse_conflict_stages(&entries(&[2, 3]));
+        assert!(!add_add.base && add_add.mine && add_add.theirs);
+        assert!(!add_add.is_delete_conflict());
+        let deleted_by_them = parse_conflict_stages(&entries(&[1, 2]));
+        assert!(deleted_by_them.base && deleted_by_them.mine && !deleted_by_them.theirs);
+        assert!(deleted_by_them.is_delete_conflict());
+        let deleted_by_us = parse_conflict_stages(&entries(&[1, 3]));
+        assert!(deleted_by_us.base && !deleted_by_us.mine && deleted_by_us.theirs);
+        assert!(deleted_by_us.is_delete_conflict());
+        assert_eq!(parse_conflict_stages(""), ConflictStages::default());
+    }
+
+    #[test]
+    fn a_real_delete_modify_conflict_lacks_a_side() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        git.run(["rm", "-q", "a.txt"]).unwrap();
+        git.run(["commit", "-qm", "delete"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+        git.run(["commit", "-qam", "change"]).unwrap();
+        assert!(!git.output(["merge", "side"]).unwrap().success());
+        let out = git.run(["ls-files", "-u", "-z", "--", "a.txt"]).unwrap();
+        let stages = parse_conflict_stages(&out);
+        assert_eq!(
+            stages,
+            ConflictStages {
+                base: true,
+                mine: true,
+                theirs: false
+            }
+        );
+        assert!(stages.is_delete_conflict());
+    }
+
+    #[test]
+    fn decides_after_the_merge_tool() {
+        use AfterMerge::*;
+        let cases = [
+            (0, true, Leave),
+            (0, false, Leave),
+            (1, true, Ask),
+            (1, false, Ask),
+            (2, true, Resolve),
+            (2, false, Leave),
+            (3, true, Leave),
+            (3, false, Leave),
+        ];
+        for (value, ok, want) in cases {
+            assert_eq!(after_merge(value, ok), want, "{value} {ok}");
+        }
+    }
+
+    #[test]
+    fn describes_conflict_sides() {
+        assert_eq!(conflict_side_state(false, true), "Deleted");
+        assert_eq!(conflict_side_state(false, false), "Deleted");
+        assert_eq!(conflict_side_state(true, true), "Modified");
+        assert_eq!(conflict_side_state(true, false), "Created");
+    }
+
+    #[test]
+    fn picks_the_unified_diff_viewer() {
+        let mut s = Settings::default();
+        assert_eq!(pick_udiff_viewer(&s, false), Tool::Internal);
+        assert_eq!(pick_udiff_viewer(&s, true), Tool::Internal);
+        s.set("DiffViewer", "#less");
+        assert_eq!(pick_udiff_viewer(&s, false), Tool::Internal);
+        assert_eq!(pick_udiff_viewer(&s, true), Tool::External("less".into()));
+        s.set("DiffViewer", "less");
+        assert_eq!(pick_udiff_viewer(&s, false), Tool::External("less".into()));
+        assert_eq!(pick_udiff_viewer(&s, true), Tool::Internal);
+    }
+
+    #[test]
+    fn expands_unified_viewer_commands() {
+        assert_eq!(
+            expand_udiff_command(r#"viewer --title "%title" %1"#, "/t/p.diff", "a.txt: abc"),
+            ["viewer", "--title", "a.txt: abc", "/t/p.diff"]
+        );
+        assert_eq!(
+            expand_udiff_command("viewer", "/t/p.diff", "x"),
+            ["viewer", "/t/p.diff"]
+        );
     }
 
     #[test]
