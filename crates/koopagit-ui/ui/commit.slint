@@ -42,7 +42,8 @@ export component CommitDialog inherits KoopaWindow {
     in property <bool> amend-enabled: true;
     // "Show diff to last commit": the list and the diffs compare with HEAD
     // instead of HEAD~1. Forced on, and disabled, when HEAD has no parent.
-    in-out property <bool> amend-diff-last;
+    // Counts as "no parent" (checked) until the first list load says otherwise.
+    in-out property <bool> amend-diff-last: true;
     in property <bool> amend-diff-last-enabled;
     in-out property <bool> set-date;
     in-out property <string> date-text;

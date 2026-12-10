@@ -50,3 +50,14 @@ fn commit_width_marker_follows_its_character_count() {
     assert!(short > none, "{short} vs {none}");
     assert!(long > short, "{long} vs {short}");
 }
+
+/// Before the first list load the dialog counts as having no parent, so
+/// "Show diff to last commit" starts checked: a root commit never gets a
+/// `HEAD~1` base.
+#[test]
+fn show_diff_to_last_commit_starts_checked() {
+    init();
+    let dlg = CommitDialog::new().unwrap();
+    assert!(dlg.get_amend_diff_last());
+    assert!(!dlg.get_amend_diff_last_enabled());
+}

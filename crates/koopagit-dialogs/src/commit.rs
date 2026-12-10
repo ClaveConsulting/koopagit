@@ -424,6 +424,12 @@ pub(crate) fn diff_base(has_head: bool, amend_base: bool) -> &'static str {
     }
 }
 
+/// What the OK rule gets as `amend_diff_last`: a message-only amend is allowed
+/// when the dialog is amending and shows the diff to the last commit.
+pub(crate) fn amend_allows_empty(amend: bool, amend_diff_last: bool) -> bool {
+    amend && amend_diff_last
+}
+
 /// The empty tree's object id.
 pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -856,7 +862,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                         min_size,
                         d.get_message_only(),
                         any_checked,
-                        d.get_amend() && d.get_amend_diff_last(),
+                        amend_allows_empty(d.get_amend(), d.get_amend_diff_last()),
                         merge_active,
                     ),
             );
@@ -1924,6 +1930,9 @@ mod tests {
         assert_eq!(diff_base(true, true), "HEAD~1");
         assert_eq!(diff_base(true, false), "HEAD");
         assert_eq!(diff_base(false, false), EMPTY_TREE);
+        assert!(amend_allows_empty(true, true));
+        assert!(!amend_allows_empty(true, false));
+        assert!(!amend_allows_empty(false, true));
         assert!(amend_base(true, false));
         assert!(!amend_base(true, true));
         assert!(!amend_base(false, false));
