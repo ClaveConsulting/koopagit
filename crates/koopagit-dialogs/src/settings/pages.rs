@@ -368,7 +368,8 @@ pub fn pages(env: &Env) -> Vec<Page> {
                 "Do not show the context menu for the following paths:",
                 "NoContextPaths",
             ),
-            check("Enable drag context menu", "EnableDragContextMenu", true),
+            // "Enable drag context menu" is not shown: KoopaGit has no
+            // right-drag menu, so nothing reads `EnableDragContextMenu`.
         ],
     );
     add(
@@ -1303,6 +1304,16 @@ mod tests {
             Store::Reg(r"TortoiseProc\SendMail\Login", "")
         );
         assert!(!labels.iter().any(|l| l.contains("sendemail.smtpPass")));
+    }
+
+    #[test]
+    fn context_menu_page_has_no_drag_menu_option() {
+        let p = pages(&Env::default());
+        let look = p.iter().find(|p| p.id == "look").unwrap();
+        let options = format!("{:?}", look.options);
+        assert!(options.contains("NoContextPaths"), "{options}");
+        // Nothing reads it: KoopaGit has no right-drag menu.
+        assert!(!options.contains("EnableDragContextMenu"), "{options}");
     }
 
     #[test]
