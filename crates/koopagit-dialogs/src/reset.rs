@@ -4,7 +4,7 @@
 //! and Browse References dialogs, so it is shown non-blocking inside their
 //! event loop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
 use koopagit_core::commands::{self, ResetType};
@@ -12,7 +12,7 @@ use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
 use slint::ComponentHandle;
 
-use crate::progress::{EndRules, PostAction, ProgressJob};
+use crate::progress::{Check, EndRules, PostAction, ProgressJob, When};
 use crate::refs::{Versions, string_model};
 use crate::{ResetDialog, keep_alive, spawn_launcher};
 
@@ -39,6 +39,38 @@ fn reset_type(i: i32) -> ResetType {
         0 => ResetType::Soft,
         2 => ResetType::Hard,
         _ => ResetType::Mixed,
+    }
+}
+
+/// The reset of `CAppUtils::GitReset` with its post-command buttons.
+/// `submodules`: `.gitmodules` exists.
+pub fn reset_job(workdir: &Path, kind: ResetType, rev: &str, submodules: bool) -> ProgressJob {
+    let launch = |c: &str| Invocation::new(c).with_paths([workdir.to_owned()]);
+    let mut post = vec![PostAction::rerun("Retry", When::Failure)];
+    if kind == ResetType::Hard {
+        post.push(PostAction::on_success("Clean up", launch("cleanup")));
+        if submodules {
+            post.push(PostAction::on_success(
+                "Update submodules",
+                launch("subupdate").with("bkpath", workdir.to_string_lossy().into_owned()),
+            ));
+        }
+    }
+    for verb in ["good", "bad", "skip", "reset"] {
+        post.push(PostAction::launch(
+            &format!("Bisect {verb}"),
+            When::SuccessIf(Check::Bisecting),
+            launch("bisect").with_switch(verb),
+        ));
+    }
+    ProgressJob {
+        prepare: None,
+        title: crate::window_title(workdir, "Reset"),
+        git: Git::new(workdir),
+        commands: vec![commands::reset(kind, rev)],
+        post_actions: post,
+        close_on_end: crate::progress::default_close_on_end(),
+        end: EndRules::default(),
     }
 }
 
@@ -119,8 +151,7 @@ fn show_inner(
                 d.get_tag_index(),
                 d.get_revision().as_str(),
             );
-            let git = Git::new(&workdir);
-            let valid = git
+            let valid = Git::new(&workdir)
                 .output([
                     "rev-parse",
                     "--verify",
@@ -133,30 +164,7 @@ fn show_inner(
                 return;
             }
             let kind = reset_type(d.get_reset_type());
-            let mut post = Vec::new();
-            if kind == ResetType::Hard {
-                post.push(PostAction::on_success(
-                    "Clean up",
-                    Invocation::new("cleanup").with_paths([workdir.clone()]),
-                ));
-                if workdir.join(".gitmodules").exists() {
-                    post.push(PostAction::on_success(
-                        "Update submodules",
-                        Invocation::new("subupdate")
-                            .with_paths([workdir.clone()])
-                            .with("bkpath", workdir.to_string_lossy().into_owned()),
-                    ));
-                }
-            }
-            let job = ProgressJob {
-                end: EndRules::default(),
-                prepare: None,
-                title: crate::window_title(&workdir, "Reset"),
-                git,
-                commands: vec![commands::reset(kind, &rev)],
-                post_actions: post,
-                close_on_end: crate::progress::default_close_on_end(),
-            };
+            let job = reset_job(&workdir, kind, &rev, workdir.join(".gitmodules").exists());
             let _ = d.hide();
             let on_done = on_done.clone();
             match crate::progress::start(job, move |ok| on_done(ok)) {
@@ -169,4 +177,52 @@ fn show_inner(
     dlg.show()?;
     keep_alive(dlg);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::progress::{Facts, shows};
+
+    fn shown(job: &ProgressJob, ok: bool, facts: &Facts) -> Vec<String> {
+        job.post_actions
+            .iter()
+            .filter(|a| shows(&a.when, ok, "", facts))
+            .map(|a| a.label.clone())
+            .collect()
+    }
+
+    #[test]
+    fn reset_buttons() {
+        let w = Path::new("/w");
+        let bisecting = Facts::of([(Check::Bisecting, true)]);
+        let none = Facts::default();
+        for kind in [ResetType::Soft, ResetType::Mixed, ResetType::Hard] {
+            for submodules in [false, true] {
+                let job = reset_job(w, kind, "HEAD~1", submodules);
+                assert_eq!(shown(&job, false, &bisecting), ["Retry"]);
+                assert!(job.post_actions[0].rerun);
+                let mut expected: Vec<&str> = Vec::new();
+                if kind == ResetType::Hard {
+                    expected.push("Clean up");
+                    if submodules {
+                        expected.push("Update submodules");
+                    }
+                }
+                assert_eq!(shown(&job, true, &none), expected);
+                expected.extend(["Bisect good", "Bisect bad", "Bisect skip", "Bisect reset"]);
+                assert_eq!(shown(&job, true, &bisecting), expected);
+                assert_eq!(job.commands, [commands::reset(kind, "HEAD~1")]);
+            }
+        }
+        let job = reset_job(w, ResetType::Mixed, "HEAD", false);
+        let bad = job
+            .post_actions
+            .iter()
+            .find(|a| a.label == "Bisect bad")
+            .unwrap();
+        assert_eq!(bad.invocation.command, "bisect");
+        assert!(bad.invocation.has("bad") && !bad.invocation.has("good"));
+        assert_eq!(bad.invocation.paths().unwrap(), [PathBuf::from("/w")]);
+    }
 }
