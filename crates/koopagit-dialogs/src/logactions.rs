@@ -376,13 +376,14 @@ impl LogActions {
                     .with("revision2", id(&sel[0]))
                     .with_switch("unified"),
             ),
-            LogAction::CompareTwo | LogAction::CompareTwoCommitChanges if sel.len() >= 2 => {
-                spawn_launcher(
-                    &self
-                        .launch("showcompare")
-                        .with("revision1", id(&sel[sel.len() - 1]))
-                        .with("revision2", id(&sel[0])),
-                )
+            LogAction::CompareTwo if sel.len() >= 2 => spawn_launcher(
+                &self
+                    .launch("showcompare")
+                    .with("revision1", id(&sel[sel.len() - 1]))
+                    .with("revision2", id(&sel[0])),
+            ),
+            LogAction::CompareTwoCommitChanges if sel.len() >= 2 => {
+                self.compare_change_sets(&sel[0], &sel[sel.len() - 1])
             }
             LogAction::Blame | LogAction::BlamePrevious => {
                 if let Some(f) = &self.file {
@@ -706,6 +707,48 @@ impl LogActions {
         show_combined_diff(&self.workdir, &e.id, k);
     }
 
+    /// "Comp&are change sets": a `format-patch` of each commit, then the two
+    /// patch files in the diff tool (the first row is the base side).
+    fn compare_change_sets(&self, first: &LogEntry, last: &LogEntry) {
+        use std::io::Write;
+        let workdir = self.workdir.clone();
+        let ids = [first.id.clone(), last.id.clone()];
+        let names = ids.clone();
+        crate::worker::background(
+            move || -> Result<[PathBuf; 2], String> {
+                let git = Git::new(&workdir);
+                let mut files = Vec::new();
+                for id in &ids {
+                    let patch = git.run(change_set_patch_args(id)).map_err(|e| {
+                        format!(
+                            "Could not generate patch for commit {id}.\n{}",
+                            git_error_text(&e)
+                        )
+                    })?;
+                    let made =
+                        koopagit_core::tempfiles::new_file(&id[..id.len().min(8)], ".patch")
+                            .and_then(|(path, mut f)| f.write_all(patch.as_bytes()).map(|_| path));
+                    files.push(made.map_err(|_| "Could not create temp file.".to_owned())?);
+                }
+                let last = files.pop().unwrap_or_default();
+                let first = files.pop().unwrap_or_default();
+                Ok([first, last])
+            },
+            move |result| match result {
+                Ok([a, b]) => crate::diffcmd::start_diff(
+                    &koopagit_core::settings::Settings::load_default(),
+                    &a,
+                    &b,
+                    &names[0],
+                    &names[1],
+                    false,
+                    None,
+                ),
+                Err(text) => confirm("KoopaGit", &text, &["OK"], |_| {}),
+            },
+        );
+    }
+
     /// "Revert change(s) by this/these commit(s)": `git revert --no-edit
     /// --no-commit [-m k] <hash>` per commit, then offer Commit.
     fn revert(&self, sel: &[LogEntry], k: u32) {
@@ -946,32 +989,78 @@ impl LogActions {
     }
 }
 
+/// The `git` arguments that make the patch of one commit (`<id>~1..<id>`),
+/// as "Compare change sets" does (GitLogListAction.cpp:429-452).
+pub fn change_set_patch_args(id: &str) -> Vec<String> {
+    vec![
+        "format-patch".into(),
+        "--stdout".into(),
+        format!("{id}~1..{id}"),
+    ]
+}
+
+/// The `git diff-tree` line of "Unified diff with" a merge (`GetUnifiedDiffCmd`).
+/// `k` is `ALL_PARENTS`, `ONLY_MERGED` or `EXTRA_AFTER_MERGE`; `context` is
+/// the `diff.context` value, which `diff-tree` does not read itself.
+pub fn merge_diff_args(id: &str, k: u32, context: Option<u32>) -> Vec<String> {
+    let s = |v: &str| v.to_owned();
+    if k == EXTRA_AFTER_MERGE {
+        return vec![s("diff-tree"), s("--cc"), s(id)];
+    }
+    let mut args = vec![
+        s("diff-tree"),
+        s("-r"),
+        s("-p"),
+        s(if k == ALL_PARENTS { "-m" } else { "-c" }),
+    ];
+    if let Some(n) = context {
+        args.push(format!("--unified={n}"));
+    }
+    args.extend([s("--stat"), s("--end-of-options"), s(id), s("--")]);
+    args
+}
+
+/// Whether `git diff-tree --cc <id>` printed a diff: the first line is the
+/// commit's hash and a second, non-empty line follows. A clean merge prints
+/// only the hash.
+pub fn has_extra_changes(id: &str, output: &str) -> bool {
+    let mut lines = output.lines();
+    lines.next() == Some(id) && lines.next().is_some_and(|l| !l.is_empty())
+}
+
+/// git's own error text of a failed run, without our command echo.
+fn git_error_text(e: &koopagit_core::Error) -> String {
+    match e {
+        koopagit_core::Error::GitFailed { stderr, .. } if !stderr.trim().is_empty() => {
+            stderr.trim().to_owned()
+        }
+        e => e.to_string(),
+    }
+}
+
 /// "Unified diff with" a merge's All Parents / Only Merged Files / extra
 /// changes after the merge (`k` is `ALL_PARENTS`, `ONLY_MERGED` or
 /// `EXTRA_AFTER_MERGE`).
 pub fn show_combined_diff(workdir: &Path, id: &str, k: u32) {
-    let args: Vec<&str> = match k {
-        ALL_PARENTS => vec!["diff-tree", "-p", "-m", "--no-commit-id", "-r"],
-        ONLY_MERGED => vec!["diff-tree", "-p", "--cc", "--no-commit-id"],
-        _ => vec!["diff-tree", "-p", "--cc", "--no-commit-id"],
-    };
-    let mut full: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    full.push(id.to_owned());
     let workdir = workdir.to_owned();
     let id = id.to_owned();
+    let job_id = id.clone();
     crate::worker::background(
-        move || Git::new(&workdir).run(full).unwrap_or_default(),
-        move |text| {
-            if k == EXTRA_AFTER_MERGE && text.trim().is_empty() {
-                confirm(
-                    "KoopaGit",
-                    "There are no changes after the merge.",
-                    &["OK"],
-                    |_| {},
-                );
-                return;
+        move || -> Result<String, String> {
+            let git = Git::new(&workdir);
+            let context = git
+                .run(["config", "--type=int", "--get", "diff.context"])
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok());
+            git.run(merge_diff_args(&job_id, k, context))
+                .map_err(|e| git_error_text(&e))
+        },
+        move |result| match result {
+            Err(text) => confirm("KoopaGit", &text, &["OK"], |_| {}),
+            Ok(text) if k == EXTRA_AFTER_MERGE && !has_extra_changes(&id, &text) => {
+                confirm("KoopaGit", "No extra changes after merge", &["OK"], |_| {})
             }
-            show_patch_text(&id, &text);
+            Ok(text) => show_patch_text(&id, &text),
         },
     );
 }
@@ -1327,5 +1416,100 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_fix_tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn change_set_patch_is_format_patch_of_one_commit() {
+        assert_eq!(
+            change_set_patch_args("abc"),
+            v(&["format-patch", "--stdout", "abc~1..abc"])
+        );
+        // The working-tree row has an empty id, as upstream.
+        assert_eq!(
+            change_set_patch_args("")[2],
+            "~1..",
+            "fails in git like upstream"
+        );
+    }
+
+    #[test]
+    fn merge_diff_lines_follow_upstream() {
+        assert_eq!(
+            merge_diff_args("E", ALL_PARENTS, None),
+            v(&[
+                "diff-tree",
+                "-r",
+                "-p",
+                "-m",
+                "--stat",
+                "--end-of-options",
+                "E",
+                "--"
+            ])
+        );
+        assert_eq!(
+            merge_diff_args("E", ONLY_MERGED, None),
+            v(&[
+                "diff-tree",
+                "-r",
+                "-p",
+                "-c",
+                "--stat",
+                "--end-of-options",
+                "E",
+                "--"
+            ])
+        );
+        assert_eq!(
+            merge_diff_args("E", ALL_PARENTS, Some(5)),
+            v(&[
+                "diff-tree",
+                "-r",
+                "-p",
+                "-m",
+                "--unified=5",
+                "--stat",
+                "--end-of-options",
+                "E",
+                "--"
+            ])
+        );
+        assert_eq!(
+            merge_diff_args("E", ONLY_MERGED, Some(0))[4],
+            "--unified=0"
+        );
+        let extra = merge_diff_args("E", EXTRA_AFTER_MERGE, None);
+        assert_eq!(extra, v(&["diff-tree", "--cc", "E"]));
+        assert_eq!(merge_diff_args("E", EXTRA_AFTER_MERGE, Some(4)), extra);
+        assert_ne!(extra, merge_diff_args("E", ONLY_MERGED, None));
+    }
+
+    #[test]
+    fn extra_changes_need_a_second_line() {
+        assert!(has_extra_changes("abc", "abc\ndiff --cc f\n..."));
+        assert!(!has_extra_changes("abc", "abc\n"));
+        assert!(!has_extra_changes("abc", "abc"));
+        assert!(!has_extra_changes("abc", ""));
+        assert!(!has_extra_changes("abc", "def\ndiff --cc f\n"));
+        assert!(!has_extra_changes("abc", "abc\n\ndiff --cc f\n"));
+    }
+
+    #[test]
+    fn git_errors_show_git_text() {
+        let e = koopagit_core::Error::GitFailed {
+            args: "revert x".into(),
+            code: Some(1),
+            stderr: "error: boom\n".into(),
+        };
+        assert_eq!(git_error_text(&e), "error: boom");
     }
 }
