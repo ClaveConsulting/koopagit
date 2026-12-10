@@ -14,7 +14,7 @@ use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::progress::{Check, EndRules, PostAction, ProgressJob, When};
+use crate::progress::{Check, EndNotice, EndRules, PostAction, ProgressJob, When};
 use crate::{
     AbortMergeDialog, BranchTagDialog, Context, DialogResult, MergeDialog, StashDialog,
     SwitchDialog, msgbox, spawn_launcher,
@@ -818,10 +818,13 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_log_count(if log > 0 { log } else { 20 });
 
     let chosen: Rc<RefCell<Option<MergeOptions>>> = Rc::default();
+    // The typed message that goes into the commit-message history.
+    let history: Rc<RefCell<Option<String>>> = Rc::default();
     let versions = Rc::new(versions);
     {
         let weak = dlg.as_weak();
         let chosen = chosen.clone();
+        let history = history.clone();
         let versions = versions.clone();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
@@ -838,11 +841,13 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
             let strategy = STRATEGIES[d.get_strategy_index().clamp(0, 4) as usize];
             let option = STRATEGY_OPTIONS[d.get_option_index().clamp(0, 10) as usize];
             let message = d.get_message().to_string();
-            let message_file =
-                (!d.get_squash() && message.trim() != AUTO_MESSAGE && !message.trim().is_empty())
-                    .then(|| crate::temp_message_file(&message).ok())
-                    .flatten()
-                    .map(|p| p.to_string_lossy().into_owned());
+            let typed = merge_history_message(&message, d.get_squash()).map(str::to_owned);
+            let message_file = typed
+                .is_some()
+                .then(|| crate::temp_message_file(&message).ok())
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned());
+            *history.borrow_mut() = typed;
             *chosen.borrow_mut() = Some(MergeOptions {
                 version,
                 no_ff: d.get_no_ff(),
@@ -875,9 +880,76 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
     let Some(opts) = chosen.take() else {
         return Ok(1);
     };
+    // `CMergeDlg::OnOK` adds the message to the commit-message history.
+    if let Some(message) = history.take() {
+        let max = ctx
+            .settings
+            .dword(koopagit_core::settings::keys::MAX_HISTORY_ITEMS, 25) as usize;
+        ctx.settings.push_history(
+            &crate::commit::history_key(ctx.repo.workdir()),
+            "logmsgs",
+            &message,
+            max,
+        );
+        let _ = ctx.settings.save();
+    }
+    let facts = MergeFacts {
+        workdir: ctx.repo.workdir().to_owned(),
+        title: ctx.window_title("Merge"),
+        git_svn: ctx.repo.state().is_git_svn,
+        // "Remove branch" for a merged local branch (`AppUtils.cpp:3350`).
+        local_branch: versions.branches.contains(&opts.version)
+            && !opts.version.starts_with("remotes/")
+            && opts.version != "FETCH_HEAD",
+        close_on_end: crate::progress::default_close_on_end(),
+    };
+    let ended = crate::progress::run_ended(merge_job(&facts, &opts))?;
+    if let Some(f) = &opts.message_file {
+        let _ = std::fs::remove_file(f);
+    }
+    // `CAppUtils::Merge`: a cancelled progress dialog with conflicts opens Abort Merge.
+    if opens_abort(!ended.post_clicked, Check::Conflicts.eval(&ctx.repo.git())) {
+        merge_abort(ctx)?;
+    }
+    Ok(if ended.ok { 0 } else { 1 })
+}
+
+/// The message a Merge OK adds to the commit-message history: the trimmed
+/// message, unless it is empty, the auto-generated placeholder, or Squash is on.
+pub fn merge_history_message(message: &str, squash: bool) -> Option<&str> {
+    let m = message.trim();
+    (!squash && !m.is_empty() && m != AUTO_MESSAGE).then_some(m)
+}
+
+/// Whether Abort Merge opens after the merge: the window was closed without a
+/// post-command button and the working tree has conflicts.
+pub fn opens_abort(closed: bool, conflicts: bool) -> bool {
+    closed && conflicts
+}
+
+/// `IDS_NEED_TO_RESOLVE_CONFLICTS_HINT`.
+const MERGE_CONFLICTS_HINT: &str = "While merging, i.e. integrating changes of another (remote) branch into your local branch, a conflict in at least one file occurred. This means that you need to resolve this manually (i.e., you need to integrate your changes into a file which was also modified on another branch).\n\nAfter resolving all files, you need to perform a commit in order to complete the merge.\n\nIf you want to abort the merge, do a hard reset on HEAD or select abort merge on the context menu.\n\nSee help for more information.";
+
+/// What [`merge_job`] needs to know besides the options.
+#[derive(Debug, Clone)]
+pub struct MergeFacts {
+    pub workdir: PathBuf,
+    pub title: String,
+    /// `RepoState::is_git_svn`.
+    pub git_svn: bool,
+    /// The merged version is a local branch.
+    pub local_branch: bool,
+    pub close_on_end: CloseOnEnd,
+}
+
+/// The merge of `CAppUtils::DoMerge` with its post-command buttons and the
+/// conflict information box.
+pub fn merge_job(facts: &MergeFacts, opts: &MergeOptions) -> ProgressJob {
+    let launch = |c: &str| Invocation::new(c).with_paths([facts.workdir.clone()]);
+    let conflicts = When::FailureIf(Check::Conflicts);
     let mut post = vec![
-        PostAction::on_failure("Resolve", ctx.launch("resolve")),
-        PostAction::on_failure("Commit", ctx.launch("commit")),
+        PostAction::launch("Resolve", conflicts.clone(), launch("resolve")),
+        PostAction::launch("Commit", conflicts.clone(), launch("commit")),
         // `AppUtils.cpp:3313-3318`: offered when the histories share no merge base.
         PostAction::git(
             "Merge unrelated history",
@@ -887,16 +959,12 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
                 ..opts.clone()
             })],
         ),
-        PostAction::on_failure("Stash Save", ctx.launch("stashsave")),
+        PostAction::on_failure("Stash Save", launch("stashsave")),
     ];
     if opts.no_commit || opts.squash {
-        post.push(PostAction::on_success("Commit", ctx.launch("commit")));
+        post.push(PostAction::on_success("Commit", launch("commit")));
     } else {
-        // "Remove branch" for a merged local branch (`AppUtils.cpp:3350`).
-        let is_local_branch = versions.branches.contains(&opts.version)
-            && !opts.version.starts_with("remotes/")
-            && opts.version != "FETCH_HEAD";
-        if is_local_branch {
+        if facts.local_branch {
             post.push(PostAction::git(
                 "Remove branch",
                 When::Success,
@@ -908,21 +976,27 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
                 ]],
             ));
         }
-        post.push(PostAction::on_success("Push", ctx.launch("push")));
+        post.push(PostAction::on_success("Push", launch("push")));
     }
-    let ok = crate::progress::run(ProgressJob {
-        end: EndRules::default(),
+    if facts.git_svn {
+        post.push(PostAction::on_success("SVN DCommit", launch("svndcommit")));
+    }
+    ProgressJob {
         prepare: None,
-        title: ctx.window_title("Merge"),
-        git: ctx.repo.git(),
-        commands: vec![commands::merge(&opts)],
+        title: facts.title.clone(),
+        git: Git::new(&facts.workdir),
+        commands: vec![commands::merge(opts)],
         post_actions: post,
-        close_on_end: crate::progress::default_close_on_end(),
-    })?;
-    if let Some(f) = &opts.message_file {
-        let _ = std::fs::remove_file(f);
+        close_on_end: facts.close_on_end,
+        end: EndRules {
+            fail_if: None,
+            notice: Some(EndNotice {
+                when: conflicts,
+                text: MERGE_CONFLICTS_HINT.to_owned(),
+                hide_key: "MergeConflictsNeedsCommit",
+            }),
+        },
     }
-    Ok(if ok { 0 } else { 1 })
 }
 
 /// `CAppUtils::MergeAbort` — Abort Merge dialog then `git reset`.
@@ -1235,6 +1309,90 @@ mod tests {
         assert_eq!(switch_to_new_branch(true, false), (false, false));
         assert_eq!(switch_to_new_branch(false, true), (true, true));
         assert_eq!(switch_to_new_branch(false, false), (true, false));
+    }
+
+    fn merge_facts(git_svn: bool, local_branch: bool) -> MergeFacts {
+        MergeFacts {
+            workdir: PathBuf::from("/w"),
+            title: "Merge".into(),
+            git_svn,
+            local_branch,
+            close_on_end: CloseOnEnd::Manual,
+        }
+    }
+
+    #[test]
+    fn merge_buttons() {
+        let opts = MergeOptions {
+            version: "topic".into(),
+            ..Default::default()
+        };
+        let conflicts = Facts::of([(Check::Conflicts, true)]);
+        let none = Facts::default();
+        let job = merge_job(&merge_facts(false, true), &opts);
+        assert_eq!(shown(&job, true, &none), ["Remove branch", "Push"]);
+        assert_eq!(
+            shown(&job, false, &conflicts),
+            ["Resolve", "Commit", "Stash Save"]
+        );
+        assert_eq!(shown(&job, false, &none), ["Stash Save"]);
+        let unrelated: Vec<_> = job
+            .post_actions
+            .iter()
+            .filter(|a| {
+                shows(
+                    &a.when,
+                    false,
+                    "fatal: refusing to merge unrelated histories",
+                    &none,
+                )
+            })
+            .map(|a| a.label.as_str())
+            .collect();
+        assert_eq!(unrelated, ["Merge unrelated history", "Stash Save"]);
+
+        let job = merge_job(&merge_facts(true, false), &opts);
+        assert_eq!(shown(&job, true, &none), ["Push", "SVN DCommit"]);
+        assert_eq!(
+            shown(&job, false, &conflicts),
+            ["Resolve", "Commit", "Stash Save"]
+        );
+
+        let no_commit = MergeOptions {
+            no_commit: true,
+            ..opts.clone()
+        };
+        let job = merge_job(&merge_facts(false, true), &no_commit);
+        assert_eq!(shown(&job, true, &none), ["Commit"]);
+        let squash = MergeOptions {
+            squash: true,
+            ..opts
+        };
+        let job = merge_job(&merge_facts(true, true), &squash);
+        assert_eq!(shown(&job, true, &none), ["Commit", "SVN DCommit"]);
+
+        let notice = job.end.notice.unwrap();
+        assert_eq!(notice.hide_key, "MergeConflictsNeedsCommit");
+        assert!(shows(&notice.when, false, "", &conflicts));
+        assert!(!shows(&notice.when, false, "", &none));
+        assert!(!shows(&notice.when, true, "", &conflicts));
+        assert!(notice.text.starts_with("While merging, i.e. integrating"));
+        assert_eq!(notice.text.split("\n\n").count(), 4);
+        assert!(!notice.text.replace("\n\n", "").contains('\n'));
+        assert!(notice.text.ends_with("See help for more information."));
+        assert!(job.end.fail_if.is_none());
+    }
+
+    #[test]
+    fn merge_after_close_and_history() {
+        assert!(opens_abort(true, true));
+        assert!(!opens_abort(true, false));
+        assert!(!opens_abort(false, true));
+        assert!(!opens_abort(false, false));
+        assert_eq!(merge_history_message("  fix it \n", false), Some("fix it"));
+        assert_eq!(merge_history_message("fix it", true), None);
+        assert_eq!(merge_history_message("   ", false), None);
+        assert_eq!(merge_history_message(AUTO_MESSAGE, false), None);
     }
 
     #[test]

@@ -154,9 +154,12 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         }
         crate::hookrun::post_commit(ctx.repo.workdir(), decision.amend);
         let max = ctx.settings.dword(keys::MAX_HISTORY_ITEMS, 25) as usize;
-        let key = format!(r"History\commit{}", workdir_key(ctx.repo.workdir()));
-        ctx.settings
-            .push_history(&key, "logmsgs", decision.message.trim(), max);
+        ctx.settings.push_history(
+            &history_key(ctx.repo.workdir()),
+            "logmsgs",
+            decision.message.trim(),
+            max,
+        );
         let _ = ctx.settings.save();
         match decision.action {
             CommitAction::Commit => return Ok(0),
@@ -167,6 +170,12 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             }
         }
     }
+}
+
+/// The settings key of the commit-message history of `workdir` (the list the
+/// Commit dialog's message menu offers; Merge adds to it too).
+pub fn history_key(workdir: &Path) -> String {
+    format!(r"History\commit{}", workdir_key(workdir))
 }
 
 /// `RestoreFiles(progress.m_GitStatus == 0, false)`: after a successful commit
@@ -654,7 +663,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     wire_list_keys(&dlg, &list_menu);
     // Message editor context menu (worker C).
     {
-        let key = format!(r"History\commit{}", workdir_key(repo.workdir()));
+        let key = history_key(repo.workdir());
         let state = state.clone();
         crate::commit_message_menu::wire(
             &dlg,
