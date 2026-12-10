@@ -2101,10 +2101,17 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let weak = dlg.as_weak();
         dlg.on_filter_edited(move || {
             let Some(d) = weak.upgrade() else { return };
+            // Only the option that changed is written, so a `/findregex`
+            // or `/findtext` choice is not saved by a click on the other.
             let options = (d.get_filter_regex(), d.get_filter_case());
-            if options != saved.get() {
-                settings.set_bool("UseRegexFilter", options.0);
-                settings.set_bool("FilterCaseSensitively", options.1);
+            let last = saved.get();
+            if options != last {
+                if options.0 != last.0 {
+                    settings.set_bool("UseRegexFilter", options.0);
+                }
+                if options.1 != last.1 {
+                    settings.set_bool("FilterCaseSensitively", options.1);
+                }
                 let _ = settings.save();
                 saved.set(options);
             }

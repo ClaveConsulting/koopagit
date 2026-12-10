@@ -151,6 +151,13 @@ fn filter_menu_saves_fields_and_switches_save_nothing() {
     wait_for(&dlg, &[], "typed");
     assert_eq!(saved("SelectedLogFilters"), None);
     assert_eq!(saved("UseRegexFilter"), None);
+    // A click on "Case-sensitive" saves only that option.
+    dlg.set_filter_case(true);
+    dlg.invoke_filter_edited();
+    assert_eq!(saved("FilterCaseSensitively").as_deref(), Some("1"));
+    assert_eq!(saved("UseRegexFilter"), None);
+    dlg.set_filter_case(false);
+    dlg.invoke_filter_edited();
     drop(dlg);
 
     // `/findtext` after a saved regex choice turns it off, unsaved;
