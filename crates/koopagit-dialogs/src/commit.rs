@@ -1898,6 +1898,8 @@ mod tests {
             },
             checked: false,
             is_dir: false,
+            meta: Default::default(),
+            parent_no: 0,
         }
     }
 
