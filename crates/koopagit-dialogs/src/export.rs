@@ -15,6 +15,14 @@ use crate::refs::Versions;
 use crate::remote_util::{strings, wd_key};
 use crate::{Context, DialogResult, ExportDialog, FormatPatchDialog, spawn_launcher};
 
+/// The "..." save dialog's file types (RC:3954), in upstream's order.
+const EXPORT_FILTERS: &[(&str, &[&str])] = &[
+    ("ZIP archive", &["zip"]),
+    ("TAR archive", &["tar"]),
+    ("TAR GZIP archive", &["tar.gz"]),
+    ("All Files", &["*"]),
+];
+
 /// The OK button's decision, read after the dialog closed.
 type Decision<T> = Rc<RefCell<Option<T>>>;
 
@@ -88,7 +96,9 @@ pub fn export(ctx: &mut Context) -> DialogResult<i32> {
                 &d.get_commit_text(),
             );
             let proposal = format!("{}.zip", name.replace(['/', '\\'], "_"));
-            if let Some(p) = crate::pick::save_file("Export", start.as_deref(), &proposal, &[]) {
+            if let Some(p) =
+                crate::pick::save_file("Export", start.as_deref(), &proposal, EXPORT_FILTERS)
+            {
                 d.set_file(p.to_string_lossy().as_ref().into());
             }
         });
@@ -351,13 +361,15 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
     }
     {
         let workdir = repo.workdir().to_owned();
+        let weak = dlg.as_weak();
         dlg.on_unified_diff(move || {
-            spawn_launcher(
-                &Invocation::new("showcompare")
-                    .with_paths([workdir.clone()])
-                    .with_switch("unified")
-                    .with("revision1", "HEAD"),
-            );
+            let Some(d) = weak.upgrade() else { return };
+            let no_prefix = d.get_no_prefix();
+            // `OnBnClickedButtonUnifieddiff` saves the checkbox first.
+            let mut s = koopagit_core::settings::Settings::load_default();
+            s.set_bool(NO_PREFIX_KEY, no_prefix);
+            let _ = s.save_where(|k| k == NO_PREFIX_KEY);
+            spawn_launcher(&unified_since_head(workdir.clone(), no_prefix));
         });
     }
     {
@@ -454,4 +466,47 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
         );
     }
     Ok(if ok { 0 } else { 1 })
+}
+
+/// `showcompare /unified` of HEAD against the working tree, as Format Patch's
+/// "Save unified diff since HEAD" button opens it.
+fn unified_since_head(workdir: PathBuf, no_prefix: bool) -> Invocation {
+    let inv = Invocation::new("showcompare")
+        .with_paths([workdir])
+        .with_switch("unified")
+        .with("revision1", "HEAD");
+    if no_prefix {
+        inv.with_switch("noprefix")
+    } else {
+        inv
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_filters_are_upstreams_in_order() {
+        assert_eq!(
+            EXPORT_FILTERS,
+            &[
+                ("ZIP archive", &["zip"][..]),
+                ("TAR archive", &["tar"][..]),
+                ("TAR GZIP archive", &["tar.gz"][..]),
+                ("All Files", &["*"][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn unified_since_head_passes_noprefix_only_when_asked() {
+        let off = unified_since_head(PathBuf::from("/w"), false);
+        assert!(off.has("unified"));
+        assert_eq!(off.get("revision1"), Some("HEAD"));
+        assert!(!off.has("noprefix"));
+        let on = unified_since_head(PathBuf::from("/w"), true);
+        assert!(on.has("unified") && on.has("noprefix"));
+        assert_eq!(on.get("revision1"), Some("HEAD"));
+    }
 }

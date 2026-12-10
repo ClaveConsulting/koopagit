@@ -273,15 +273,28 @@ pub(crate) fn wt_title(rel: &str) -> String {
     format!("{rel}: Working Tree")
 }
 
-/// `git diff` text for the unified viewer.
-pub(crate) fn unified_text(repo: &Repo, revs: &[&str], rel: Option<&str>) -> DialogResult<String> {
+/// The `git diff` arguments for the unified viewer.
+pub(crate) fn unified_diff_args(revs: &[&str], rel: Option<&str>, no_prefix: bool) -> Vec<String> {
     let mut args = vec!["diff".to_owned(), "--no-color".to_owned()];
+    if no_prefix {
+        args.push("--no-prefix".to_owned());
+    }
     args.extend(revs.iter().map(|r| (*r).to_owned()));
     args.push("--".to_owned());
     if let Some(r) = rel.filter(|r| !r.is_empty()) {
         args.push(r.to_owned());
     }
-    Ok(repo.git().run(args)?)
+    args
+}
+
+/// `git diff` text for the unified viewer.
+pub(crate) fn unified_text(
+    repo: &Repo,
+    revs: &[&str],
+    rel: Option<&str>,
+    no_prefix: bool,
+) -> DialogResult<String> {
+    Ok(repo.git().run(unified_diff_args(revs, rel, no_prefix))?)
 }
 
 /// `IDS_PROC_DIFFERROR_FILENOTINWORKINGTREE` when the working tree side
@@ -427,7 +440,7 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     }
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
-            let text = unified_text(repo, &[s, e], Some(&rel))?;
+            let text = unified_text(repo, &[s, e], Some(&rel), false)?;
             let title = format!("{rel}: {s}..{e}");
             show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         } else {
@@ -449,7 +462,7 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     // (file list "Compare with working tree", amend "Compare with base").
     if let (Some(s), None) = (start, end) {
         if unified {
-            let text = unified_text(repo, &[s], Some(&rel))?;
+            let text = unified_text(repo, &[s], Some(&rel), false)?;
             let title = wt_title(&rel);
             show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         } else {
@@ -470,7 +483,7 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         return Ok(0);
     }
     if unified {
-        let text = unified_text(repo, &["HEAD"], Some(&rel))?;
+        let text = unified_text(repo, &["HEAD"], Some(&rel), false)?;
         let title = wt_title(&rel);
         show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         return Ok(0);
@@ -543,7 +556,7 @@ pub fn prevdiff(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     };
     if inv.has("unified") {
-        let text = unified_text(repo, &[prev], Some(&rel))?;
+        let text = unified_text(repo, &[prev], Some(&rel), false)?;
         show_unified_text(
             &ctx.settings,
             udiff_name(&rel),
@@ -603,7 +616,7 @@ pub fn showcompare(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return crate::filediff::from_context(ctx, rev1, if wt { "" } else { rev2 });
     }
     let revs: Vec<&str> = if wt { vec![rev1] } else { vec![rev1, rev2] };
-    let text = unified_text(repo, &revs, Some(&rel))?;
+    let text = unified_text(repo, &revs, Some(&rel), inv.has("noprefix"))?;
     let title = if wt {
         format!("{rev1}..Working Tree")
     } else {
@@ -1096,6 +1109,18 @@ fn delete_on_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_diff_args_add_no_prefix_after_no_color() {
+        assert_eq!(
+            unified_diff_args(&["HEAD"], Some("a.rs"), false),
+            ["diff", "--no-color", "HEAD", "--", "a.rs"]
+        );
+        assert_eq!(
+            unified_diff_args(&["a", "b"], None, true),
+            ["diff", "--no-color", "--no-prefix", "a", "b", "--"]
+        );
+    }
 
     #[test]
     fn merge_deletes_temp_inputs_and_others_only_with_the_switch() {

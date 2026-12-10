@@ -59,6 +59,7 @@ export component ExportDialog inherits KoopaWindow {
                         file-edit := LineEdit {
                             text <=> root.file;
                             accepted => { if (root.file != "") { root.ok(); } }
+                            Tooltip { text: @markdown("Location where the contents of the\nselected revision of the repository will be saved to."); }
                         }
                         Button { text: "..."; width: 36px; clicked => { root.browse(); } }
                     }
