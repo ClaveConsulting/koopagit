@@ -47,7 +47,8 @@ export component FileDiffDialog inherits KoopaWindow {
     callback show-log();
     callback filter-edited();
     callback options-changed();
-    callback row-activated(int);
+    // The bool is true when Shift is held (the alternative diff tool).
+    callback row-activated(int, bool);
     callback row-selected(int);
     callback toggle-patch();
     callback close-dialog();
@@ -197,7 +198,7 @@ export component FileDiffDialog inherits KoopaWindow {
                             columns <=> root.columns;
                             rows: root.rows;
                             current <=> root.current-row;
-                            activated(i) => { root.row-activated(i); }
+                            activated(i, shift) => { root.row-activated(i, shift); }
                         }
                         if root.list-text != "": Text {
                             text: root.list-text;

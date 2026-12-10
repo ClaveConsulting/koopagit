@@ -1261,8 +1261,9 @@ pub fn show_combined_diff(workdir: &Path, id: &str, k: u32) {
     );
 }
 
-/// Shows a patch in the unified-diff viewer (`koopagit-merge /diff:<file>`),
-/// in its own process so the calling dialog keeps running.
+/// Shows a patch in the unified-diff viewer (the external `DiffViewer`, or
+/// KoopaGitUDiff), in its own process so the calling dialog keeps running.
+/// The title is the short commit id.
 fn show_patch_text(id: &str, text: &str) {
     crate::diffcmd::show_patch(&id[..id.len().min(8)], text, None);
 }

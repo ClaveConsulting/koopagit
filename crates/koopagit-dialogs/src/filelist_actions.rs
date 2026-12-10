@@ -492,8 +492,9 @@ pub trait FileListHandler {
     fn chosen(&self, id: i32);
     /// FileListBridge key codes; returns the new current row (-1 = none).
     fn key(&self, code: i32, shift: bool) -> i32;
-    /// Enter; `false` lets the list activate its current row itself.
-    fn activate(&self) -> bool;
+    /// Enter (`shift`: Shift is held); `false` lets the list activate its
+    /// current row itself.
+    fn activate(&self, shift: bool) -> bool;
     fn space(&self) {}
     fn copy(&self, with_status: bool);
     fn delete(&self, _permanent: bool) {}
@@ -545,7 +546,7 @@ pub fn install_routed(bridge: &FileListBridge<'_>, route: Route) {
     }
     {
         let route = route.clone();
-        bridge.on_activate(move |list| route(list).is_some_and(|h| h.activate()));
+        bridge.on_activate(move |list, shift| route(list).is_some_and(|h| h.activate(shift)));
     }
     {
         let route = route.clone();
@@ -619,7 +620,7 @@ impl FileListHandler for FileListMenu {
     fn key(&self, code: i32, shift: bool) -> i32 {
         FileListMenu::key(self, code, shift)
     }
-    fn activate(&self) -> bool {
+    fn activate(&self, _shift: bool) -> bool {
         FileListMenu::activate(self)
     }
     fn space(&self) {
@@ -1380,6 +1381,18 @@ impl FileListMenu {
 
     /// Runs git command lines in a progress window, refreshing the list after.
     fn progress(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
+        self.progress_then(title, commands, post, || {});
+    }
+
+    /// [`Self::progress`], running `on_success` before the refresh when every
+    /// command succeeded.
+    fn progress_then(
+        &self,
+        title: &str,
+        commands: Vec<Vec<String>>,
+        post: Vec<PostAction>,
+        on_success: impl Fn() + 'static,
+    ) {
         let job = ProgressJob {
             end: EndRules::default(),
             prepare: None,
@@ -1390,7 +1403,13 @@ impl FileListMenu {
             close_on_end: CloseOnEnd::IfNoOptions,
         };
         let refresh = self.refresh_later();
-        match crate::progress::start(job, move |_| refresh()) {
+        let done = move |ok: bool| {
+            if ok {
+                on_success();
+            }
+            refresh();
+        };
+        match crate::progress::start(job, done) {
             Ok(d) => keep_alive(d),
             Err(e) => eprintln!("koopagit: {e}"),
         }
@@ -1448,7 +1467,10 @@ impl FileListMenu {
                             A::ResolveMine => listops::resolve_side(false, &rels),
                             _ => fileops::resolve(&rels),
                         };
-                        m.progress("Resolve", cmds, vec![]);
+                        let workdir = m.env.borrow().workdir.clone();
+                        m.progress_then("Resolve", cmds, vec![], move || {
+                            crate::fileops::remove_merge_temp_files(&workdir, &rels);
+                        });
                     },
                 );
             }

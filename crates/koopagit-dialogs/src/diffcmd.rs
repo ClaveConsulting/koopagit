@@ -108,6 +108,20 @@ pub fn start_merge(
     switches: &[&str],
     wtroot: &Path,
 ) {
+    let (args, _) = merge_command(settings, files, names, alternative, switches, wtroot);
+    spawn(&args);
+}
+
+/// The command line [`start_merge`] runs, and whether it is an external tool
+/// (true) rather than KoopaGitMerge.
+fn merge_command(
+    settings: &Settings,
+    files: MergeFiles<'_>,
+    names: MergeNames<'_>,
+    alternative: bool,
+    switches: &[&str],
+    wtroot: &Path,
+) -> (Vec<String>, bool) {
     match tools::pick_merge_tool(settings, files.merged, alternative) {
         Tool::Internal => {
             let mut args = vec![
@@ -122,11 +136,11 @@ pub fn start_merge(
                 format!("/mergedname:{}", names.merged),
             ];
             args.extend(switches.iter().map(|s| format!("/{s}")));
-            spawn(&args);
+            (args, false)
         }
         Tool::External(cmd) => {
             let s = |p: &Path| p.to_string_lossy().into_owned();
-            spawn(&tools::expand_command(
+            let args = tools::expand_command(
                 &cmd,
                 &[
                     ("base", &s(files.base)),
@@ -140,13 +154,16 @@ pub fn start_merge(
                     ("wtroot", &s(wtroot)),
                 ],
                 &["base", "theirs", "mine", "merged"],
-            ));
+            );
+            (args, true)
         }
     }
 }
 
-/// Writes `text` to a temp `.diff` file and opens it in its own
-/// `koopagit-merge /diff:<file> [/title:<title>]` process.
+/// Writes `text` to a temp `<stem>.<nnn>.diff` file and opens it in the
+/// unified-diff viewer, in its own process: the external `DiffViewer` with
+/// `title` (or `stem`) for `%title`, or `koopagit-merge /diff:<file>
+/// [/title:<title>]`. A viewer that cannot start shows in a message box.
 pub(crate) fn show_patch(stem: &str, text: &str, title: Option<&str>) {
     use std::io::Write;
     let Ok((file, mut f)) = koopagit_core::tempfiles::new_file(stem, ".diff") else {
@@ -156,14 +173,92 @@ pub(crate) fn show_patch(stem: &str, text: &str, title: Option<&str>) {
         return;
     }
     drop(f);
-    let mut cmd = std::process::Command::new(sibling_exe("koopagit-merge"));
-    cmd.arg(format!("/diff:{}", file.to_string_lossy()));
-    if let Some(t) = title {
-        cmd.arg(format!("/title:{t}"));
+    let settings = Settings::load_default();
+    let mut args = unified_file_args(&settings, &file, title.unwrap_or(stem), false);
+    if let (Some(t), Tool::Internal) = (title, tools::pick_udiff_viewer(&settings, false)) {
+        args.push(format!("/title:{t}"));
     }
-    if let Err(e) = koopagit_core::process::spawn_detached(&mut cmd) {
-        eprintln!("koopagit: {e}");
+    if let Err(text) = spawn_unified(&args) {
+        msgbox::ask_async("KoopaGit", &text, &["OK"], |_| {});
     }
+}
+
+/// The command line that shows the patch file `patch` in the unified-diff
+/// viewer (`StartUnifiedDiffViewer`): the external `DiffViewer` with `%1` and
+/// `%title`, or KoopaGitUDiff (`koopagit-merge /diff:<patch>`).
+pub(crate) fn unified_file_args(
+    settings: &Settings,
+    patch: &Path,
+    title: &str,
+    alternative: bool,
+) -> Vec<String> {
+    match tools::pick_udiff_viewer(settings, alternative) {
+        Tool::External(cmd) => tools::expand_udiff_command(&cmd, &patch.to_string_lossy(), title),
+        Tool::Internal => vec![
+            sibling_exe("koopagit-merge").to_string_lossy().into_owned(),
+            format!("/diff:{}", patch.to_string_lossy()),
+        ],
+    }
+}
+
+/// Starts the unified-diff viewer on a patch file, without waiting for it.
+/// `Err` holds the "Could not start diff viewer!" text for the caller to show.
+pub fn start_unified_file(
+    settings: &Settings,
+    patch: &Path,
+    title: &str,
+    alternative: bool,
+) -> Result<(), String> {
+    spawn_unified(&unified_file_args(settings, patch, title, alternative))
+}
+
+/// Starts a unified-diff viewer command line without waiting for it. `Err`
+/// holds the "Could not start diff viewer!" text.
+fn spawn_unified(args: &[String]) -> Result<(), String> {
+    let Some((exe, rest)) = args.split_first() else {
+        return Ok(());
+    };
+    koopagit_core::process::spawn_detached(std::process::Command::new(exe).args(rest))
+        .map_err(|e| format!("Could not start diff viewer!\n\n{exe}\n\n{e}"))
+}
+
+/// [`start_unified_file`] from a dialog: a failure shows in a message box
+/// that does not block the dialog's event loop.
+pub(crate) fn start_unified_file_async(settings: &Settings, patch: &Path, title: &str) {
+    if let Err(text) = start_unified_file(settings, patch, title, false) {
+        msgbox::ask_async("KoopaGit", &text, &["OK"], |_| {});
+    }
+}
+
+/// Shows diff text made in this process: in the external `DiffViewer`
+/// through a temp file `<name>.<nnn>.diff`, or in KoopaGitUDiff in-process.
+pub(crate) fn show_unified_text(
+    settings: &Settings,
+    name: &str,
+    title: &str,
+    text: &str,
+    alternative: bool,
+) -> DialogResult {
+    if tools::pick_udiff_viewer(settings, alternative) == Tool::Internal {
+        return viewers::run_udiff(title, text);
+    }
+    let (patch, mut file) = koopagit_core::tempfiles::new_file(name, ".diff")?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    drop(file);
+    if let Err(e) = start_unified_file(settings, &patch, title, alternative) {
+        msgbox::error("KoopaGit", &e);
+    }
+    Ok(())
+}
+
+/// The temp-file name of a diff of `rel`: its file name, or `diff` for a
+/// whole revision.
+fn udiff_name(rel: &str) -> &str {
+    Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("diff")
 }
 
 /// `<path>: <shorthash>` title of a revision.
@@ -333,7 +428,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s, e], Some(&rel))?;
-            viewers::run_udiff(&format!("{rel}: {s}..{e}"), &text)?;
+            let title = format!("{rel}: {s}..{e}");
+            show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         } else {
             let left = repo.extract_blob(s, &rel)?;
             let right = repo.extract_blob(e, &rel)?;
@@ -354,7 +450,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     if let (Some(s), None) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s], Some(&rel))?;
-            viewers::run_udiff(&wt_title(&rel), &text)?;
+            let title = wt_title(&rel);
+            show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         } else {
             let Some((right, right_title)) = wt_side(&path, &rel) else {
                 return Ok(0);
@@ -374,7 +471,8 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
     }
     if unified {
         let text = unified_text(repo, &["HEAD"], Some(&rel))?;
-        viewers::run_udiff(&wt_title(&rel), &text)?;
+        let title = wt_title(&rel);
+        show_unified_text(&settings, udiff_name(&rel), &title, &text, alternative)?;
         return Ok(0);
     }
     diff_with_head(ctx, &path, &rel, alternative, line)?;
@@ -446,7 +544,13 @@ pub fn prevdiff(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     };
     if inv.has("unified") {
         let text = unified_text(repo, &[prev], Some(&rel))?;
-        viewers::run_udiff(&wt_title(&rel), &text)?;
+        show_unified_text(
+            &ctx.settings,
+            udiff_name(&rel),
+            &wt_title(&rel),
+            &text,
+            inv.has("alternative"),
+        )?;
         return Ok(0);
     }
     let left = repo.extract_blob(prev, &rel)?;
@@ -505,12 +609,22 @@ pub fn showcompare(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     } else {
         format!("{rev1}..{rev2}")
     };
-    viewers::run_udiff(&title, &text)?;
+    show_unified_text(
+        &ctx.settings,
+        udiff_name(&rel),
+        &title,
+        &text,
+        inv.has("alternative"),
+    )?;
     Ok(0)
 }
 
-/// `/command:conflicteditor`: extract BASE/LOCAL/REMOTE stages and open the
-/// merge tool (external, or koopagit-merge's conflict editor).
+/// `/command:conflicteditor` (`CAppUtils::ConflictEdit`). A delete/modify
+/// conflict asks whether to keep or delete the file. Otherwise the BASE, LOCAL
+/// and REMOTE stages are extracted and the merge tool opens: KoopaGitMerge
+/// detached, or an external tool that this process waits for
+/// (`StartExtMerge`), then removes the stage files and applies
+/// `MergeBlockTrustBehavior`.
 pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
     let Some(path) = ctx.paths.first().cloned() else {
         return Ok(1);
@@ -528,9 +642,21 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         );
         return Ok(1);
     }
+    let stages = tools::parse_conflict_stages(&unmerged);
+    if stages.is_delete_conflict() {
+        // "Abort" is the default button.
+        let answer = msgbox::ask_default(
+            "KoopaGit",
+            &delete_conflict_text(&rel, stages),
+            &delete_conflict_buttons(stages),
+            2,
+        );
+        let choice = DeleteConflictChoice::from_answer(answer);
+        return Ok(report(resolve_delete_conflict(repo, &rel, choice)));
+    }
     let (base, mine, theirs) = repo.extract_stages(&rel)?;
     let mname = format!("Merged: {rel}");
-    start_merge(
+    let (args, external) = merge_command(
         &ctx.settings,
         MergeFiles {
             base: &base,
@@ -548,6 +674,182 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         &["saverequired", "deletebasetheirsmineonclose"],
         repo.workdir(),
     );
+    if !external {
+        spawn(&args);
+        return Ok(0);
+    }
+    let block_trust = ctx.settings.dword("MergeBlockTrustBehavior", 0);
+    Ok(run_external_merge(repo, &rel, &path, &args, block_trust))
+}
+
+/// Shows git's output of a failed command and gives exit code 1.
+fn report(res: Result<i32, String>) -> i32 {
+    res.unwrap_or_else(|text| {
+        msgbox::error("KoopaGit", &text);
+        1
+    })
+}
+
+/// Runs one git command; `Err` holds git's output when it fails.
+fn run_git(repo: &Repo, args: &[String]) -> Result<(), String> {
+    match repo.git().output(args) {
+        Ok(o) if o.success() => Ok(()),
+        Ok(o) => {
+            let text = [o.stderr.trim(), o.stdout.trim()]
+                .into_iter()
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(if text.is_empty() {
+                format!("git {} failed.", args.join(" "))
+            } else {
+                text
+            })
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Starts the external merge tool, waits for it, then [`after_external_merge`].
+/// This process shows no window while it waits, and its caller is another process.
+fn run_external_merge(
+    repo: &Repo,
+    rel: &str,
+    merged: &Path,
+    args: &[String],
+    block_trust: u32,
+) -> i32 {
+    let Some((exe, rest)) = args.split_first() else {
+        tools::remove_merge_temp_files(merged);
+        return 1;
+    };
+    let child = match std::process::Command::new(exe).args(rest).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            msgbox::error(
+                "KoopaGit",
+                &format!("Could not start external merge program!\n\n{exe}\n\n{e}"),
+            );
+            tools::remove_merge_temp_files(merged);
+            return 1;
+        }
+    };
+    let waiter = match koopagit_core::process::reap(child) {
+        Ok(waiter) => waiter,
+        Err(e) => {
+            // The tool runs on, unwatched: its input files must stay.
+            msgbox::error(
+                "KoopaGit",
+                &format!(
+                    "Could not wait for the external merge program:\n{exe}\n\n{e}\n\nThe files {}.BASE, .LOCAL and .REMOTE stay next to the file, and it stays conflicted.",
+                    merged
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+            );
+            return 1;
+        }
+    };
+    let exit_ok = waiter
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|status| status.success());
+    let ask = || {
+        msgbox::ask_default(
+            "KoopaGit",
+            &format!("Was the merge of\n{rel}\nsuccessful?"),
+            &["&Resolved", "&No"],
+            1,
+        ) == Some(0)
+    };
+    report(after_external_merge(
+        repo,
+        rel,
+        merged,
+        block_trust,
+        exit_ok,
+        ask,
+    ))
+}
+
+/// What `StartExtMerge` does once the external tool has exited: removes the
+/// stage files, then resolves (`git add -f`), asks with `ask` (true means
+/// "Resolved"), or leaves the file, as [`tools::after_merge`] decides.
+/// `Err` holds git's output of a failed `git add`.
+pub(crate) fn after_external_merge(
+    repo: &Repo,
+    rel: &str,
+    merged: &Path,
+    block_trust: u32,
+    exit_ok: bool,
+    ask: impl FnOnce() -> bool,
+) -> Result<i32, String> {
+    tools::remove_merge_temp_files(merged);
+    let resolve = match tools::after_merge(block_trust, exit_ok) {
+        tools::AfterMerge::Resolve => true,
+        tools::AfterMerge::Ask => ask(),
+        tools::AfterMerge::Leave => false,
+    };
+    if resolve {
+        for cmd in koopagit_core::fileops::resolve(&[rel.to_owned()]) {
+            run_git(repo, &cmd)?;
+        }
+    }
+    Ok(0)
+}
+
+/// The answer to the delete/modify question (`CDeleteConflictDlg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteConflictChoice {
+    /// "Modified" or "Created": `git add -- <file>`.
+    Keep,
+    /// "Delete": `git rm -- <file>`.
+    Delete,
+    /// "Abort", or the box was closed.
+    Abort,
+}
+
+impl DeleteConflictChoice {
+    /// The button of [`delete_conflict_buttons`] that was clicked.
+    pub(crate) fn from_answer(answer: Option<usize>) -> Self {
+        match answer {
+            Some(0) => Self::Keep,
+            Some(1) => Self::Delete,
+            _ => Self::Abort,
+        }
+    }
+}
+
+/// The text of the delete/modify question, with the state of each side.
+pub(crate) fn delete_conflict_text(rel: &str, stages: tools::ConflictStages) -> String {
+    format!(
+        "Delete/modify merge conflict\n{rel}\n\nMine: {}\nTheirs: {}",
+        tools::conflict_side_state(stages.mine, stages.base),
+        tools::conflict_side_state(stages.theirs, stages.base),
+    )
+}
+
+/// "Modified" (or "Created" without a base stage), "Delete" and "Abort".
+pub(crate) fn delete_conflict_buttons(stages: tools::ConflictStages) -> [&'static str; 3] {
+    let keep = if stages.base { "Modified" } else { "Created" };
+    [keep, "Delete", "Abort"]
+}
+
+/// Carries out the answer to the delete/modify question. "Abort" gives 1 and
+/// changes nothing. `Err` holds git's output of a failed command.
+pub(crate) fn resolve_delete_conflict(
+    repo: &Repo,
+    rel: &str,
+    choice: DeleteConflictChoice,
+) -> Result<i32, String> {
+    let verb = match choice {
+        DeleteConflictChoice::Keep => "add",
+        DeleteConflictChoice::Delete => "rm",
+        DeleteConflictChoice::Abort => return Ok(1),
+    };
+    run_git(repo, &[verb.to_owned(), "--".to_owned(), rel.to_owned()])?;
     Ok(0)
 }
 
@@ -824,6 +1126,169 @@ mod tests {
         );
     }
 
+    /// A repository whose `a.txt` is in a merge conflict: both sides change it,
+    /// or (`delete`) the merged branch deletes it.
+    fn conflict_repo(delete: bool) -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        git.run(["commit", "-qm", "base"]).unwrap();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        if delete {
+            git.run(["rm", "-q", "a.txt"]).unwrap();
+        } else {
+            std::fs::write(dir.path().join("a.txt"), "theirs\n").unwrap();
+        }
+        git.run(["commit", "-qam", "side"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "ours\n").unwrap();
+        git.run(["commit", "-qam", "main"]).unwrap();
+        assert!(!git.output(["merge", "side"]).unwrap().success());
+        let repo = Repo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    fn unmerged(repo: &Repo) -> bool {
+        !repo
+            .git()
+            .run(["ls-files", "-u", "--", "a.txt"])
+            .unwrap()
+            .is_empty()
+    }
+
+    #[test]
+    fn trusted_exit_code_resolves_and_removes_the_stage_files() {
+        let (_dir, repo) = conflict_repo(false);
+        let merged = repo.workdir().join("a.txt");
+        let (b, m, t) = repo.extract_stages("a.txt").unwrap();
+        let asked = std::cell::Cell::new(false);
+        let res = after_external_merge(&repo, "a.txt", &merged, 2, true, || {
+            asked.set(true);
+            false
+        });
+        assert_eq!(res, Ok(0));
+        assert!(!asked.get());
+        assert!(!unmerged(&repo));
+        for f in [&b, &m, &t] {
+            assert!(!f.exists(), "{}", f.display());
+        }
+    }
+
+    #[test]
+    fn untrusted_merge_leaves_the_conflict_but_removes_the_stage_files() {
+        let (_dir, repo) = conflict_repo(false);
+        let merged = repo.workdir().join("a.txt");
+        let (b, m, t) = repo.extract_stages("a.txt").unwrap();
+        let res = after_external_merge(&repo, "a.txt", &merged, 0, true, || {
+            panic!("block-trust 0 never asks")
+        });
+        assert_eq!(res, Ok(0));
+        assert!(unmerged(&repo));
+        for f in [&b, &m, &t] {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        // Value 1 asks; "No" leaves the conflict, "Resolved" resolves it.
+        assert_eq!(
+            after_external_merge(&repo, "a.txt", &merged, 1, false, || false),
+            Ok(0)
+        );
+        assert!(unmerged(&repo));
+        assert_eq!(
+            after_external_merge(&repo, "a.txt", &merged, 1, false, || true),
+            Ok(0)
+        );
+        assert!(!unmerged(&repo));
+    }
+
+    #[test]
+    fn delete_modify_question_text_and_buttons() {
+        let stages = tools::ConflictStages {
+            base: true,
+            mine: true,
+            theirs: false,
+        };
+        assert_eq!(
+            delete_conflict_text("d/a.txt", stages),
+            "Delete/modify merge conflict\nd/a.txt\n\nMine: Modified\nTheirs: Deleted"
+        );
+        assert_eq!(
+            delete_conflict_buttons(stages),
+            ["Modified", "Delete", "Abort"]
+        );
+        let no_base = tools::ConflictStages {
+            base: false,
+            mine: false,
+            theirs: true,
+        };
+        assert_eq!(
+            delete_conflict_buttons(no_base),
+            ["Created", "Delete", "Abort"]
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(Some(0)),
+            DeleteConflictChoice::Keep
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(Some(1)),
+            DeleteConflictChoice::Delete
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(Some(2)),
+            DeleteConflictChoice::Abort
+        );
+        assert_eq!(
+            DeleteConflictChoice::from_answer(None),
+            DeleteConflictChoice::Abort
+        );
+    }
+
+    #[test]
+    fn delete_modify_choices() {
+        let (_dir, repo) = conflict_repo(true);
+        assert_eq!(
+            resolve_delete_conflict(&repo, "a.txt", DeleteConflictChoice::Abort),
+            Ok(1)
+        );
+        assert!(unmerged(&repo));
+
+        assert_eq!(
+            resolve_delete_conflict(&repo, "a.txt", DeleteConflictChoice::Delete),
+            Ok(0)
+        );
+        assert!(!unmerged(&repo));
+        assert!(!repo.workdir().join("a.txt").exists());
+        assert!(
+            repo.git()
+                .run(["ls-files", "--", "a.txt"])
+                .unwrap()
+                .is_empty()
+        );
+
+        let (_dir, repo) = conflict_repo(true);
+        assert_eq!(
+            resolve_delete_conflict(&repo, "a.txt", DeleteConflictChoice::Keep),
+            Ok(0)
+        );
+        assert!(!unmerged(&repo));
+        assert!(repo.workdir().join("a.txt").exists());
+        assert!(
+            !repo
+                .git()
+                .run(["ls-files", "--", "a.txt"])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn missing_working_tree_file_asks_for_another() {
         let dir = tempfile::tempdir().unwrap();
@@ -903,6 +1368,26 @@ mod tests {
         let err =
             create_patch(&p("gone.txt"), &p("m.txt"), &p("e.diff"), u32::MAX, None).unwrap_err();
         assert!(err.contains("gone.txt"), "{err}");
+    }
+
+    #[test]
+    fn unified_viewer_command_lines() {
+        let mut s = Settings::default();
+        let patch = Path::new("/t/a b.diff");
+        let internal = unified_file_args(&s, patch, "a.txt", false);
+        assert_eq!(internal.len(), 2);
+        assert!(internal[0].contains("koopagit-merge"), "{internal:?}");
+        assert_eq!(internal[1], "/diff:/t/a b.diff");
+        s.set("DiffViewer", r#"viewer --title "%title""#);
+        assert_eq!(
+            unified_file_args(&s, patch, "a.txt: abc", false),
+            ["viewer", "--title", "a.txt: abc", "/t/a b.diff"]
+        );
+        assert_eq!(
+            unified_file_args(&s, patch, "x", true),
+            internal,
+            "the alternative switch picks the built-in viewer"
+        );
     }
 
     #[test]

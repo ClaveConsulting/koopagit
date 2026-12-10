@@ -684,13 +684,13 @@ fn build(
     {
         let state = state.clone();
         let repo = repo.clone();
-        dlg.on_row_activated(move |i| {
+        dlg.on_row_activated(move |i, shift| {
             let st = state.borrow();
             let Some(&idx) = st.filtered.get(i as usize) else {
                 return;
             };
             let f = st.files[idx].clone();
-            if let Err(e) = do_diff(&repo, &settings, &st.rev1, &st.rev2, &f) {
+            if let Err(e) = do_diff(&repo, &settings, &st.rev1, &st.rev2, &f, shift) {
                 msgbox::ask_async("KoopaGit", &e.to_string(), &["OK"], |_| {});
             }
         });
@@ -752,13 +752,15 @@ fn patch_paths(files: &[ChangedFile]) -> Vec<String> {
     paths
 }
 
-/// `CFileDiffDlg::DoDiff`: two-way diff of one row.
+/// `CFileDiffDlg::DoDiff`: two-way diff of one row; `alternative` (Shift
+/// held) picks the alternative diff tool.
 pub(crate) fn do_diff(
     repo: &Repo,
     settings: &Settings,
     rev1: &str,
     rev2: &str,
     f: &ChangedFile,
+    alternative: bool,
 ) -> DialogResult {
     let side = |rev: &str, path: &str| -> DialogResult<(PathBuf, String)> {
         if rev.is_empty() {
@@ -781,7 +783,7 @@ pub(crate) fn do_diff(
         &right,
         &left_title,
         &right_title,
-        false,
+        alternative,
         None,
     );
     Ok(())
@@ -823,8 +825,8 @@ impl FileListHandler for ChangedFilesMenu {
     fn key(&self, code: i32, shift: bool) -> i32 {
         ChangedFilesMenu::key(self, code, shift)
     }
-    fn activate(&self) -> bool {
-        self.activate_current();
+    fn activate(&self, shift: bool) -> bool {
+        self.activate_current(shift);
         true
     }
     // Ctrl+C / Ctrl+Insert: `CopySelectionToClipboard()` (paths), with or without Shift.
@@ -1005,8 +1007,9 @@ impl ChangedFilesMenu {
         );
     }
 
-    /// Enter in the list: diff the selection-mark file, as on double-click.
-    fn activate_current(&self) {
+    /// Enter in the list: diff the selection-mark file, as on double-click;
+    /// `shift` picks the alternative diff tool.
+    fn activate_current(&self, shift: bool) {
         let current = self.sel.borrow().current();
         let file = current.and_then(|r| {
             let st = self.state.borrow();
@@ -1017,7 +1020,7 @@ impl ChangedFilesMenu {
                 let st = self.state.borrow();
                 (st.rev1.clone(), st.rev2.clone())
             };
-            if let Err(e) = do_diff(&self.repo, &self.settings, &rev1, &rev2, &f) {
+            if let Err(e) = do_diff(&self.repo, &self.settings, &rev1, &rev2, &f, shift) {
                 msgbox::ask_async("KoopaGit", &e.to_string(), &["OK"], |_| {});
             }
         }
@@ -1112,7 +1115,8 @@ impl ChangedFilesMenu {
         match action {
             A::Compare => {
                 for f in &files {
-                    report(do_diff(&self.repo, &self.settings, &rev1, &rev2, f));
+                    // Slint menu items report no modifier keys.
+                    report(do_diff(&self.repo, &self.settings, &rev1, &rev2, f, false));
                 }
             }
             A::GnuDiff => {

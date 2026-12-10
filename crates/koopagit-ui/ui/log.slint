@@ -828,7 +828,7 @@ export component LogDialog inherits KoopaWindow {
                         chooser: root.files-chooser;
                         column-menu: true;
                         menu-enabled: true;
-                        activated(i) => { root.file-activated(i); }
+                        activated(i, _shift) => { root.file-activated(i); }
                     }
                 }
                 if root.diff-visible: Splitter {

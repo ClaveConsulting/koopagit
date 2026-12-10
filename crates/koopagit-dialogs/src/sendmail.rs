@@ -6,7 +6,7 @@
 //! default mail client with a `mailto:` link. See `docs/divergences.md`.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::misccmds::{
@@ -143,12 +143,6 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     send(ctx, files, MailKind::Patch)
 }
 
-/// The arguments that open `patch` in KoopaGitUDiff (`koopagit-merge /diff:`),
-/// as Apply Patches does.
-fn preview_args(patch: &str) -> Vec<String> {
-    vec![format!("/diff:{patch}")]
-}
-
 /// The Send Patch dialog for `files`, then the mails (`CAppUtils::SendPatchMail`
 /// with `CSendMailPatch`, or `CSendMailCombineable` for `MailKind::Text`).
 /// Returns 0 when the mails went out, 1 on Cancel or a failure.
@@ -204,14 +198,16 @@ pub fn send(ctx: &mut Context, patches: Vec<PathBuf>, kind: MailKind) -> DialogR
     }
     {
         let model = model.clone();
+        let settings = ctx.settings.clone();
+        // The unified-diff viewer, as Apply Patches "View patch" opens it.
         dlg.on_patch_activated(move |i| {
             if let Some(r) = model.row_data(i as usize) {
-                let exe = crate::diffcmd::sibling_exe("koopagit-merge");
-                if let Err(e) = koopagit_core::process::spawn_detached(
-                    std::process::Command::new(exe).args(preview_args(r.path.as_str())),
-                ) {
-                    eprintln!("koopagit: {e}");
-                }
+                let patch = Path::new(r.path.as_str());
+                let title = patch
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                crate::diffcmd::start_unified_file_async(&settings, patch, &title);
             }
         });
     }
@@ -325,11 +321,6 @@ pub fn send(ctx: &mut Context, patches: Vec<PathBuf>, kind: MailKind) -> DialogR
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_patch_opens_as_a_file_in_udiff() {
-        assert_eq!(preview_args("/p/0001 x.patch"), ["/diff:/p/0001 x.patch"]);
-    }
 
     #[test]
     fn mailto_body_lists_attachments() {

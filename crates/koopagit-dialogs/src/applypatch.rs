@@ -232,9 +232,14 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         let diff_arg = |p: &PathBuf| format!("/diff:{}", p.to_string_lossy());
         {
             let path_of = path_of.clone();
+            let settings = ctx.settings.clone();
             dlg.on_view_patch(move |i| {
                 if let Some(p) = path_of(i) {
-                    merge(vec![diff_arg(&p)]);
+                    let title = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    crate::diffcmd::start_unified_file_async(&settings, &p, &title);
                 }
             });
         }
