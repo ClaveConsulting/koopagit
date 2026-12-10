@@ -147,6 +147,9 @@ export global DiffPane {
     callback expand-fold(int);
     // `whole-file` was changed from the UI; Rust rebuilds the rows.
     callback whole-file-changed();
+    // `h-offset`, `text-width` or `char-width` changed: Rust moves the
+    // columns of very long lines it sends to the view.
+    callback columns-changed();
     // The `rows` index nearest to a fraction of the whole file (ruler clicks).
     pure callback ruler-row(float) -> int;
     // Where `rows[i]` starts (`false`) or ends (`true`) as a fraction of the
@@ -351,23 +354,32 @@ export component DiffPaneView inherits Rectangle {
     property <length> measured: measure.preferred-width / 10;
     property <bool> whole-file: DiffPane.whole-file;
     changed whole-file => { DiffPane.whole-file-changed(); }
+    property <length> h-offset: DiffPane.h-offset;
+    changed h-offset => { DiffPane.columns-changed(); }
     init => {
         DiffPane.char-width = self.measured;
         DiffPane.view-height = list.visible-height;
         DiffPane.text-width = self.text-width;
+        DiffPane.columns-changed();
         // A view created anew (the Log's `if diff-visible:`) has no focused
         // side: Slint sends no focus-lost when the old one was destroyed.
         DiffPane.focus-side = -1;
         // A request written while there was no view.
         root.take-focus-request();
     }
-    changed measured => { DiffPane.char-width = self.measured; }
+    changed measured => {
+        DiffPane.char-width = self.measured;
+        DiffPane.columns-changed();
+    }
     // Line between the sides: hairline in the modern looks.
     property <length> sep-width: Theme.modern ? 1px : 2px;
     // Width of one side's text area (line-number gutter and separator
     // excluded; the list already leaves out the overview ruler).
     property <length> text-width: max(0px, (list.width - root.sep-width) / 2 - DiffPane.text-x);
-    changed text-width => { DiffPane.text-width = self.text-width; }
+    changed text-width => {
+        DiffPane.text-width = self.text-width;
+        DiffPane.columns-changed();
+    }
     property <length> view-height: list.visible-height;
     changed view-height => { DiffPane.view-height = self.view-height; }
     // One char past the longest line, so the caret at its end can be shown.

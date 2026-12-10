@@ -11,7 +11,7 @@ use koopagit_core::blame::{Blame, BlameOptions};
 use koopagit_core::compare::BINARY_HEAD_BYTES;
 use koopagit_core::conflict::{self, Choice, Conflict, ConflictFile, Segment};
 use koopagit_core::diff::{self, DiffOptions, Whitespace};
-use koopagit_core::diffload::FileDiff;
+use koopagit_core::diffload::{FileDiff, LongLines};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::mergeview::{self, BlockOp, DiffDoc, FileCheck, Hunk, check_file};
 use koopagit_core::settings::Settings;
@@ -159,10 +159,13 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
         }
         v
     };
+    let raw_left = raw(left);
+    let raw_right = raw(right);
     FileDiff {
         segments: diff::row_segments(&rows, &dl, &dr),
-        raw_left: raw(left),
-        raw_right: raw(right),
+        long_lines: LongLines::build(&raw_left, &raw_right, &dl, &dr),
+        raw_left,
+        raw_right,
         left: dl,
         right: dr,
         blocks: diff::difference_blocks(&rows),
@@ -446,7 +449,7 @@ pub fn run_diff(
                     emit.send(h);
                 }
             },
-            move |h: Highlight| pane.set_highlight(&h),
+            move |h: Highlight| pane.set_highlight(h),
         )
     };
     let highlight_path = right.to_string_lossy().into_owned();
@@ -1701,6 +1704,20 @@ mod tests {
         assert_eq!(d.raw_left, ["\tx", "ab"]);
         assert_eq!(d.raw_right, ["\tx"]);
         assert_eq!(d.left, ["    x", "ab"]);
+        let long = "y".repeat(5000);
+        let d = lines_diff(owned(&["a", &long]), owned(&[&long]), &Default::default());
+        assert_eq!(
+            d.long_lines.left.iter().map(|l| l.line).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            d.long_lines
+                .right
+                .iter()
+                .map(|l| l.line)
+                .collect::<Vec<_>>(),
+            [0]
+        );
     }
 
     #[test]

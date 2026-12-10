@@ -378,7 +378,7 @@ fn build(
                     trace.stage("model set");
                 }
                 Loaded::Highlight(hl, trace) => {
-                    pane.set_highlight(&hl);
+                    pane.set_highlight(hl);
                     trace.stage("highlighted");
                 }
             },

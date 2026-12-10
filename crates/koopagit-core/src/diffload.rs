@@ -9,6 +9,7 @@ use crate::diff::{
     AlignedRow, DiffOptions, RowKind, Segments, align, diff_lines, difference_blocks, display_line,
     raw_line, row_segments, split_lines,
 };
+use crate::linecols::{LONG_LINE_COLS, Line, LineCols};
 
 pub const BINARY_TEXT: &str = "Binary files differ. Press Enter to open them in KoopaGitMerge.";
 pub const TOO_LARGE_TEXT: &str = "This file is too large for the built-in diff (over 1 MB or 20,000 lines). Press Enter to open it in KoopaGitMerge.";
@@ -31,6 +32,86 @@ pub struct FileDiff {
     pub blocks: Vec<usize>,
     /// Shown instead of the rows when set.
     pub placeholder: Option<&'static str>,
+    /// The index of every long line, for bounded-cost caret moves and
+    /// drawing.
+    pub long_lines: LongLines,
+}
+
+/// One indexed line of a side: its line number and the index of its raw
+/// and display text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LongLine {
+    pub line: usize,
+    pub raw: LineCols,
+    pub display: LineCols,
+}
+
+/// Per side, the lines whose raw or display text is over `LONG_LINE_COLS`
+/// bytes, sorted by line number. Other lines are short enough to walk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LongLines {
+    pub left: Vec<LongLine>,
+    pub right: Vec<LongLine>,
+}
+
+impl LongLines {
+    /// Indexes the long lines of both sides (`raw_*` and display `*` lines,
+    /// one per line).
+    pub fn build(
+        raw_left: &[String],
+        raw_right: &[String],
+        left: &[String],
+        right: &[String],
+    ) -> Self {
+        let side = |raw: &[String], shown: &[String]| -> Vec<LongLine> {
+            raw.iter()
+                .zip(shown)
+                .enumerate()
+                .filter(|(_, (r, d))| r.len() > LONG_LINE_COLS || d.len() > LONG_LINE_COLS)
+                .map(|(line, (r, d))| LongLine {
+                    line,
+                    raw: LineCols::new(r),
+                    display: LineCols::new(d),
+                })
+                .collect()
+        };
+        LongLines {
+            left: side(raw_left, left),
+            right: side(raw_right, right),
+        }
+    }
+
+    /// The index of line `line` of side `side` (0 left, 1 right).
+    pub fn get(&self, side: usize, line: usize) -> Option<&LongLine> {
+        let v = if side == 0 { &self.left } else { &self.right };
+        v.binary_search_by_key(&line, |l| l.line)
+            .ok()
+            .map(|i| &v[i])
+    }
+}
+
+impl FileDiff {
+    /// The raw line `idx` of side `side` (0 left, 1 right), with its index.
+    pub fn raw_line_at(&self, side: usize, idx: usize) -> Option<Line<'_>> {
+        let lines = if side == 0 {
+            &self.raw_left
+        } else {
+            &self.raw_right
+        };
+        Some(Line {
+            text: lines.get(idx)?,
+            cols: self.long_lines.get(side, idx).map(|l| &l.raw),
+        })
+    }
+
+    /// The display line `idx` of side `side`, with its index.
+    pub fn shown_line_at(&self, side: usize, idx: usize) -> Option<Line<'_>> {
+        let lines = if side == 0 { &self.left } else { &self.right };
+        Some(Line {
+            text: lines.get(idx)?,
+            cols: self.long_lines.get(side, idx).map(|l| &l.display),
+        })
+    }
 }
 
 fn placeholder(text: &'static str) -> FileDiff {
@@ -68,10 +149,13 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let rows = align(&diff_lines(&a, &b, &opts), &a, &b);
     let left: Vec<String> = a.iter().map(|l| display_line(l)).collect();
     let right: Vec<String> = b.iter().map(|l| display_line(l)).collect();
+    let raw_left: Vec<String> = a.iter().map(|l| raw_line(l)).collect();
+    let raw_right: Vec<String> = b.iter().map(|l| raw_line(l)).collect();
     FileDiff {
         segments: row_segments(&rows, &left, &right),
-        raw_left: a.iter().map(|l| raw_line(l)).collect(),
-        raw_right: b.iter().map(|l| raw_line(l)).collect(),
+        long_lines: LongLines::build(&raw_left, &raw_right, &left, &right),
+        raw_left,
+        raw_right,
         left,
         right,
         blocks: difference_blocks(&rows),
@@ -157,25 +241,58 @@ pub struct Mark {
     pub kind: RowKind,
 }
 
-/// One mark per run of same-kind non-Equal rows.
+/// Equal parts of the file the ruler groups rows into: at most this many marks.
+pub const MARK_BUCKETS: usize = 400;
+
+/// The ruler's marks: row `i` of `n` falls in bucket `i * MARK_BUCKETS / n`;
+/// a bucket with only removed rows is removed, only added rows added, other
+/// differences changed. Each run of adjacent same-kind buckets is one mark,
+/// from its first difference row to after its last; a bucket of unchanged
+/// rows ends a run. A file of up to `MARK_BUCKETS` rows gets one mark per run
+/// of same-kind rows.
 pub fn ruler_marks(rows: &[AlignedRow]) -> Vec<Mark> {
-    let n = rows.len() as f32;
+    let n = rows.len();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < rows.len() {
-        let kind = rows[i].kind;
-        let start = i;
-        while i < rows.len() && rows[i].kind == kind {
-            i += 1;
-        }
-        if kind != RowKind::Equal {
+    // The open run: kind, first difference row, end after the last one.
+    let mut run: Option<(RowKind, usize, usize)> = None;
+    let close = |run: &mut Option<(RowKind, usize, usize)>, out: &mut Vec<Mark>| {
+        if let Some((kind, start, end)) = run.take() {
             out.push(Mark {
-                start: start as f32 / n,
-                len: (i - start) as f32 / n,
+                start: start as f32 / n as f32,
+                len: (end - start) as f32 / n as f32,
                 kind,
             });
         }
+    };
+    let mut i = 0;
+    while i < n {
+        let bucket = i * MARK_BUCKETS / n;
+        let mut kind: Option<RowKind> = None;
+        let mut span: Option<(usize, usize)> = None;
+        while i < n && i * MARK_BUCKETS / n == bucket {
+            let k = rows[i].kind;
+            if k != RowKind::Equal {
+                kind = Some(match kind {
+                    None => k,
+                    Some(prev) if prev == k => k,
+                    Some(_) => RowKind::Changed,
+                });
+                span = Some((span.map_or(i, |s| s.0), i + 1));
+            }
+            i += 1;
+        }
+        match (kind, span) {
+            (Some(k), Some((first, end))) => match &mut run {
+                Some((rk, _, rend)) if *rk == k => *rend = end,
+                _ => {
+                    close(&mut run, &mut out);
+                    run = Some((k, first, end));
+                }
+            },
+            _ => close(&mut run, &mut out),
+        }
     }
+    close(&mut run, &mut out);
     out
 }
 
@@ -205,7 +322,6 @@ pub fn locate(view: &[ViewRow], row: usize) -> Option<Result<usize, usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::RowKind;
     use std::collections::BTreeSet;
 
     #[test]
@@ -306,6 +422,78 @@ mod tests {
         );
     }
 
+    fn rows_of(kinds: impl IntoIterator<Item = RowKind>) -> Vec<AlignedRow> {
+        kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| AlignedRow {
+                left: Some(i),
+                right: Some(i),
+                kind,
+            })
+            .collect()
+    }
+
+    /// Today's marks: one per run of same-kind difference rows.
+    fn run_marks(rows: &[AlignedRow]) -> Vec<Mark> {
+        let n = rows.len() as f32;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rows.len() {
+            let (kind, start) = (rows[i].kind, i);
+            while i < rows.len() && rows[i].kind == kind {
+                i += 1;
+            }
+            if kind != RowKind::Equal {
+                out.push(Mark {
+                    start: start as f32 / n,
+                    len: (i - start) as f32 / n,
+                    kind,
+                });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ruler_marks_are_bucketed() {
+        use RowKind::*;
+        // Up to 400 rows: one mark per run, as before.
+        let kinds = [Equal, Removed, Removed, Added, Changed, Equal, Added];
+        for n in [7usize, 120, 299, 400] {
+            let rows = rows_of((0..n).map(|i| kinds[i * 31 % 7]));
+            assert_eq!(ruler_marks(&rows), run_marks(&rows), "{n} rows");
+        }
+        // 100,000 rows, a change on every 7th: at most 400 marks, each
+        // starting on a difference row and ending after one.
+        let n = 100_000;
+        let kind = |i: usize| match i {
+            _ if !i.is_multiple_of(7) => Equal,
+            _ if i < 30_100 => Removed,
+            _ if i < 60_100 => Added,
+            _ => Changed,
+        };
+        // A bucket holding removed and added rows is changed.
+        let rows = rows_of((0..n).map(kind));
+        let marks = ruler_marks(&rows);
+        assert!(marks.len() <= MARK_BUCKETS, "{} marks", marks.len());
+        assert_eq!(
+            marks.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            [Removed, Changed, Added, Changed]
+        );
+        for m in &marks {
+            let first = (m.start * n as f32).round() as usize;
+            let last = ((m.start + m.len) * n as f32).round() as usize - 1;
+            assert_ne!(rows[first].kind, Equal, "{m:?}");
+            assert_ne!(rows[last].kind, Equal, "{m:?}");
+        }
+        // A bucket of unchanged rows ends a run.
+        let mut kinds = vec![Equal; 4000];
+        kinds[5] = Added;
+        kinds[3000] = Added;
+        assert_eq!(ruler_marks(&rows_of(kinds)).len(), 2);
+    }
+
     #[test]
     fn crlf_against_lf_is_identical() {
         let d = file_diff(
@@ -327,6 +515,36 @@ mod tests {
         );
         assert_eq!(d.placeholder, None);
         assert_eq!(d.rows.len(), 1);
+    }
+
+    #[test]
+    fn long_lines_are_indexed_per_side() {
+        let long = "x".repeat(LONG_LINE_COLS + 1);
+        let tabs = "\t".repeat(2000);
+        let d = file_diff(
+            &Content::Text(format!("short\n{long}\n")),
+            &Content::Text(format!("{tabs}\nshort\n{long}é\n")),
+            &DiffOptions::default(),
+        );
+        let lines = |v: &[LongLine]| v.iter().map(|l| l.line).collect::<Vec<_>>();
+        assert_eq!(lines(&d.long_lines.left), [1]);
+        // A raw line of 2000 tabs is short, but its display line is not.
+        assert_eq!(lines(&d.long_lines.right), [0, 2]);
+        let r = d.raw_line_at(1, 2).unwrap();
+        assert_eq!(
+            (r.len(), r.byte_of(LONG_LINE_COLS + 1)),
+            (LONG_LINE_COLS + 2, LONG_LINE_COLS + 1)
+        );
+        assert!(r.cols.is_some());
+        assert_eq!(d.shown_line_at(1, 0).unwrap().len(), 8000);
+        assert!(d.raw_line_at(0, 0).unwrap().cols.is_none());
+        assert!(d.raw_line_at(0, 9).is_none());
+        assert!(
+            file_diff(&Content::Binary, &Content::Binary, &DiffOptions::default())
+                .long_lines
+                .left
+                .is_empty()
+        );
     }
 
     #[test]
