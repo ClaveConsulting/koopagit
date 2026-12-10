@@ -441,7 +441,8 @@ pub struct FileListEnv {
     pub workdir: PathBuf,
     pub mask: PopMask,
     pub has_wc: bool,
-    /// Commit dialog amending: diffs and reverts use `HEAD~1`.
+    /// Commit dialog amending without "Show diff to last commit": diffs and
+    /// reverts use `HEAD~1`.
     pub amend: bool,
     /// The revision shown; `None` = working tree.
     pub current_version: Option<String>,

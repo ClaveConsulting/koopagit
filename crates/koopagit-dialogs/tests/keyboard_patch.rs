@@ -167,3 +167,27 @@ fn find_selects_the_match_and_scrolls_to_it() {
     assert_eq!(g.get_match_line(), -1);
     assert!(!g.get_not_found());
 }
+
+/// How many elements of `dlg` carry the accessible label `label`.
+fn labelled<C: ComponentHandle>(dlg: &C, label: &str) -> usize {
+    use i_slint_backend_testing::ElementRoot;
+    let label = label.to_owned();
+    dlg.root_element()
+        .query_descendants()
+        .match_predicate(move |e| e.accessible_label().as_deref() == Some(label.as_str()))
+        .find_all()
+        .len()
+}
+
+#[test]
+fn show_diff_to_last_commit_exists_only_while_amending() {
+    init();
+    let dlg = CommitDialog::new().unwrap();
+    dlg.show().unwrap();
+    let label = "Show diff to last commit";
+    assert_eq!(labelled(&dlg, label), 0);
+    dlg.set_amend(true);
+    assert_eq!(labelled(&dlg, label), 1);
+    dlg.set_amend(false);
+    assert_eq!(labelled(&dlg, label), 0);
+}

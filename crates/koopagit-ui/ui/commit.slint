@@ -34,6 +34,10 @@ export component CommitDialog inherits KoopaWindow {
     in-out property <string> bug-id;
     in-out property <bool> amend;
     in property <bool> amend-enabled: true;
+    // "Show diff to last commit": the list and the diffs compare with HEAD
+    // instead of HEAD~1. Forced on, and disabled, when HEAD has no parent.
+    in-out property <bool> amend-diff-last;
+    in property <bool> amend-diff-last-enabled;
     in-out property <bool> set-date;
     in-out property <string> date-text;
     in-out property <bool> date-reset;
@@ -66,6 +70,7 @@ export component CommitDialog inherits KoopaWindow {
     callback refresh();
     callback options-changed();
     callback amend-toggled();
+    callback amend-diff-toggled();
     callback sign-off();
     callback commit();
     callback cancel();
@@ -275,6 +280,12 @@ export component CommitDialog inherits KoopaWindow {
                         enabled: root.amend-enabled;
                         checked <=> root.amend;
                         toggled => { root.amend-toggled(); }
+                    }
+                    if root.amend: diff-last-check := CheckBox {
+                        text: "Show diff to last commit";
+                        enabled: root.amend-diff-last-enabled;
+                        checked <=> root.amend-diff-last;
+                        toggled => { root.amend-diff-toggled(); }
                     }
                     date-check := CheckBox { text: "Set author date"; checked <=> root.set-date; }
                     if root.set-date: LineEdit {

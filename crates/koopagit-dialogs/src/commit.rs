@@ -115,6 +115,9 @@ struct State {
     /// The submodule the open dirty-submodule question is about.
     asked_submodule: String,
     decision: Option<Decision>,
+    /// HEAD has a parent, as the last list load found out. Until the first
+    /// load ends, it has none.
+    has_parent: bool,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -370,7 +373,8 @@ struct LoadRequest {
     /// Repository-relative paths; empty for the whole project.
     filters: Vec<String>,
     show_unversioned: bool,
-    amend: bool,
+    /// The list and the diffs are against `HEAD~1` (see [`amend_base`]).
+    amend_base: bool,
     has_head: bool,
     /// `SelectFilesForCommit`.
     select_files: bool,
@@ -398,6 +402,32 @@ struct Loaded {
     first: bool,
     /// A failed `git lfs locks`.
     lfs_error: Option<String>,
+    /// HEAD has a parent commit.
+    has_parent: bool,
+    /// The request's `amend_base`.
+    amend_base: bool,
+}
+
+/// The base the list, the diffs and the index preparation compare with
+/// while amending: `HEAD~1` when `amend_base`, else `HEAD`, or the empty tree
+/// in a repository without a commit.
+pub(crate) fn diff_base(has_head: bool, amend_base: bool) -> &'static str {
+    if amend_base {
+        "HEAD~1"
+    } else if has_head {
+        "HEAD"
+    } else {
+        EMPTY_TREE
+    }
+}
+
+/// The empty tree's object id.
+pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Whether the dialog compares with `HEAD~1`: while amending, unless "Show
+/// diff to last commit" is on.
+pub(crate) fn amend_base(amend: bool, amend_diff_last: bool) -> bool {
+    amend && !amend_diff_last
 }
 
 /// Loads the file list (`StatusThread`): changes under the selected paths plus
@@ -424,7 +454,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
         .into_iter()
         .filter(|e| in_filter(&e.path) || e.staged.is_some())
         .collect();
-    if req.amend
+    if req.amend_base
         && let Ok(out) = repo.git().run([
             "diff-tree",
             "--no-commit-id",
@@ -475,7 +505,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
     let lfs_error = filelist::read_meta(repo, &mut items, req.time_size, req.lfs);
     let numstat = if req.has_head {
         // A git failure leaves the line-count columns empty.
-        repo.numstat(if req.amend { "HEAD~1" } else { "HEAD" })
+        repo.numstat(diff_base(true, req.amend_base))
             .unwrap_or_default()
     } else {
         HashMap::new()
@@ -486,12 +516,19 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
             .status(StatusOptions::with_unversioned(), filters)
             .unwrap_or_default()
             .is_empty();
+    let has_parent = req.has_head
+        && repo
+            .git()
+            .run(["rev-parse", "--verify", "--quiet", "HEAD~1"])
+            .is_ok();
     Loaded {
         items,
         numstat,
         has_unversioned,
         first: req.first,
         lfs_error,
+        has_parent,
+        amend_base: req.amend_base,
     }
 }
 
@@ -612,6 +649,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         ignored_submodules: Vec::new(),
         asked_submodule: String::new(),
         decision: None,
+        has_parent: false,
     }));
 
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -725,7 +763,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                         min_size,
                         d.get_message_only(),
                         any_checked,
-                        false,
+                        d.get_amend() && d.get_amend_diff_last(),
                         merge_active,
                     ),
             );
@@ -760,6 +798,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     Some(r) => load_items(r, &req),
                     None => Loaded {
                         first: req.first,
+                        amend_base: req.amend_base,
                         ..Loaded::default()
                     },
                 });
@@ -778,9 +817,22 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     }
                     st.items = items;
                     st.numstat = loaded.numstat;
+                    // "Show diff to last commit" is forced on without a parent,
+                    // and starts off when HEAD gains one.
+                    if st.has_parent != loaded.has_parent {
+                        d.set_amend_diff_last(!loaded.has_parent);
+                    }
+                    st.has_parent = loaded.has_parent;
                 }
+                d.set_amend_diff_last_enabled(loaded.has_parent);
                 d.set_loading(false);
                 sync(true);
+                let base = amend_base(d.get_amend(), d.get_amend_diff_last());
+                list_menu.set_amend(base);
+                if loaded.amend_base != base {
+                    // The check box changed under the load: load again.
+                    d.invoke_refresh();
+                }
                 let st = state.borrow();
                 let ask = wants_unversioned_notice(
                     &loaded_flags,
@@ -820,7 +872,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     rel_paths.clone()
                 },
                 show_unversioned,
-                amend: d.get_amend(),
+                amend_base: amend_base(d.get_amend(), d.get_amend_diff_last()),
                 has_head,
                 select_files,
                 skip_missing,
@@ -936,7 +988,17 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 d.set_author(author_default.clone().into());
             }
             drop(st);
-            list_menu.set_amend(d.get_amend());
+            list_menu.set_amend(amend_base(d.get_amend(), d.get_amend_diff_last()));
+            d.invoke_refresh();
+        });
+    }
+    {
+        // "Show diff to last commit": the list and the diffs switch base.
+        let weak = dlg.as_weak();
+        let list_menu = list_menu.clone();
+        dlg.on_amend_diff_toggled(move || {
+            let Some(d) = weak.upgrade() else { return };
+            list_menu.set_amend(amend_base(d.get_amend(), d.get_amend_diff_last()));
             d.invoke_refresh();
         });
     }
@@ -1461,7 +1523,11 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             return;
         }
     }
-    let plan = commit::plan_index(&rows, ci.has_head, amend);
+    let plan = commit::plan_index(
+        &rows,
+        ci.has_head,
+        amend_base(amend, d.get_amend_diff_last()),
+    );
     let file = match crate::temp_message_file(&message) {
         Ok(f) => f,
         Err(e) => {
@@ -1607,7 +1673,7 @@ mod tests {
         git.run(["add", "--", "z.txt"]).unwrap();
         let repo = Repo::discover(dir.path()).unwrap();
         let req = LoadRequest {
-            amend: true,
+            amend_base: true,
             has_head: true,
             select_files: true,
             ..LoadRequest::default()
@@ -1616,17 +1682,63 @@ mod tests {
         let paths: Vec<&str> = loaded.items.iter().map(|i| i.entry.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "b.txt", "c.txt", "z.txt"]);
         assert!(loaded.items.iter().all(|i| i.checked));
-        // Without amend only the status is listed.
+        assert!(loaded.has_parent);
+        assert!(loaded.amend_base);
+        // Amending with "Show diff to last commit" lists only the status.
         let plain = load_items(
             &repo,
             &LoadRequest {
-                amend: false,
+                amend_base: false,
                 ..req
             },
         );
         let paths: Vec<&str> = plain.items.iter().map(|i| i.entry.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "z.txt"]);
         assert!(!plain.has_unversioned);
+    }
+
+    #[test]
+    fn diff_base_picks_the_parent_head_or_the_empty_tree() {
+        assert_eq!(diff_base(true, true), "HEAD~1");
+        assert_eq!(diff_base(true, false), "HEAD");
+        assert_eq!(diff_base(false, false), EMPTY_TREE);
+        assert!(amend_base(true, false));
+        assert!(!amend_base(true, true));
+        assert!(!amend_base(false, false));
+    }
+
+    #[test]
+    fn a_root_commit_has_no_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        git.run([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "root",
+        ])
+        .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = LoadRequest {
+            has_head: true,
+            ..LoadRequest::default()
+        };
+        assert!(!load_items(&repo, &req).has_parent);
+        let none = load_items(
+            &repo,
+            &LoadRequest {
+                has_head: false,
+                ..req
+            },
+        );
+        assert!(!none.has_parent);
     }
 
     #[test]
