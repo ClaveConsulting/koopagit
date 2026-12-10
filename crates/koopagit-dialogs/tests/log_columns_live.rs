@@ -136,6 +136,16 @@ fn columns_chooser_saved_state_and_actions() {
     assert_eq!(bug.bug_id, "12");
     assert_eq!(bug.email, "", "Email is hidden");
 
+    // A notice that replaces the question does not answer it: its OK
+    // leaves the columns alone.
+    dlg.invoke_reset_columns();
+    dlg.set_jump_type(0);
+    dlg.set_jump_text("no such author".into());
+    dlg.invoke_jump(false);
+    assert_eq!(dlg.get_notice_text(), "No matching revision found.");
+    dlg.invoke_notice_clicked(0);
+    assert_eq!(column_ids(&dlg), [0, 4, 7, 5, 12]);
+
     // Reset columns asks first; Yes gives the defaults.
     dlg.invoke_reset_columns();
     assert_eq!(dlg.get_notice_text(), "Are you sure to reset columns?");

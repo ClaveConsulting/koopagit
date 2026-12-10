@@ -1596,6 +1596,9 @@ struct Setup {
     file_log: Option<PathBuf>,
 }
 
+/// The notice bar's text while it asks [`Question::ResetColumns`].
+const RESET_COLUMNS_QUESTION: &str = "Are you sure to reset columns?";
+
 /// A question the notice bar asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Question {
@@ -2357,6 +2360,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                             if rev_no == Some(None) {
                                 d.set_notice_error(true);
                                 d.set_notice_text("Could not get rev count".into());
+                                d.set_notice_buttons(ModelRc::default());
                             }
                         }
                         let version = match &pair {
@@ -2898,6 +2902,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                         d.set_loading(false);
                         d.set_notice_error(true);
                         d.set_notice_text(e.into());
+                        d.set_notice_buttons(ModelRc::default());
                     }
                 }
             },
@@ -3639,9 +3644,12 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let rows_model = rows_model.clone();
         dlg.on_notice_clicked(move |i| {
             let Some(d) = weak.upgrade() else { return };
+            // Another notice may have replaced the question; its buttons
+            // do not answer it.
+            let asked = d.get_notice_text() == RESET_COLUMNS_QUESTION;
             d.set_notice_text("".into());
             d.set_notice_buttons(ModelRc::default());
-            if let (Some(Question::ResetColumns), 0) = (question.take(), i) {
+            if let (Some(Question::ResetColumns), 0, true) = (question.take(), i, asked) {
                 let mut cs = columns.borrow_mut();
                 *cs = ColumnState::defaults(cs.available());
                 show_columns(&d, &cs, &columns_model);
@@ -3723,7 +3731,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let Some(d) = weak.upgrade() else { return };
             question.set(Some(Question::ResetColumns));
             d.set_notice_error(false);
-            d.set_notice_text("Are you sure to reset columns?".into());
+            d.set_notice_text(RESET_COLUMNS_QUESTION.into());
             d.set_notice_buttons(ModelRc::new(VecModel::from(vec![
                 SharedString::from("Yes"),
                 SharedString::from("No"),
