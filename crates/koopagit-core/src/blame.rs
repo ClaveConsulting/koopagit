@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::git_cli::unquote_path;
+use crate::settings::Settings;
 use crate::{Error, Repo, Result};
 
 /// Commit metadata shared by blamed lines.
@@ -95,43 +96,131 @@ pub fn parse_porcelain(out: &str) -> Blame {
     blame
 }
 
+/// The settings keys of the KoopaGitBlame page that `git blame` follows
+/// (`TortoiseGitBlame\Workspace\<Name>`, as upstream's `theApp.GetInt`).
+pub const KEY_DETECT: &str = r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLines";
+pub const KEY_WITHIN_CHARS: &str =
+    r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersWithinFile";
+pub const KEY_FROM_CHARS: &str =
+    r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersFromFiles";
+pub const KEY_IGNORE_WS: &str = r"TortoiseGitBlame\Workspace\IgnoreWhitespace";
+pub const KEY_FIRST_PARENT: &str = r"TortoiseGitBlame\Workspace\OnlyFirstParent";
+
+/// Default of `...NumCharactersWithinFile` (`-M`).
+pub const DEFAULT_WITHIN_CHARS: u32 = 20;
+/// Default of `...NumCharactersFromFiles` (`-C`).
+pub const DEFAULT_FROM_CHARS: u32 = 40;
+
+/// "Detect moved or copied lines" (`BlameDetectMovedOrCopiedLines.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetectMoved {
+    #[default]
+    Disabled,
+    /// `-M<within>`.
+    WithinFile,
+    /// `-C<from>`.
+    FromModifiedFiles,
+    /// `-C -C<from>`.
+    AtFileCreation,
+    /// `-C -C -C<from>`.
+    FromExistingFiles,
+}
+
+impl DetectMoved {
+    /// The setting's value 0 to 4; any other value is `Disabled`.
+    pub fn from_index(i: u32) -> Self {
+        match i {
+            1 => Self::WithinFile,
+            2 => Self::FromModifiedFiles,
+            3 => Self::AtFileCreation,
+            4 => Self::FromExistingFiles,
+            _ => Self::Disabled,
+        }
+    }
+
+    /// The setting's value.
+    pub fn index(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::WithinFile => 1,
+            Self::FromModifiedFiles => 2,
+            Self::AtFileCreation => 3,
+            Self::FromExistingFiles => 4,
+        }
+    }
+}
+
 /// Blame options matching the TortoiseGitBlame settings page.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlameOptions {
     /// Revision to blame (`None` = working tree).
     pub rev: Option<String>,
+    pub detect: DetectMoved,
+    /// Characters for `-M` (`...NumCharactersWithinFile`, default 20).
+    pub within_file_chars: u32,
+    /// Characters for `-C` (`...NumCharactersFromFiles`, default 40).
+    pub from_files_chars: u32,
     pub ignore_whitespace: bool,
-    /// "Detect moved or copied lines": `-M` within a file.
-    pub detect_moved: bool,
-    /// `-C` between files.
-    pub detect_copied: bool,
     pub first_parent: bool,
 }
 
-impl Repo {
-    /// Runs `git blame --porcelain` on a repository-relative path.
-    pub fn blame(&self, rel_path: &str, o: &BlameOptions) -> Result<Blame> {
+impl Default for BlameOptions {
+    fn default() -> Self {
+        BlameOptions {
+            rev: None,
+            detect: DetectMoved::Disabled,
+            within_file_chars: DEFAULT_WITHIN_CHARS,
+            from_files_chars: DEFAULT_FROM_CHARS,
+            ignore_whitespace: false,
+            first_parent: false,
+        }
+    }
+}
+
+impl BlameOptions {
+    /// The options the KoopaGitBlame settings page stores, with no revision.
+    pub fn from_settings(s: &Settings) -> Self {
+        BlameOptions {
+            rev: None,
+            detect: DetectMoved::from_index(s.dword(KEY_DETECT, 0)),
+            within_file_chars: s.dword(KEY_WITHIN_CHARS, DEFAULT_WITHIN_CHARS),
+            from_files_chars: s.dword(KEY_FROM_CHARS, DEFAULT_FROM_CHARS),
+            ignore_whitespace: s.bool(KEY_IGNORE_WS, false),
+            first_parent: s.bool(KEY_FIRST_PARENT, false),
+        }
+    }
+
+    /// The arguments `Repo::blame` gives git for `rel_path`
+    /// (`TortoiseGitBlameDoc::OnOpenDocument`, with `--first-parent` for
+    /// upstream's `-S` file).
+    pub fn args(&self, rel_path: &str) -> Result<Vec<String>> {
         // `core.quotepath=false` keeps non-ASCII names readable; names with `"` or `\` are
         // still quoted and `parse_porcelain` unquotes them.
-        let mut args = vec![
-            "-c".to_owned(),
-            "core.quotepath=false".to_owned(),
-            "blame".to_owned(),
-            "--porcelain".to_owned(),
-        ];
-        if o.ignore_whitespace {
+        let mut args: Vec<String> = ["-c", "core.quotepath=false", "blame", "--porcelain"]
+            .map(str::to_owned)
+            .into();
+        let from = self.from_files_chars;
+        let c_count = match self.detect {
+            DetectMoved::Disabled => 0,
+            DetectMoved::WithinFile => {
+                args.push(format!("-M{}", self.within_file_chars));
+                0
+            }
+            DetectMoved::FromModifiedFiles => 1,
+            DetectMoved::AtFileCreation => 2,
+            DetectMoved::FromExistingFiles => 3,
+        };
+        if c_count > 0 {
+            args.extend(std::iter::repeat_n("-C".to_owned(), c_count - 1));
+            args.push(format!("-C{from}"));
+        }
+        if self.ignore_whitespace {
             args.push("-w".to_owned());
         }
-        if o.detect_moved {
-            args.push("-M".to_owned());
-        }
-        if o.detect_copied {
-            args.push("-C".to_owned());
-        }
-        if o.first_parent {
+        if self.first_parent {
             args.push("--first-parent".to_owned());
         }
-        if let Some(r) = &o.rev {
+        if let Some(r) = &self.rev {
             // `git blame` cannot take `--end-of-options <rev> -- <path>`: git 2.34 to 2.56 all
             // reject that form. So a revision that looks like an option is refused here.
             if r.starts_with('-') {
@@ -143,7 +232,14 @@ impl Repo {
         }
         args.push("--".to_owned());
         args.push(rel_path.to_owned());
-        Ok(parse_porcelain(&self.git().run(args)?))
+        Ok(args)
+    }
+}
+
+impl Repo {
+    /// Runs `git blame --porcelain` on a repository-relative path.
+    pub fn blame(&self, rel_path: &str, o: &BlameOptions) -> Result<Blame> {
+        Ok(parse_porcelain(&self.git().run(o.args(rel_path)?)?))
     }
 }
 
@@ -200,6 +296,138 @@ mod tests {
         };
         assert!(repo.blame("a.txt", &o).is_err());
         assert!(!out.exists(), "git read the revision as --output");
+    }
+
+    fn opts() -> BlameOptions {
+        BlameOptions {
+            within_file_chars: 7,
+            from_files_chars: 9,
+            ..Default::default()
+        }
+    }
+
+    fn middle(o: &BlameOptions) -> Vec<String> {
+        let a = o.args("p").unwrap();
+        a[4..a.len() - 2].to_vec()
+    }
+
+    #[test]
+    fn detect_levels_give_upstreams_arguments() {
+        let cases: [(u32, &[&str]); 5] = [
+            (0, &[]),
+            (1, &["-M7"]),
+            (2, &["-C9"]),
+            (3, &["-C", "-C9"]),
+            (4, &["-C", "-C", "-C9"]),
+        ];
+        for (i, want) in cases {
+            let o = BlameOptions {
+                detect: DetectMoved::from_index(i),
+                ..opts()
+            };
+            assert_eq!(o.detect.index(), i);
+            assert_eq!(middle(&o), want, "level {i}");
+        }
+        assert_eq!(DetectMoved::from_index(5), DetectMoved::Disabled);
+    }
+
+    #[test]
+    fn blame_arguments_in_order() {
+        let o = BlameOptions {
+            rev: Some("HEAD~1".into()),
+            detect: DetectMoved::AtFileCreation,
+            ignore_whitespace: true,
+            first_parent: true,
+            ..opts()
+        };
+        assert_eq!(
+            o.args("a b.txt").unwrap(),
+            [
+                "-c",
+                "core.quotepath=false",
+                "blame",
+                "--porcelain",
+                "-C",
+                "-C9",
+                "-w",
+                "--first-parent",
+                "HEAD~1",
+                "--",
+                "a b.txt"
+            ]
+        );
+        let ws = BlameOptions {
+            ignore_whitespace: true,
+            ..opts()
+        };
+        assert_eq!(middle(&ws), ["-w"]);
+        let fp = BlameOptions {
+            first_parent: true,
+            ..opts()
+        };
+        assert_eq!(middle(&fp), ["--first-parent"]);
+        let bad = BlameOptions {
+            rev: Some("-x".into()),
+            ..opts()
+        };
+        assert!(bad.args("p").is_err());
+    }
+
+    #[test]
+    fn options_from_the_settings_page() {
+        let none = BlameOptions::from_settings(&Settings::default());
+        assert_eq!(none, BlameOptions::default());
+        assert_eq!((none.within_file_chars, none.from_files_chars), (20, 40));
+        let mut s = Settings::default();
+        s.set(r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLines", 3);
+        s.set(
+            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersWithinFile",
+            11,
+        );
+        s.set(
+            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersFromFiles",
+            12,
+        );
+        s.set(r"TortoiseGitBlame\Workspace\IgnoreWhitespace", 1);
+        s.set(r"TortoiseGitBlame\Workspace\OnlyFirstParent", 1);
+        assert_eq!(
+            BlameOptions::from_settings(&s),
+            BlameOptions {
+                rev: None,
+                detect: DetectMoved::AtFileCreation,
+                within_file_chars: 11,
+                from_files_chars: 12,
+                ignore_whitespace: true,
+                first_parent: true,
+            }
+        );
+        s.set(r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLines", 9);
+        assert_eq!(
+            BlameOptions::from_settings(&s).detect,
+            DetectMoved::Disabled
+        );
+    }
+
+    #[test]
+    fn blames_with_moves_and_first_parent() {
+        let (dir, repo) = fixture();
+        std::fs::write(dir.path().join("a.txt"), "a\nb\n").unwrap();
+        repo.git().run(["commit", "-qam", "second"]).unwrap();
+        for o in [
+            BlameOptions {
+                detect: DetectMoved::WithinFile,
+                ..Default::default()
+            },
+            BlameOptions {
+                detect: DetectMoved::FromExistingFiles,
+                first_parent: true,
+                ignore_whitespace: true,
+                ..Default::default()
+            },
+        ] {
+            let b = repo.blame("a.txt", &o).unwrap();
+            assert_eq!(b.lines.len(), 2);
+        }
     }
 
     #[test]

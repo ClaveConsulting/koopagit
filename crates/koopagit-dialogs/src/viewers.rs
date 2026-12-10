@@ -1781,7 +1781,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
         rel,
         &BlameOptions {
             rev: rev.map(str::to_owned),
-            ..Default::default()
+            ..BlameOptions::from_settings(&Settings::load_default())
         },
     )?;
     let dlg = BlameViewer::new()?;

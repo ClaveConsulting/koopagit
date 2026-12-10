@@ -1098,6 +1098,8 @@ fn email() -> Vec<Opt> {
     ]
 }
 
+use koopagit_core::blame as blame_keys;
+
 /// TortoiseGitBlame (`IDD_SETTINGSTBLAME`, `SettingsTBlame.cpp:43-54`).
 fn blame() -> Vec<Opt> {
     vec![
@@ -1112,7 +1114,7 @@ fn blame() -> Vec<Opt> {
         group("Blame"),
         combo_index(
             "Detect moved or copied lines:",
-            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLines",
+            blame_keys::KEY_DETECT,
             "0",
             &[
                 "Disabled",
@@ -1123,24 +1125,12 @@ fn blame() -> Vec<Opt> {
             ],
         ),
         note("Number of characters required for moved or copied line detection:"),
-        number(
-            "Within a file:",
-            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersWithinFile",
-            "20",
-        ),
-        number(
-            "Between files:",
-            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersFromFiles",
-            "40",
-        ),
-        check(
-            "Ignore whitespace",
-            r"TortoiseGitBlame\Workspace\IgnoreWhitespace",
-            false,
-        ),
+        number("Within a file:", blame_keys::KEY_WITHIN_CHARS, "20"),
+        number("Between files:", blame_keys::KEY_FROM_CHARS, "40"),
+        check("Ignore whitespace", blame_keys::KEY_IGNORE_WS, false),
         check(
             "Only consider first parents on blame",
-            r"TortoiseGitBlame\Workspace\OnlyFirstParent",
+            blame_keys::KEY_FIRST_PARENT,
             false,
         ),
         group("Log"),
