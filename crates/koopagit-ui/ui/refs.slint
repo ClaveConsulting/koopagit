@@ -629,6 +629,9 @@ export component StashDialog inherits KoopaWindow {
     in-out property <bool> all;
     in property <string> notice-text;
     in property <[string]> notice-buttons;
+    // The include-untracked warning's "Do not show again".
+    in property <string> notice-check-text;
+    in-out property <bool> notice-checked;
     callback notice-clicked(int);
     callback ok();
     callback cancel();
@@ -679,6 +682,8 @@ export component StashDialog inherits KoopaWindow {
             NoticeBar {
                 text: root.notice-text;
                 buttons: root.notice-buttons;
+                check-text: root.notice-check-text;
+                checked <=> root.notice-checked;
                 clicked(i) => {
                     root.notice-clicked(i);
                 }

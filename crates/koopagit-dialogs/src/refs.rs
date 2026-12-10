@@ -1063,6 +1063,8 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_dialog_title(ctx.window_title("Stash").into());
     dlg.set_message(ctx.invocation.get("msg").unwrap_or_default().into());
     let skip_warning = ctx.settings.bool("NoStashIncludeUntrackedWarning", false);
+    // Continue with "Do not show again" checked; Abort is never remembered.
+    let hide_warning = Rc::new(std::cell::Cell::new(false));
     let chosen: Rc<RefCell<Option<(String, StashUntracked)>>> = Rc::default();
     let finish = {
         let weak = dlg.as_weak();
@@ -1089,6 +1091,8 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
             if d.get_include_untracked() && !skip_warning {
                 d.set_notice_text(INCLUDE_UNTRACKED_WARNING.into());
                 d.set_notice_buttons(string_model(&["Continue".into(), "Abort".into()]));
+                d.set_notice_check_text("Do not show again".into());
+                d.set_notice_checked(false);
                 return;
             }
             finish();
@@ -1097,11 +1101,15 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
     {
         let weak = dlg.as_weak();
         let finish = finish.clone();
+        let hide_warning = hide_warning.clone();
         dlg.on_notice_clicked(move |i| {
             let Some(d) = weak.upgrade() else { return };
+            let checked = d.get_notice_checked();
             d.set_notice_text("".into());
             d.set_notice_buttons(string_model(&[]));
+            d.set_notice_check_text("".into());
             if i == 0 {
+                hide_warning.set(checked);
                 finish();
             }
         });
@@ -1119,19 +1127,61 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
     let Some((message, untracked)) = chosen.take() else {
         return Ok(1);
     };
+    if hide_warning.get() {
+        ctx.settings
+            .set_bool("NoStashIncludeUntrackedWarning", true);
+        let _ = ctx.settings.save();
+    }
+    let git = ctx.repo.git();
+    // `CAppUtils::StashSave` reads `refs/stash` before git runs.
+    let before = crate::progress::ref_id(&git, "refs/stash");
     let ok = crate::progress::run(ProgressJob {
         end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Stash"),
-        git: ctx.repo.git(),
+        git,
         commands: vec![commands::stash_save(&message, untracked)],
-        post_actions: vec![
-            PostAction::on_success("Stash Pop", ctx.launch("stashpop")),
-            PostAction::on_success("Stash Apply", ctx.launch("stashapply")),
-        ],
+        post_actions: stash_save_buttons(ctx.repo.workdir(), before),
         close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
+}
+
+/// Stash Save's post-command buttons: Stash Pop and Stash Apply, only when
+/// `refs/stash` changed from `before` (git may have had nothing to stash).
+pub fn stash_save_buttons(workdir: &std::path::Path, before: Option<String>) -> Vec<PostAction> {
+    let launch = |c: &str| Invocation::new(c).with_paths([workdir.to_owned()]);
+    let changed = When::SuccessIf(Check::RefChanged {
+        name: "refs/stash".to_owned(),
+        before,
+    });
+    vec![
+        PostAction::launch("Stash Pop", changed.clone(), launch("stashpop")),
+        PostAction::launch("Stash Apply", changed, launch("stashapply")),
+    ]
+}
+
+/// The button values `CMessageBox::ShowCheck` stores.
+const ID_YES: u32 = 6;
+const ID_NO: u32 = 7;
+
+/// A remembered Stash Pop "see changes?" answer: `Some(true)` for Yes (6),
+/// `Some(false)` for No (7), `None` (ask) for anything else.
+pub fn remembered_answer(value: u32) -> Option<bool> {
+    match value {
+        ID_YES => Some(true),
+        ID_NO => Some(false),
+        _ => None,
+    }
+}
+
+/// The key that remembers Stash Pop's "see changes?" answer.
+pub fn see_changes_key(conflicts: bool) -> &'static str {
+    if conflicts {
+        "StashPopShowConflictChanges"
+    } else {
+        "StashPopShowChanges"
+    }
 }
 
 /// `/command:stashapply` and `/command:stashpop`.
@@ -1148,12 +1198,36 @@ pub fn stash_apply_pop(ctx: &mut Context, pop: bool) -> DialogResult<i32> {
     if out.success() || (out.code == Some(1) && conflicts) {
         let message = if conflicts {
             format!(
-                "{what} successful, but there are conflicts.\n\n{text}\nDo you want to see the changes?"
+                "{what} successful, but there are conflicts.\n\n{text}\nDo you want to see changes?"
             )
         } else {
-            format!("{what} successful.\n\n{text}\nDo you want to see the changes?")
+            format!("{what} successful.\n\n{text}\nDo you want to see changes?")
         };
-        if msgbox::ask(&ctx.window_title(what), &message, &["Yes", "No"]) == Some(0) {
+        let title = ctx.window_title(what);
+        let see = if pop {
+            // `StashPop(hwnd, 1)`: `CMessageBox::ShowCheck` remembers the button.
+            let key = see_changes_key(conflicts);
+            match remembered_answer(ctx.settings.dword(key, 0)) {
+                Some(yes) => yes,
+                None => {
+                    let (answer, checked) = msgbox::ask_with_check(
+                        &title,
+                        &message,
+                        &["Yes", "No"],
+                        0,
+                        Some("Do not show again"),
+                    );
+                    if checked && let Some(i) = answer {
+                        ctx.settings.set(key, if i == 0 { ID_YES } else { ID_NO });
+                        let _ = ctx.settings.save();
+                    }
+                    answer == Some(0)
+                }
+            }
+        } else {
+            msgbox::ask(&title, &message, &["Yes", "No"]) == Some(0)
+        };
+        if see {
             spawn_launcher(&ctx.launch("repostatus"));
         }
         Ok(0)
@@ -1393,6 +1467,35 @@ mod tests {
         assert_eq!(merge_history_message("fix it", true), None);
         assert_eq!(merge_history_message("   ", false), None);
         assert_eq!(merge_history_message(AUTO_MESSAGE, false), None);
+    }
+
+    #[test]
+    fn stash_rules() {
+        assert_eq!(remembered_answer(6), Some(true));
+        assert_eq!(remembered_answer(7), Some(false));
+        for other in [0, 1, 2, 5, 8, 100] {
+            assert_eq!(remembered_answer(other), None);
+        }
+        assert_eq!(see_changes_key(true), "StashPopShowConflictChanges");
+        assert_eq!(see_changes_key(false), "StashPopShowChanges");
+
+        let buttons = stash_save_buttons(std::path::Path::new("/w"), Some("abc".into()));
+        let changed = Check::RefChanged {
+            name: "refs/stash".into(),
+            before: Some("abc".into()),
+        };
+        let job = ProgressJob {
+            post_actions: buttons,
+            ..switch_job(&switch_facts(false), &SwitchOptions::default())
+        };
+        assert_eq!(
+            shown(&job, true, &Facts::of([(changed.clone(), true)])),
+            ["Stash Pop", "Stash Apply"]
+        );
+        assert!(shown(&job, true, &Facts::of([(changed.clone(), false)])).is_empty());
+        assert!(shown(&job, false, &Facts::of([(changed, true)])).is_empty());
+        assert_eq!(job.post_actions[0].invocation.command, "stashpop");
+        assert_eq!(job.post_actions[1].invocation.command, "stashapply");
     }
 
     #[test]
