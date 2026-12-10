@@ -194,6 +194,9 @@ fn main() -> ExitCode {
     } else {
         invocation
     };
+    // Every progress window of this process reads `/closeonend` from here,
+    // as upstream's dialogs read the process command line.
+    koopagit_dialogs::progress::set_command_line_close_on_end(invocation.close_on_end());
     // The configured git, before anything probes it (About, the git check).
     apply_git_exe_path(&settings);
     let (name, needs) = match lookup(&invocation.command) {

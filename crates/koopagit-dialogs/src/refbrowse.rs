@@ -1081,7 +1081,7 @@ fn delete_remote_tags(workdir: PathBuf, remote: &str) {
                     git: Git::new(&workdir),
                     commands: cmds,
                     post_actions: Vec::new(),
-                    close_on_end: CloseOnEnd::Manual,
+                    close_on_end: crate::progress::default_close_on_end(),
                 };
                 if let Ok(p) = crate::progress::start(job, |_| {}) {
                     keep_alive(p);

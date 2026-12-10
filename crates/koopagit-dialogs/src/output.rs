@@ -22,6 +22,34 @@ pub fn output_limit(settings: &Settings) -> usize {
     kib as usize * 1024
 }
 
+/// What a git progress line says (`CProgressDlg::UpdateProgressFromLine`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineProgress {
+    /// The text before the line's last `:`.
+    pub label: String,
+    /// The number right before the first `%`, capped at 100; `None` for 0 or none.
+    pub percent: Option<u32>,
+}
+
+/// Reads a git progress line such as `Receiving objects:  45% (450/1000)`.
+/// `None` when the line has no `:` or no `%`, or starts with either.
+pub fn parse_progress(line: &str) -> Option<LineProgress> {
+    let s1 = line.rfind(':').filter(|&i| i > 0)?;
+    let s2 = line.find('%').filter(|&i| i > 0)?;
+    let digits = line[..s2]
+        .bytes()
+        .rev()
+        .take_while(u8::is_ascii_digit)
+        .collect::<Vec<_>>();
+    let value = digits.iter().rev().fold(0u32, |n, d| {
+        n.saturating_mul(10).saturating_add(u32::from(d - b'0'))
+    });
+    Some(LineProgress {
+        label: line[..s1].trim_end().to_owned(),
+        percent: (value > 0).then(|| value.min(100)),
+    })
+}
+
 /// Accumulates git output, honouring `\r` progress updates the way the
 /// TortoiseGit progress log does (the line is overwritten in place), and
 /// dropping git output past a byte cap.
@@ -37,6 +65,8 @@ pub struct OutputBuffer {
     truncated: bool,
     /// The text changed since the window last showed it.
     changed: bool,
+    /// The last progress label and the last percentage seen.
+    progress: Option<LineProgress>,
 }
 
 impl Default for OutputBuffer {
@@ -54,6 +84,7 @@ impl OutputBuffer {
             limit,
             truncated: false,
             changed: false,
+            progress: None,
         }
     }
 
@@ -64,6 +95,9 @@ impl OutputBuffer {
         while !rest.is_empty() && !self.truncated {
             match rest.find(['\n', '\r']) {
                 Some(0) => {
+                    // The line ends here: read its progress before a `\r`
+                    // lets the next text erase it.
+                    self.note_progress();
                     if rest.starts_with('\n') {
                         self.overwrite = false;
                         self.append("\n");
@@ -103,6 +137,27 @@ impl OutputBuffer {
         self.overwrite = false;
         self.truncated = false;
         self.changed = true;
+        self.progress = None;
+    }
+
+    /// The last progress label and percentage, from lines git wrote.
+    pub fn progress(&self) -> Option<(String, Option<u32>)> {
+        self.progress.as_ref().map(|p| (p.label.clone(), p.percent))
+    }
+
+    /// Parses the current line as a progress line and keeps what it says.
+    fn note_progress(&mut self) {
+        let Some(found) = parse_progress(&self.text[self.line_start..]) else {
+            return;
+        };
+        let percent = found
+            .percent
+            .or_else(|| self.progress.as_ref().and_then(|p| p.percent));
+        self.progress = Some(LineProgress {
+            label: found.label,
+            percent,
+        });
+        self.changed = true;
     }
 
     pub fn text(&self) -> String {
@@ -140,9 +195,14 @@ impl OutputBuffer {
         }
         self.text.push_str(&text[..fit]);
         let kib = self.text.len() / 1024;
+        let marker = format!("[Output truncated at about {kib} KiB]");
         self.text.push_str("\n\n...\n");
-        self.text
-            .push_str(&format!("[Output truncated at about {kib} KiB]\n"));
+        self.text.push_str(&marker);
+        self.text.push('\n');
+        self.progress = Some(LineProgress {
+            label: marker,
+            percent: self.progress.as_ref().and_then(|p| p.percent),
+        });
         self.line_start = self.text.len();
         self.truncated = true;
     }
@@ -386,6 +446,73 @@ mod tests {
         assert_eq!(b.take_changed().as_deref(), Some("a\nx\n"));
         b.clear();
         assert_eq!(b.take_changed().as_deref(), Some(""));
+    }
+
+    fn lp(label: &str, percent: Option<u32>) -> Option<LineProgress> {
+        Some(LineProgress {
+            label: label.to_owned(),
+            percent,
+        })
+    }
+
+    #[test]
+    fn progress_lines_give_a_label_and_a_percentage() {
+        assert_eq!(
+            parse_progress("Receiving objects:  45% (450/1000), 1.20 MiB | 2.00 MiB/s"),
+            lp("Receiving objects", Some(45))
+        );
+        assert_eq!(
+            parse_progress("remote: Counting objects: 100% (5/5), done."),
+            lp("remote: Counting objects", Some(100))
+        );
+        assert_eq!(
+            parse_progress("Resolving deltas:   0% (0/3)"),
+            lp("Resolving deltas", None)
+        );
+        assert_eq!(parse_progress("x: 250%"), lp("x", Some(100)));
+        assert_eq!(parse_progress("no colon 50%"), None);
+        assert_eq!(parse_progress("no percent: here"), None);
+        assert_eq!(parse_progress("%: 5"), None);
+        assert_eq!(parse_progress(": 5%"), None);
+    }
+
+    #[test]
+    fn buffer_keeps_the_last_progress_line() {
+        let mut b = OutputBuffer::default();
+        b.push_line("git fetch");
+        assert_eq!(b.progress(), None);
+        b.take_changed();
+        b.push_str("Receiving objects:  10% (1/10)\r");
+        b.push_str("Receiving objects:  50% (5/10)\r");
+        assert_eq!(
+            b.progress(),
+            Some(("Receiving objects".to_owned(), Some(50)))
+        );
+        assert!(b.take_changed().is_some());
+        b.push_line("git fetch");
+        assert_eq!(
+            b.progress(),
+            Some(("Receiving objects".to_owned(), Some(50)))
+        );
+        // A later line without a percentage keeps the earlier one.
+        b.push_str("Resolving deltas:   0% (0/3)\n");
+        assert_eq!(
+            b.progress(),
+            Some(("Resolving deltas".to_owned(), Some(50)))
+        );
+        b.clear();
+        assert_eq!(b.progress(), None);
+    }
+
+    #[test]
+    fn truncation_shows_in_the_progress_label() {
+        let mut b = OutputBuffer::new(16 * 1024);
+        b.push_str("Receiving objects:  10% (1/10)\n");
+        b.push_str(&"x".repeat(20 * 1024));
+        assert_eq!(
+            b.progress(),
+            Some(("[Output truncated at about 16 KiB]".to_owned(), Some(10)))
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use koopagit_core::afterfetch::{
 };
 use koopagit_core::commands::{self, PullFetchOptions, ResetType};
 use koopagit_core::gitconfig::ConfigMap;
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::remote::{ALL_REMOTES, remote_choices};
 use koopagit_core::settings::Settings;
 use slint::ComponentHandle;
@@ -600,7 +600,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
             git: repo.git(),
             commands: vec![cmd],
             post_actions: post,
-            close_on_end: CloseOnEnd::Manual,
+            close_on_end: crate::progress::default_close_on_end(),
         },
         after,
         pull: !fetch_like,

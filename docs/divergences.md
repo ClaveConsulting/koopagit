@@ -149,6 +149,8 @@ platform forces a change.
 | Commit: committer email | `CheckUserData` reads `GIT_AUTHOR_EMAIL` for the committer email. | It reads `GIT_COMMITTER_EMAIL`. | Git itself uses `GIT_COMMITTER_EMAIL`; upstream's use looks like a slip. |
 | Revert pre-check | Only directly selected and added files are pre-checked. | When the whole repository is selected every row starts checked. | Avoids an all-unchecked list. |
 | Git Init special folders | Drive roots, Desktop, Profile, Documents, Windows, System, Program Files. | `/`, the home folder, `~/Desktop`, `~/Documents` (Windows equivalents on Windows). | Platform equivalents. |
+| LFS Lock / Unlock progress | `lfslock` and `lfsunlock` run in the Action/Path progress list, and its menu offers "LFS Lock" / "LFS Unlock" on their rows. | They run in the git command window, so the list menu never offers "LFS Lock" / "LFS Unlock". | Only Add, Revert and Resolve moved to the list window (#84). |
+| Action/Path list post-command buttons | A "Show &log..." menu button holds the post-command entries. | Separate buttons, as in the git command window. | KoopaGit shows post-command entries as separate buttons in both progress windows. |
 
 ## File list context menu
 
@@ -261,7 +263,7 @@ Spec: `docs/spec/spec-keyboard.md`. Win32 dialog behaviour (Enter = default butt
 | Repository Browser tree | Keyboard navigable. | Only the file list takes focus. | Not implemented yet. |
 | Sync | Shift+Pull/Push/Submodule/Stash open the standalone dialogs. | No Shift variants. | Sync has no Shift-click handling. |
 | Rebase | Shift+click Up/Down moves to top/bottom; Tab from the message or output view jumps to Continue; the split-all button runs its current entry. | Shift+U / Shift+D only from the keyboard; Tab follows the normal order; the split-all button opens its menu. | Slint Button clicks carry no modifiers; the button is a menu. |
-| Progress post-command keys | Accelerators on the menu-button entries; duplicates open the drop-down. | Alt+letter on the separate post buttons; the first match wins. | KoopaGit shows separate buttons. |
+| Progress post-command keys | Accelerators on the menu-button entries; duplicates open the drop-down. | Alt+letter on the separate post buttons; the first match wins. Applies to both the git command window and the Action/Path list window. | KoopaGit shows separate buttons. |
 | Message box default | Some boxes default to the second button (e.g. "&Remove"/"&Abort" → Abort). | Same for message boxes (`msgbox::ask_default`). Questions shown in a dialog's notice bar have no default button; Enter goes to the dialog. | The notice bar is not a separate window with its own Enter handling. |
 | History combos | Shift+Delete removes the highlighted history entry. | Not available. | No history removal callback. |
 | CommitIsOnRefs | Ctrl+A selects all refs; Ctrl+C copies the selection with CRLF. | Single selection; Ctrl+C copies one ref. | List is single-selection. |

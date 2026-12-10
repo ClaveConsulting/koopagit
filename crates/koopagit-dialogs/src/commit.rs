@@ -282,9 +282,7 @@ fn commit_close_on_end(
     auto_close: u32,
 ) -> CloseOnEnd {
     match action {
-        CommitAction::Commit => {
-            cli.unwrap_or_else(|| CloseOnEnd::from_value(i64::from(auto_close)))
-        }
+        CommitAction::Commit => CloseOnEnd::choose(cli, auto_close),
         CommitAction::ReCommit | CommitAction::CommitPush => CloseOnEnd::IfNoErrors,
     }
 }

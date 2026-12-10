@@ -515,6 +515,15 @@ fn f1_rows(failures: &mut Vec<String>, covered: &mut Vec<&'static str>) {
         "tgit-dug.html",
         NO_BUTTON
     );
+    // `CGitProgressDlg` (`IDD_SVNPROGRESS`): Add, Revert and Resolve.
+    row!(
+        failures,
+        covered,
+        ListProgressDialog,
+        "HIDD_SVNPROGRESS",
+        "tgit-dug.html",
+        NO_BUTTON
+    );
     row!(
         failures,
         covered,

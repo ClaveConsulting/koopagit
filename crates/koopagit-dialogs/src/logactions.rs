@@ -13,7 +13,7 @@ use std::rc::Rc;
 use koopagit_core::Repo;
 use koopagit_core::git_cli::{Git, chunk_args, decode};
 use koopagit_core::history::{WORKING_TREE_REV, parse_name_status_z};
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::log::LogEntry;
 use slint::ComponentHandle;
 
@@ -324,7 +324,7 @@ impl LogActions {
             git: self.git(),
             commands,
             post_actions: post,
-            close_on_end: CloseOnEnd::Manual,
+            close_on_end: crate::progress::default_close_on_end(),
         };
         let reload = self.reload.clone();
         match crate::progress::start(job, move |_| reload()) {

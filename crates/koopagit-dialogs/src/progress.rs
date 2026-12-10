@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use koopagit_core::commands::ResetType;
@@ -15,6 +15,26 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::gitrun::{RunResult, Runner};
 use crate::output::{OutputBuffer, output_limit};
 use crate::{ProgressDialog, spawn_launcher};
+
+/// `/closeonend:N` of this process's command line (`None` when absent).
+static COMMAND_LINE: OnceLock<Option<CloseOnEnd>> = OnceLock::new();
+
+/// Records `/closeonend:N` from the process's command line. The first call
+/// wins; later calls are ignored.
+pub fn set_command_line_close_on_end(v: Option<CloseOnEnd>) {
+    let _ = COMMAND_LINE.set(v);
+}
+
+/// The auto-close mode a progress window uses unless its caller forces one:
+/// `/closeonend:N`, else "Autoclose Git.exe dialog" (`AutoCloseGitProgress`).
+/// The settings file is read each time, as upstream's constructor reads the
+/// registry, so a change in Settings applies to the next window.
+pub fn default_close_on_end() -> CloseOnEnd {
+    CloseOnEnd::choose(
+        COMMAND_LINE.get().copied().flatten(),
+        Settings::load_default().dword(koopagit_core::settings::keys::AUTO_CLOSE_GIT_PROGRESS, 0),
+    )
+}
 
 /// When a post-command button is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,9 +385,18 @@ fn start_inner(
         let output = output.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, REFRESH, move || {
-            let text = output.lock().unwrap().take_changed();
+            let (text, line) = {
+                let mut out = output.lock().unwrap();
+                (out.take_changed(), out.progress())
+            };
             if let (Some(text), Some(d)) = (text, weak.upgrade()) {
                 d.set_output(text.into());
+                if let Some((label, percent)) = line {
+                    d.set_current_line(label.into());
+                    if let Some(p) = percent {
+                        d.set_percent(p as i32);
+                    }
+                }
             }
         });
         TIMERS.with(|m| m.borrow_mut().insert(id, timer));
@@ -405,22 +434,12 @@ fn start_inner(
     let thread_success = success.clone();
     let thread_runner = runner.clone();
     let thread = std::thread::spawn(move || {
-        let ok = run_commands(&job, &thread_output, &thread_runner);
+        let (ok, failure) = run_commands(&job, &thread_output, &thread_runner);
         let ok = ok && !thread_runner.is_aborted();
         *thread_success.lock().unwrap() = ok;
         let text = thread_output.lock().unwrap().text();
-        let actions: Vec<PostAction> = job
-            .post_actions
-            .iter()
-            .filter(|a| a.when.matches(ok, &text))
-            .cloned()
-            .collect();
-        let close = ok
-            && match job.close_on_end {
-                CloseOnEnd::Manual => false,
-                CloseOnEnd::IfNoOptions => actions.is_empty(),
-                CloseOnEnd::IfNoErrors => true,
-            };
+        let actions = offered(&job.post_actions, ok, &text);
+        let close = job.close_on_end.closes(ok, !actions.is_empty());
         // The callback is queued apart from the window update, so it runs even when the
         // progress window was closed and dropped before the job ended. When the event loop
         // has already ended, the process is ending and the map goes with it.
@@ -452,19 +471,11 @@ fn start_inner(
             }
             d.set_output(text.into());
             d.set_failed(!ok);
-            d.set_status_text(if ok { "Success" } else { "Failed" }.into());
-            let (labels, keys): (Vec<SharedString>, Vec<SharedString>) = actions
-                .iter()
-                .map(|a| {
-                    let (label, key) = crate::msgbox::split_mnemonic(&post_caption(&a.label));
-                    (
-                        label.into(),
-                        key.map(String::from).unwrap_or_default().into(),
-                    )
-                })
-                .unzip();
-            d.set_post_actions(ModelRc::new(VecModel::from(labels)));
-            d.set_post_keys(ModelRc::new(VecModel::from(keys)));
+            d.set_percent(100);
+            d.set_current_line(if ok { "Success".to_owned() } else { failure }.into());
+            let (labels, keys) = post_models(&actions);
+            d.set_post_actions(labels);
+            d.set_post_keys(keys);
             let w = d.as_weak();
             let clicked = POST_CLICKED.with(|m| m.borrow_mut().remove(&id));
             d.on_post_action(move |i| {
@@ -472,24 +483,7 @@ fn start_inner(
                     if let Some(c) = &clicked {
                         c.set(true);
                     }
-                    if let Some(local) = &a.local {
-                        run_local(local, post_git.workdir());
-                    } else if a.git.is_empty() && a.prepare.is_none() {
-                        spawn_launcher(&a.invocation);
-                        a.more.iter().for_each(spawn_launcher);
-                    } else {
-                        let follow_up = ProgressJob {
-                            title: a.label.replace('&', ""),
-                            git: post_git.clone(),
-                            commands: a.git.clone(),
-                            post_actions: Vec::new(),
-                            close_on_end: CloseOnEnd::Manual,
-                            prepare: a.prepare.clone(),
-                        };
-                        if let Err(e) = start(follow_up, |_| {}) {
-                            eprintln!("koopagit: {e}");
-                        }
-                    }
+                    run_post_action(a, &post_git);
                     if let Some(d) = w.upgrade() {
                         let _ = d.hide();
                     }
@@ -531,17 +525,83 @@ fn run_local(action: &LocalAction, workdir: &std::path::Path) {
     }
 }
 
-fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &Runner) -> bool {
+/// A post-command button's click: runs its local action, launches its
+/// command and any further ones, or opens a git command window for its
+/// `git` or `prepare` commands.
+pub(crate) fn run_post_action(a: &PostAction, git: &Git) {
+    if let Some(local) = &a.local {
+        run_local(local, git.workdir());
+        return;
+    }
+    if a.git.is_empty() && a.prepare.is_none() {
+        spawn_launcher(&a.invocation);
+        a.more.iter().for_each(spawn_launcher);
+        return;
+    }
+    let follow_up = ProgressJob {
+        title: a.label.replace('&', ""),
+        git: git.clone(),
+        commands: a.git.clone(),
+        post_actions: Vec::new(),
+        close_on_end: default_close_on_end(),
+        prepare: a.prepare.clone(),
+    };
+    if let Err(e) = start(follow_up, |_| {}) {
+        eprintln!("koopagit: {e}");
+    }
+}
+
+/// The buttons offered at the end of a job: those whose `When` matches the
+/// result. `FailureWith` and `FailureWithout` look in `output`.
+pub(crate) fn offered(actions: &[PostAction], ok: bool, output: &str) -> Vec<PostAction> {
+    actions
+        .iter()
+        .filter(|a| a.when.matches(ok, output))
+        .cloned()
+        .collect()
+}
+
+/// The post-command buttons' captions and access letters, for the window.
+pub(crate) fn post_models(
+    actions: &[PostAction],
+) -> (ModelRc<SharedString>, ModelRc<SharedString>) {
+    let (labels, keys): (Vec<SharedString>, Vec<SharedString>) = actions
+        .iter()
+        .map(|a| {
+            let (label, key) = crate::msgbox::split_mnemonic(&post_caption(&a.label));
+            (
+                label.into(),
+                key.map(String::from).unwrap_or_default().into(),
+            )
+        })
+        .unzip();
+    (
+        ModelRc::new(VecModel::from(labels)),
+        ModelRc::new(VecModel::from(keys)),
+    )
+}
+
+/// What the label says when git never ran or never finished.
+const FAILED: &str = "Failed";
+
+/// Runs the job's commands. Returns whether all succeeded, and the label's
+/// failure text: the failing command's exit, or `Failed` when git never ran.
+fn run_commands(
+    job: &ProgressJob,
+    output: &Arc<Mutex<OutputBuffer>>,
+    runner: &Runner,
+) -> (bool, String) {
+    let fail = || (false, FAILED.to_owned());
     let commands = match job.all_commands() {
         Ok(c) => c,
         Err(e) => {
             output.lock().unwrap().push_line(&e);
-            return false;
+            return fail();
         }
     };
     for args in &commands {
         if runner.is_aborted() {
-            return false;
+            return fail();
         }
         output
             .lock()
@@ -552,38 +612,43 @@ fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &R
             Ok(cmd) => cmd,
             Err(e) => {
                 output.lock().unwrap().push_line(&format!("error: {e}"));
-                return false;
+                return fail();
             }
         };
         let out = output.clone();
         let code = match runner.run(cmd, move |text| out.lock().unwrap().push_str(text)) {
             RunResult::Exited(code) => code,
-            RunResult::NotStarted => return false,
+            RunResult::NotStarted => return fail(),
             RunResult::SpawnFailed(e) => {
                 output.lock().unwrap().push_line(&format!("error: {e}"));
-                return false;
+                return fail();
             }
         };
         let ok = code == Some(0);
+        let result = if ok {
+            "Success".to_owned()
+        } else {
+            exit_text(code)
+        };
         // "Show git.exe execution timings and timestamp" (ShowGitexeTimings, default on).
         output.lock().unwrap().push_line(&format!(
-            "{} ({} ms @ {})",
-            if ok {
-                "Success".to_owned()
-            } else {
-                format!(
-                    "git did not exit cleanly (exit code {})",
-                    code.map_or_else(|| "?".to_owned(), |c| c.to_string())
-                )
-            },
+            "{result} ({} ms @ {})",
             started.elapsed().as_millis(),
             crate::format::now_hms(),
         ));
         if !ok {
-            return false;
+            return (false, result);
         }
     }
-    true
+    (true, String::new())
+}
+
+/// `git did not exit cleanly (exit code N)`; `?` when git has no exit code.
+pub(crate) fn exit_text(code: Option<i32>) -> String {
+    format!(
+        "git did not exit cleanly (exit code {})",
+        code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+    )
 }
 
 #[cfg(test)]

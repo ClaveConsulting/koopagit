@@ -26,6 +26,7 @@ pub mod format;
 pub mod geometry;
 pub mod gitrun;
 pub mod help;
+pub mod listprogress;
 pub mod msgbox;
 pub mod osopen;
 pub mod output;
@@ -77,7 +78,7 @@ pub use nonmodal::keep_alive;
 use std::path::{Path, PathBuf};
 
 use koopagit_core::Repo;
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
 
 pub type DialogResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -119,17 +120,6 @@ impl Context {
     /// `CAppUtils::SetWindowTitle`: `<path> - <dialog> - KoopaGit`.
     pub fn window_title(&self, dialog: &str) -> String {
         window_title(&self.title_path(), dialog)
-    }
-
-    /// "Close on end" for a progress window: `/closeonend` when given, else
-    /// the `AutoCloseGitProgress` setting.
-    pub fn close_on_end(&self) -> CloseOnEnd {
-        self.invocation.close_on_end().unwrap_or_else(|| {
-            CloseOnEnd::from_value(i64::from(
-                self.settings
-                    .dword(koopagit_core::settings::keys::AUTO_CLOSE_GIT_PROGRESS, 0),
-            ))
-        })
     }
 
     /// `/command:... /path:<workdir>` for post-command buttons.

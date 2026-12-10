@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use koopagit_core::Repo;
 use koopagit_core::extras::{self, Worktree, WorktreeAdd};
-use koopagit_core::launcher::{CloseOnEnd, Invocation};
+use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::filelist_columns::{ListSort, logical_cmp};
@@ -176,7 +176,7 @@ pub fn new_worktree(ctx: &mut Context, target: Option<String>) -> DialogResult<i
         git: ctx.repo.git(),
         commands: vec![extras::worktree_add_args(&add)],
         post_actions: post,
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_default(),
+        close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }
@@ -533,7 +533,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
                 git: koopagit_core::git_cli::Git::new(&workdir),
                 commands,
                 post_actions: post,
-                close_on_end: CloseOnEnd::Manual,
+                close_on_end: crate::progress::default_close_on_end(),
             };
             if let Err(e) = crate::progress::start(job, move |_| reload()) {
                 notice(&d, &e.to_string(), &[], true);
@@ -552,7 +552,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
                 git: koopagit_core::git_cli::Git::new(&workdir),
                 commands: vec![vec!["worktree".to_owned(), "prune".to_owned()]],
                 post_actions: Vec::new(),
-                close_on_end: CloseOnEnd::Manual,
+                close_on_end: crate::progress::default_close_on_end(),
             };
             if let Err(e) = crate::progress::start(job, move |_| reload())
                 && let Some(d) = weak.upgrade()

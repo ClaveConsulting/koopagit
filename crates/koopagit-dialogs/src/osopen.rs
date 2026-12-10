@@ -33,3 +33,36 @@ pub fn explore_to(path: &Path) -> std::io::Result<()> {
         open(path.parent().unwrap_or(path))
     }
 }
+
+/// "Open with...": the Windows "Open with" dialog; elsewhere an application picker.
+pub fn open_with(p: &Path) {
+    if cfg!(windows) {
+        let _ = koopagit_core::process::spawn_detached(
+            std::process::Command::new("rundll32")
+                .arg("shell32.dll,OpenAs_RunDLL")
+                .arg(p),
+        );
+        return;
+    }
+    let apps = if cfg!(target_os = "macos") {
+        Some(std::path::PathBuf::from("/Applications"))
+    } else {
+        Some(std::path::PathBuf::from("/usr/bin"))
+    };
+    let Some(app) = crate::pick::open_file("Open with", apps.as_deref(), &[]) else {
+        return;
+    };
+    let r = if cfg!(target_os = "macos") {
+        koopagit_core::process::spawn_detached(
+            std::process::Command::new("open")
+                .arg("-a")
+                .arg(&app)
+                .arg(p),
+        )
+    } else {
+        koopagit_core::process::spawn_detached(std::process::Command::new(&app).arg(p))
+    };
+    if let Err(e) = r {
+        eprintln!("koopagit: open with {}: {e}", app.display());
+    }
+}
