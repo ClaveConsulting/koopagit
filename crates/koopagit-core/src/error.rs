@@ -39,6 +39,8 @@ pub enum Error {
     /// The caller's cancel check turned true (a superseded load).
     #[error("cancelled")]
     Cancelled,
+    #[error("the settings file {0} is locked by another KoopaGit process")]
+    SettingsLocked(PathBuf),
 }
 
 impl Error {

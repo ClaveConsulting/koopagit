@@ -353,6 +353,26 @@ impl Git {
     }
 }
 
+/// `path` as a git command-line argument (`--file <path>`). On Windows a
+/// canonicalized path starts with `\\?\`, which git cannot use: it fails to
+/// lock a config file there. The prefix is dropped (`\\?\UNC\` becomes `\\`).
+pub fn path_arg(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        strip_verbatim(&s).into_owned()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn strip_verbatim(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}").into()
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s).into()
+    }
+}
+
 /// Undoes git's C-style path quoting (`"a\"b.txt"`, `"\303\274.txt"`). Text that is not
 /// wrapped in double quotes is returned unchanged. Git quotes a path that holds `"`, `\` or a
 /// control character, and (unless `core.quotepath=false`) non-ASCII bytes as octal escapes.
@@ -510,6 +530,17 @@ fn parse_version(s: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_arg_drops_the_verbatim_prefix() {
+        assert_eq!(strip_verbatim(r"\\?\C:\a\.tgitconfig"), r"C:\a\.tgitconfig");
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+        assert_eq!(strip_verbatim("/tmp/a/.tgitconfig"), "/tmp/a/.tgitconfig");
+        assert_eq!(strip_verbatim(r"C:\a"), r"C:\a");
+        assert_eq!(path_arg(Path::new("/tmp/a")), "/tmp/a");
+        #[cfg(windows)]
+        assert_eq!(path_arg(Path::new(r"\\?\C:\a")), r"C:\a");
+    }
 
     #[cfg(unix)]
     #[test]

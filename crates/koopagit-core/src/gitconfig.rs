@@ -1,6 +1,7 @@
 //! Reading and writing git configuration per level, as TortoiseGit's
 //! `CGitSettings` does for the Git, Dialogs 3 and Remote settings pages.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,57 @@ impl ConfigScope {
             ConfigScope::System => "System",
         }
     }
+}
+
+/// The result of one `git config --list -z`: every key of a level (or of
+/// the merged view) in memory, so a dialog reads many keys with one process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigMap {
+    values: HashMap<String, String>,
+}
+
+impl ConfigMap {
+    /// Parses `git config --list -z` output: entries end with NUL, the key
+    /// ends at the first newline, and a key without one has an empty value.
+    /// A repeated key keeps its last value, as `git config --get` returns.
+    pub fn parse(output: &str) -> Self {
+        let values = output
+            .split('\0')
+            .filter(|e| !e.is_empty())
+            .map(|e| match e.split_once('\n') {
+                Some((k, v)) => (k.to_owned(), v.trim_end_matches('\n').to_owned()),
+                None => (e.to_owned(), String::new()),
+            })
+            .collect();
+        ConfigMap { values }
+    }
+
+    /// The value of `key`, matched as git matches it: section and variable
+    /// names ignore case, the subsection does not.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values.get(&canonical_key(key)?).map(String::as_str)
+    }
+
+    /// The trimmed value, or `None` when it is missing or empty.
+    pub fn non_empty(&self, key: &str) -> Option<String> {
+        self.get(key)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+/// `section.subsection.variable` with section and variable lower-cased, as
+/// `git config --list` prints keys. `None` for a key without a `.`.
+fn canonical_key(key: &str) -> Option<String> {
+    let first = key.find('.')?;
+    let last = key.rfind('.')?;
+    Some(format!(
+        "{}{}{}",
+        key[..first].to_ascii_lowercase(),
+        &key[first..last],
+        key[last..].to_ascii_lowercase()
+    ))
 }
 
 /// Access to git config levels for one working directory (or none).
@@ -90,7 +142,7 @@ impl GitConfig {
                 let f = self
                     .project_file()
                     .ok_or_else(|| Error::InvalidCommandLine("no repository".into()))?;
-                vec!["--file".into(), f.to_string_lossy().into_owned()]
+                vec!["--file".into(), crate::git_cli::path_arg(&f)]
             }
             ConfigScope::Global => vec!["--global".into()],
             ConfigScope::System => vec!["--system".into()],
@@ -135,6 +187,21 @@ impl GitConfig {
                 self.get(ConfigScope::Project, key, false)
             }
             _ => None,
+        }
+    }
+
+    /// Every key of `scope` in one `git config --list -z`. Effective merges
+    /// every level. An unreadable level (no file, no repository) is empty.
+    pub fn list(&self, scope: ConfigScope) -> ConfigMap {
+        let Ok(scope_args) = self.scope_args(scope) else {
+            return ConfigMap::default();
+        };
+        let mut args = vec!["config".to_owned()];
+        args.extend(scope_args);
+        args.extend(["--list".to_owned(), "-z".to_owned()]);
+        match self.output(&args) {
+            Ok(out) if out.success() => ConfigMap::parse(&out.stdout),
+            _ => ConfigMap::default(),
         }
     }
 
@@ -424,6 +491,95 @@ mod tests {
         assert_eq!(cfg.remotes(), ["up"]);
         cfg.run_git(&remote_remove("up")).unwrap();
         assert!(cfg.remotes().is_empty());
+    }
+
+    #[test]
+    fn config_map_parses_list_z_output() {
+        let m = ConfigMap::parse(
+            "core.bare\0user.name\nA\0user.name\nB\0x.msg\nline1\nline2\0x.empty\n\0",
+        );
+        assert_eq!(m.get("core.bare"), Some(""));
+        assert_eq!(m.get("user.name"), Some("B"));
+        assert_eq!(m.get("x.msg"), Some("line1\nline2"));
+        assert_eq!(m.get("x.empty"), Some(""));
+        assert_eq!(m.non_empty("x.empty"), None);
+        assert_eq!(m.get("nodot"), None);
+        assert_eq!(ConfigMap::parse(""), ConfigMap::default());
+        assert_eq!(ConfigMap::parse("").get("user.name"), None);
+    }
+
+    #[test]
+    fn config_map_lookup_follows_git_case_rules() {
+        let m = ConfigMap::parse("core.sshcommand\nssh\0remote.MyFork.url\nu\0");
+        assert_eq!(m.get("core.sshCommand"), Some("ssh"));
+        assert_eq!(m.get("CORE.SSHCOMMAND"), Some("ssh"));
+        assert_eq!(m.get("Remote.MyFork.URL"), Some("u"));
+        assert_eq!(m.get("remote.myfork.url"), None);
+    }
+
+    /// The Settings dialog's rule: a level's map, and for Effective with
+    /// `honor_project` the project map below it.
+    fn batched(cfg: &GitConfig, scope: ConfigScope, key: &str, honor: bool) -> Option<String> {
+        let v = cfg.list(scope).get(key).map(str::to_owned);
+        if v.is_none() && scope == ConfigScope::Effective && honor {
+            return cfg.list(ConfigScope::Project).get(key).map(str::to_owned);
+        }
+        v
+    }
+
+    #[test]
+    fn batched_read_equals_per_key_read() {
+        let (dir, cfg) = isolated();
+        cfg.set(ConfigScope::Local, "core.sshCommand", "ssh -v")
+            .unwrap();
+        cfg.set(ConfigScope::Local, "remote.MyFork.url", "/fork")
+            .unwrap();
+        cfg.set(ConfigScope::Global, "user.name", "Some  Body")
+            .unwrap();
+        cfg.set(ConfigScope::Global, "user.email", "").unwrap();
+        cfg.set(ConfigScope::Project, "bugtraq.url", "http://x/%BUGID%")
+            .unwrap();
+        cfg.set(ConfigScope::Project, "user.name", "Project")
+            .unwrap();
+        let local = cfg.file_of(ConfigScope::Local).unwrap();
+        let mut text = std::fs::read_to_string(&local).unwrap();
+        text.push_str("[sec]\n\tflag\n\ttwice = 1\n\ttwice = 2\n");
+        std::fs::write(&local, text).unwrap();
+        let global = dir.path().join("global.gitconfig");
+        let mut text = std::fs::read_to_string(&global).unwrap();
+        text.push_str("[sec]\n\ttwice = g\n");
+        std::fs::write(&global, text).unwrap();
+
+        let keys = [
+            "core.sshCommand",
+            "core.sshcommand",
+            "remote.MyFork.url",
+            "remote.myfork.url",
+            "user.name",
+            "user.email",
+            "bugtraq.url",
+            "sec.flag",
+            "sec.twice",
+            "not.set",
+        ];
+        for scope in [
+            ConfigScope::Effective,
+            ConfigScope::Local,
+            ConfigScope::Project,
+            ConfigScope::Global,
+            ConfigScope::System,
+        ] {
+            for honor in [false, true] {
+                for key in keys {
+                    assert_eq!(
+                        batched(&cfg, scope, key, honor),
+                        cfg.get(scope, key, honor),
+                        "{scope:?} {key} honor={honor}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cfg.list(ConfigScope::Effective).get("sec.twice"), Some("2"));
     }
 
     #[test]

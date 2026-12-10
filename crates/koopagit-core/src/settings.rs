@@ -6,9 +6,11 @@
 //! Values are typed at the call site with a default, like `CRegDWORD`/`CRegString`.
 
 use std::collections::BTreeMap;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// Default values of settings read by more than one crate. Keys are the
 /// upstream registry value names.
@@ -92,26 +94,46 @@ impl Settings {
     /// into the file as it is on disk now, atomically. Keys other processes
     /// changed meanwhile are kept, and this copy then sees them too.
     pub fn save(&mut self) -> Result<()> {
+        self.save_where(|_| true)
+    }
+
+    /// Like [`Settings::save`], but writes only the changed or removed keys
+    /// for which `pick` is true. The other changes stay in this copy, still
+    /// unsaved (the Saved Data page's "Clear" writes only what it cleared).
+    pub fn save_where(&mut self, pick: impl Fn(&str) -> bool) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Held until the rename is done, so a concurrent save reads the
+        // file only after this one replaced it.
+        let _lock = lock(path)?;
         let mut merged = read_values(path)?;
+        let mut unsaved_set = Vec::new();
+        let mut unsaved_removed = Vec::new();
         for (k, v) in &self.values {
             if self.baseline.get(k) != Some(v) {
-                merged.insert(k.clone(), v.clone());
+                if pick(k) {
+                    merged.insert(k.clone(), v.clone());
+                } else {
+                    unsaved_set.push((k.clone(), v.clone()));
+                }
             }
         }
         for k in self.baseline.keys() {
             if !self.values.contains_key(k) {
-                merged.remove(k);
+                if pick(k) {
+                    merged.remove(k);
+                } else {
+                    unsaved_removed.push(k.clone());
+                }
             }
         }
-        let mut out = String::from("# KoopaGit settings (TortoiseGit registry values)\n");
+        let mut out = format!("{HEADER}\n");
         for (k, v) in &merged {
-            out.push_str(&format!("{k} = {}\n", escape(v)));
+            out.push_str(&format!("{} = {}\n", escape_key(k), escape(v)));
         }
         let tmp = path.with_file_name(format!(
             "{}.tmp-{}",
@@ -137,6 +159,10 @@ impl Settings {
         }
         self.baseline = merged.clone();
         self.values = merged;
+        self.values.extend(unsaved_set);
+        for k in unsaved_removed {
+            self.values.remove(&k);
+        }
         Ok(())
     }
 
@@ -232,24 +258,77 @@ impl Settings {
     }
 }
 
-fn read_values(path: &Path) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            for line in text.lines() {
-                let line = line.trim_start();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    values.insert(k.trim().to_owned(), unescape(v.trim()));
-                }
+/// How long `save` waits for another process's save.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(20);
+
+/// An exclusive lock on `<settings file name>.lock` next to the file. The
+/// lock file is never deleted; the OS releases the lock when the returned
+/// file is dropped or the process ends. `None` where the file system has
+/// no locks.
+fn lock(path: &Path) -> Result<Option<std::fs::File>> {
+    let lock_path = path.with_file_name(format!(
+        "{}.lock",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_TIMEOUT => {
+                std::thread::sleep(LOCK_RETRY);
             }
+            Err(TryLockError::WouldBlock) => return Err(Error::SettingsLocked(path.to_owned())),
+            // A file system without file locks (some network mounts):
+            // save as before, without the lock.
+            Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(None);
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
     }
-    Ok(values)
+}
+
+/// First line of a file whose keys are percent-escaped ([`escape_key`]).
+/// Files without it were written before keys were escaped.
+const HEADER: &str = "# KoopaGit settings (TortoiseGit registry values), format 2";
+
+fn read_values(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(parse_values(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn parse_values(text: &str) -> BTreeMap<String, String> {
+    let format2 = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l == HEADER);
+    let mut values = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let k = if format2 {
+                unescape_key(k)
+            } else {
+                k.to_owned()
+            };
+            values.insert(k, unescape(v.trim()));
+        }
+    }
+    values
 }
 
 /// Per-working-tree key component TortoiseGit uses (`C:\src\repo` -> `C_\src\repo`).
@@ -257,10 +336,64 @@ pub fn workdir_key(workdir: &Path) -> String {
     workdir.to_string_lossy().replace(':', "_")
 }
 
+/// Percent-escapes the characters a key cannot hold as they are: `%`, `=`,
+/// control characters, a leading `#` or `;` (a comment) and an edge space
+/// (trimmed on reading). Everything else, `\` included, stays readable.
+fn escape_key(k: &str) -> String {
+    let last = k.chars().count().saturating_sub(1);
+    let mut out = String::with_capacity(k.len());
+    for (i, c) in k.chars().enumerate() {
+        let edge = i == 0 || i == last;
+        if c == '%'
+            || c == '='
+            || u32::from(c) < 0x20
+            || (i == 0 && matches!(c, '#' | ';'))
+            || (edge && c == ' ')
+        {
+            out.push_str(&format!("%{:02X}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` escapes; a `%` without two hex digits stays as it is.
+fn unescape_key(k: &str) -> String {
+    let bytes = k.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)))
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `\\`, `\n`, `\r`, `\t`, and `\s` for a space at the start or end
+/// (the reader trims the value).
 fn escape(v: &str) -> String {
-    v.replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+    let last = v.chars().count().saturating_sub(1);
+    let mut out = String::with_capacity(v.len());
+    for (i, c) in v.chars().enumerate() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if i == 0 || i == last => out.push_str("\\s"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn unescape(v: &str) -> String {
@@ -271,6 +404,8 @@ fn unescape(v: &str) -> String {
             match chars.next() {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('s') => out.push(' '),
                 Some(o) => out.push(o),
                 None => out.push('\\'),
             }
@@ -300,6 +435,170 @@ mod tests {
         assert_eq!(s.dword(keys::NUMBER_OF_LOGS, 1), 100);
         assert!(!s.bool(keys::SELECT_FILES_FOR_COMMIT, true));
         assert_eq!(s.string(keys::OVERLAY_EXCLUDE_LIST, ""), "C:\\a*\nC:\\b");
+    }
+
+    #[test]
+    fn keys_and_values_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let repo_key = format!(
+            r"TortoiseProc\Sync\{}\Pull",
+            workdir_key(Path::new("/src/a=b"))
+        );
+        let keys = [
+            "a=b",
+            "100%",
+            "lit%3D",
+            "line\nbreak",
+            "tab\there",
+            "#hash",
+            ";semi",
+            " lead",
+            "trail ",
+            "  both  ",
+            r"Sub\Key",
+            repo_key.as_str(),
+        ];
+        let values = [
+            "  lead and trail  ",
+            "\ttabs\t",
+            " ",
+            "a = b",
+            r"C:\dir\",
+            r"\s as text",
+            "one\ntwo\r\n",
+            "",
+        ];
+        let mut s = Settings::load(&path).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            s.set(k, values[i % values.len()]);
+        }
+        for (i, v) in values.iter().enumerate() {
+            s.set(&format!("v{i}"), v);
+        }
+        s.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&format!("{HEADER}\n")), "{text}");
+        assert!(text.contains("Sub\\Key = "), "{text}");
+        let t = Settings::load(&path).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(t.get(k), Some(values[i % values.len()]), "key {k:?}");
+        }
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(t.get(&format!("v{i}")), Some(*v), "value {v:?}");
+        }
+        assert_eq!(t.keys().count(), keys.len() + values.len());
+    }
+
+    #[test]
+    fn files_without_the_format_2_header_keep_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        std::fs::write(
+            &path,
+            "# KoopaGit settings (TortoiseGit registry values)\n\
+             LogDialog\\NumberOfLogs = 100\n\
+             OverlayExcludeList = C:\\\\a*\\nC:\\\\b\n\
+             lit%3Dkey = 1\n",
+        )
+        .unwrap();
+        let check = |s: &Settings| {
+            assert_eq!(s.dword(keys::NUMBER_OF_LOGS, 1), 100);
+            assert_eq!(s.string(keys::OVERLAY_EXCLUDE_LIST, ""), "C:\\a*\nC:\\b");
+            assert_eq!(s.get("lit%3Dkey"), Some("1"));
+            assert_eq!(s.keys().count(), 3);
+        };
+        let mut s = Settings::load(&path).unwrap();
+        check(&s);
+        s.set("Other", 1);
+        s.save().unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with(&format!("{HEADER}\n"))
+        );
+        let mut s = Settings::load(&path).unwrap();
+        s.remove("Other");
+        check(&s);
+    }
+
+    #[test]
+    fn save_waits_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let mut s = Settings::load(&path).unwrap();
+        s.set("Seed", 1);
+        s.save().unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("s.ini.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let p = path.clone();
+        let saver = std::thread::spawn(move || {
+            let mut s = Settings::load(&p).unwrap();
+            s.set("Waited", 1);
+            s.save()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(!saver.is_finished());
+        held.unlock().unwrap();
+        saver.join().unwrap().unwrap();
+        assert_eq!(Settings::load(&path).unwrap().get("Waited"), Some("1"));
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let mut s = Settings::load(&path).unwrap();
+                        s.set(&format!("Thread{t}"), i);
+                        s.save().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let s = Settings::load(&path).unwrap();
+        for t in 0..8 {
+            assert_eq!(s.get(&format!("Thread{t}")), Some("19"), "Thread{t}");
+        }
+    }
+
+    #[test]
+    fn save_where_writes_only_picked_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ini");
+        let mut s = Settings::load(&path).unwrap();
+        s.set("Old", 1);
+        s.save().unwrap();
+        s.set("A", 1);
+        s.set("B", 2);
+        s.remove("Old");
+        s.save_where(|k| k == "A").unwrap();
+        let file = Settings::load(&path).unwrap();
+        assert_eq!(file.get("A"), Some("1"));
+        assert_eq!(file.get("B"), None);
+        assert_eq!(file.get("Old"), Some("1"));
+        assert_eq!(
+            (s.get("A"), s.get("B"), s.get("Old")),
+            (Some("1"), Some("2"), None)
+        );
+        s.save().unwrap();
+        let file = Settings::load(&path).unwrap();
+        assert_eq!(
+            (file.get("A"), file.get("B"), file.get("Old")),
+            (Some("1"), Some("2"), None)
+        );
     }
 
     #[test]

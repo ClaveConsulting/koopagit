@@ -1,7 +1,10 @@
 //! Issue tracker integration properties (`bugtraq.*`, `ProjectProperties`):
 //! the commit dialog's Bug-ID field.
 
+use std::cell::OnceCell;
+
 use crate::Repo;
+use crate::gitconfig::ConfigMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BugTraq {
@@ -66,24 +69,35 @@ fn truthy(v: &str, default: bool) -> bool {
 }
 
 impl Repo {
-    /// Reads `bugtraq.*` (effective config, including `.tgitconfig`).
+    /// Reads `bugtraq.*` (effective config, including `.tgitconfig`): one
+    /// `git config --list -z`, and one more for `.tgitconfig` the first time
+    /// a key is empty in the effective config.
     pub fn bugtraq(&self) -> BugTraq {
-        let git = self.git();
+        let effective = self.config_list();
+        let project_file = self.workdir().join(".tgitconfig");
+        let project: OnceCell<ConfigMap> = OnceCell::new();
         let get = |k: &str| {
-            let v = git
-                .run(["config", "--get", k])
-                .map(|v| v.trim().to_owned())
-                .unwrap_or_default();
-            if v.is_empty() {
-                let project = self.workdir().join(".tgitconfig");
-                if project.exists() {
-                    return git
-                        .run(["config", "--file", &project.to_string_lossy(), "--get", k])
-                        .map(|v| v.trim().to_owned())
-                        .unwrap_or_default();
-                }
+            if let Some(v) = effective.non_empty(k) {
+                return v;
             }
-            v
+            if !project_file.exists() {
+                return String::new();
+            }
+            project
+                .get_or_init(|| {
+                    self.git()
+                        .run([
+                            "config",
+                            "--file",
+                            &crate::git_cli::path_arg(&project_file),
+                            "--list",
+                            "-z",
+                        ])
+                        .map(|out| ConfigMap::parse(&out))
+                        .unwrap_or_default()
+                })
+                .non_empty(k)
+                .unwrap_or_default()
         };
         let label = get("bugtraq.label");
         BugTraq {
@@ -144,5 +158,28 @@ mod tests {
         let b = repo.bugtraq();
         assert!(b.enabled() && !b.append && b.number);
         assert_eq!(b.label, DEFAULT_LABEL);
+    }
+
+    #[test]
+    fn empty_keys_fall_back_to_the_project_file() {
+        let (_dir, repo) = crate::repo::tests::fixture();
+        let git = repo.git();
+        git.run(["config", "bugtraq.message", "Local #%BUGID%"])
+            .unwrap();
+        git.run(["config", "bugtraq.url", ""]).unwrap();
+        git.run(["config", "bugtraq.label", " Ticket: "]).unwrap();
+        let project = crate::git_cli::path_arg(&repo.workdir().join(".tgitconfig"));
+        for (k, v) in [
+            ("bugtraq.url", "http://x/%BUGID%"),
+            ("bugtraq.message", "Project #%BUGID%"),
+            ("bugtraq.number", "false"),
+        ] {
+            git.run(["config", "--file", &project, k, v]).unwrap();
+        }
+        let b = repo.bugtraq();
+        assert_eq!(b.message, "Local #%BUGID%");
+        assert_eq!(b.url, "http://x/%BUGID%");
+        assert_eq!(b.label, "Ticket:");
+        assert!(!b.number && b.append && !b.warn_if_no_issue);
     }
 }
