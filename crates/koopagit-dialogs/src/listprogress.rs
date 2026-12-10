@@ -448,6 +448,8 @@ fn start_inner(
                 model.set_vec(last);
             }
             d.set_running(false);
+            // A cancel greyed out the button; as OK it must be clickable again.
+            d.set_aborting(false);
             d.set_percent(100);
             let end = if ok { "Finished!" } else { "Failed!" };
             d.set_dialog_title(crate::window_title(&title_path, &format!("{name} {end}")).into());

@@ -60,6 +60,39 @@ fn list_window_reports_rows() {
     // Each window stays open: hiding the last one would end the event loop.
     let _add = add_reports_each_file(tmp.path());
     let _resolve = resolve_skips_paths_that_are_not_unmerged(tmp.path());
+    let _cancelled = ok_is_enabled_after_a_cancel(tmp.path());
+}
+
+/// A cancel sets `aborting`, which greys out the button. When the job ends,
+/// the button turns into OK and must be clickable again.
+fn ok_is_enabled_after_a_cancel(tmp: &Path) -> koopagit_dialogs::ListProgressDialog {
+    let repo = tmp.join("cancel");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    let job = ListJob {
+        name: "Add",
+        title_path: repo.clone(),
+        git: Git::new(&repo),
+        command_row: true,
+        action: RowAction::Added,
+        skipped: Vec::new(),
+        steps: fileops::add_steps(&["a.txt".to_owned()]),
+        info_on_success: "",
+        post_actions: Vec::new(),
+        close_on_end: CloseOnEnd::Manual,
+    };
+    let done = Rc::new(Cell::new(None::<bool>));
+    let d = done.clone();
+    let dlg = listprogress::start(job, move |ok| d.set(Some(ok))).unwrap();
+    // The end of the job is queued on this thread, so it runs after this.
+    dlg.set_aborting(true);
+    let d = done.clone();
+    assert!(spin_until(move || d.get().is_some()));
+    settle_for(50);
+    assert!(!dlg.get_running());
+    assert!(!dlg.get_aborting(), "the OK button stays disabled");
+    dlg
 }
 
 fn add_reports_each_file(tmp: &Path) -> koopagit_dialogs::ListProgressDialog {
