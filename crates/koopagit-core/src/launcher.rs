@@ -97,6 +97,17 @@ impl Invocation {
         self.with(key, "")
     }
 
+    /// Builder: removes `/key` (`path` removes every path).
+    pub fn without(mut self, key: &str) -> Self {
+        let key = key.to_lowercase();
+        if key == "path" {
+            self.path.clear();
+        } else {
+            self.params.remove(&key);
+        }
+        self
+    }
+
     /// Parses launcher arguments (excluding the program name) like TortoiseGit's
     /// `CCmdLineParser`: `/key:value`, `-key:value`, `/key value` and bare `/key`.
     /// Keys are case-insensitive; if a key is repeated the first occurrence wins,
@@ -450,6 +461,19 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_drops_a_key() {
+        let inv = Invocation::new("rebase")
+            .with("upstream", "main")
+            .with_switch("force")
+            .with_paths(["/r"]);
+        let rest = inv.without("Upstream");
+        assert!(!rest.has("upstream"));
+        assert!(rest.has("force"));
+        assert!(rest.has("path"));
+        assert!(!rest.clone().without("path").has("path"));
+    }
 
     #[test]
     fn encoded_pathfiles_decode_to_the_same_paths() {

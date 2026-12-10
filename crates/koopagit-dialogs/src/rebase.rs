@@ -454,6 +454,12 @@ fn abort_late(driven: &Driven, asked: bool) -> bool {
         )
 }
 
+/// The invocation of the dialog "Restart Rebase" opens: TortoiseGit empties
+/// `/upstream:` after the first pass; `/force` stays as given.
+fn restart_invocation(inv: &Invocation) -> Invocation {
+    inv.clone().without("upstream")
+}
+
 /// IDS_CHERRYPICKFAILEDSKIP.
 const FAILED_SKIP: &str = "Cherry-pick failed (please see log in the cherry pick/rebase dialog for details)! Skip this commit?";
 /// IDS_CHERRYPICK_EMPTY.
@@ -745,6 +751,8 @@ struct State {
     aborting: bool,
     /// "Do the same for the rest" was checked with Skip: later failed picks are skipped.
     auto_skip_failed: bool,
+    /// "Restart Rebase" was clicked: `run` opens a new dialog.
+    restart: bool,
     settings: Settings,
     /// `/afterfetch`: opened by `RebaseAfterFetch`, with its post buttons.
     after_fetch: Option<Invocation>,
@@ -756,6 +764,17 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     if !check_user_data(ctx) {
         return Ok(1);
     }
+    loop {
+        let (code, restart) = run_once(ctx)?;
+        if !restart {
+            return Ok(code);
+        }
+        ctx.invocation = restart_invocation(&ctx.invocation);
+    }
+}
+
+/// One Rebase dialog. Returns the exit code, and whether "Restart Rebase" was clicked.
+fn run_once(ctx: &mut Context) -> DialogResult<(i32, bool)> {
     let repo = &ctx.repo;
     let inv = ctx.invocation.clone();
     let cherry_pick = inv.has("cherrypick");
@@ -844,6 +863,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         pending: Pending::None,
         hook_overridden: false,
         auto_skip_failed: false,
+        restart: false,
         job: 0,
         abort_flag: Arc::new(AtomicBool::new(false)),
         aborting: false,
@@ -989,8 +1009,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     UI.with(|u| *u.borrow_mut() = Rc::downgrade(&ui));
     crate::window::run(&dlg, crate::window::names::REBASE)?;
     UI.with(|u| *u.borrow_mut() = std::rc::Weak::new());
-    let finished = state.borrow().stage == Stage::Finished;
-    Ok(if finished { 0 } else { 1 })
+    let st = state.borrow();
+    let finished = st.stage == Stage::Finished;
+    Ok((if finished { 0 } else { 1 }, st.restart))
 }
 
 struct Ui {
@@ -1892,13 +1913,16 @@ impl Ui {
     /// failed stash pop shows its error instead.
     fn finished_notice(&self) {
         let Some(d) = self.dlg() else { return };
-        let after_fetch = self.state.borrow().after_fetch.is_some();
+        let (after_fetch, cherry_pick) = {
+            let st = self.state.borrow();
+            (st.after_fetch.is_some(), st.cherry_pick)
+        };
         self.notice(
             Pending::Finished,
             &d.get_status_text(),
-            finished_buttons(after_fetch),
+            finished_buttons(after_fetch, cherry_pick),
             false,
-        )
+        );
     }
 
     /// Pops the held stash. On failure the error is shown, and the stash stays
@@ -2060,7 +2084,13 @@ impl Ui {
             }
             (Pending::Finished, 0) => spawn_launcher(&self.launch("log")),
             (Pending::Finished, 1) => spawn_launcher(&self.launch("push")),
-            (Pending::Finished, 2) => self.send_mail(),
+            (Pending::Finished, 2) if self.state.borrow().after_fetch.is_some() => {
+                self.send_mail()
+            }
+            (Pending::Finished, 2) => {
+                self.state.borrow_mut().restart = true;
+                self.hide();
+            }
             (Pending::Finished, 3) => {
                 let again = self.state.borrow().after_fetch.clone();
                 if let Some(inv) = again {
@@ -2105,12 +2135,15 @@ impl Ui {
 
 /// The finished notice's buttons: `RebaseAfterFetch`'s post buttons
 /// (IDS_MENULOG, IDS_MENUPUSH, IDS_MENUDESSENDMAIL, IDS_MENUREBASE) after a
-/// fetch, else "Show Log" and "Push".
-fn finished_buttons(after_fetch: bool) -> &'static [&'static str] {
+/// fetch; else "Show Log", "Push" and, outside cherry-pick mode, "Restart
+/// Rebase" (`RebaseCommand`, IDS_PROC_RESTARTREBASE).
+fn finished_buttons(after_fetch: bool, cherry_pick: bool) -> &'static [&'static str] {
     if after_fetch {
         &["Show log", "Push...", "Send Mail...", "Rebase..."]
-    } else {
+    } else if cherry_pick {
         &["Show Log", "Push"]
+    } else {
+        &["Show Log", "Push", "Restart Rebase"]
     }
 }
 
@@ -2289,6 +2322,28 @@ mod tests {
             "a subject longer tha... (01234567)"
         );
         assert_eq!(parent_title(None, id), "(01234567)");
+    }
+
+    #[test]
+    fn finished_buttons_rules() {
+        assert_eq!(
+            finished_buttons(false, false),
+            ["Show Log", "Push", "Restart Rebase"]
+        );
+        assert_eq!(finished_buttons(false, true), ["Show Log", "Push"]);
+    }
+
+    #[test]
+    fn restart_drops_the_upstream_and_keeps_force() {
+        let inv = Invocation::new("rebase")
+            .with("upstream", "origin/main")
+            .with_switch("force")
+            .with_paths(["/r"]);
+        let next = restart_invocation(&inv);
+        assert_eq!(next.get("upstream"), None);
+        assert!(next.has("force"));
+        assert_eq!(next.command, "rebase");
+        assert!(next.has("path"));
     }
 
     #[test]
@@ -2696,10 +2751,9 @@ mod tests {
     #[test]
     fn after_fetch_post_buttons() {
         assert_eq!(
-            finished_buttons(true),
+            finished_buttons(true, false),
             ["Show log", "Push...", "Send Mail...", "Rebase..."]
         );
-        assert_eq!(finished_buttons(false), ["Show Log", "Push"]);
         assert_eq!(
             format_patch_args(Path::new("/w"), "remotes/origin/main", "topic"),
             [
