@@ -3,7 +3,9 @@
 //!
 //! `cargo run --example log_preview -- log` or `-- stats`.
 
-use koopagit_dialogs::{GraphPath, LogDialog, LogRow, RefChip, StatRow, StatisticsDialog};
+use koopagit_dialogs::{
+    GraphPath, LogColumnView, LogDialog, LogRow, RefChip, StatRow, StatisticsDialog,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 /// Lane lines: (path commands, colour), lane count, node lane, merge.
@@ -26,6 +28,7 @@ fn row(message: &str, selected: bool, wc: bool, chip: Option<(&str, i32)>, g: Gr
             chip.map(|(n, k)| RefChip {
                 name: n.into(),
                 kind: k,
+                attached: false,
             })
             .into_iter()
             .collect::<Vec<_>>(),
@@ -37,6 +40,8 @@ fn row(message: &str, selected: bool, wc: bool, chip: Option<(&str, i32)>, g: Gr
         is_head: message == "Second",
         selected,
         wc,
+        actions: if wc { 2 } else { 1 },
+        ..Default::default()
     }
 }
 
@@ -68,6 +73,22 @@ fn main() -> Result<(), slint::PlatformError> {
         return d.run();
     }
     let d = LogDialog::new()?;
+    // The default columns: Graph, Actions, Message, Author, Date.
+    d.set_columns(ModelRc::new(VecModel::from(
+        [
+            (0, "Graph", 64.0),
+            (4, "Actions", 90.0),
+            (5, "Message", 100.0),
+            (6, "Author", 140.0),
+            (7, "Date", 130.0),
+        ]
+        .map(|(id, title, width)| LogColumnView {
+            id,
+            title: title.into(),
+            width,
+        })
+        .to_vec(),
+    )));
     d.set_rows(ModelRc::new(VecModel::from(vec![
         row(
             "Working tree changes",

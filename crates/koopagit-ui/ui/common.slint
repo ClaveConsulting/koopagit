@@ -13,7 +13,8 @@ export struct FileRow {
     status: string,
     added: string,
     removed: string,
-    // Colour class: 0 normal, 1 added, 2 deleted/missing, 3 modified, 4 conflict, 5 renamed, 6 unversioned
+    // Colour class: 0 normal, 1 added, 2 deleted/missing, 3 modified, 4 conflict, 5 renamed, 6 unversioned,
+    // 7 grayed (the Log's unrelated changed paths)
     kind: int,
     // Filename, Last Modified, Size and LFS Lock Owner cells.
     filename: string,
@@ -233,6 +234,10 @@ export component FileList inherits Rectangle {
     in property <string> busy-text: "Please wait...";
     // Shown, centred, when the list is not busy and has no rows.
     in property <string> empty-text: "";
+    // The rows' font; empty and 0 keep the theme font (the Log's
+    // LogFontForFileListCtrl sets them).
+    in property <string> font-family;
+    in property <length> font-size;
     in-out property <int> current: -1;
     callback toggled(int, bool);
     callback activated(int);
@@ -247,7 +252,7 @@ export component FileList inherits Rectangle {
         return id == 0
             ? (row.kind == 1 ? Colors.added : row.kind == 2 ? Colors.deleted
                 : row.kind == 3 ? Colors.modified : row.kind == 4 ? Colors.conflict
-                : row.kind == 5 ? Colors.renamed : row.kind == 6 ? Colors.muted : Palette.foreground)
+                : row.kind == 5 ? Colors.renamed : row.kind == 6 || row.kind == 7 ? Colors.muted : Palette.foreground)
             : id == 2 ? (Theme.modern ? Theme.muted : Palette.foreground)
             : id == 4 ? Theme.plus : id == 5 ? Theme.minus : Palette.foreground;
     }
@@ -411,6 +416,8 @@ export component FileList inherits Rectangle {
                                 width: parent.width - 6px;
                                 height: parent.height;
                                 text: root.cell-text(row, col.id);
+                                font-family: root.font-family;
+                                font-size: root.font-size;
                                 horizontal-alignment: col.right ? right : left;
                                 color: root.cell-color(row, col.id);
                             }

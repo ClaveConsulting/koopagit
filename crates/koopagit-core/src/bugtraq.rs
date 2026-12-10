@@ -49,6 +49,78 @@ impl BugTraq {
         !first.is_empty() && regex::Regex::new(first).is_ok_and(|re| re.is_match(message))
     }
 
+    /// Whether the Log shows the Bug-ID column: `url` or `logregex` is set.
+    pub fn has_bug_id_column(&self) -> bool {
+        !self.url.is_empty() || !self.logregex.is_empty()
+    }
+
+    /// The issue ids in `message` (`ProjectProperties::FindBugID`): sorted in
+    /// natural order (`v2` before `v10`), without duplicates.
+    pub fn bug_ids(&self, message: &str) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        let lines: Vec<&str> = self
+            .logregex
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        match lines.as_slice() {
+            [first, second, ..] => {
+                let (Ok(outer), Ok(inner)) = (regex::Regex::new(first), regex::Regex::new(second))
+                else {
+                    return Vec::new();
+                };
+                for m in outer.find_iter(message) {
+                    ids.extend(inner.find_iter(m.as_str()).map(|i| i.as_str().to_owned()));
+                }
+            }
+            [only] => {
+                let Ok(re) = regex::Regex::new(only) else {
+                    return Vec::new();
+                };
+                for caps in re.captures_iter(message) {
+                    if caps.len() == 1 {
+                        ids.push(caps[0].to_owned());
+                    } else {
+                        ids.extend(
+                            caps.iter()
+                                .skip(1)
+                                .flatten()
+                                .map(|g| g.as_str())
+                                .filter(|g| !g.is_empty())
+                                .map(str::to_owned),
+                        );
+                    }
+                }
+            }
+            [] => {
+                let Some((before, after)) = self.message.split_once("%BUGID%") else {
+                    return Vec::new();
+                };
+                let Ok(re) = regex::Regex::new(&format!(
+                    "^{}([^\\n]*){}$",
+                    regex::escape(before),
+                    regex::escape(after)
+                )) else {
+                    return Vec::new();
+                };
+                for line in message.lines() {
+                    if let Some(c) = re.captures(line.trim_end_matches('\r')) {
+                        ids.extend(
+                            c[1].split(',')
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_owned),
+                        );
+                    }
+                }
+            }
+        }
+        ids.sort_by(|a, b| natural_cmp(a, b));
+        ids.dedup();
+        ids
+    }
+
     /// Adds the `bugtraq.message` line with `%BUGID%` replaced (upstream
     /// `CCommitDlg::OnOK`): appended after a blank line, or prepended.
     pub fn apply(&self, message: &str, id: &str) -> String {
@@ -69,6 +141,39 @@ impl BugTraq {
             }
         } else {
             format!("{line}\n{message}")
+        }
+    }
+}
+
+/// Natural order: runs of digits compare by their value (`v2` before `v10`),
+/// everything else by character.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut a, mut b) = (a, b);
+    loop {
+        match (a.chars().next(), b.chars().next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let na = a.len() - a.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let nb = b.len() - b.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let (da, db) = (&a[..na], &b[..nb]);
+                let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
+                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                a = &a[na..];
+                b = &b[nb..];
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+                a = &a[x.len_utf8()..];
+                b = &b[y.len_utf8()..];
+            }
         }
     }
 }
@@ -219,6 +324,64 @@ mod tests {
         };
         assert!(!bad.has_issue("", "("));
         assert!(!BugTraq::default().has_issue("", "x"));
+    }
+
+    fn with_regex(logregex: &str) -> BugTraq {
+        BugTraq {
+            logregex: logregex.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bug_ids_from_one_line_expressions() {
+        // Each group that matched gives an id.
+        let b = with_regex(r"(?:#(\d+))|(?:PROJ-(\d+))");
+        assert_eq!(b.bug_ids("Fix #12 and PROJ-7, see #3"), ["3", "7", "12"]);
+        // Without groups, the whole match.
+        let b = with_regex(r"[A-Z]+-\d+");
+        assert_eq!(b.bug_ids("ABC-10 ABC-2 ABC-10"), ["ABC-2", "ABC-10"]);
+        assert!(b.has_bug_id_column());
+        assert!(b.bug_ids("nothing").is_empty());
+    }
+
+    #[test]
+    fn bug_ids_from_two_line_expressions() {
+        let b = with_regex("[Ii]ssues?:?(\\s*(,|and)?\\s*#\\d+)+\n(\\d+)");
+        assert_eq!(
+            b.bug_ids("This is a test for Issue #33, #44 and #5\nnot #9"),
+            ["5", "33", "44"]
+        );
+    }
+
+    #[test]
+    fn bug_ids_from_the_message_template() {
+        let b = BugTraq {
+            message: "Issue: %BUGID%".into(),
+            url: "http://x/%BUGID%".into(),
+            ..Default::default()
+        };
+        assert!(b.has_bug_id_column());
+        assert_eq!(
+            b.bug_ids("Fix\r\n\r\nIssue: v10, v2 ,v2\r\nIssue: 1"),
+            ["1", "v2", "v10"]
+        );
+        assert!(b.bug_ids("Fix (Issue: 4)").is_empty());
+        assert!(!BugTraq::default().has_bug_id_column());
+        assert!(BugTraq::default().bug_ids("Issue: 1").is_empty());
+    }
+
+    #[test]
+    fn bug_ids_of_an_invalid_expression() {
+        assert!(with_regex("(").bug_ids("( #1").is_empty());
+        assert!(with_regex("#\\d+\n(").bug_ids("#1").is_empty());
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["v10", "v2", "a", "v02x", "10", "9"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["9", "10", "a", "v2", "v02x", "v10"]);
     }
 
     #[test]

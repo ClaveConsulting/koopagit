@@ -85,6 +85,7 @@ platform forces a change.
 | Stub pages | Credential, Issue Tracker Integration (COM providers), Icon Set. | Show "Not available in KoopaGit yet." | Credential helpers are set by the First Start Wizard; providers and icon sets are Windows-specific. |
 | Small UI differences | Tri-state "Select/deselect all"; hierarchical-config hint box. | Plain button; no hint box. Switching config level discards unsaved edits on that page. | Slint widget set. |
 | Saved Data: Temp files "Clear" | Deletes every temp file it can. | Skips the files of running KoopaGit processes (session directories with a held lock); the count beside the button leaves them out. | The issue asks for it, and Linux and macOS do not stop the deletion of an open file the way Windows does. |
+| Dialogs 1: "Enable log cache" | A checkbox that switches TortoiseGit's log cache. | Not shown; a stored `EnableLogCache` value is kept and ignored. | KoopaGit keeps no log cache, so there is nothing to switch. |
 
 ## Diff, merge and blame viewers
 
@@ -125,6 +126,14 @@ platform forces a change.
 | Compressed Graph roll-up | The commit menu offers "Toggle roll-up" while Compressed Graph is on, to show or hide the commits between two kept ones. | No such entry: hidden commits stay hidden until the option is turned off. | Roll-up is not implemented in KoopaGit (as the RefLog row records). |
 | `/findtype` | Applies `/findtype` to the first filter only. The filter menu keeps showing the saved fields, and the next re-filter uses the saved fields. | The filter menu shows the `/findtype` fields, and the Log uses them until the person changes the menu, which then saves them. | Upstream's results change while typing, with no visible cause. |
 | Log filter "Tag Info" text | The tag text includes the tagger date in the Log's date format. | The tag text has the tag name, the tagger's name and email, and the message, without the date. | The filter worker has no date format, and searching a formatted date is not what the field is for. |
+| Actions column | Five icons for modified, added, deleted, renamed and conflicted, with a tooltip that names them. | The letters M, A, D, R and C in the file list's status colours, without a tooltip. | KoopaGit has no such icons, and Slint list rows have no per-cell tooltip. |
+| Message column width | Every column has a saved width, and the list scrolls sideways. | The Message column takes the width the other columns leave, and its width is not saved. | The list has no horizontal scrolling. |
+| Reset columns question | Asked in a message box. | Asked in the notice bar, with Yes and No. | Slint does not nest modal event loops. |
+| Dates with the system locale | The Windows user's date and time formats (Control Panel). | The standard formats of the system locale's name, from glibc's locale data; the long date is `<weekday>, <day> <month> <year>`. | One portable implementation for three platforms. |
+| Describe and branch revision number | Computed on the UI thread; a failed count shows a message box. | Computed on the Log's worker; a failed count shows "Could not get rev count" in the notice bar. | The list stays responsive on large repositories. |
+| Symbolized upstream labels | A line arrow is drawn before `/`. | The character `↑`. | Labels are text chips. |
+| Unrelated changed paths | A file path is compared by prefix only, so `foo.c` also matches `foo.cpp`. | A file is related when it is one of the Log's paths, or lies under one of them that is a folder. | The prefix match marks unrelated files as related. |
+| Gravatar download | Downloaded with WinInet. | Downloaded by running `curl`; no picture when `curl` is missing. It uses curl's proxy environment variables, not the Network page. | No HTTP library in the build, and `curl` ships with Windows 10 and later, macOS and most Linux systems. |
 
 ## Reflog, refs, rebase and viewer menus
 

@@ -236,10 +236,10 @@ Controls in layout order:
 The button shows as pressed while any of these is active. None of the six is saved: every Log opens with all of them off (`LogDlg.h:235-250`). "Follow renames" leaves every all-branch mode, unchecks and disables "All Branches", disables "Show Whole Project", greys out "All", "All basic refs" and "All local branches" in the ref label menu, and hides the Graph column. The order option comes from `LogOrderBy`: 1 (the default) `--topo-order`, 2 `--date-order`, 3 `--author-date-order`, anything else none.
 
 **View menu** (:3418-3524):
-- `H&ide Unrelated Changed Paths`, `&Gray Unrelated Changed Paths` (gray is the default, :291)
-- `Show &Unversioned Files`
+- `H&ide Unrelated Changed Paths`, `&Gray Unrelated Changed Paths` (gray is the default, :291). They are one setting: every Log opens with Gray, a click on the checked entry turns it off, and it is never saved (:295). It applies when exactly one row is selected, "Show Whole Project" is unchecked and the Log was opened for paths. Hide leaves the unrelated files out of the changed-files list; Gray draws them in the muted colour. Unversioned files are never hidden or grayed.
+- `Show &Unversioned Files`: starts from `AddBeforeCommit` (default TRUE, the Commit dialog's checkbox) and is written back on close. With the working-tree row alone selected, the list adds the working tree's unversioned files.
 - submenu `&Labels` → `&Tags`, `&Local branches`, `&Remote branches`, `Other refs` (each per-repo reg, default TRUE)
-- `G&ravatar` (reg `EnableGravatar`, default FALSE)
+- `G&ravatar`: saved per repository under `LogDialog\ShowGravatar\<repo>`; when that key is missing it starts from `EnableGravatar` (default FALSE) (:81-95). While checked, an 80 × 80 px picture of the single selected commit's author sits to the right of the message pane, from `GravatarUrl` (`%HASH%` is the SHA-256 of the trimmed, lower-cased email, or MD5 with `GravatarUseMD5`), cached on disk for 7 days. While unchecked nothing is fetched.
 - `View Patch` (auto-on with git config `tgit.logshowpatch`)
 
 **Defaults**:
@@ -274,6 +274,13 @@ The button shows as pressed while any of these is active. None of the six is sav
 | SVN Rev | `SVN Rev` | yes, only if git-svn | |
 
 Column visibility, order and widths are saved per list (`ColumnManager`, version 6, :340-341).
+A right-click on the list header opens the column chooser: "Reset columns" (asks "Are you sure to
+reset columns?"), then one check per available column. Graph is not in the chooser and cannot be
+hidden. A header cell can be dragged to a new place, and its right edge to a new width. The Log
+saves its columns on close in `StatusColumns\Version` and `StatusColumns\logloglistVersion`
+(both `6`), `StatusColumns\logloglist` (the visibility mask, default `0x30F1`),
+`StatusColumns\logloglist_Width` (8 hex digits per column, `7FFFFFFF` for the default) and
+`StatusColumns\logloglist_Order` (2 hex digits per column, in display order).
 
 #### 2.2.2 Commit context menu (`GitLogListBase.cpp:1640-2360`), in order, each item gated by its condition
 

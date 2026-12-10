@@ -88,6 +88,9 @@ pub struct LogOptions {
     pub full_history: bool,
     /// `LogOrderBy`.
     pub order: LogOrder,
+    /// `UseMailmap`: names and emails mapped through the repository's
+    /// mailmap (`.mailmap`, `mailmap.file`, `mailmap.blob`).
+    pub mailmap: bool,
 }
 
 /// The order of the Log (`LogOrderBy`).
@@ -255,6 +258,7 @@ impl Repo {
         let out = run_cancellable(&self.git(), &args, cancelled)?;
         let labels = self.ref_labels()?;
         let repo = self.gix();
+        let mailmap = options.mailmap.then(|| repo.open_mailmap());
         let mut entries = Vec::new();
         for (id, listed) in parse_walk_output(&out) {
             if cancelled() {
@@ -276,8 +280,8 @@ impl Repo {
             }
             entries.push(LogEntry {
                 parents,
-                author: signature(decoded.author().map_err(Error::gix)?)?,
-                committer: signature(decoded.committer().map_err(Error::gix)?)?,
+                author: signature(decoded.author().map_err(Error::gix)?, mailmap.as_ref())?,
+                committer: signature(decoded.committer().map_err(Error::gix)?, mailmap.as_ref())?,
                 subject: decoded.message_summary().to_str_lossy().into_owned(),
                 message: decoded.message.to_str_lossy().into_owned(),
                 refs: labels.get(&id).cloned().unwrap_or_default(),
@@ -285,6 +289,106 @@ impl Repo {
             });
         }
         Ok(entries)
+    }
+}
+
+/// The kinds of change a commit makes (the Log's Actions column), as bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Actions(pub u8);
+
+impl Actions {
+    /// `M`, and type changes (`T`).
+    pub const MODIFIED: u8 = 1;
+    /// `A`, and copies (`C`).
+    pub const ADDED: u8 = 2;
+    pub const DELETED: u8 = 4;
+    pub const RENAMED: u8 = 8;
+    /// `U`.
+    pub const CONFLICTED: u8 = 16;
+
+    /// The bit of a `--name-status` letter.
+    pub fn of_letter(c: char) -> u8 {
+        match c {
+            'M' | 'T' => Self::MODIFIED,
+            'A' | 'C' => Self::ADDED,
+            'D' => Self::DELETED,
+            'R' => Self::RENAMED,
+            'U' => Self::CONFLICTED,
+            _ => 0,
+        }
+    }
+}
+
+/// `git diff-tree --stdin -r -m --root --always --name-status -M<t>% -C<t>%`;
+/// with `threshold` 0, no `-M` and `-C`. `--always` names a commit that
+/// changes nothing, so it gets an empty set rather than none.
+pub fn actions_args(threshold: u32) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "diff-tree",
+        "--stdin",
+        "-r",
+        "-m",
+        "--root",
+        "--always",
+        "--name-status",
+    ]
+    .map(str::to_owned)
+    .into();
+    if threshold > 0 {
+        args.push(format!("-M{threshold}%"));
+        args.push(format!("-C{threshold}%"));
+    }
+    args
+}
+
+/// Whether `s` is a full commit id (40 or 64 hex digits).
+fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The actions of each commit in `diff-tree --stdin` output: a line that is
+/// a commit id (optionally followed by ` (from <id>)`) starts a commit, and
+/// each status line ORs its letter into it. Merges get the union over all
+/// parents.
+pub fn parse_actions(out: &str) -> HashMap<String, Actions> {
+    let mut map: HashMap<String, Actions> = HashMap::new();
+    let mut current: Option<String> = None;
+    for line in out.lines() {
+        let head = line.split(" (from ").next().unwrap_or(line);
+        if !line.contains('\t') && is_commit_id(head) {
+            map.entry(head.to_owned()).or_default();
+            current = Some(head.to_owned());
+            continue;
+        }
+        let (Some(id), Some(letter)) = (&current, line.chars().next()) else {
+            continue;
+        };
+        if let Some(a) = map.get_mut(id) {
+            a.0 |= Actions::of_letter(letter);
+        }
+    }
+    map
+}
+
+impl Repo {
+    /// The actions of `ids`, one `git diff-tree` run, ids on stdin.
+    pub fn commit_actions(&self, ids: &[&str]) -> Result<HashMap<String, Actions>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut input = ids.join("\n");
+        input.push('\n');
+        let out = self
+            .git()
+            .output_with_input(actions_args(crate::extras::SIMILARITY), input.as_bytes())?;
+        if !out.success() {
+            return Err(Error::GitFailed {
+                args: actions_args(crate::extras::SIMILARITY).join(" "),
+                code: out.code,
+                stderr: out.stderr,
+            });
+        }
+        Ok(parse_actions(&out.stdout))
     }
 }
 
@@ -339,6 +443,7 @@ impl Repo {
         }
         let labels = self.ref_labels()?;
         let repo = self.gix();
+        let mailmap = options.mailmap.then(|| repo.open_mailmap());
         let mut entries = Vec::with_capacity(walked.len());
         for w in walked {
             if cancelled() {
@@ -349,8 +454,8 @@ impl Repo {
             let id = w.id.to_string();
             entries.push(LogEntry {
                 parents: w.parents.iter().map(|p| p.to_string()).collect(),
-                author: signature(decoded.author().map_err(Error::gix)?)?,
-                committer: signature(decoded.committer().map_err(Error::gix)?)?,
+                author: signature(decoded.author().map_err(Error::gix)?, mailmap.as_ref())?,
+                committer: signature(decoded.committer().map_err(Error::gix)?, mailmap.as_ref())?,
                 subject: decoded.message_summary().to_str_lossy().into_owned(),
                 message: decoded.message.to_str_lossy().into_owned(),
                 refs: labels.get(&id).cloned().unwrap_or_default(),
@@ -706,11 +811,18 @@ fn run_cancellable(
     }
 }
 
-fn signature(sig: gix::actor::SignatureRef<'_>) -> Result<Signature> {
+/// `sig`, with its name and email mapped through `mailmap` when given.
+fn signature(
+    sig: gix::actor::SignatureRef<'_>,
+    mailmap: Option<&gix::mailmap::Snapshot>,
+) -> Result<Signature> {
     let time = sig.time().map_err(Error::gix)?;
+    let mapped = mailmap.and_then(|m| m.try_resolve_ref(sig));
+    let name = mapped.as_ref().and_then(|m| m.name).unwrap_or(sig.name);
+    let email = mapped.as_ref().and_then(|m| m.email).unwrap_or(sig.email);
     Ok(Signature {
-        name: sig.name.to_str_lossy().into_owned(),
-        email: sig.email.to_str_lossy().into_owned(),
+        name: name.to_str_lossy().into_owned(),
+        email: email.to_str_lossy().into_owned(),
         time: time.seconds,
         offset: time.offset,
     })
@@ -1760,5 +1872,130 @@ mod walk_option_tests {
         assert_eq!(subjects(&log), ["merge", "main", "initial"]);
         assert!(log.iter().all(|e| e.parents.len() <= 1));
         assert_eq!(log[0].parents, [log[1].id.clone()]);
+    }
+
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+    const P: &str = "3333333333333333333333333333333333333333";
+
+    #[test]
+    fn actions_from_diff_tree_output() {
+        let out = format!(
+            "{A}\nA\tnew.txt\nM\tchanged.txt\nD\tgone.txt\nR087\told.txt\trenamed.txt\n\
+             {B} (from {P})\nC075\tsrc.txt\tcopy.txt\nT\tlink\n\
+             {B} (from {A})\nU\tconflict.txt\n{P}\n"
+        );
+        let map = parse_actions(&out);
+        assert_eq!(
+            map[A].0,
+            Actions::ADDED | Actions::MODIFIED | Actions::DELETED | Actions::RENAMED
+        );
+        // A merge: the union over both parents.
+        assert_eq!(
+            map[B].0,
+            Actions::ADDED | Actions::MODIFIED | Actions::CONFLICTED
+        );
+        // Named without changes: an empty set.
+        assert_eq!(map[P], Actions::default());
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn actions_arguments() {
+        assert_eq!(
+            actions_args(50),
+            [
+                "diff-tree",
+                "--stdin",
+                "-r",
+                "-m",
+                "--root",
+                "--always",
+                "--name-status",
+                "-M50%",
+                "-C50%"
+            ]
+        );
+        let none = actions_args(0);
+        assert!(
+            !none
+                .iter()
+                .any(|a| a.starts_with("-M") || a.starts_with("-C"))
+        );
+    }
+
+    #[test]
+    fn commit_actions_of_a_history() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        let wd = dir.path();
+        let commit = |msg: &str| {
+            git.run(["add", "-A"]).unwrap();
+            git.run(["commit", "-q", "--allow-empty", "-m", msg])
+                .unwrap();
+            git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned()
+        };
+        let root = git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        std::fs::write(wd.join("b.txt"), "b\n").unwrap();
+        let added = commit("add");
+        std::fs::write(wd.join("a.txt"), "a2\n").unwrap();
+        let changed = commit("change");
+        std::fs::remove_file(wd.join("b.txt")).unwrap();
+        let deleted = commit("delete");
+        std::fs::write(wd.join("long.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        commit("long");
+        git.run(["mv", "long.txt", "moved.txt"]).unwrap();
+        let renamed = commit("rename");
+        let empty = commit("empty");
+        git.run(["checkout", "-q", "-b", "side", &deleted]).unwrap();
+        std::fs::write(wd.join("a.txt"), "side\n").unwrap();
+        commit("side");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        git.run(["merge", "-q", "--no-ff", "-m", "merge", "side"])
+            .unwrap();
+        let merge = git.run(["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        let ids = [&root, &added, &changed, &deleted, &renamed, &empty, &merge];
+        let map = repo.commit_actions(&ids.map(String::as_str)).unwrap();
+        assert_eq!(map[&root].0, Actions::ADDED, "root");
+        assert_eq!(map[&added].0, Actions::ADDED);
+        assert_eq!(map[&changed].0, Actions::MODIFIED);
+        assert_eq!(map[&deleted].0, Actions::DELETED);
+        assert_eq!(map[&renamed].0, Actions::RENAMED);
+        assert_eq!(map[&empty].0, 0);
+        // Against the first parent a.txt is modified; against the second,
+        // main's moved.txt is added: the union of both.
+        assert_eq!(map[&merge].0, Actions::MODIFIED | Actions::ADDED);
+        assert!(repo.commit_actions(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mailmap_maps_author_and_committer() {
+        let (dir, repo) = fixture();
+        std::fs::write(
+            dir.path().join(".mailmap"),
+            "Real Name <real@example.com> <test@example.com>\n",
+        )
+        .unwrap();
+        let plain = repo.log(&LogOptions::default()).unwrap();
+        assert_eq!(plain[0].author.name, "Test");
+        assert_eq!(plain[0].committer.email, "test@example.com");
+        for options in [
+            LogOptions {
+                mailmap: true,
+                ..Default::default()
+            },
+            // The git-driven walk maps too.
+            LogOptions {
+                mailmap: true,
+                paths: vec!["a.txt".into()],
+                ..Default::default()
+            },
+        ] {
+            let log = repo.log(&options).unwrap();
+            assert_eq!(log[0].author.name, "Real Name");
+            assert_eq!(log[0].author.email, "real@example.com");
+            assert_eq!(log[0].committer.name, "Real Name");
+            assert_eq!(log[0].committer.email, "real@example.com");
+        }
     }
 }

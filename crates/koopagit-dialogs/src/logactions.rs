@@ -70,8 +70,9 @@ pub struct LogActions {
     pub file: Option<PathBuf>,
     /// The path the log was opened for (`/path`), for range logs.
     pub log_path: PathBuf,
-    /// Whether dates are shown relative (clipboard "Date:" matches the list).
-    pub relative_dates: bool,
+    /// The list's date format, so the clipboard "Date:" matches the list;
+    /// `None` gives the short date in the commit's own offset.
+    pub date: Option<crate::format::DateFormat>,
     /// Reloads the list after git changed something.
     pub reload: Rc<dyn Fn()>,
     /// Focuses the filter box ("Search log messages...").
@@ -682,10 +683,9 @@ impl LogActions {
         let extra = extra.cloned().unwrap_or_default();
         let paths = if is_wc(e) { Vec::new() } else { extra.paths };
         let (notes, tag_info) = (extra.notes, extra.tag_info);
-        let date = if self.relative_dates {
-            crate::format::relative_time(e.author.time, crate::format::now())
-        } else {
-            crate::format::short_datetime(e.author.time, e.author.offset)
+        let date = match &self.date {
+            Some(f) => f.format_local(e.author.time),
+            None => crate::format::short_datetime(e.author.time, e.author.offset),
         };
         CopyCommit {
             id: e.id.clone(),
@@ -1364,7 +1364,7 @@ mod tests {
             workdir: dir.to_owned(),
             file: None,
             log_path: dir.to_owned(),
-            relative_dates: false,
+            date: None,
             reload: Rc::new(|| {}),
             find: Rc::new(|| {}),
             show_text: Rc::new(|_| {}),

@@ -215,7 +215,7 @@ Group "Log messages":
 | Can double-click in log list to compare with previous revision | `TG\DiffByDoubleClickInLog` | bool | FALSE |
 | Abbreviate renamings | `TG\AbbreviateRenamings` | bool | FALSE |
 | Symbolize ref names | `TG\SymbolizeRefNames` | bool | FALSE |
-| Enable log cache | `TG\EnableLogCache` | bool | TRUE |
+| Enable log cache (not shown in KoopaGit, which keeps no log cache; a stored value is kept and ignored, see `docs/divergences.md`) | `TG\EnableLogCache` | bool | TRUE |
 | Enable Gravatar [URL combo] | `TG\EnableGravatar`, `TG\GravatarUrl` | bool, string | FALSE, `https://gravatar.com/avatar/%HASH%?d=identicon` |
 | Gravatar URL presets | `https://gravatar.com/avatar/%HASH%` plus `?d=mm`, `?d=identicon`, `?d=monsterid`, `?d=wavatar`, `?d=retro`, `?d=blank` (`SetDialogs.cpp:257-263`) | | |
 | Draw tag/branch labels on right side | `TG\DrawTagsBranchesOnRightSide` | bool | FALSE |
