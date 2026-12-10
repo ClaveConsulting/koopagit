@@ -1261,6 +1261,35 @@ struct Marks {
     scheduled: bool,
 }
 
+impl Marks {
+    /// The next request's ids, unless one runs: the newest
+    /// [`ACTIONS_BATCH`] wanted ids. The older ones are dropped, so
+    /// scrolling quickly loads what is on screen now; a row drawn again
+    /// asks again. With the Actions column hidden (`shown` false), nothing
+    /// is requested and nothing stays wanted.
+    fn next_batch(&mut self, shown: bool) -> Option<Vec<(String, usize)>> {
+        self.scheduled = false;
+        if self.running {
+            return None;
+        }
+        if !shown {
+            self.wanted.clear();
+            self.asked.clear();
+            return None;
+        }
+        if self.wanted.is_empty() {
+            return None;
+        }
+        let from = self.wanted.len().saturating_sub(ACTIONS_BATCH);
+        let ids = self.wanted.split_off(from);
+        for (id, _) in self.wanted.drain(..) {
+            self.asked.remove(&id);
+        }
+        self.running = true;
+        Some(ids)
+    }
+}
+
 /// One actions request: ids with the row that drew them.
 struct ActionsReq {
     ids: Vec<(String, usize)>,
@@ -2091,17 +2120,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             ))
         };
         let marks = marks.clone();
+        let columns = columns.clone();
         let submit_marks: Rc<dyn Fn()> = Rc::new(move || {
-            let mut m = marks.borrow_mut();
-            m.scheduled = false;
-            if m.running || m.wanted.is_empty() {
-                return;
+            let shown = columns.borrow().is_shown(LogColumn::Actions);
+            let ids = marks.borrow_mut().next_batch(shown);
+            if let Some(ids) = ids {
+                actions_worker.submit(ActionsReq { ids });
             }
-            let from = m.wanted.len().saturating_sub(ACTIONS_BATCH);
-            let ids = m.wanted.split_off(from);
-            m.running = true;
-            drop(m);
-            actions_worker.submit(ActionsReq { ids });
         });
         *submit.borrow_mut() = Rc::downgrade(&submit_marks);
         *rows_model.submit_marks.borrow_mut() = Some(submit_marks);
@@ -4572,6 +4597,34 @@ mod tests {
         columns.borrow_mut().set_shown(LogColumn::Actions, false);
         assert_eq!(rows.row_data(2).unwrap().actions, 0);
         assert_eq!(marks.borrow().wanted.len(), 2);
+    }
+
+    #[test]
+    fn marks_batches_take_the_newest_ids_and_drop_the_rest() {
+        let mut m = Marks::default();
+        for i in 0..ACTIONS_BATCH + 20 {
+            let id = format!("c{i}");
+            m.asked.insert(id.clone());
+            m.wanted.push((id, i));
+        }
+        m.scheduled = true;
+        // The newest 100 ids; the rows scrolled past are no longer asked.
+        let batch = m.next_batch(true).unwrap();
+        assert_eq!(batch.len(), ACTIONS_BATCH);
+        assert_eq!(batch[0], ("c20".to_owned(), 20));
+        assert!(m.wanted.is_empty());
+        assert!(!m.asked.contains("c0"));
+        assert!(m.asked.contains("c20"));
+        assert!(m.running && !m.scheduled);
+        // One request at a time.
+        m.wanted.push(("x".into(), 0));
+        m.asked.insert("x".into());
+        assert!(m.next_batch(true).is_none());
+        // With the Actions column hidden, nothing more is requested.
+        m.running = false;
+        assert!(m.next_batch(false).is_none());
+        assert!(m.wanted.is_empty() && !m.asked.contains("x"));
+        assert!(!m.running);
     }
 
     #[test]
