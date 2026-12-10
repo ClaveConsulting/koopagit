@@ -2,9 +2,9 @@
 //! revision graph lanes, log filters and limits, range parameters, reflog and
 //! ref listings, and the files changed by a commit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::log::LogEntry;
+use crate::log::{LogEntry, RefKind};
 use crate::status::{Action, StatusEntry};
 use crate::{Repo, Result};
 
@@ -152,6 +152,73 @@ pub struct FilterFields {
     pub paths: bool,
     /// Git notes (needs per-commit notes).
     pub notes: bool,
+    /// Annotated tag text (`LOGFILTER_ANNOTATEDTAG`).
+    pub tag_info: bool,
+    /// Bits of `SelectedLogFilters` no field shows (Bug-IDs, unused bits),
+    /// kept so saving does not lose them.
+    pub other_bits: u32,
+}
+
+/// `SelectedLogFilters` bits (`GitLogListBase.h` `LOGFILTER_*`).
+const BIT_MESSAGES: u32 = 0x1;
+const BIT_PATHS: u32 = 0x2;
+const BIT_AUTHORS: u32 = 0x4;
+const BIT_SHA1: u32 = 0x8;
+const BIT_SUBJECT: u32 = 0x40;
+const BIT_REFNAME: u32 = 0x80;
+const BIT_EMAILS: u32 = 0x100;
+const BIT_NOTES: u32 = 0x200;
+const BIT_TAG_INFO: u32 = 0x400;
+const SHOWN_BITS: u32 = BIT_MESSAGES
+    | BIT_PATHS
+    | BIT_AUTHORS
+    | BIT_SHA1
+    | BIT_SUBJECT
+    | BIT_REFNAME
+    | BIT_EMAILS
+    | BIT_NOTES
+    | BIT_TAG_INFO;
+
+impl FilterFields {
+    /// Every field: `SelectedLogFilters`' default and the menu's "All".
+    pub const ALL_BITS: u32 = 0xFFFF;
+
+    /// The fields of a `SelectedLogFilters` value.
+    pub fn from_bits(bits: u32) -> FilterFields {
+        let on = |b: u32| bits & b != 0;
+        FilterFields {
+            subject: on(BIT_SUBJECT),
+            messages: on(BIT_MESSAGES),
+            authors: on(BIT_AUTHORS),
+            emails: on(BIT_EMAILS),
+            sha1: on(BIT_SHA1),
+            refnames: on(BIT_REFNAME),
+            paths: on(BIT_PATHS),
+            notes: on(BIT_NOTES),
+            tag_info: on(BIT_TAG_INFO),
+            other_bits: bits & !SHOWN_BITS,
+        }
+    }
+
+    /// The `SelectedLogFilters` value of these fields.
+    pub fn bits(self) -> u32 {
+        let bit = |on: bool, b: u32| if on { b } else { 0 };
+        bit(self.subject, BIT_SUBJECT)
+            | bit(self.messages, BIT_MESSAGES)
+            | bit(self.authors, BIT_AUTHORS)
+            | bit(self.emails, BIT_EMAILS)
+            | bit(self.sha1, BIT_SHA1)
+            | bit(self.refnames, BIT_REFNAME)
+            | bit(self.paths, BIT_PATHS)
+            | bit(self.notes, BIT_NOTES)
+            | bit(self.tag_info, BIT_TAG_INFO)
+            | (self.other_bits & !SHOWN_BITS)
+    }
+
+    /// "Toggle filters": `!bits & 0xFFFF`.
+    pub fn toggled(self) -> FilterFields {
+        FilterFields::from_bits(!self.bits() & Self::ALL_BITS)
+    }
 }
 
 impl Default for FilterFields {
@@ -165,6 +232,8 @@ impl Default for FilterFields {
             refnames: true,
             paths: false,
             notes: false,
+            tag_info: false,
+            other_bits: 0,
         }
     }
 }
@@ -234,8 +303,20 @@ impl LogMatcher {
         self.fields.paths || self.fields.notes
     }
 
-    /// `paths` holds the commit's changed paths, one per line; `notes` its notes.
-    pub fn matches(&self, e: &LogEntry, paths: Option<&str>, notes: Option<&str>) -> bool {
+    /// Whether the Tag Info field is ticked.
+    pub fn needs_tag_info(&self) -> bool {
+        self.fields.tag_info
+    }
+
+    /// `paths` holds the commit's changed paths, one per line; `notes` its
+    /// notes; `tag` the text of its annotated tags ([`parse_tag_infos`]).
+    pub fn matches(
+        &self,
+        e: &LogEntry,
+        paths: Option<&str>,
+        notes: Option<&str>,
+        tag: Option<&str>,
+    ) -> bool {
         let f = self.fields;
         (f.subject && self.hit(&e.subject))
             || (f.messages && self.hit(&e.message))
@@ -245,6 +326,7 @@ impl LogMatcher {
             || (f.refnames && e.refs.iter().any(|r| self.hit(&r.name)))
             || (f.paths && paths.is_some_and(|ps| ps.lines().any(|p| self.hit(p))))
             || (f.notes && notes.is_some_and(|n| self.hit(n)))
+            || (f.tag_info && tag.is_some_and(|t| self.hit(t)))
     }
 
     fn hit(&self, s: &str) -> bool {
@@ -274,6 +356,141 @@ fn contains_ascii_lowercased(hay: &str, needle: &str) -> bool {
             .zip(needle)
             .all(|(h, n)| h.to_ascii_lowercase() == *n)
     })
+}
+
+/// `git for-each-ref refs/tags` format consumed by [`parse_tag_infos`]. The
+/// message is the last field and the parser splits with a limit.
+pub const TAG_INFO_FORMAT: &str = "--format=%(refname:strip=2)%1f%(*objectname)%1f%(taggername)%1f%(taggeremail)%1f%(contents)%1e";
+
+/// The Tag Info text of each commit with an annotated tag, keyed by the
+/// commit's id: `tag <name>`, `tagger <name> <email>`, a blank line and the
+/// message; several tags on one commit are joined with a blank line.
+/// Lightweight tags (no `%(*objectname)`) are skipped.
+pub fn parse_tag_infos(out: &str) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for rec in out.split(RS) {
+        let rec = rec.trim_start_matches('\n');
+        let f: Vec<&str> = rec.splitn(5, US).collect();
+        if f.len() < 5 || f[1].is_empty() {
+            continue;
+        }
+        let text = format!(
+            "tag {}\ntagger {} {}\n\n{}",
+            f[0],
+            f[2],
+            f[3],
+            f[4].trim_end()
+        );
+        map.entry(f[1].to_owned())
+            .and_modify(|t| {
+                t.push_str("\n\n");
+                t.push_str(&text);
+            })
+            .or_insert(text);
+    }
+    map
+}
+
+impl Repo {
+    /// [`parse_tag_infos`] over every tag of the repository.
+    pub fn tag_infos(&self) -> Result<HashMap<String, String>> {
+        let out = self
+            .git()
+            .run(["for-each-ref", TAG_INFO_FORMAT, "refs/tags"])?;
+        Ok(parse_tag_infos(&out))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Walk Behavior list filters
+
+/// Walk Behavior "Compressed Graph" and "Show labeled commits only"
+/// (upstream's `m_ShowFilter`): filters of the loaded list, not git options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowFilter {
+    #[default]
+    All,
+    /// "Compressed Graph": labeled commits, merges and fork points.
+    Compressed,
+    /// "Show labeled commits only".
+    Labeled,
+}
+
+/// The entries `filter` keeps, in order, each with the parents its graph
+/// row draws: its nearest kept ancestors, first reached first. An entry is
+/// kept when it is HEAD, the working-tree row (empty id), or has a ref label
+/// of a kind `label_shown` accepts; with `Compressed` also when it lists more
+/// than one parent or more than one loaded entry lists it as a parent. An
+/// entry's own `parents` stay as loaded; parents outside the loaded list
+/// stay in the graph parents as they are.
+pub fn show_filter(
+    entries: Vec<LogEntry>,
+    filter: ShowFilter,
+    head: Option<&str>,
+    label_shown: &dyn Fn(RefKind) -> bool,
+) -> (Vec<LogEntry>, Vec<Vec<String>>) {
+    if filter == ShowFilter::All {
+        let graph = entries.iter().map(|e| e.parents.clone()).collect();
+        return (entries, graph);
+    }
+    let index: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.id.is_empty())
+        .map(|(i, e)| (e.id.as_str(), i))
+        .collect();
+    let mut children = vec![0usize; entries.len()];
+    for e in &entries {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for p in &e.parents {
+            if seen.insert(p.as_str())
+                && let Some(&i) = index.get(p.as_str())
+            {
+                children[i] += 1;
+            }
+        }
+    }
+    let keep: Vec<bool> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            e.id.is_empty()
+                || head == Some(e.id.as_str())
+                || e.refs.iter().any(|r| label_shown(r.kind))
+                || (filter == ShowFilter::Compressed && (e.parents.len() > 1 || children[i] > 1))
+        })
+        .collect();
+    let mut graph = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut visited: HashSet<usize> = HashSet::new();
+        // Depth first, in parent order, through dropped entries.
+        let mut stack: Vec<&str> = e.parents.iter().rev().map(String::as_str).collect();
+        while let Some(p) = stack.pop() {
+            match index.get(p) {
+                Some(&pi) if !keep[pi] => {
+                    if visited.insert(pi) {
+                        stack.extend(entries[pi].parents.iter().rev().map(String::as_str));
+                    }
+                }
+                _ => {
+                    if !out.iter().any(|o| o == p) {
+                        out.push(p.to_owned());
+                    }
+                }
+            }
+        }
+        graph.push(out);
+    }
+    let kept = entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(e, k)| k.then_some(e))
+        .collect();
+    (kept, graph)
 }
 
 // ---------------------------------------------------------------------------
@@ -873,7 +1090,7 @@ mod tests {
     fn hit(f: &LogFilter, e: &LogEntry, paths: Option<&str>, notes: Option<&str>) -> bool {
         match f.matcher() {
             Ok(None) => true,
-            Ok(Some(m)) => m.matches(e, paths, notes),
+            Ok(Some(m)) => m.matches(e, paths, notes, None),
             Err(_) => false,
         }
     }
@@ -1022,6 +1239,8 @@ mod tests {
             refnames: true,
             paths: true,
             notes: true,
+            tag_info: true,
+            other_bits: 0,
         };
         for fields in [FilterFields::default(), all] {
             for needle in needles {
@@ -1038,7 +1257,9 @@ mod tests {
                             let joined = paths.as_ref().map(|p| p.join("\n"));
                             let got = match &m {
                                 Ok(None) => true,
-                                Ok(Some(m)) => m.matches(e, joined.as_deref(), notes.as_deref()),
+                                Ok(Some(m)) => {
+                                    m.matches(e, joined.as_deref(), notes.as_deref(), None)
+                                }
                                 Err(_) => false,
                             };
                             let want = reference_matches(&f, e, paths.as_deref(), notes.as_deref());
@@ -1208,6 +1429,186 @@ mod tests {
             })
             .unwrap();
         assert_eq!(no_merges.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod walk_filter_tests {
+    use super::*;
+    use crate::log::{RefLabel, Signature};
+
+    fn e(id: &str, parents: &[&str], refs: &[(RefKind, &str)]) -> LogEntry {
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@x".into(),
+            time: 0,
+            offset: 0,
+        };
+        LogEntry {
+            id: id.into(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+            author: sig.clone(),
+            committer: sig,
+            subject: id.into(),
+            message: id.into(),
+            refs: refs
+                .iter()
+                .map(|(kind, name)| RefLabel {
+                    kind: *kind,
+                    name: (*name).into(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The working tree; HEAD `h` on main; a merge `m` of `a2` and the side
+    /// branch `s2..s1`; `a1` is a fork point (`a2` and `s1` start there);
+    /// `v1` tags `t`; `o` lists a parent outside the list.
+    fn fixture() -> Vec<LogEntry> {
+        vec![
+            e("", &["h"], &[]),
+            e("h", &["x"], &[(RefKind::CurrentBranch, "main")]),
+            e("x", &["m"], &[]),
+            e("m", &["a2", "s2"], &[]),
+            e("s2", &["s1"], &[(RefKind::RemoteBranch, "origin/side")]),
+            e("s1", &["a1"], &[]),
+            e("a2", &["a1"], &[]),
+            e("a1", &["t"], &[]),
+            e("t", &["o"], &[(RefKind::Tag, "v1")]),
+            e("o", &["outside"], &[]),
+        ]
+    }
+
+    fn ids(v: &[LogEntry]) -> Vec<&str> {
+        v.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    #[test]
+    fn all_changes_nothing() {
+        let (kept, graph) = show_filter(fixture(), ShowFilter::All, Some("h"), &|_| true);
+        assert_eq!(kept, fixture());
+        let want: Vec<Vec<String>> = fixture().into_iter().map(|e| e.parents).collect();
+        assert_eq!(graph, want);
+    }
+
+    #[test]
+    fn labeled_keeps_head_and_shown_labels() {
+        let (kept, graph) = show_filter(fixture(), ShowFilter::Labeled, Some("h"), &|_| true);
+        assert_eq!(ids(&kept), ["", "h", "s2", "t"]);
+        assert_eq!(graph[1], ["t", "s2"], "through m, first parent first");
+        assert_eq!(graph[2], ["t"]);
+        assert_eq!(graph[3], ["outside"], "outside the list stays");
+        assert_eq!(kept[1].parents, ["x"], "own parents unchanged");
+        // Remote branches hidden in View > Labels: s2 goes.
+        let (kept, graph) = show_filter(fixture(), ShowFilter::Labeled, Some("h"), &|k| {
+            k != RefKind::RemoteBranch
+        });
+        assert_eq!(ids(&kept), ["", "h", "t"]);
+        assert_eq!(graph[1], ["t"], "deduplicated");
+    }
+
+    #[test]
+    fn compressed_also_keeps_merges_and_fork_points() {
+        let (kept, graph) = show_filter(fixture(), ShowFilter::Compressed, Some("h"), &|_| true);
+        assert_eq!(ids(&kept), ["", "h", "m", "s2", "a1", "t"]);
+        assert_eq!(graph[0], ["h"]);
+        assert_eq!(graph[1], ["m"]);
+        assert_eq!(graph[2], ["a1", "s2"]);
+        assert_eq!(graph[3], ["a1"]);
+        assert_eq!(graph[4], ["t"]);
+        assert_eq!(kept[2].parents, ["a2", "s2"]);
+    }
+
+    #[test]
+    fn filter_fields_round_trip_their_bits() {
+        for b in (0..=0xFFFFu32)
+            .step_by(7)
+            .chain([0, 0x20, 0x7CF, 0xFFFF, 0x1_0000])
+        {
+            assert_eq!(FilterFields::from_bits(b).bits(), b, "{b:#x}");
+            assert_eq!(FilterFields::from_bits(b).toggled().bits(), !b & 0xFFFF);
+        }
+        let named = [
+            (0x1, "messages"),
+            (0x2, "paths"),
+            (0x4, "authors"),
+            (0x8, "sha1"),
+            (0x40, "subject"),
+            (0x80, "refnames"),
+            (0x100, "emails"),
+            (0x200, "notes"),
+            (0x400, "tag_info"),
+        ];
+        for (bit, name) in named {
+            let f = FilterFields::from_bits(bit);
+            let on = [
+                ("messages", f.messages),
+                ("paths", f.paths),
+                ("authors", f.authors),
+                ("sha1", f.sha1),
+                ("subject", f.subject),
+                ("refnames", f.refnames),
+                ("emails", f.emails),
+                ("notes", f.notes),
+                ("tag_info", f.tag_info),
+            ];
+            for (n, v) in on {
+                assert_eq!(v, n == name, "{bit:#x} {n}");
+            }
+            assert_eq!(f.other_bits, 0);
+        }
+        assert_eq!(FilterFields::from_bits(0x20).other_bits, 0x20);
+    }
+
+    #[test]
+    fn tag_text_parser() {
+        let c = "c".repeat(40);
+        let d = "d".repeat(40);
+        let out = format!(
+            "v1\u{1f}{c}\u{1f}Ann\u{1f}<ann@x>\u{1f}Release one\n\nnotes\n\u{1e}\n\
+             light\u{1f}\u{1f}\u{1f}\u{1f}\u{1e}\n\
+             v1.1\u{1f}{c}\u{1f}Bob\u{1f}<bob@x>\u{1f}Again\n\u{1e}\n\
+             v2\u{1f}{d}\u{1f}Ann\u{1f}<ann@x>\u{1f}Two\u{1f}x\n\u{1e}\n"
+        );
+        let map = parse_tag_infos(&out);
+        assert_eq!(map.len(), 2, "the lightweight tag is ignored");
+        assert_eq!(
+            map[&c],
+            "tag v1\ntagger Ann <ann@x>\n\nRelease one\n\nnotes\n\ntag v1.1\ntagger Bob <bob@x>\n\nAgain"
+        );
+        assert_eq!(map[&d], "tag v2\ntagger Ann <ann@x>\n\nTwo\u{1f}x");
+    }
+
+    #[test]
+    fn tag_info_matches_only_when_ticked() {
+        let entry = e("abc", &[], &[]);
+        let mut f = LogFilter {
+            text: "release".into(),
+            ..Default::default()
+        };
+        let m = f.matcher().unwrap().unwrap();
+        assert!(!m.needs_tag_info());
+        assert!(!m.matches(&entry, None, None, Some("tag v1\n\nRelease")));
+        f.fields.tag_info = true;
+        let m = f.matcher().unwrap().unwrap();
+        assert!(m.needs_tag_info());
+        assert!(m.matches(&entry, None, None, Some("tag v1\n\nRelease")));
+        assert!(!m.matches(&entry, None, None, None));
+    }
+
+    #[test]
+    fn tag_infos_from_a_repository() {
+        let (_dir, repo) = crate::repo::tests::fixture();
+        let git = repo.git();
+        git.run(["tag", "light"]).unwrap();
+        git.run(["tag", "-a", "v1", "-m", "Release one"]).unwrap();
+        let head = repo.head_id().unwrap().unwrap();
+        let map = repo.tag_infos().unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map[&head],
+            "tag v1\ntagger Test <test@example.com>\n\nRelease one"
+        );
     }
 }
 

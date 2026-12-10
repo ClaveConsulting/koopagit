@@ -279,6 +279,9 @@ export component TriCheck inherits Rectangle {
     in property <string> text;
     in-out property <int> state: 2;
     in property <bool> enabled: true;
+    // The Log's "All Branches" rule (OnBnClickedAllBranch): a checked or
+    // middle-state box is unchecked, an unchecked one checked.
+    in property <bool> clear-first;
     callback toggled(int);
     min-height: 22px;
 
@@ -286,7 +289,11 @@ export component TriCheck inherits Rectangle {
     // BS_AUTO3STATE cycles unchecked -> checked -> indeterminate -> unchecked.
     public function toggle() {
         if (!root.enabled) { return; }
-        root.state = root.state == 0 ? 1 : root.state == 1 ? 2 : 0;
+        if (root.clear-first) {
+            root.state = root.state == 0 ? 1 : 0;
+        } else {
+            root.state = root.state == 0 ? 1 : root.state == 1 ? 2 : 0;
+        }
         root.toggled(root.state);
     }
 

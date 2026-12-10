@@ -80,7 +80,7 @@ The value is read **directly from the process command line** by every progress d
 | Command | Params |
 |---|---|
 | `commit` | `/logmsg:"…"` or `/logmsgfile:<file>` (both → `IDS_ERR_TWOLOGPARAMS` "Both /logmsg and /logmsgfile were specified!\nOnly one of those can be specified." RC:3768), `/bugid:"…"`, `/wholeproject` (CommitCommand.cpp:27-55) |
-| `log` | `/rev:<sha>` highlight+scroll; `/startrev:<ref>` (alias `/revstart`), `/endrev:<ref>` (alias `/revend`) → range `start..end`, WC_REF treated as empty; `/range:<gitrev>` overrides; `/limit:"N SCALE"` SCALE∈commit/year/month/week (`/limit:0` = no limit; a bare N>0 = commits); `/findstring:`, `/findtext`, `/findregex`, `/findtype:N` (bitmask 1 msg, 2 path, 4 authors, 8 revs, 32 bugID, 64 subject; 0 = all); `/outfile:<file>` → dialog in single-select mode, selected SHA written on close (LogCommand.cpp:25-100) |
+| `log` | `/rev:<sha>` highlight+scroll; `/startrev:<ref>` (alias `/revstart`), `/endrev:<ref>` (alias `/revend`) → range `start..end`, WC_REF treated as empty; `/range:<gitrev>` overrides; `/limit:"N SCALE"` SCALE∈commit/year/month/week (`/limit:0` = no limit; a bare N>0 = commits); `/findstring:`, `/findtext`, `/findregex`, `/findtype:N` (bitmask 1 msg, 2 path, 4 authors, 8 revs, 32 bugID, 64 subject; 0 = all). `/findtext` and `/findregex` are switches without a value: the regex choice starts from `UseRegexFilter`, `/findtext` turns it off, then `/findregex` turns it on, and the choice is not saved; `/outfile:<file>` → dialog in single-select mode, selected SHA written on close (LogCommand.cpp:25-100) |
 | `diff` | `/path`, `/path2`, `/startrev`, `/endrev`, `/unified`, `/line:NN`, `/alternative` (use the alternative diff tool), `/submodule` (DiffCommand.cpp:30-121) |
 | `add` | `/noui` (no-op, the code is compiled out) (AddCommand.cpp:30) |
 | `revert` | none |
@@ -230,10 +230,10 @@ Controls in layout order:
 - `&Follow renames` (`--follow`; enabled only for a single file)
 - `Full history` (`--full-history`, otherwise `--parents`)
 - separator
-- `&Compressed Graph` (`--simplify-by-decoration`-like)
-- `Show la&beled commits only`
+- `&Compressed Graph`: a list filter, not `--simplify-by-decoration`. It keeps HEAD, commits with a ref label of a kind View > Labels shows, merges (more than one parent) and fork points (more than one child among the loaded commits) (`m_ShowFilter`, `OnBnClickedCompressedGraph`)
+- `Show la&beled commits only`: the same list filter, keeping only HEAD and labeled commits
 
-The button shows as pressed while any of these is active.
+The button shows as pressed while any of these is active. None of the six is saved: every Log opens with all of them off (`LogDlg.h:235-250`). "Follow renames" leaves every all-branch mode, unchecks and disables "All Branches", disables "Show Whole Project", greys out "All", "All basic refs" and "All local branches" in the ref label menu, and hides the Graph column. The order option comes from `LogOrderBy`: 1 (the default) `--topo-order`, 2 `--date-order`, 3 `--author-date-order`, anything else none.
 
 **View menu** (:3418-3524):
 - `H&ide Unrelated Changed Paths`, `&Gray Unrelated Changed Paths` (gray is the default, :291)

@@ -14,9 +14,9 @@ use koopagit_core::diff;
 use koopagit_core::diffload::{FileDiff, file_diff, line_stats};
 use koopagit_core::extras::ChangedFile;
 use koopagit_core::git_cli::Git;
-use koopagit_core::history::{self, FilterFields, GraphRow, LogFilter, LogLimit};
+use koopagit_core::history::{self, FilterFields, GraphRow, LogFilter, LogLimit, ShowFilter};
 use koopagit_core::launcher::Invocation;
-use koopagit_core::log::{LogEntry, LogOptions, RefKind, Signature};
+use koopagit_core::log::{LogEntry, LogOptions, LogOrder, RefKind, Signature};
 use koopagit_core::settings::{keys, workdir_key};
 use koopagit_core::state::RepoState;
 use koopagit_core::status::{StatusEntry, StatusOptions};
@@ -369,11 +369,13 @@ enum Slot {
     Loaded(Extra),
 }
 
-/// The filter worker's paths and notes, for one loaded history.
+/// The filter worker's paths, notes and tag text, for one loaded history.
 struct ExtraCache {
     load: u64,
     /// One slot per entry of that load, by entry index.
     slots: Vec<Slot>,
+    /// The Tag Info text by commit id, read once when first needed.
+    tags: Option<HashMap<String, String>>,
 }
 
 impl ExtraCache {
@@ -386,11 +388,12 @@ impl ExtraCache {
         cache.get_or_insert_with(|| ExtraCache {
             load,
             slots: (0..len).map(|_| Slot::NotLoaded).collect(),
+            tags: None,
         })
     }
 
-    /// No filter runs: keep the cache only for the same load with Paths or
-    /// Notes ticked.
+    /// No filter runs: keep the cache only for the same load with Paths,
+    /// Notes or Tag Info ticked.
     fn idle(cache: &mut Option<ExtraCache>, load: u64, keep_extra: bool) {
         if !keep_extra || cache.as_ref().is_some_and(|c| c.load != load) {
             *cache = None;
@@ -438,27 +441,54 @@ impl ExtraCache {
             _ => (None, None),
         }
     }
+
+    /// The Tag Info text of commit `id`, `None` when it has none or the
+    /// text is not loaded.
+    fn tag(&self, id: &str) -> Option<&str> {
+        self.tags.as_ref()?.get(id).map(String::as_str)
+    }
+}
+
+/// The Tag Info text of every annotated tag in `workdir`; a failed run
+/// gives an empty map.
+fn load_tag_infos(workdir: &Path) -> HashMap<String, String> {
+    Repo::discover_including_bare(workdir)
+        .and_then(|r| r.tag_infos())
+        .unwrap_or_default()
 }
 
 /// Entries between two stale checks of a filter run.
 const STALE_CHECK: usize = 1024;
 
-/// The visible entries of load `load` for `matcher`, loading paths and notes
-/// into `cache` first when the matcher needs them; `None` when the request
-/// turned stale. The working-tree row is always visible.
+/// Reads paths and notes for some commits, and the Tag Info text of every
+/// commit, for [`run_filter`].
+struct ExtraLoaders<'a> {
+    chunk: &'a mut dyn FnMut(&[&str]) -> HashMap<String, Extra>,
+    tags: &'a mut dyn FnMut() -> HashMap<String, String>,
+}
+
+/// The visible entries of load `load` for `matcher`, loading paths and notes,
+/// or the tag text, into `cache` first when the matcher needs them; `None`
+/// when the request turned stale. The working-tree row is always visible.
 fn run_filter(
     cache: &mut Option<ExtraCache>,
     load: u64,
     entries: &[LogEntry],
     matcher: &history::LogMatcher,
     chunk: usize,
-    load_chunk: &mut dyn FnMut(&[&str]) -> HashMap<String, Extra>,
+    loaders: ExtraLoaders,
     stale: &dyn Fn() -> bool,
 ) -> Option<Vec<usize>> {
-    if matcher.needs_extra() {
-        if !ExtraCache::for_load(cache, load, entries.len()).fill(entries, chunk, load_chunk, stale)
-        {
+    if matcher.needs_extra() || matcher.needs_tag_info() {
+        let c = ExtraCache::for_load(cache, load, entries.len());
+        if matcher.needs_extra() && !c.fill(entries, chunk, loaders.chunk, stale) {
             return None;
+        }
+        if matcher.needs_tag_info() && c.tags.is_none() {
+            if stale() {
+                return None;
+            }
+            c.tags = Some((loaders.tags)());
         }
     } else {
         *cache = None;
@@ -469,7 +499,8 @@ fn run_filter(
             return None;
         }
         let (paths, notes) = cache.as_ref().map_or((None, None), |c| c.get(i));
-        if is_wc(e) || matcher.matches(e, paths, notes) {
+        let tag = cache.as_ref().and_then(|c| c.tag(&e.id));
+        if is_wc(e) || matcher.matches(e, paths, notes, tag) {
             visible.push(i);
         }
     }
@@ -479,7 +510,7 @@ fn run_filter(
 /// A request to the filter worker.
 enum FilterWork {
     /// No filtering: makes a running filter stale and lets the worker drop
-    /// its cache. `keep_extra`: Paths or Notes is ticked.
+    /// its cache. `keep_extra`: Paths, Notes or Tag Info is ticked.
     Idle { load: u64, keep_extra: bool },
     Filter {
         load: u64,
@@ -511,7 +542,10 @@ fn filter_work(cache: &mut Option<ExtraCache>, req: FilterWork, emit: &Emit<Filt
                 &entries,
                 &matcher,
                 EXTRA_CHUNK,
-                &mut |ids| load_extra_chunk(&workdir, ids),
+                ExtraLoaders {
+                    chunk: &mut |ids| load_extra_chunk(&workdir, ids),
+                    tags: &mut || load_tag_infos(&workdir),
+                },
                 &|| emit.is_stale(),
             );
             if let Some(visible) = visible {
@@ -524,6 +558,9 @@ fn filter_work(cache: &mut Option<ExtraCache>, req: FilterWork, emit: &Emit<Filt
 /// Installs a filter result: load number, visible entries, whether a filter
 /// text is set, and the invalid regular expression's message.
 type Install = dyn Fn(u64, Vec<usize>, bool, Option<String>);
+
+/// Ticks and saves the filter fields, then filters.
+type SaveFields = dyn Fn(&LogDialog, FilterFields);
 
 /// A loaded history waiting for its filter result.
 struct PendingLoad {
@@ -1102,13 +1139,100 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
 /// The Log for `workdir`, ready to show, for tests that drive it without `run`.
 #[doc(hidden)]
 pub fn open_for_test(workdir: PathBuf) -> DialogResult<LogDialog> {
+    open_for_test_with(
+        workdir,
+        Vec::new(),
+        Invocation::new("log"),
+        koopagit_core::settings::Settings::default(),
+    )
+}
+
+/// [`open_for_test`] for `paths`, with the command line `invocation` and
+/// `settings` (saved to their file, if they have one).
+#[doc(hidden)]
+pub fn open_for_test_with(
+    workdir: PathBuf,
+    paths: Vec<PathBuf>,
+    invocation: Invocation,
+    settings: koopagit_core::settings::Settings,
+) -> DialogResult<LogDialog> {
     let mut ctx = Context {
         repo: Repo::discover(&workdir)?,
-        settings: koopagit_core::settings::Settings::default(),
-        invocation: Invocation::new("log"),
-        paths: Vec::new(),
+        settings,
+        invocation,
+        paths,
     };
     Ok(build(&mut ctx)?.0)
+}
+
+/// The "All Branches" box for ref mode `mode`: 1 checked (all branches), 2
+/// the middle state (local branches, basic refs), 0 unchecked.
+fn all_branches_state(mode: &RefMode) -> i32 {
+    match mode {
+        RefMode::All => 1,
+        RefMode::LocalBranches | RefMode::BasicRefs => 2,
+        _ => 0,
+    }
+}
+
+/// `LogDialog\AllBranch\<repo>`: 0 none, 1 all branches, 2 local branches,
+/// 3 basic refs.
+fn all_branch_setting(mode: &RefMode) -> u32 {
+    match mode {
+        RefMode::All => 1,
+        RefMode::LocalBranches => 2,
+        RefMode::BasicRefs => 3,
+        _ => 0,
+    }
+}
+
+/// The Walk Behavior list filter the controls choose.
+fn show_filter_of(value: i32) -> ShowFilter {
+    match value {
+        1 => ShowFilter::Compressed,
+        2 => ShowFilter::Labeled,
+        _ => ShowFilter::All,
+    }
+}
+
+/// The filter fields the menu ticks, with `other_bits` kept from the
+/// saved value.
+fn filter_fields(d: &LogDialog, other_bits: u32) -> FilterFields {
+    FilterFields {
+        subject: d.get_filter_subject(),
+        messages: d.get_filter_messages(),
+        authors: d.get_filter_authors(),
+        emails: d.get_filter_emails(),
+        sha1: d.get_filter_sha(),
+        refnames: d.get_filter_refs(),
+        paths: d.get_filter_paths(),
+        notes: d.get_filter_notes(),
+        tag_info: d.get_filter_tag_info(),
+        other_bits,
+    }
+}
+
+/// Ticks the filter menu's fields as `f` has them.
+fn set_filter_fields(d: &LogDialog, f: FilterFields) {
+    d.set_filter_subject(f.subject);
+    d.set_filter_messages(f.messages);
+    d.set_filter_authors(f.authors);
+    d.set_filter_emails(f.emails);
+    d.set_filter_sha(f.sha1);
+    d.set_filter_refs(f.refnames);
+    d.set_filter_paths(f.paths);
+    d.set_filter_notes(f.notes);
+    d.set_filter_tag_info(f.tag_info);
+}
+
+/// The View ▸ Labels toggles the controls show.
+fn labels_of(d: &LogDialog) -> LabelFilter {
+    LabelFilter {
+        tags: d.get_show_tags(),
+        local: d.get_show_local_branches(),
+        remote: d.get_show_remote_branches(),
+        other: d.get_show_other_refs(),
+    }
 }
 
 fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
@@ -1142,7 +1266,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         (false, 3) => RefMode::BasicRefs,
         _ => RefMode::Head,
     };
-    dlg.set_all_branches(mode == RefMode::All);
+    dlg.set_all_branches_state(all_branches_state(&mode));
+    // `LogOrderBy`: 1 topo (the default), 2 date, 3 author date, else none.
+    let order = LogOrder::from_setting(settings.dword("LogOrderBy", 1));
 
     let now = crate::format::now();
     let limit = match inv.get("limit") {
@@ -1164,8 +1290,26 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     dlg.set_show_local_branches(settings.bool(&labels_key("ShowLocalBranches"), true));
     dlg.set_show_remote_branches(settings.bool(&labels_key("ShowRemoteBranches"), true));
     dlg.set_show_other_refs(settings.bool(&labels_key("ShowOtherRefs"), true));
-    dlg.set_filter_regex(settings.bool("UseRegexFilter", false));
+    // The regex choice starts from `UseRegexFilter`; `/findtext` turns it
+    // off, then `/findregex` on (LogCommand::Execute). Neither is saved.
+    dlg.set_filter_regex(
+        (settings.bool("UseRegexFilter", false) && !inv.has("findtext")) || inv.has("findregex"),
+    );
     dlg.set_filter_case(settings.bool("FilterCaseSensitively", false));
+    // `/findtype:N` sets the fields for this Log only (0: every field);
+    // otherwise they come from `SelectedLogFilters`.
+    let fields = FilterFields::from_bits(
+        match inv
+            .get("findtype")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            Some(0) => FilterFields::ALL_BITS,
+            Some(n) => n,
+            None => settings.dword("SelectedLogFilters", FilterFields::ALL_BITS),
+        },
+    );
+    set_filter_fields(&dlg, fields);
+    let filter_other_bits = Rc::new(std::cell::Cell::new(fields.other_bits));
     dlg.set_jump_types(ModelRc::new(VecModel::from(
         JUMP_TYPES
             .iter()
@@ -1198,6 +1342,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         ([_], [p]) if p.is_file() => Some(p.clone()),
         _ => None,
     };
+    dlg.set_follow_enabled(file_log.is_some());
     let setup = Setup {
         workdir: workdir.clone(),
         rel: rel.clone(),
@@ -1664,12 +1809,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let show_selection = show_selection.clone();
         Rc::new(move |load, visible, filtering, error| {
             let Some(d) = weak.upgrade() else { return };
-            let labels = LabelFilter {
-                tags: d.get_show_tags(),
-                local: d.get_show_local_branches(),
-                remote: d.get_show_remote_branches(),
-                other: d.get_show_other_refs(),
-            };
+            let labels = labels_of(&d);
             let mut st = state.borrow_mut();
             if let Some(p) = st.pending.take_if(|p| p.load == load) {
                 st.entries = p.entries;
@@ -1684,13 +1824,15 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 return;
             }
             // Without filter text every entry is visible, so the loaded
-            // graph fits; a filtered list draws no graph.
+            // graph fits; a filtered list draws no graph. "Follow renames"
+            // hides the Graph column, as upstream's `Refresh` does.
+            let follow = d.get_follow_renames();
             let graph: &[GraphRow] = if filtering { &[] } else { &st.graph };
-            d.set_graph_width(graph_width(graph));
+            d.set_graph_width(if follow { 0.0 } else { graph_width(graph) });
             rows_model
                 .row_height
                 .set(d.global::<crate::Theme>().get_row_height());
-            st.draw_graph = !filtering;
+            st.draw_graph = !filtering && !follow;
             st.labels = labels;
             st.visible = visible;
             st.sel = Selection::default();
@@ -1753,22 +1895,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let Some(d) = weak.upgrade() else { return };
             let filter = LogFilter {
                 text: d.get_filter_text().to_string(),
-                fields: FilterFields {
-                    subject: d.get_filter_subject(),
-                    messages: d.get_filter_messages(),
-                    authors: d.get_filter_authors(),
-                    emails: d.get_filter_emails(),
-                    sha1: d.get_filter_sha(),
-                    refnames: d.get_filter_refs(),
-                    paths: d.get_filter_paths(),
-                    notes: d.get_filter_notes(),
-                },
+                fields: filter_fields(&d, 0),
                 case_sensitive: d.get_filter_case(),
                 regex: d.get_filter_regex(),
             };
             let matcher = filter.matcher();
             d.set_filter_error(matcher.is_err());
-            let keep_extra = filter.fields.paths || filter.fields.notes;
+            let keep_extra = filter.fields.paths || filter.fields.notes || filter.fields.tag_info;
             let (load, entries) = {
                 let mut st = state.borrow_mut();
                 st.after = after;
@@ -1864,15 +1997,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let setup = setup.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
-            let mode = {
-                let mut st = state.borrow_mut();
-                if d.get_all_branches() {
-                    st.mode = RefMode::All;
-                } else if st.mode == RefMode::All {
-                    st.mode = RefMode::Head;
-                }
-                st.mode.clone()
-            };
+            let mode = state.borrow().mode.clone();
             let (since, until) =
                 logtools::date_range(d.get_date_from().as_str(), d.get_date_to().as_str());
             let range = match &mode {
@@ -1880,10 +2005,16 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 RefMode::Head => setup.range.clone(),
                 _ => None,
             };
+            // `--follow` needs the file's path: not with "Show Whole Project".
+            let follow =
+                d.get_follow_renames() && setup.file_log.is_some() && !d.get_whole_project();
             let options = LogOptions {
                 all_branches: mode == RefMode::All,
                 first_parent: d.get_first_parent(),
                 no_merges: d.get_no_merges(),
+                follow,
+                full_history: d.get_full_history(),
+                order,
                 paths: if d.get_whole_project() {
                     Vec::new()
                 } else {
@@ -1908,6 +2039,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 workdir: setup.workdir.clone(),
                 options,
                 with_wc,
+                show_filter: show_filter_of(d.get_show_filter()),
+                labels: labels_of(&d),
             });
         })
     };
@@ -1961,19 +2094,24 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         }
         let request_filter = request_filter.clone();
         let mut settings = settings.clone();
-        // The options as last saved: written when they change, as upstream's
-        // `OnClickedInfoIcon` does, never while typing.
-        let saved = std::cell::Cell::new((
-            settings.bool("UseRegexFilter", false),
-            settings.bool("FilterCaseSensitively", false),
-        ));
+        // The options as last saved, or as the command line set them:
+        // written when they change, as upstream's `OnClickedInfoIcon` does,
+        // never while typing.
+        let saved = std::cell::Cell::new((dlg.get_filter_regex(), dlg.get_filter_case()));
         let weak = dlg.as_weak();
         dlg.on_filter_edited(move || {
             let Some(d) = weak.upgrade() else { return };
+            // Only the option that changed is written, so a `/findregex`
+            // or `/findtext` choice is not saved by a click on the other.
             let options = (d.get_filter_regex(), d.get_filter_case());
-            if options != saved.get() {
-                settings.set_bool("UseRegexFilter", options.0);
-                settings.set_bool("FilterCaseSensitively", options.1);
+            let last = saved.get();
+            if options != last {
+                if options.0 != last.0 {
+                    settings.set_bool("UseRegexFilter", options.0);
+                }
+                if options.1 != last.1 {
+                    settings.set_bool("FilterCaseSensitively", options.1);
+                }
                 let _ = settings.save();
                 saved.set(options);
             }
@@ -1991,19 +2129,62 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         });
     }
     {
-        // Labels only change which ref chips a row shows.
+        // The filter menu's fields: every choice writes `SelectedLogFilters`
+        // at once, keeping the bits no field shows, then filters as
+        // `filter-edited` does.
+        let settings = Rc::new(RefCell::new(settings.clone()));
+        let save_fields: Rc<SaveFields> = {
+            let other = filter_other_bits.clone();
+            Rc::new(move |d, fields| {
+                set_filter_fields(d, fields);
+                other.set(fields.other_bits);
+                let mut s = settings.borrow_mut();
+                s.set("SelectedLogFilters", fields.bits());
+                let _ = s.save();
+                drop(s);
+                d.invoke_filter_edited();
+            })
+        };
+        {
+            let weak = dlg.as_weak();
+            let other = filter_other_bits.clone();
+            let save_fields = save_fields.clone();
+            dlg.on_filter_field_clicked(move || {
+                let Some(d) = weak.upgrade() else { return };
+                save_fields(&d, filter_fields(&d, other.get()));
+            });
+        }
+        {
+            let weak = dlg.as_weak();
+            let other = filter_other_bits.clone();
+            let save_fields = save_fields.clone();
+            dlg.on_filter_toggle_fields(move || {
+                let Some(d) = weak.upgrade() else { return };
+                save_fields(&d, filter_fields(&d, other.get()).toggled());
+            });
+        }
+        let weak = dlg.as_weak();
+        dlg.on_filter_all_fields(move || {
+            let Some(d) = weak.upgrade() else { return };
+            save_fields(&d, FilterFields::from_bits(FilterFields::ALL_BITS));
+        });
+    }
+    {
+        // Labels change which ref chips a row shows; with Compressed Graph
+        // or labeled commits only they also choose the rows
+        // (`HandleShowLabels`), so the history reloads.
         let rows_model = rows_model.clone();
         let show_selection = show_selection.clone();
         let state = state.clone();
+        let reload = reload.clone();
         let weak = dlg.as_weak();
         dlg.on_labels_changed(move || {
             let Some(d) = weak.upgrade() else { return };
-            state.borrow_mut().labels = LabelFilter {
-                tags: d.get_show_tags(),
-                local: d.get_show_local_branches(),
-                remote: d.get_show_remote_branches(),
-                other: d.get_show_other_refs(),
-            };
+            state.borrow_mut().labels = labels_of(&d);
+            if show_filter_of(d.get_show_filter()) != ShowFilter::All {
+                reload();
+                return;
+            }
             rows_model.reset();
             show_selection();
         });
@@ -2202,7 +2383,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     {
         let ref_history = ref_history.clone();
         let workdir = workdir.clone();
+        let weak = dlg.as_weak();
         dlg.on_ref_menu(move || {
+            // `--follow` does not work with all branches (LogDlg.cpp:1386).
+            let all_ok = !weak.upgrade().is_some_and(|d| d.get_follow_renames());
             ref_menu_cache.get(0, || {
                 let fetch_head = Git::new(&workdir)
                     .output(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
@@ -2221,9 +2405,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     true,
                 );
                 m.raw(3, "FETCH_HEAD", fetch_head);
-                m.raw(4, "All", true);
-                m.raw(5, "All basic refs", true);
-                m.raw(6, "All local branches", true);
+                m.raw(4, "All", all_ok);
+                m.raw(5, "All basic refs", all_ok);
+                m.raw(6, "All local branches", all_ok);
                 m.sep();
                 for (k, h) in ref_history.borrow().iter().enumerate() {
                     let label = if h.chars().count() > 150 {
@@ -2258,11 +2442,73 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 .ok()
                 .and_then(|r| r.current_branch().ok().flatten());
             d.set_ref_label(mode.label(branch.as_deref()).into());
-            d.set_all_branches(mode == RefMode::All);
+            d.set_all_branches_state(all_branches_state(&mode));
             state.borrow_mut().mode = mode;
             reload();
         })
     };
+    // Leaves the all-branch modes for HEAD (or the command line's range),
+    // showing it in the ref label as the Log started.
+    let show_head: Rc<dyn Fn(&LogDialog)> = {
+        let state = state.clone();
+        let workdir = workdir.clone();
+        let range = range.clone().filter(|_| explicit_range);
+        Rc::new(move |d| {
+            let label = match &range {
+                Some(r) => r.clone(),
+                None => {
+                    let branch = Repo::discover_including_bare(&workdir)
+                        .ok()
+                        .and_then(|r| r.current_branch().ok().flatten());
+                    RefMode::Head.label(branch.as_deref())
+                }
+            };
+            d.set_ref_label(label.into());
+            d.set_all_branches_state(0);
+            state.borrow_mut().mode = RefMode::Head;
+        })
+    };
+    // OnBnClickedFollowRenames: following leaves every all-branch mode.
+    {
+        let state = state.clone();
+        let reload = reload.clone();
+        let show_head = show_head.clone();
+        let weak = dlg.as_weak();
+        dlg.on_follow_renames_toggled(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let all = matches!(
+                state.borrow().mode,
+                RefMode::All | RefMode::LocalBranches | RefMode::BasicRefs
+            );
+            if d.get_follow_renames() && all {
+                show_head(&d);
+            }
+            reload();
+        });
+    }
+    // OnBnClickedAllBranch: the box's new state picks the mode, which is
+    // saved at once so Logs opened afterwards start the same way.
+    {
+        let state = state.clone();
+        let reload = reload.clone();
+        let weak = dlg.as_weak();
+        let settings = RefCell::new(settings.clone());
+        let all_key = all_key.clone();
+        dlg.on_all_branches_toggled(move |checked| {
+            let Some(d) = weak.upgrade() else { return };
+            if checked == 1 {
+                d.set_ref_label(RefMode::All.label(None).into());
+                state.borrow_mut().mode = RefMode::All;
+            } else {
+                show_head(&d);
+            }
+            let mut s = settings.borrow_mut();
+            s.set(&all_key, all_branch_setting(&state.borrow().mode));
+            let _ = s.save();
+            drop(s);
+            reload();
+        });
+    }
     // OnBnClickedBrowseRef (LogDlg.cpp:3271): pick a ref, starting at the
     // shown range, and show its log.
     let browse_refs: Rc<dyn Fn()> = {
@@ -2556,15 +2802,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             settings.set_bool(&whole_key, dlg.get_whole_project());
         }
         let mode = state.borrow().mode.clone();
-        settings.set(
-            &all_key,
-            match mode {
-                RefMode::All => 1u32,
-                RefMode::LocalBranches => 2,
-                RefMode::BasicRefs => 3,
-                _ => 0,
-            },
-        );
+        settings.set(&all_key, all_branch_setting(&mode));
         settings.set_bool(&labels_key("ShowTags"), dlg.get_show_tags());
         settings.set_bool(
             &labels_key("ShowLocalBranches"),
@@ -2739,6 +2977,10 @@ struct HistoryReq {
     workdir: PathBuf,
     options: LogOptions,
     with_wc: bool,
+    /// Compressed Graph or labeled commits only.
+    show_filter: ShowFilter,
+    /// The ref labels shown (View ▸ Labels), which the show filter keeps.
+    labels: LabelFilter,
 }
 
 /// A finished history load.
@@ -2752,8 +2994,8 @@ enum HistoryMsg {
     Failed(String),
 }
 
-/// Reads history for `req` on the worker thread, with the working-tree row
-/// and the graph over every entry.
+/// Reads history for `req` on the worker thread, with the working-tree row,
+/// the Walk Behavior list filter, and the graph over the kept entries.
 fn load_history(
     req: HistoryReq,
     cancelled: &dyn Fn() -> bool,
@@ -2768,10 +3010,16 @@ fn load_history(
     {
         entries.insert(0, wc_entry(h, &name, &email));
     }
+    let labels = req.labels;
+    let (entries, graph_parents) =
+        history::show_filter(entries, req.show_filter, head.as_deref(), &|k| {
+            labels.shows(k)
+        });
     let graph = history::graph(
         entries
             .iter()
-            .map(|e| (e.id.as_str(), e.parents.as_slice())),
+            .zip(&graph_parents)
+            .map(|(e, p)| (e.id.as_str(), p.as_slice())),
     );
     Ok(HistoryMsg::Loaded {
         entries,
@@ -3382,7 +3630,10 @@ mod tests {
             &entries,
             &m,
             10,
-            &mut fake_loader(&["c", "b", "a"], &asked),
+            ExtraLoaders {
+                chunk: &mut fake_loader(&["c", "b", "a"], &asked),
+                tags: &mut HashMap::new,
+            },
             &|| false,
         );
         assert_eq!(visible, Some(vec![0, 2]));
@@ -3393,7 +3644,10 @@ mod tests {
             &entries,
             &matcher("subject a", false, false),
             10,
-            &mut fake_loader(&[], &asked),
+            ExtraLoaders {
+                chunk: &mut fake_loader(&[], &asked),
+                tags: &mut HashMap::new,
+            },
             &|| false,
         );
         assert_eq!(visible, Some(vec![0, 3]));
@@ -3405,10 +3659,78 @@ mod tests {
             &entries,
             &m,
             10,
-            &mut fake_loader(&["c", "b", "a"], &asked),
+            ExtraLoaders {
+                chunk: &mut fake_loader(&["c", "b", "a"], &asked),
+                tags: &mut HashMap::new,
+            },
             &|| true,
         );
         assert_eq!(visible, None);
         assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn filter_run_reads_tag_text_once_per_load() {
+        let entries = entries3();
+        let asked = RefCell::new(Vec::new());
+        let tag_runs = std::cell::Cell::new(0);
+        let mut tags = || {
+            tag_runs.set(tag_runs.get() + 1);
+            HashMap::from([(
+                "b".to_owned(),
+                "tag v1\ntagger T <t@x>\n\nrelease".to_owned(),
+            )])
+        };
+        let tag_matcher = |text: &str, tag_info: bool| {
+            LogFilter {
+                text: text.into(),
+                fields: FilterFields {
+                    tag_info,
+                    ..FilterFields::from_bits(0)
+                },
+                ..Default::default()
+            }
+            .matcher()
+            .unwrap()
+            .unwrap()
+        };
+        let mut cache = None;
+        let mut run = |load: u64,
+                       m: &history::LogMatcher,
+                       tags: &mut dyn FnMut() -> HashMap<String, String>| {
+            run_filter(
+                &mut cache,
+                load,
+                &entries,
+                m,
+                10,
+                ExtraLoaders {
+                    chunk: &mut fake_loader(&[], &asked),
+                    tags,
+                },
+                &|| false,
+            )
+        };
+        assert_eq!(
+            run(1, &tag_matcher("release", true), &mut tags),
+            Some(vec![0, 2])
+        );
+        assert_eq!(
+            run(1, &tag_matcher("v1", true), &mut tags),
+            Some(vec![0, 2])
+        );
+        assert_eq!(tag_runs.get(), 1, "read once for the load");
+        // Unticked, the tag text matches nothing.
+        assert_eq!(
+            run(1, &tag_matcher("release", false), &mut tags),
+            Some(vec![0])
+        );
+        // A new load reads it again; paths and notes are never asked for.
+        assert_eq!(
+            run(2, &tag_matcher("release", true), &mut tags),
+            Some(vec![0, 2])
+        );
+        assert_eq!(tag_runs.get(), 2);
+        assert!(asked.borrow().is_empty());
     }
 }

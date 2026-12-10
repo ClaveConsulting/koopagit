@@ -31,7 +31,7 @@ fn assert_settles_at(dlg: &LogDialog, want: usize, what: &str) {
     settle_for(150);
     assert!(!dlg.get_loading(), "{what}: still not loading");
     assert_eq!(rows(dlg), want, "{what}: rows after settling");
-    assert!(dlg.get_all_branches(), "{what}: the checkbox");
+    assert_eq!(dlg.get_all_branches_state(), 1, "{what}: the checkbox");
 }
 
 #[test]
@@ -62,9 +62,8 @@ fn fast_reloads_end_with_the_newest_list() {
     let all_rows = head_rows + 3;
 
     // On, off, on in quick succession, as the checkbox does it.
-    for on in [true, false, true] {
-        dlg.set_all_branches(on);
-        dlg.invoke_refresh();
+    for _ in 0..3 {
+        dlg.invoke_toggle_all_branches();
     }
     assert!(dlg.get_loading());
     assert_settles_at(&dlg, all_rows, "All Branches toggled");

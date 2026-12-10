@@ -8,6 +8,7 @@ import { KoopaWindow } from "window.slint";
 import { DialogKeys, HelpButton } from "keys.slint";
 import { Splitter } from "splitter.slint";
 import { DiffPane, DiffPaneView } from "diffpane.slint";
+import { TriCheck } from "remote_widgets.slint";
 
 export struct RefChip {
     name: string,
@@ -74,6 +75,7 @@ export component LogDialog inherits KoopaWindow {
     in-out property <bool> filter-emails;
     in-out property <bool> filter-sha: true;
     in-out property <bool> filter-refs: true;
+    in-out property <bool> filter-tag-info;
     in-out property <bool> filter-notes;
     in-out property <bool> filter-regex;
     in-out property <bool> filter-case;
@@ -94,9 +96,22 @@ export component LogDialog inherits KoopaWindow {
     in property <string> info-text;
     in-out property <bool> whole-project;
     in property <bool> whole-project-enabled: true;
-    in-out property <bool> all-branches;
+    // "All Branches": 0 unchecked, 1 checked (all branches), 2 middle (local
+    // branches or basic refs).
+    in-out property <int> all-branches-state;
+    // Walk Behavior; none of these is saved.
     in-out property <bool> first-parent;
     in-out property <bool> no-merges;
+    in-out property <bool> follow-renames;
+    // The Log was opened for a single file.
+    in property <bool> follow-enabled;
+    in-out property <bool> full-history;
+    in-out property <bool> compressed-graph;
+    in-out property <bool> labeled-only;
+    // m_ShowFilter: 0 all commits, 1 compressed graph, 2 labeled commits only.
+    out property <int> show-filter: root.compressed-graph ? 1 : root.labeled-only ? 2 : 0;
+    // OnBnClickedFollowRenames disables "All Branches" and "Show Whole Project".
+    out property <bool> all-branches-enabled: !root.follow-renames;
     in-out property <bool> show-sha;
     in-out property <bool> show-tags: true;
     in-out property <bool> show-local-branches: true;
@@ -127,10 +142,20 @@ export component LogDialog inherits KoopaWindow {
     in property <bool> lane-colors-default: true;
 
     callback refresh();
+    // "Follow renames" was toggled: leaves the all-branch modes, then reloads.
+    callback follow-renames-toggled();
+    // A click on "All Branches", with its new state (0 or 1).
+    callback all-branches-toggled(int);
     // Filter now: Enter, and Escape clearing the text.
     callback filter-changed();
     // The text or a filter option changed: filter after a pause.
     callback filter-edited();
+    // A filter field was ticked or unticked: saves the fields, then as
+    // `filter-edited`.
+    callback filter-field-clicked();
+    // The filter menu's "Toggle filters" and "All".
+    callback filter-toggle-fields();
+    callback filter-all-fields();
     callback labels-changed();
     // Left click with modifiers: (row, toggle (Ctrl/Cmd), range (Shift)).
     callback row-pressed(int, bool, bool);
@@ -169,6 +194,10 @@ export component LogDialog inherits KoopaWindow {
     public function focus-filter() {
         filter-edit.focus();
     }
+    // A click on "All Branches" (and Alt+A).
+    public function toggle-all-branches() {
+        all-branches-check.toggle();
+    }
 
     title: root.dialog-title;
     preferred-width: 1400px;
@@ -203,16 +232,15 @@ export component LogDialog inherits KoopaWindow {
         }
         // IDD_LOGMESSAGE captions, plus the Alt+D and Alt+Up/Down accelerators.
         access-key(k) => {
-            if (k == "w" && root.whole-project-enabled) {
+            if (k == "w" && root.whole-project-enabled && !root.follow-renames) {
                 root.whole-project = !root.whole-project;
                 whole-project-check.focus();
                 root.refresh();
                 return true;
             }
-            if (k == "a") {
-                root.all-branches = !root.all-branches;
-                all-branches-check.focus();
-                root.refresh();
+            if (k == "a" && root.all-branches-enabled) {
+                all-branches-check.take-focus();
+                all-branches-check.toggle();
                 return true;
             }
             if (k == "t" && !root.loading && root.rows.length > 0 && root.statistics-progress == "") { root.statistics(); return true; }
@@ -579,21 +607,24 @@ export component LogDialog inherits KoopaWindow {
                 padding: 0;
                 whole-project-check := CheckBox {
                     text: "Show Whole Project";
-                    enabled: root.whole-project-enabled;
+                    enabled: root.whole-project-enabled && !root.follow-renames;
                     checked <=> root.whole-project;
                     toggled => { root.refresh(); }
                 }
-                all-branches-check := CheckBox {
+                all-branches-check := TriCheck {
                     text: "All Branches";
-                    checked <=> root.all-branches;
-                    toggled => { root.refresh(); }
+                    clear-first: true;
+                    enabled: root.all-branches-enabled;
+                    state <=> root.all-branches-state;
+                    toggled(s) => { root.all-branches-toggled(s); }
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "Refresh"; clicked => { root.refresh(); } }
                 Button { text: "Statistics"; enabled: !root.loading && root.rows.length > 0 && root.statistics-progress == ""; clicked => { root.statistics(); } }
                 Button {
                     text: "Walk Behavior";
-                    primary: root.first-parent || root.no-merges;
+                    primary: root.first-parent || root.no-merges || root.follow-renames
+                        || root.full-history || root.compressed-graph || root.labeled-only;
                     clicked => { walk-popup.show(); }
                 }
                 Button { text: "View"; clicked => { view-popup.show(); } }
@@ -610,28 +641,69 @@ export component LogDialog inherits KoopaWindow {
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
-                CheckBox { text: "Subject"; checked <=> root.filter-subject; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Messages"; checked <=> root.filter-messages; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Paths"; checked <=> root.filter-paths; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Authors"; checked <=> root.filter-authors; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Emails"; checked <=> root.filter-emails; toggled => { root.filter-edited(); } }
-                CheckBox { text: "SHA-1"; checked <=> root.filter-sha; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Refname"; checked <=> root.filter-refs; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Notes"; checked <=> root.filter-notes; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Subject"; checked <=> root.filter-subject; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Messages"; checked <=> root.filter-messages; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Paths"; checked <=> root.filter-paths; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Authors"; checked <=> root.filter-authors; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Emails"; checked <=> root.filter-emails; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "SHA-1"; checked <=> root.filter-sha; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Refname"; checked <=> root.filter-refs; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Tag Info"; checked <=> root.filter-tag-info; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Notes"; checked <=> root.filter-notes; toggled => { root.filter-field-clicked(); } }
+                Rectangle { height: 1px; background: Theme.border; }
+                // Plain rows that act on click; the menu stays open.
+                Rectangle {
+                    height: Theme.row-height;
+                    background: toggle-touch.has-hover ? Theme.hover : transparent;
+                    Text { x: 4px; text: "Toggle filters"; vertical-alignment: center; height: parent.height; }
+                    toggle-touch := TouchArea { clicked => { root.filter-toggle-fields(); } }
+                }
+                Rectangle {
+                    height: Theme.row-height;
+                    background: all-touch.has-hover ? Theme.hover : transparent;
+                    Text { x: 4px; text: "All"; vertical-alignment: center; height: parent.height; }
+                    all-touch := TouchArea { clicked => { root.filter-all-fields(); } }
+                }
                 Rectangle { height: 1px; background: Theme.border; }
                 CheckBox { text: "Use regular expression"; checked <=> root.filter-regex; toggled => { root.filter-edited(); } }
                 CheckBox { text: "Case-sensitive"; checked <=> root.filter-case; toggled => { root.filter-edited(); } }
             }
         }
     }
+    // CLogDlg::OnBnClickedWalkBehaviour.
     walk-popup := PopupWindow {
         x: root.width - 400px;
-        y: root.height - 120px;
+        y: root.height - 260px;
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
                 CheckBox { text: "First Parent"; checked <=> root.first-parent; toggled => { root.refresh(); } }
                 CheckBox { text: "No merges"; checked <=> root.no-merges; toggled => { root.refresh(); } }
+                CheckBox {
+                    text: "Follow renames";
+                    enabled: root.follow-enabled;
+                    checked <=> root.follow-renames;
+                    toggled => { root.follow-renames-toggled(); }
+                }
+                CheckBox { text: "Full history"; checked <=> root.full-history; toggled => { root.refresh(); } }
+                Rectangle { height: 1px; background: Theme.border; }
+                // One setting with three values: ticking one unticks the other.
+                CheckBox {
+                    text: "Compressed Graph";
+                    checked <=> root.compressed-graph;
+                    toggled => {
+                        if (self.checked) { root.labeled-only = false; }
+                        root.refresh();
+                    }
+                }
+                CheckBox {
+                    text: "Show labeled commits only";
+                    checked <=> root.labeled-only;
+                    toggled => {
+                        if (self.checked) { root.compressed-graph = false; }
+                        root.refresh();
+                    }
+                }
             }
         }
     }
