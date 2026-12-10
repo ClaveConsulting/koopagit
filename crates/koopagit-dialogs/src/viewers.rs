@@ -1226,8 +1226,10 @@ pub fn merge_files(
     let mut args: Vec<std::ffi::OsString> =
         vec!["merge-file".into(), "-p".into(), "--diff3".into()];
     for l in labels {
+        // A title shown from a path that is not UTF-8 holds U+FFFD, which
+        // `Git::command` refuses; a label is only marker text.
         args.push("-L".into());
-        args.push(l.into());
+        args.push(l.replace(char::REPLACEMENT_CHARACTER, "?").into());
     }
     args.extend([
         mine.into_os_string(),
@@ -2398,6 +2400,13 @@ mod tests {
             ConflictSource::Markers(mine.clone()).target(),
             mine.as_path()
         );
+    }
+
+    #[test]
+    fn a_label_from_a_path_that_is_not_utf8_is_accepted() {
+        let (_dir, [base, mine, theirs]) = three_files("a\nb\n", "a\nM\n", "a\nT\n");
+        let out = merge_files(&base, &mine, &theirs, ["m\u{FFFD}", "B", "T"]).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("<<<<<<< m?\n"));
     }
 
     #[test]

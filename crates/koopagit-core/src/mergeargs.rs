@@ -88,19 +88,20 @@ pub enum MergeMode {
 /// When every argument is bare, TortoiseGitMerge's `base mine [theirs]` form
 /// applies: with 2 or 3 the first is base and the second mine (both must
 /// exist, else neither is set) and the third is theirs when it exists; with 1
-/// it is mine. Otherwise the arguments use the launcher grammar, where a bare
+/// it is mine; with more it sets nothing. Otherwise the arguments use the
+/// launcher grammar, where a bare
 /// argument is an error.
 pub fn parse(args: &[OsString], exists: impl Fn(&Path) -> bool) -> Result<MergeArgs> {
     let is_switch = |a: &OsString| {
         let b = a.as_encoded_bytes();
         b.starts_with(b"/") || b.starts_with(b"-")
     };
-    if !args.is_empty() && args.len() <= 3 && !args.iter().any(is_switch) {
+    if !args.is_empty() && !args.iter().any(is_switch) {
         let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
         let mut out = MergeArgs::default();
         if let [mine] = paths.as_slice() {
             out.mine = Some(mine.clone());
-        } else if exists(&paths[0]) && exists(&paths[1]) {
+        } else if paths.len() <= 3 && exists(&paths[0]) && exists(&paths[1]) {
             out.base = Some(paths[0].clone());
             out.mine = Some(paths[1].clone());
             out.theirs = paths.get(2).filter(|t| exists(t)).cloned();
@@ -594,6 +595,10 @@ mod tests {
         let no_theirs = parse(&args(&["b", "m", "t"]), only(&["b", "m"])).unwrap();
         assert_eq!(no_theirs.theirs, None);
         assert_eq!(no_theirs.mode(), MergeMode::TwoWay);
+
+        // Four or more bare arguments set nothing: the Open dialog.
+        let four = parse(&args(&["a", "b", "c", "d"]), |_| true).unwrap();
+        assert_eq!(four, MergeArgs::default());
 
         // A bare argument mixed with switches is an error.
         assert!(parse(&args(&["/base:b", "m"]), |_| true).is_err());
