@@ -7,6 +7,8 @@ import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { DialogKeys, KeyboardPrefs, HelpButton } from "keys.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
+import { Splitter } from "splitter.slint";
+import { PatchPane, PatchPaneView } from "patchpane.slint";
 
 export component CommitDialog inherits KoopaWindow {
     // File list columns and the column chooser (`FileListMenu::set_columns`).
@@ -33,6 +35,10 @@ export component CommitDialog inherits KoopaWindow {
     in property <string> bug-id-label: "Bug-ID / Issue-Nr:";
     in-out property <string> bug-id;
     in-out property <bool> amend;
+    // "View Patch>>": the patch pane at the right of the controls and its width
+    // (remembered with the window as `PatchDlgWidth`).
+    in-out property <bool> patch-visible;
+    in-out property <length> patch-width: 480px;
     in property <bool> amend-enabled: true;
     // "Show diff to last commit": the list and the diffs compare with HEAD
     // instead of HEAD~1. Forced on, and disabled, when HEAD has no parent.
@@ -70,6 +76,7 @@ export component CommitDialog inherits KoopaWindow {
     callback refresh();
     callback options-changed();
     callback amend-toggled();
+    callback toggle-patch();
     callback amend-diff-toggled();
     callback sign-off();
     callback commit();
@@ -82,6 +89,11 @@ export component CommitDialog inherits KoopaWindow {
     public function message-paste() { msg.paste(); }
     public function message-select-all() { msg.select-all(); }
     public function message-focus() { msg.focus(); }
+    // The file list takes the focus (the patch pane closed); the patch pane takes it.
+    public function focus-list() { list.focus(); }
+    public function focus-patch() { PatchPane.list-request += 1; }
+    // The patch pane has the focus: its find bar keys (Alt+N, Alt+P, Alt+C) win over the dialog's.
+    pure function in-patch() -> bool { root.patch-visible && PatchPane.focused }
     // The default button (C&ommit) when it is enabled.
     function press-ok() {
         if (root.ok-enabled) { root.commit(); }
@@ -103,6 +115,7 @@ export component CommitDialog inherits KoopaWindow {
         // IDD_COMMITDLG captions (spec-keyboard §6) and IDR_ACC_COMMITDLG (Alt+M, Alt+F).
         // "&All" / "&None" are handled below, where Shift (invert) is known.
         access-key(k) => {
+            if (root.in-patch() && (k == "n" || k == "p" || k == "c")) { return false; }
             if (k == "m") { msg.focus(); return true; }
             if (k == "f") { list.focus(); return true; }
             // Split-button entries "C&ommit", "&ReCommit", "Commit && &Push": select and commit.
@@ -158,7 +171,7 @@ export component CommitDialog inherits KoopaWindow {
                 }
                 if (KeyboardPrefs.access-keys && e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta) {
                     if (e.text.to-lowercase() == "a") { root.check-links(0, e.modifiers.shift); return accept; }
-                    if (e.text.to-lowercase() == "n") { root.check-links(1, e.modifiers.shift); return accept; }
+                    if (e.text.to-lowercase() == "n" && !root.in-patch()) { root.check-links(1, e.modifiers.shift); return accept; }
                 }
                 reject
             }
@@ -169,7 +182,10 @@ export component CommitDialog inherits KoopaWindow {
                 }
                 reject
             }
+            body := HorizontalLayout {
             VerticalBox {
+                min-width: 560px;
+                horizontal-stretch: 1;
                 HorizontalBox {
                     padding: 0;
                     Text { text: "Commit to:"; vertical-alignment: center; }
@@ -353,6 +369,10 @@ export component CommitDialog inherits KoopaWindow {
                         checked <=> root.message-only;
                         toggled => { root.options-changed(); }
                     }
+                    LinkLabel {
+                        text: root.patch-visible ? "Hide Patch<<" : "View Patch>>";
+                        clicked => { root.toggle-patch(); }
+                    }
                 }
                 NoticeBar {
                     text: root.notice-text;
@@ -377,6 +397,19 @@ export component CommitDialog inherits KoopaWindow {
                     Button { text: "Cancel"; clicked => { root.cancel(); } }
                     HelpButton { topic: root.help-topic; }
                 }
+            }
+            if root.patch-visible: Splitter {
+                reverse: true;
+                position <=> root.patch-width;
+                minimum: 300px;
+                maximum: body.width - 560px - 5px;
+            }
+            if root.patch-visible: PatchPaneView {
+                horizontal-stretch: 0;
+                min-width: 300px;
+                preferred-width: root.patch-width;
+                max-width: max(300px, root.patch-width);
+            }
             }
         }
     }

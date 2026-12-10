@@ -109,6 +109,38 @@ where
 }
 
 #[test]
+fn commit_patch_find_keys_beat_the_dialogs_keys() {
+    init();
+    let dlg = CommitDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let links = Rc::new(Cell::new(0u32));
+    {
+        let links = links.clone();
+        dlg.on_check_links(move |_, _| links.set(links.get() + 1));
+    }
+    let (committed, on_commit) = counter();
+    let (cancelled, on_cancel) = counter();
+    dlg.on_commit(on_commit);
+    dlg.on_cancel(on_cancel);
+    dlg.set_ok_enabled(true);
+    dlg.set_patch_visible(true);
+    dlg.show().unwrap();
+    dlg.invoke_focus_patch();
+    find_bar_keys(&dlg);
+    // Alt+N, Alt+P and Esc in the pane were the pane's.
+    assert_eq!((links.get(), committed.get(), cancelled.get()), (0, 0, 0));
+    // Outside the pane they are the dialog's again.
+    dlg.invoke_focus_list();
+    let w = dlg.window();
+    alt(w, "n");
+    assert_eq!(links.get(), 1);
+    alt(w, "p");
+    assert_eq!(committed.get(), 1);
+    press(w, K::Escape);
+    assert_eq!(cancelled.get(), 1);
+}
+
+#[test]
 fn changed_files_patch_find_keys() {
     init();
     let dlg = FileDiffDialog::new().unwrap();

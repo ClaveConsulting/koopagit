@@ -367,6 +367,9 @@ pub(crate) fn set_checked(items: &mut [Item], rows: &[usize], checked: bool) {
     }
 }
 
+/// Whether the pane opens with the dialog (`tgit.commitshowpatch`).
+const SHOW_PATCH_KEY: &str = "tgit.commitshowpatch";
+
 /// One file-list load, made of plain values read on the UI thread.
 #[derive(Debug, Clone, Default)]
 struct LoadRequest {
@@ -428,6 +431,37 @@ pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// diff to last commit" is on.
 pub(crate) fn amend_base(amend: bool, amend_diff_last: bool) -> bool {
     amend && !amend_diff_last
+}
+
+/// `CCommitDlg::FillPatchView`'s `git diff`, without its `--` and paths: the
+/// working tree against `base`, so staged and unstaged changes both show.
+pub(crate) fn commit_patch_args(base: &str) -> Vec<String> {
+    ["diff", "--no-color", "-M", base]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// The paths of the patch: the `selected` rows of `items`, or the checked
+/// rows when none is selected. Unversioned rows are left out; a rename adds
+/// its old path.
+pub(crate) fn commit_patch_paths(items: &[Item], selected: &[usize]) -> Vec<String> {
+    let rows: Vec<&Item> = if selected.is_empty() {
+        items.iter().filter(|i| i.checked).collect()
+    } else {
+        selected.iter().filter_map(|&r| items.get(r)).collect()
+    };
+    let mut paths = Vec::new();
+    for item in rows {
+        let e = &item.entry;
+        if matches!(e.action(), Action::Unversioned | Action::Ignored) {
+            continue;
+        }
+        paths.push(e.path.clone());
+        if let Some(old) = &e.old_path {
+            paths.push(old.clone());
+        }
+    }
+    paths
 }
 
 /// Loads the file list (`StatusThread`): changes under the selected paths plus
@@ -564,7 +598,16 @@ fn keep_checks(items: &mut [Item], current: &[Item]) {
     }
 }
 
-fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
+/// What [`build`] makes: the dialog and the state its handlers share.
+struct Built {
+    dlg: CommitDialog,
+    state: Rc<RefCell<State>>,
+    list_menu: Rc<FileListMenu>,
+    forced_whole: bool,
+}
+
+/// The dialog with its handlers, ready to show.
+fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     let dlg = CommitDialog::new()?;
     crate::window::apply_theme(&dlg);
     let repo = &ctx.repo;
@@ -699,6 +742,56 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         std::slice::from_ref(&list_menu),
     );
     wire_list_keys(&dlg, &list_menu);
+    // The patch pane ("View Patch>>"): the selected rows' patch, or the
+    // checked rows' when none is selected, loaded off the UI thread.
+    let patch = Rc::new(crate::patchpane::PatchPaneCtl::new(
+        &dlg,
+        &ctx.settings,
+        repo.git(),
+        {
+            let weak = dlg.as_weak();
+            move || {
+                if let Some(d) = weak.upgrade() {
+                    d.invoke_toggle_patch();
+                }
+            }
+        },
+    ));
+    let request_patch: Rc<dyn Fn()> = {
+        let patch = patch.clone();
+        let weak = dlg.as_weak();
+        let state = state.clone();
+        let list_menu = Rc::downgrade(&list_menu);
+        Rc::new(move || {
+            if weak.upgrade().is_none_or(|d| !d.get_patch_visible()) {
+                return;
+            }
+            let (weak, state, list_menu) = (weak.clone(), state.clone(), list_menu.clone());
+            patch.request(move || {
+                let d = weak.upgrade()?;
+                let list_menu = list_menu.upgrade()?;
+                if !d.get_patch_visible() {
+                    return None;
+                }
+                let paths = commit_patch_paths(&state.borrow().items, &list_menu.selected_rows());
+                if paths.is_empty() {
+                    return None;
+                }
+                let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
+                Some(crate::patchpane::PatchReq {
+                    args: commit_patch_args(base),
+                    paths,
+                })
+            });
+        })
+    };
+    {
+        let request_patch = request_patch.clone();
+        list_menu.set_on_selection(move || request_patch());
+    }
+    // Upstream remembers the pane's state in git config.
+    let patch_stored = Rc::new(std::cell::Cell::new(git_config_bool(repo, SHOW_PATCH_KEY)));
+    dlg.set_patch_visible(patch_stored.get());
     // Message editor context menu (worker C).
     {
         let key = history_key(repo.workdir());
@@ -789,6 +882,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let state = state.clone();
         let sync = sync.clone();
         let weak = dlg.as_weak();
+        let request_patch = request_patch.clone();
         let workdir = repo.workdir().to_owned();
         let list_menu = list_menu.clone();
         Rc::new(LatestWorker::spawn(
@@ -829,6 +923,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 sync(true);
                 let base = amend_base(d.get_amend(), d.get_amend_diff_last());
                 list_menu.set_amend(base);
+                request_patch();
                 if loaded.amend_base != base {
                     // The check box changed under the load: load again.
                     d.invoke_refresh();
@@ -907,9 +1002,11 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     let toggle_rows = {
         let state = state.clone();
         let sync = sync.clone();
+        let request_patch = request_patch.clone();
         Rc::new(move |rows: &[usize], checked: bool| {
             set_checked(&mut state.borrow_mut().items, rows, checked);
             sync(false);
+            request_patch();
         })
     };
     {
@@ -927,6 +1024,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     {
         let state = state.clone();
         let sync = sync.clone();
+        let request_patch = request_patch.clone();
         let weak = dlg.as_weak();
         dlg.on_check_links(move |i, shift| {
             if weak.upgrade().is_none_or(|d| d.get_loading()) {
@@ -936,6 +1034,38 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 link.apply(&mut state.borrow_mut().items, shift);
             }
             sync(true);
+            request_patch();
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let git = repo.git();
+        let request_patch = request_patch.clone();
+        dlg.on_toggle_patch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let show = !d.get_patch_visible();
+            d.set_patch_visible(show);
+            if patch_stored.get() != show {
+                patch_stored.set(show);
+                // A failure is ignored: the pane still opens or closes.
+                let git = git.clone();
+                crate::worker::background(
+                    move || {
+                        let _ = git.run([
+                            "config",
+                            SHOW_PATCH_KEY,
+                            if show { "true" } else { "false" },
+                        ]);
+                    },
+                    |()| {},
+                );
+            }
+            if show {
+                request_patch();
+            } else {
+                patch.clear();
+                d.invoke_focus_list();
+            }
         });
     }
     {
@@ -1178,7 +1308,50 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         });
     }
 
-    crate::window::run(&dlg, crate::window::names::COMMIT)?;
+    Ok(Built {
+        dlg,
+        state,
+        list_menu,
+        forced_whole,
+    })
+}
+
+/// The dialog, ready to show, for tests that drive it without `run`.
+#[doc(hidden)]
+pub fn open_for_test(workdir: PathBuf) -> DialogResult<CommitDialog> {
+    let ctx = Context {
+        repo: Repo::discover(&workdir)?,
+        settings: koopagit_core::settings::Settings::default(),
+        invocation: koopagit_core::launcher::Invocation::new("commit"),
+        paths: Vec::new(),
+    };
+    Ok(build(&ctx, &mut Carry::default())?.dlg)
+}
+
+fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
+    let Built {
+        dlg,
+        state,
+        list_menu,
+        forced_whole,
+    } = build(ctx, carry)?;
+    let repo = &ctx.repo;
+    let extras = vec![crate::window::Extra::length(
+        "PatchDlgWidth",
+        {
+            let weak = dlg.as_weak();
+            move || weak.upgrade().map_or(480.0, |d| d.get_patch_width())
+        },
+        {
+            let weak = dlg.as_weak();
+            move |v| {
+                if let Some(d) = weak.upgrade() {
+                    d.set_patch_width(v);
+                }
+            }
+        },
+    )];
+    crate::window::run_with(&dlg, crate::window::names::COMMIT, extras)?;
 
     let decision = state.borrow_mut().decision.take();
     carry.backups = list_menu.take_backups();
@@ -1245,6 +1418,13 @@ struct CommitInputs {
     checks_conflict_hint: bool,
     is_git_svn: bool,
     bugtraq: koopagit_core::bugtraq::BugTraq,
+}
+
+/// A boolean git config value; false when unset.
+fn git_config_bool(repo: &Repo, key: &str) -> bool {
+    repo.git()
+        .run(["config", "--bool", "--get", key])
+        .is_ok_and(|v| v.trim() == "true")
 }
 
 fn git_config(repo: &Repo, key: &str) -> String {
@@ -1695,6 +1875,48 @@ mod tests {
         let paths: Vec<&str> = plain.items.iter().map(|i| i.entry.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "z.txt"]);
         assert!(!plain.has_unversioned);
+    }
+
+    fn entry(path: &str, old: Option<&str>, action: Action) -> Item {
+        let (staged, unstaged) = match action {
+            Action::Renamed | Action::Added => (Some(action), None),
+            Action::Unversioned => (None, Some(action)),
+            _ => (None, Some(action)),
+        };
+        Item {
+            entry: StatusEntry {
+                path: path.into(),
+                old_path: old.map(Into::into),
+                staged,
+                unstaged,
+            },
+            checked: false,
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn commit_patch_paths_follow_selection_then_checks() {
+        let mut items = vec![
+            entry("a.rs", None, Action::Modified),
+            entry("new.rs", Some("old.rs"), Action::Renamed),
+            entry("u.txt", None, Action::Unversioned),
+            entry("d.rs", None, Action::Modified),
+        ];
+        items[0].checked = true;
+        items[2].checked = true;
+        // Selected rows win over checked rows.
+        assert_eq!(commit_patch_paths(&items, &[3]), ["d.rs"]);
+        // Checked rows when none is selected; unversioned rows are left out.
+        assert_eq!(commit_patch_paths(&items, &[]), ["a.rs"]);
+        // A rename adds its old path.
+        assert_eq!(commit_patch_paths(&items, &[1, 2, 9]), ["new.rs", "old.rs"]);
+        // Nothing left: no patch.
+        assert!(commit_patch_paths(&items, &[2]).is_empty());
+        assert_eq!(
+            commit_patch_args("HEAD~1").join(" "),
+            "diff --no-color -M HEAD~1"
+        );
     }
 
     #[test]

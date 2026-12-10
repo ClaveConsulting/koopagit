@@ -22,6 +22,16 @@ are cited below as "Part n".
   `patch_args` keeps its `--` and path parameters only for the tests it already has, so I change it to
   return the args without `--` and without paths.
 
+- The spec says the pane handles Alt+P before the dialog's access keys. The dialog's key handler runs
+  first (capture order), so the dialog now steps aside for Alt+N, Alt+P and Alt+C while the pane has
+  the focus (`PatchPane.focused`).
+- `commit_patch_paths` also takes the selected row numbers, because the rule needs them.
+- `PatchPaneCtl::new` also takes the `Git` it runs and the "hide the pane" handler.
+- `PatchPaneView` is not exported from `dialogs.slint` (Slint warns about a component that is not a
+  window); tests drive the `PatchPane` global.
+- `ViewerKeys` moved to `diffpane.slint` so the pane can use it.
+- The live test is `commit_patch_live.rs`: the testing backend allows one event-loop test per binary.
+
 ## Global constraints
 
 - Cap 256 KiB, cut note and 100 ms delay unchanged (Part 1).
