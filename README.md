@@ -315,6 +315,55 @@ koopagit /command:log /path:.         # TortoiseGitProc's syntax
 The `koopagit` command is `koopagit-proc`, under whatever name you installed
 it.
 
+### Open clone links (tgit://)
+
+KoopaGit opens the Clone dialog, with the URL filled in, for
+`koopagit-proc /urlhandler <url>`. It accepts `tgit://clone/<url>`,
+`github-windows://openRepo/<url>`, `x-github-client://openRepo/<url>`,
+`smartgit://cloneRepo/<url>` and `git://` links. The installers do not
+register these link types, so a browser does not hand them to KoopaGit until
+you register them yourself.
+
+**Windows.** Save this as `tgit.reg`, change the install folder, and open it:
+
+```reg
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Classes\tgit]
+@="URL:tgit Protocol"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\tgit\shell\open\command]
+@="\"C:\\Program Files\\KoopaGit\\koopagit-proc.exe\" /urlhandler \"%1\""
+```
+
+Repeat it with `smartgit`, `github-windows` or `x-github-client` in place of
+`tgit` for those links.
+
+**Linux.** Create `~/.local/share/applications/koopagit-url.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=KoopaGit clone link
+Exec=koopagit-proc /urlhandler %u
+NoDisplay=true
+MimeType=x-scheme-handler/tgit;
+```
+
+Then make it the handler:
+
+```sh
+xdg-mime default koopagit-url.desktop x-scheme-handler/tgit
+```
+
+`%u` must be its own argument, because the desktop entry specification does
+not expand a field code inside a word.
+
+**macOS.** Not available yet. A link reaches an app only through the app's
+`Info.plist` (`CFBundleURLTypes`) and an Apple Event handler in
+`KoopaGit.app`, and KoopaGit does not have these yet.
+
 Settings are stored in `~/.config/koopagit/settings.ini`. On Windows the file
 is `%APPDATA%\koopagit\settings.ini`. Set `KOOPAGIT_SETTINGS` to use another
 file. The setting names are the same as TortoiseGit's.
