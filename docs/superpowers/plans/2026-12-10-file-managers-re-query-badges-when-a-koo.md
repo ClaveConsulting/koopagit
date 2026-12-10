@@ -18,6 +18,15 @@ tree and asks again.
   (for example `repocreate` inside one) uses that working tree, as Part 1 says for "with a
   repository".
 
+- Part 2 lists the Windows features `Win32_Foundation`, `Win32_System_Threading` and
+  `Win32_UI_Shell`. In `windows-sys` 0.61, `CreateEventW` also needs `Win32_Security`, so the
+  launcher enables it too.
+- Slint builds `zbus` without its `blocking-api` feature. The launcher enables `async-io` and
+  `blocking-api`, "the features its blocking connection needs" in Part 2's words. No crate is
+  added to `Cargo.lock`, only the launcher's edges.
+- `explorer_items` and `folders_under` are used only by the Windows notice, so they are marked
+  as allowed dead code on the other targets.
+
 ## Global constraints
 
 - `NOTIFYING` holds exactly the 29 names of Part 1; every other command sends nothing.

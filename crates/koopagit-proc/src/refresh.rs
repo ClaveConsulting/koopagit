@@ -64,6 +64,8 @@ pub fn refresh_root(
 
 /// The paths Explorer is told about: the root, each path of `paths` inside the root,
 /// and every folder between such a path and the root. Sorted, without duplicates.
+// Only the Windows notice tells Explorer about single paths and folders.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn explorer_items(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut items = BTreeSet::from([root.to_path_buf()]);
     for path in paths.iter().filter(|p| p.starts_with(root)) {
@@ -78,6 +80,8 @@ pub fn explorer_items(root: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Up to `limit` folders under `root`, breadth-first, sorted by name within one
 /// folder, the root not included. Skips `.git`, symbolic links and unreadable folders.
+// Only the Windows notice tells Explorer about single paths and folders.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn folders_under(root: &Path, limit: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut queue = VecDeque::from([root.to_path_buf()]);
