@@ -5,8 +5,8 @@
 //! Everything here runs inside another dialog's event loop, so confirmations,
 //! progress windows and the notes editor are non-blocking windows.
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -749,47 +749,129 @@ impl LogActions {
         );
     }
 
-    /// "Revert change(s) by this/these commit(s)": `git revert --no-edit
-    /// --no-commit [-m k] <hash>` per commit, then offer Commit.
+    /// "Revert change(s) by this/these commit(s)": asks, then runs
+    /// `git revert --no-edit --no-commit [-m k] <hash>` for one commit at a
+    /// time on a worker (`RevertSelectedCommits`, GitLogListAction.cpp:50-117).
+    /// The message each revert leaves in `MERGE_MSG` is collected and written
+    /// back at the end, then a box offers the Commit dialog.
     fn revert(&self, sel: &[LogEntry], k: u32) {
-        let commits: Vec<LogEntry> = sel.iter().filter(|e| !is_wc(e)).cloned().collect();
+        let commits: VecDeque<String> = sel
+            .iter()
+            .filter(|e| !is_wc(e))
+            .map(|e| e.id.clone())
+            .collect();
         if commits.is_empty() {
             return;
         }
-        let text = if commits.len() == 1 {
-            format!(
-                "Do you really want to revert the changes of commit {}?",
-                &commits[0].id[..commits[0].id.len().min(8)]
-            )
-        } else {
-            format!(
-                "Do you really want to revert the changes of the {} selected commits?",
-                commits.len()
-            )
-        };
+        let run = Rc::new(RefCell::new(RevertRun {
+            parent: revert_parent(commits.len(), k),
+            single: commits.len() == 1,
+            queue: commits,
+            collected: String::new(),
+            reverted: false,
+        }));
         let this = self.clone();
         // GitLogListAction.cpp:55: MB_YESNO | MB_DEFBUTTON2.
-        confirm_default("KoopaGit", &text, &["Yes", "No"], 1, move |choice| {
-            if choice != 0 {
-                return;
+        confirm_default(
+            "KoopaGit",
+            "Revert the selected commit(s)?",
+            &["Yes", "No"],
+            1,
+            move |choice| {
+                if choice == 0 {
+                    this.revert_next(run);
+                }
+            },
+        );
+    }
+
+    /// Reverts the next queued commit, or ends the run.
+    fn revert_next(&self, run: Rc<RefCell<RevertRun>>) {
+        let (id, parent) = {
+            let mut r = run.borrow_mut();
+            match r.queue.pop_front() {
+                Some(id) => (id, r.parent),
+                None => {
+                    drop(r);
+                    self.revert_finish(&run);
+                    return;
+                }
             }
-            let commands = commits
-                .iter()
-                .map(|e| {
-                    let mut c = vec!["revert".into(), "--no-edit".into(), "--no-commit".into()];
-                    if e.parents.len() > 1 {
-                        c.extend(["-m".into(), k.max(1).to_string()]);
+        };
+        let workdir = self.workdir.clone();
+        let this = self.clone();
+        crate::worker::background(
+            move || -> Result<String, String> {
+                let git = Git::new(&workdir);
+                git.run(revert_args(&id, parent))
+                    .map_err(|e| git_error_text(&e))?;
+                let msg_file = Repo::discover(&workdir)
+                    .map(|r| r.git_dir().join("MERGE_MSG"))
+                    .map_err(|e| e.to_string())?;
+                Ok(std::fs::read(msg_file)
+                    .map(decode)
+                    .unwrap_or_default())
+            },
+            move |result| match result {
+                Ok(text) => {
+                    {
+                        let mut r = run.borrow_mut();
+                        append_revert_message(&mut r.collected, &text);
+                        r.reverted = true;
                     }
-                    c.push(e.id.clone());
-                    c
-                })
-                .collect();
-            this.git_job(
-                "Revert",
-                commands,
-                vec![PostAction::on_success("&Commit...", this.launch("commit"))],
-            );
+                    this.revert_next(run);
+                }
+                Err(error) => this.revert_failed(run, &error),
+            },
+        );
+    }
+
+    /// A revert failed: one commit ends the run, several ask Skip or Abort.
+    fn revert_failed(&self, run: Rc<RefCell<RevertRun>>, error: &str) {
+        let text = format!("Failed revert\n{error}");
+        let this = self.clone();
+        if run.borrow().single {
+            confirm("KoopaGit", &text, &["OK"], move |_| this.revert_finish(&run));
+            return;
+        }
+        confirm("KoopaGit", &text, &["&Skip", "A&bort"], move |choice| {
+            if choice == 0 {
+                this.revert_next(run);
+            } else {
+                // Abort writes no MERGE_MSG; git changed the working tree, though.
+                (this.reload)();
+            }
         });
+    }
+
+    /// Writes the collected message and offers the Commit dialog.
+    fn revert_finish(&self, run: &Rc<RefCell<RevertRun>>) {
+        let (collected, reverted) = {
+            let r = run.borrow();
+            (r.collected.clone(), r.reverted)
+        };
+        if !collected.is_empty()
+            && let Ok(repo) = Repo::discover(&self.workdir)
+            && let Err(e) = std::fs::write(repo.git_dir().join("MERGE_MSG"), &collected)
+        {
+            eprintln!("koopagit: MERGE_MSG: {e}");
+        }
+        if !reverted {
+            (self.reload)();
+            return;
+        }
+        let this = self.clone();
+        confirm(
+            "KoopaGit",
+            "Revision(s) reverted. All changes are integrated into your working tree now.",
+            &["&OK", "Commit"],
+            move |choice| {
+                if choice == 1 {
+                    spawn_launcher(&this.launch("commit").with_paths([this.log_path.clone()]));
+                }
+                (this.reload)();
+            },
+        );
     }
 
     /// "Combine to one commit" for HEAD..HEAD~n: `git reset --soft <oldest>^`
@@ -987,6 +1069,53 @@ impl LogActions {
             this.git_job("Delete", commands, vec![]);
         });
     }
+}
+
+/// State of one "Revert changes by these commits" run.
+struct RevertRun {
+    /// `-m` parent for every commit, or 0.
+    parent: u32,
+    /// Exactly one commit was selected: a failure ends the run.
+    single: bool,
+    queue: VecDeque<String>,
+    /// The `MERGE_MSG` text of every commit reverted so far.
+    collected: String,
+    reverted: bool,
+}
+
+/// `git revert --no-edit --no-commit [-m <parent>] <id>`.
+pub fn revert_args(id: &str, parent: u32) -> Vec<String> {
+    let mut args: Vec<String> = ["revert", "--no-edit", "--no-commit"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    if parent >= 1 {
+        args.extend(["-m".to_owned(), parent.to_string()]);
+    }
+    args.push(id.to_owned());
+    args
+}
+
+/// The `-m` parent of a revert: the "Parent n" sub-entry `k` for exactly one
+/// selected commit, none (0) otherwise.
+pub fn revert_parent(selected_commits: usize, k: u32) -> u32 {
+    if selected_commits == 1 { k } else { 0 }
+}
+
+/// Adds the `MERGE_MSG` text of one revert to the collected message: line
+/// ends become `\n`, trailing newlines go, messages are one blank line apart
+/// and the text ends with one newline.
+pub fn append_revert_message(collected: &mut String, file_text: &str) {
+    let text = file_text.replace("\r\n", "\n");
+    let text = text.trim_end_matches('\n');
+    if text.is_empty() {
+        return;
+    }
+    if !collected.is_empty() {
+        collected.push('\n');
+    }
+    collected.push_str(text);
+    collected.push('\n');
 }
 
 /// The `git` arguments that make the patch of one commit (`<id>~1..<id>`),
@@ -1501,6 +1630,66 @@ mod menu_fix_tests {
         assert!(!has_extra_changes("abc", ""));
         assert!(!has_extra_changes("abc", "def\ndiff --cc f\n"));
         assert!(!has_extra_changes("abc", "abc\n\ndiff --cc f\n"));
+    }
+
+    #[test]
+    fn revert_lines_pass_m_only_for_a_chosen_parent() {
+        assert_eq!(
+            revert_args("abc", 0),
+            v(&["revert", "--no-edit", "--no-commit", "abc"])
+        );
+        assert_eq!(
+            revert_args("abc", 2),
+            v(&["revert", "--no-edit", "--no-commit", "-m", "2", "abc"])
+        );
+    }
+
+    #[test]
+    fn revert_parent_only_for_a_single_commit() {
+        assert_eq!(revert_parent(1, 2), 2);
+        assert_eq!(revert_parent(1, 0), 0);
+        assert_eq!(revert_parent(3, 2), 0);
+    }
+
+    #[test]
+    fn revert_messages_are_trimmed_and_separated_by_a_blank_line() {
+        let mut collected = String::new();
+        append_revert_message(&mut collected, "first\r\n\r\nbody\r\n\r\n\r\n");
+        append_revert_message(&mut collected, "second\n");
+        append_revert_message(&mut collected, "");
+        assert_eq!(collected, "first\n\nbody\n\nsecond\n");
+    }
+
+    #[test]
+    fn reverts_in_a_repository_collect_every_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        let run = |args: &[&str]| git.run(args).unwrap().trim().to_owned();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "T"]);
+        run(&["config", "user.email", "t@x"]);
+        std::fs::write(dir.path().join("a.txt"), "0\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "root"]);
+        let mut ids = Vec::new();
+        for (name, subject) in [("b.txt", "add b"), ("c.txt", "add c")] {
+            std::fs::write(dir.path().join(name), "x\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-qm", subject]);
+            ids.push(run(&["rev-parse", "HEAD"]));
+        }
+        let git_dir = Repo::discover(dir.path()).unwrap().git_dir().to_owned();
+        let mut collected = String::new();
+        for id in ids.iter().rev() {
+            git.run(revert_args(id, 0)).unwrap();
+            let text = std::fs::read_to_string(git_dir.join("MERGE_MSG")).unwrap();
+            append_revert_message(&mut collected, &text);
+        }
+        let first = collected.find("Revert \"add c\"").expect("first message");
+        let second = collected.find("Revert \"add b\"").expect("second message");
+        assert!(first < second, "{collected}");
+        assert!(collected.ends_with('\n') && !collected.ends_with("\n\n"));
+        assert!(collected.contains("\n\nRevert \"add b\""), "{collected}");
     }
 
     #[test]
