@@ -81,13 +81,11 @@ pub fn merge_job(workdir: &Path, upstream: &str) -> ProgressJob {
             "--".into(),
             upstream.to_owned(),
         ]],
-        post_actions: vec![PostAction {
-            label: "Resolve...".into(),
-            when: When::FailureWith("CONFLICT"),
-            invocation: Invocation::new("commit").with_paths([workdir.to_owned()]),
-            git: Vec::new(),
-            prepare: None,
-        }],
+        post_actions: vec![PostAction::launch(
+            "Resolve...",
+            When::FailureWith("CONFLICT"),
+            Invocation::new("commit").with_paths([workdir.to_owned()]),
+        )],
         close_on_end: CloseOnEnd::IfNoErrors,
     }
 }

@@ -573,22 +573,12 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
 
     let launch = |c: &str| Invocation::new(c).with_paths([snap.workdir.clone()]);
     let mut post = vec![
-        PostAction {
-            prepare: None,
-            label: "Pull...".into(),
-            when: When::FailureWith("! [rejected]"),
-            invocation: launch("pull"),
-            git: Vec::new(),
-            more: Vec::new(),
-        },
-        PostAction {
-            prepare: None,
-            label: "Fetch...".into(),
-            when: When::FailureWith("! [rejected]"),
-            invocation: launch("fetch"),
-            git: Vec::new(),
-            more: Vec::new(),
-        },
+        PostAction::launch("Pull...", When::FailureWith("! [rejected]"), launch("pull")),
+        PostAction::launch(
+            "Fetch...",
+            When::FailureWith("! [rejected]"),
+            launch("fetch"),
+        ),
         PostAction::on_failure("Push...", launch("push")),
         PostAction::on_success("Request pull...", launch("requestpull")),
         PostAction::on_success("Push...", launch("push")),

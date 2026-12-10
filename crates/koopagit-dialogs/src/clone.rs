@@ -12,7 +12,7 @@ use koopagit_core::remote::{clone_module_name, clone_target_dir};
 use koopagit_core::settings::Settings;
 use slint::ComponentHandle;
 
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{LocalAction, PostAction, ProgressJob, When};
 use crate::remote_util::{clone_url_from_clipboard, save, strings};
 use crate::{CloneDialog, DialogResult};
 
@@ -168,6 +168,11 @@ pub fn run(cwd: &Path, inv: &Invocation, settings: &Settings) -> DialogResult<i3
             PostAction::on_success(
                 "Show log",
                 Invocation::new("log").with_paths([target.clone()]),
+            ),
+            PostAction::local(
+                "Explore to",
+                When::Success,
+                LocalAction::ExploreTo(target.clone()),
             ),
         ],
         close_on_end: CloseOnEnd::Manual,

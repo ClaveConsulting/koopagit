@@ -1,10 +1,12 @@
 //! `CProgressDlg`: run git commands, stream output, offer post-command buttons.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use koopagit_core::commands::ResetType;
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::settings::Settings;
@@ -22,11 +24,36 @@ pub enum When {
     Always,
     /// On failure when the git output contains this text (e.g. `! [rejected]`).
     FailureWith(&'static str),
+    /// On failure when the git output does not contain this text.
+    FailureWithout(&'static str),
+}
+
+impl When {
+    /// Whether a button of this kind shows after a run that ended `ok` with `output`.
+    pub fn matches(self, ok: bool, output: &str) -> bool {
+        match self {
+            When::Always => true,
+            When::Success => ok,
+            When::Failure => !ok,
+            When::FailureWith(needle) => !ok && output.contains(needle),
+            When::FailureWithout(needle) => !ok && !output.contains(needle),
+        }
+    }
+}
+
+/// A post-command button that runs in the progress window's own process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAction {
+    /// `CAppUtils::GitReset(rev, type)`: the Reset dialog on `rev`.
+    Reset { rev: String, reset_type: ResetType },
+    /// `CAppUtils::ExploreTo(path)`.
+    ExploreTo(PathBuf),
 }
 
 /// A post-command button. Clicking it launches another `/command:`, or, when
 /// `git` is non-empty, runs those git command lines in a new progress window
-/// (e.g. Merge's "Remove branch": `git branch -D -- <b>`).
+/// (e.g. Merge's "Remove branch": `git branch -D -- <b>`), or, when `local` is
+/// set, runs that action in this process.
 #[derive(Debug, Clone)]
 pub struct PostAction {
     pub label: String,
@@ -39,6 +66,8 @@ pub struct PostAction {
     /// Further commands the button launches after `invocation` (Revert's
     /// "Handle submodules" opens one Submodule Diff per submodule).
     pub more: Vec<Invocation>,
+    /// Runs in this process instead of launching `invocation`.
+    pub local: Option<LocalAction>,
 }
 
 /// Builds git command lines from a file list; an `Err` is shown as the output.
@@ -53,25 +82,32 @@ pub struct Prepare {
 }
 
 impl PostAction {
-    pub fn on_success(label: &str, invocation: Invocation) -> Self {
+    /// A button that launches `invocation`.
+    pub fn launch(label: &str, when: When, invocation: Invocation) -> Self {
         PostAction {
             label: label.to_owned(),
-            when: When::Success,
+            when,
             invocation,
             git: Vec::new(),
             prepare: None,
             more: Vec::new(),
+            local: None,
         }
     }
 
+    pub fn on_success(label: &str, invocation: Invocation) -> Self {
+        Self::launch(label, When::Success, invocation)
+    }
+
     pub fn on_failure(label: &str, invocation: Invocation) -> Self {
+        Self::launch(label, When::Failure, invocation)
+    }
+
+    /// A button that runs `action` in this process.
+    pub fn local(label: &str, when: When, action: LocalAction) -> Self {
         PostAction {
-            label: label.to_owned(),
-            when: When::Failure,
-            invocation,
-            git: Vec::new(),
-            prepare: None,
-            more: Vec::new(),
+            local: Some(action),
+            ..Self::launch(label, when, Invocation::new("about"))
         }
     }
 
@@ -84,6 +120,7 @@ impl PostAction {
             git: commands,
             prepare: None,
             more: Vec::new(),
+            local: None,
         }
     }
 
@@ -96,6 +133,7 @@ impl PostAction {
             git: Vec::new(),
             prepare: Some(prepare),
             more: Vec::new(),
+            local: None,
         }
     }
 }
@@ -165,6 +203,18 @@ struct Started {
     runner: Runner,
     thread: JoinHandle<()>,
     output: Arc<Mutex<OutputBuffer>>,
+    /// A post-command button closed the window.
+    post_clicked: Rc<Cell<bool>>,
+}
+
+/// How a blocking run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub ok: bool,
+    /// The output window's text after git has exited.
+    pub output: String,
+    /// A post-command button closed the window.
+    pub post_clicked: bool,
 }
 
 /// Shows the progress dialog and runs the job. Returns whether every command
@@ -176,13 +226,32 @@ pub fn run(job: ProgressJob) -> Result<bool, slint::PlatformError> {
 /// [`run`], also returning the output window's text after git has exited
 /// (`CProgressDlg::m_LogText`).
 pub fn run_with_output(job: ProgressJob) -> Result<(bool, String), slint::PlatformError> {
+    let ended = run_inner(job, None)?;
+    Ok((ended.ok, ended.output))
+}
+
+/// [`run`], also calling `on_done(success, output)` in the window's event loop
+/// when git has exited, before the post-command buttons show (upstream's
+/// `m_PostExecCallback`). The window stays open beside what it starts.
+pub fn run_then(
+    job: ProgressJob,
+    on_done: impl FnOnce(bool, String) + 'static,
+) -> Result<Ended, slint::PlatformError> {
+    run_inner(job, Some(Box::new(on_done)))
+}
+
+fn run_inner(
+    job: ProgressJob,
+    on_done: Option<DoneCallback>,
+) -> Result<Ended, slint::PlatformError> {
     let Started {
         dlg,
         success,
         runner,
         thread,
         output,
-    } = start_inner(job, None)?;
+        post_clicked,
+    } = start_inner(job, on_done)?;
     let shown = crate::window::run(&dlg, crate::window::names::PROGRESS);
     // The event loop can end for reasons outside this dialog.
     if !thread.is_finished() {
@@ -192,7 +261,11 @@ pub fn run_with_output(job: ProgressJob) -> Result<(bool, String), slint::Platfo
     shown?;
     let ok = *success.lock().unwrap();
     let text = output.lock().unwrap().text();
-    Ok((ok, text))
+    Ok(Ended {
+        ok,
+        output: text,
+        post_clicked: post_clicked.get(),
+    })
 }
 
 /// The question `CProgressDlg::OnCancel` and `CSyncDlg::OnCancel` ask before
@@ -241,10 +314,14 @@ fn request_abort(weak: &slint::Weak<ProgressDialog>, runner: &Runner, asking: &R
     });
 }
 
-type DoneCallbacks = std::collections::HashMap<u64, Box<dyn FnOnce(bool)>>;
+type DoneCallback = Box<dyn FnOnce(bool, String)>;
+type DoneCallbacks = std::collections::HashMap<u64, DoneCallback>;
 
 thread_local! {
     static ON_DONE: std::cell::RefCell<DoneCallbacks> = std::cell::RefCell::new(DoneCallbacks::new());
+    /// The "a post button was clicked" flag of each window, until its buttons show.
+    static POST_CLICKED: std::cell::RefCell<std::collections::HashMap<u64, Rc<Cell<bool>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     /// The 100 ms output refresh timer of each running window, by window id.
     static TIMERS: std::cell::RefCell<std::collections::HashMap<u64, slint::Timer>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -259,14 +336,14 @@ pub fn start(
     job: ProgressJob,
     on_done: impl FnOnce(bool) + 'static,
 ) -> Result<ProgressDialog, slint::PlatformError> {
-    let started = start_inner(job, Some(Box::new(on_done)))?;
+    let started = start_inner(job, Some(Box::new(move |ok, _| on_done(ok))))?;
     crate::window::show(&started.dlg, crate::window::names::PROGRESS)?;
     Ok(started.dlg)
 }
 
 fn start_inner(
     job: ProgressJob,
-    on_done: Option<Box<dyn FnOnce(bool)>>,
+    on_done: Option<DoneCallback>,
 ) -> Result<Started, slint::PlatformError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -297,6 +374,7 @@ fn start_inner(
     }
 
     let asking = Rc::new(Cell::new(false));
+    let post_clicked = Rc::new(Cell::new(false));
     {
         let (weak, runner, asking) = (dlg.as_weak(), runner.clone(), asking.clone());
         dlg.on_abort(move || request_abort(&weak, &runner, &asking));
@@ -334,12 +412,7 @@ fn start_inner(
         let actions: Vec<PostAction> = job
             .post_actions
             .iter()
-            .filter(|a| match a.when {
-                When::Always => true,
-                When::Success => ok,
-                When::Failure => !ok,
-                When::FailureWith(needle) => !ok && text.contains(needle),
-            })
+            .filter(|a| a.when.matches(ok, &text))
             .cloned()
             .collect();
         let close = ok
@@ -353,6 +426,7 @@ fn start_inner(
         // has already ended, the process is ending and the map goes with it.
         {
             let (runner, success) = (thread_runner.clone(), thread_success.clone());
+            let text = text.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 // Read again here: an abort requested after git exited, but before
                 // this end is shown, runs on this thread too and must not be lost.
@@ -361,7 +435,7 @@ fn start_inner(
                     *success.lock().unwrap() = false;
                 }
                 if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {
-                    cb(ok);
+                    cb(ok, text);
                 }
             });
         }
@@ -392,9 +466,15 @@ fn start_inner(
             d.set_post_actions(ModelRc::new(VecModel::from(labels)));
             d.set_post_keys(ModelRc::new(VecModel::from(keys)));
             let w = d.as_weak();
+            let clicked = POST_CLICKED.with(|m| m.borrow_mut().remove(&id));
             d.on_post_action(move |i| {
                 if let Some(a) = actions.get(i as usize) {
-                    if a.git.is_empty() && a.prepare.is_none() {
+                    if let Some(c) = &clicked {
+                        c.set(true);
+                    }
+                    if let Some(local) = &a.local {
+                        run_local(local, post_git.workdir());
+                    } else if a.git.is_empty() && a.prepare.is_none() {
                         spawn_launcher(&a.invocation);
                         a.more.iter().for_each(spawn_launcher);
                     } else {
@@ -422,16 +502,33 @@ fn start_inner(
         // The closure above does not run when the window is already gone; the timer must still stop.
         let _ = slint::invoke_from_event_loop(move || {
             TIMERS.with(|m| m.borrow_mut().remove(&id));
+            POST_CLICKED.with(|m| m.borrow_mut().remove(&id));
         });
     });
 
+    POST_CLICKED.with(|m| m.borrow_mut().insert(id, post_clicked.clone()));
     Ok(Started {
         dlg,
         success,
         runner,
         thread,
         output,
+        post_clicked,
     })
+}
+
+/// Runs a [`LocalAction`] post button in this process's event loop.
+fn run_local(action: &LocalAction, workdir: &std::path::Path) {
+    let result = match action {
+        LocalAction::Reset { rev, reset_type } => {
+            crate::reset::show_with_type(workdir.to_owned(), rev, *reset_type, |_| {})
+                .map_err(|e| e.to_string())
+        }
+        LocalAction::ExploreTo(path) => crate::osopen::explore_to(path).map_err(|e| e.to_string()),
+    };
+    if let Err(e) = result {
+        eprintln!("koopagit: {e}");
+    }
 }
 
 fn run_commands(job: &ProgressJob, output: &Arc<Mutex<OutputBuffer>>, runner: &Runner) -> bool {
@@ -532,6 +629,24 @@ mod tests {
             job.prepare.clone().unwrap(),
         );
         assert!(post.git.is_empty() && post.prepare.is_some());
+    }
+
+    #[test]
+    fn when_a_button_shows() {
+        assert!(When::FailureWithout("CONFLICT").matches(false, "fatal: x"));
+        assert!(!When::FailureWithout("CONFLICT").matches(false, "CONFLICT (content)"));
+        assert!(!When::FailureWithout("CONFLICT").matches(true, ""));
+        assert!(When::FailureWith("CONFLICT").matches(false, "CONFLICT (content)"));
+        assert!(When::Always.matches(true, "") && When::Always.matches(false, ""));
+        let reset = PostAction::local(
+            "Reset",
+            When::Success,
+            LocalAction::Reset {
+                rev: "remotes/origin/main".into(),
+                reset_type: ResetType::Hard,
+            },
+        );
+        assert!(reset.git.is_empty() && reset.prepare.is_none() && reset.local.is_some());
     }
 
     #[test]

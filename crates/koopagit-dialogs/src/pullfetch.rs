@@ -403,22 +403,12 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
         (commands::fetch(&o), post)
     } else {
         let mut post = vec![
-            PostAction {
-                prepare: None,
-                label: "Resolve...".into(),
-                when: When::FailureWith("CONFLICT"),
-                invocation: launch("resolve"),
-                git: Vec::new(),
-                more: Vec::new(),
-            },
-            PostAction {
-                prepare: None,
-                label: "Commit...".into(),
-                when: When::FailureWith("CONFLICT"),
-                invocation: launch("commit"),
-                git: Vec::new(),
-                more: Vec::new(),
-            },
+            PostAction::launch(
+                "Resolve...",
+                When::FailureWith("CONFLICT"),
+                launch("resolve"),
+            ),
+            PostAction::launch("Commit...", When::FailureWith("CONFLICT"), launch("commit")),
             PostAction::on_failure("Pull...", launch("pull")),
             PostAction::on_failure("Stash Save...", launch("stashsave")),
         ];
