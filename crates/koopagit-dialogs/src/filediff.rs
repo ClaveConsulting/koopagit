@@ -6,14 +6,12 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Duration;
 
 use koopagit_core::Repo;
 use koopagit_core::compare::{RevPair, Side};
 use koopagit_core::diff;
 use koopagit_core::diffload::{FileDiff, file_diff};
 use koopagit_core::extras::{ChangedFile, DiffOptions, is_working_tree};
-use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::listops::{self, BatchReport};
 use koopagit_core::settings::Settings;
@@ -27,6 +25,7 @@ use crate::filelist_actions::{FileListHandler, export_failures, revert_failures,
 use crate::filelist_columns::{Column, SortKey};
 use crate::menus::filediff::{self as fdm, FileDiffAction, FileDiffMenuInput};
 use crate::menus::{ActionId, MenuCache};
+use crate::patchpane::{PatchPaneCtl, PatchReq};
 use crate::selection::{Mods, Selection};
 use crate::worker::{Emit, LatestWorker};
 use crate::{
@@ -170,16 +169,6 @@ pub fn open_for_test(repo_dir: PathBuf, rev1: &str, rev2: &str) -> DialogResult<
     build(repo_dir, Settings::default(), rev1, rev2, "")
 }
 
-/// The most patch text the patch pane shows.
-const PATCH_CAP: usize = 256 * 1024;
-
-/// The last line of a patch cut at [`PATCH_CAP`].
-const PATCH_CUT_NOTE: &str = "[The patch is longer than 256 KiB and was cut here. Open the files in KoopaGitMerge to see all changes.]";
-
-/// How long the patch pane waits after a selection change
-/// (`CFileDiffDlg`'s `FILEDIFF_TIMER`).
-const PATCH_DELAY: Duration = Duration::from_millis(100);
-
 /// Shown in the diff pane when a side can't be read.
 const READ_ERROR_TEXT: &str =
     "The file could not be read. Press Enter to open it in KoopaGitMerge.";
@@ -271,64 +260,6 @@ fn list_options(d: &FileDiffDialog) -> DiffOptions {
         ignore_all_space: d.get_opt_all(),
         ignore_blank_lines: d.get_opt_blank(),
     }
-}
-
-/// One request of the patch pane.
-struct PatchReq {
-    rev1: String,
-    rev2: String,
-    opts: DiffOptions,
-    /// The selected files' paths; empty for the whole comparison.
-    paths: Vec<String>,
-}
-
-/// Runs a patch request on the patch worker.
-fn load_patch(git: &Git, req: PatchReq, emit: &Emit<String>) {
-    let text = patch_text(git, &req, PATCH_CAP, listops::PATH_BUDGET, || {
-        emit.is_stale()
-    });
-    emit.send(text);
-}
-
-/// The patch of `req`, at most `cap` bytes, with the cut note, or git's
-/// error. A long path list runs as one `git diff` per chunk of `budget`
-/// characters of paths, until the cap.
-fn patch_text(
-    git: &Git,
-    req: &PatchReq,
-    cap: usize,
-    budget: usize,
-    stop: impl Fn() -> bool,
-) -> String {
-    let chunks = if req.paths.is_empty() {
-        vec![&req.paths[..]]
-    } else {
-        listops::path_chunks(&req.paths, budget)
-    };
-    let mut text = String::new();
-    for chunk in chunks {
-        // Lossy decoding can make the text longer than the bytes read.
-        let room = cap.saturating_sub(text.len());
-        if room == 0 {
-            text += PATCH_CUT_NOTE;
-            break;
-        }
-        let args = patch_args(&req.rev1, &req.rev2, &req.opts, chunk);
-        match git.run_capped(&args, room, &stop) {
-            Ok(c) => {
-                text += &c.text;
-                if c.cut {
-                    text += PATCH_CUT_NOTE;
-                    break;
-                }
-            }
-            Err(e) => {
-                text = e.to_string();
-                break;
-            }
-        }
-    }
-    text
 }
 
 fn build(
@@ -484,50 +415,39 @@ fn build(
 
     // The patch pane ("View Patch>>"): the selected files' patch, or the
     // whole comparison when none is selected, loaded off the UI thread.
-    let request_patch: Rc<dyn Fn()> = {
-        let patch_worker = {
-            let git = repo.git();
-            let weak = dlg.as_weak();
-            Rc::new(LatestWorker::spawn(
-                move || git,
-                |git: &mut Git, req: PatchReq, emit: &Emit<String>| load_patch(git, req, emit),
-                move |text: String| {
-                    if let Some(d) = weak.upgrade() {
-                        d.set_patch_text(text.into());
-                    }
-                },
-            ))
-        };
-        let submit = {
-            let weak = dlg.as_weak();
-            let menu = Rc::downgrade(&menu);
-            move || {
-                let (Some(d), Some(menu)) = (weak.upgrade(), menu.upgrade()) else {
-                    return;
-                };
-                if !d.get_patch_visible() {
-                    return;
-                }
-                let paths = patch_paths(&menu.selected());
-                let st = menu.state.borrow();
-                if st.files.is_empty() {
-                    patch_worker.cancel();
-                    d.set_patch_text(SharedString::new());
-                    return;
-                }
-                patch_worker.submit(PatchReq {
-                    rev1: st.rev1.clone(),
-                    rev2: st.rev2.clone(),
-                    opts: list_options(&d),
-                    paths,
-                });
+    let patch = Rc::new(PatchPaneCtl::new(&dlg, &settings, repo.git(), {
+        let weak = dlg.as_weak();
+        move || {
+            if let Some(d) = weak.upgrade() {
+                d.invoke_toggle_patch();
             }
-        };
-        let submit = Rc::new(submit);
-        let timer = slint::Timer::default();
+        }
+    }));
+    let request_patch: Rc<dyn Fn()> = {
+        let patch = patch.clone();
+        let weak = dlg.as_weak();
+        let menu = Rc::downgrade(&menu);
         Rc::new(move || {
-            let submit = submit.clone();
-            timer.start(slint::TimerMode::SingleShot, PATCH_DELAY, move || submit());
+            let (Some(d), Some(menu)) = (weak.upgrade(), menu.upgrade()) else {
+                return;
+            };
+            if !d.get_patch_visible() {
+                return;
+            }
+            let make_menu = menu.clone();
+            let make_weak = weak.clone();
+            patch.request(move || {
+                let d = make_weak.upgrade()?;
+                let paths = patch_paths(&make_menu.selected());
+                let st = make_menu.state.borrow();
+                if st.files.is_empty() || !d.get_patch_visible() {
+                    return None;
+                }
+                Some(PatchReq {
+                    args: patch_args(&st.rev1, &st.rev2, &list_options(&d), paths.is_empty()),
+                    paths,
+                })
+            });
         })
     };
     {
@@ -783,6 +703,9 @@ fn build(
             d.set_patch_visible(show);
             if show {
                 request_patch();
+            } else {
+                patch.clear();
+                d.invoke_focus_list();
             }
         });
     }
@@ -798,11 +721,12 @@ fn build(
     Ok(dlg)
 }
 
-/// `CFileDiffDlg::FillPatchView`'s `git diff`: the patch of `paths`, or the
-/// whole comparison with its stat when `paths` is empty.
-fn patch_args(rev1: &str, rev2: &str, opts: &DiffOptions, paths: &[String]) -> Vec<String> {
+/// `CFileDiffDlg::FillPatchView`'s `git diff`, without its `--` and paths:
+/// the patch of the selected files, or the whole comparison with its stat
+/// when `whole` (no file is selected).
+fn patch_args(rev1: &str, rev2: &str, opts: &DiffOptions, whole: bool) -> Vec<String> {
     let mut args = vec!["diff".to_owned(), "--no-color".to_owned(), "-M".to_owned()];
-    if paths.is_empty() {
+    if whole {
         args.extend(["--stat".to_owned(), "-p".to_owned()]);
     }
     args.extend(opts.args());
@@ -812,8 +736,6 @@ fn patch_args(rev1: &str, rev2: &str, opts: &DiffOptions, paths: &[String]) -> V
         (true, false) => args.extend(["-R".to_owned(), rev2.to_owned()]),
         (true, true) => {}
     }
-    args.push("--".to_owned());
-    args.extend(paths.iter().cloned());
     args
 }
 
@@ -1470,21 +1392,14 @@ mod tests {
     #[test]
     fn patch_arguments() {
         let none = DiffOptions::default();
-        let paths = ["a.txt".to_owned(), "b.txt".to_owned()];
-        let line = |r1, r2, o: &DiffOptions, p: &[String]| patch_args(r1, r2, o, p).join(" ");
+        let line = |r1, r2, o: &DiffOptions, whole| patch_args(r1, r2, o, whole).join(" ");
+        assert_eq!(line("A", "B", &none, false), "diff --no-color -M A B");
+        assert_eq!(line("A", "", &none, false), "diff --no-color -M A");
         assert_eq!(
-            line("A", "B", &none, &paths),
-            "diff --no-color -M A B -- a.txt b.txt"
+            line("", "B", &none, true),
+            "diff --no-color -M --stat -p -R B"
         );
-        assert_eq!(
-            line("A", "", &none, &paths[..1]),
-            "diff --no-color -M A -- a.txt"
-        );
-        assert_eq!(
-            line("", "B", &none, &[]),
-            "diff --no-color -M --stat -p -R B --"
-        );
-        assert_eq!(line("", "", &none, &[]), "diff --no-color -M --stat -p --");
+        assert_eq!(line("", "", &none, true), "diff --no-color -M --stat -p");
         let all = DiffOptions {
             ignore_space_at_eol: true,
             ignore_space_change: true,
@@ -1492,9 +1407,9 @@ mod tests {
             ignore_blank_lines: true,
         };
         assert_eq!(
-            line("A", "B", &all, &[]),
+            line("A", "B", &all, true),
             "diff --no-color -M --stat -p --ignore-space-at-eol --ignore-space-change \
-             --ignore-all-space --ignore-blank-lines A B --"
+             --ignore-all-space --ignore-blank-lines A B"
         );
         let files = [
             cf("new.rs", Some("old.rs"), Action::Renamed),
@@ -1505,44 +1420,6 @@ mod tests {
             patch_paths(&files),
             ["new.rs", "old.rs", "copy.rs", "orig.rs", "m.rs"]
         );
-    }
-
-    #[test]
-    fn patch_text_in_chunks_stays_within_the_cap() {
-        let dir = tempfile::tempdir().unwrap();
-        let git = Git::new(dir.path());
-        git.run(["init", "-q", "-b", "main"]).unwrap();
-        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
-            git.run(["config", k, v]).unwrap();
-        }
-        let names = ["a.txt", "b.txt", "c.txt"];
-        for n in names {
-            std::fs::write(dir.path().join(n), "x\n").unwrap();
-        }
-        git.run(["add", "-A"]).unwrap();
-        git.run(["commit", "-qm", "one"]).unwrap();
-        // Latin-1 text: each byte decodes to a 3-byte replacement character.
-        for n in names {
-            std::fs::write(dir.path().join(n), vec![0xE9u8; 400]).unwrap();
-        }
-        let req = |paths: &[&str]| PatchReq {
-            rev1: "HEAD".into(),
-            rev2: String::new(),
-            opts: DiffOptions::default(),
-            paths: paths.iter().map(|p| p.to_string()).collect(),
-        };
-        // One path per chunk; the first chunk alone decodes past the cap.
-        let text = patch_text(&git, &req(&names), 1000, 1, || false);
-        assert!(text.contains("+++ b/a.txt"), "{text}");
-        assert!(text.len() > 1000 + PATCH_CUT_NOTE.len());
-        assert!(text.ends_with(PATCH_CUT_NOTE), "{text}");
-        assert!(!text.contains("b.txt"), "{text}");
-        // Under the cap, every chunk's patch is joined.
-        let text = patch_text(&git, &req(&names), 1 << 20, 1, || false);
-        for n in names {
-            assert!(text.contains(&format!("+++ b/{n}")), "{text}");
-        }
-        assert!(!text.contains(PATCH_CUT_NOTE));
     }
 
     fn cf(path: &str, old: Option<&str>, action: Action) -> ChangedFile {

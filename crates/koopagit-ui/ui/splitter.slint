@@ -6,8 +6,10 @@ import { Theme } from "theme.slint";
 
 export component Splitter inherits Rectangle {
     in property <bool> vertical;
-    // Size of the first pane.
+    // Size of the first pane, or of the second one with `reverse`.
     in-out property <length> position;
+    // The pane after the bar is the one `position` sizes: dragging right shrinks it.
+    in property <bool> reverse;
     in property <length> minimum: 120px;
     // Container size minus the second pane's minimum.
     in property <length> maximum;
@@ -39,7 +41,7 @@ export component Splitter inherits Rectangle {
             if (self.pressed) {
                 root.position = clamp(
                     min(root.position, max(root.minimum, root.maximum))
-                        + (root.vertical ? self.mouse-y - self.pressed-y : self.mouse-x - self.pressed-x),
+                        + (root.reverse ? -1 : 1) * (root.vertical ? self.mouse-y - self.pressed-y : self.mouse-x - self.pressed-x),
                     root.minimum,
                     max(root.minimum, root.maximum));
             }

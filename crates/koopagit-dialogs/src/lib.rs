@@ -30,6 +30,7 @@ pub mod listprogress;
 pub mod msgbox;
 pub mod osopen;
 pub mod output;
+pub mod patchpane;
 pub mod pick;
 pub mod platform;
 pub mod progress;

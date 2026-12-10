@@ -115,6 +115,9 @@ struct State {
     /// The submodule the open dirty-submodule question is about.
     asked_submodule: String,
     decision: Option<Decision>,
+    /// HEAD has a parent, as the last list load found out. Until the first
+    /// load ends, it has none.
+    has_parent: bool,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -364,13 +367,17 @@ pub(crate) fn set_checked(items: &mut [Item], rows: &[usize], checked: bool) {
     }
 }
 
+/// Whether the pane opens with the dialog (`tgit.commitshowpatch`).
+const SHOW_PATCH_KEY: &str = "tgit.commitshowpatch";
+
 /// One file-list load, made of plain values read on the UI thread.
 #[derive(Debug, Clone, Default)]
 struct LoadRequest {
     /// Repository-relative paths; empty for the whole project.
     filters: Vec<String>,
     show_unversioned: bool,
-    amend: bool,
+    /// The list and the diffs are against `HEAD~1` (see [`amend_base`]).
+    amend_base: bool,
     has_head: bool,
     /// `SelectFilesForCommit`.
     select_files: bool,
@@ -398,6 +405,69 @@ struct Loaded {
     first: bool,
     /// A failed `git lfs locks`.
     lfs_error: Option<String>,
+    /// HEAD has a parent commit.
+    has_parent: bool,
+    /// The request's `amend_base`.
+    amend_base: bool,
+}
+
+/// The base the list, the diffs and the index preparation compare with
+/// while amending: `HEAD~1` when `amend_base`, else `HEAD`, or the empty tree
+/// in a repository without a commit.
+pub(crate) fn diff_base(has_head: bool, amend_base: bool) -> &'static str {
+    if amend_base {
+        "HEAD~1"
+    } else if has_head {
+        "HEAD"
+    } else {
+        EMPTY_TREE
+    }
+}
+
+/// What the OK rule gets as `amend_diff_last`: a message-only amend is allowed
+/// when the dialog is amending and shows the diff to the last commit.
+pub(crate) fn amend_allows_empty(amend: bool, amend_diff_last: bool) -> bool {
+    amend && amend_diff_last
+}
+
+/// The empty tree's object id.
+pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Whether the dialog compares with `HEAD~1`: while amending, unless "Show
+/// diff to last commit" is on.
+pub(crate) fn amend_base(amend: bool, amend_diff_last: bool) -> bool {
+    amend && !amend_diff_last
+}
+
+/// `CCommitDlg::FillPatchView`'s `git diff`, without its `--` and paths: the
+/// working tree against `base`, so staged and unstaged changes both show.
+pub(crate) fn commit_patch_args(base: &str) -> Vec<String> {
+    ["diff", "--no-color", "-M", base]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// The paths of the patch: the `selected` rows of `items`, or the checked
+/// rows when none is selected. Unversioned rows are left out; a rename adds
+/// its old path.
+pub(crate) fn commit_patch_paths(items: &[Item], selected: &[usize]) -> Vec<String> {
+    let rows: Vec<&Item> = if selected.is_empty() {
+        items.iter().filter(|i| i.checked).collect()
+    } else {
+        selected.iter().filter_map(|&r| items.get(r)).collect()
+    };
+    let mut paths = Vec::new();
+    for item in rows {
+        let e = &item.entry;
+        if matches!(e.action(), Action::Unversioned | Action::Ignored) {
+            continue;
+        }
+        paths.push(e.path.clone());
+        if let Some(old) = &e.old_path {
+            paths.push(old.clone());
+        }
+    }
+    paths
 }
 
 /// Loads the file list (`StatusThread`): changes under the selected paths plus
@@ -424,7 +494,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
         .into_iter()
         .filter(|e| in_filter(&e.path) || e.staged.is_some())
         .collect();
-    if req.amend
+    if req.amend_base
         && let Ok(out) = repo.git().run([
             "diff-tree",
             "--no-commit-id",
@@ -475,7 +545,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
     let lfs_error = filelist::read_meta(repo, &mut items, req.time_size, req.lfs);
     let numstat = if req.has_head {
         // A git failure leaves the line-count columns empty.
-        repo.numstat(if req.amend { "HEAD~1" } else { "HEAD" })
+        repo.numstat(diff_base(true, req.amend_base))
             .unwrap_or_default()
     } else {
         HashMap::new()
@@ -486,12 +556,19 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
             .status(StatusOptions::with_unversioned(), filters)
             .unwrap_or_default()
             .is_empty();
+    let has_parent = req.has_head
+        && repo
+            .git()
+            .run(["rev-parse", "--verify", "--quiet", "HEAD~1"])
+            .is_ok();
     Loaded {
         items,
         numstat,
         has_unversioned,
         first: req.first,
         lfs_error,
+        has_parent,
+        amend_base: req.amend_base,
     }
 }
 
@@ -527,7 +604,16 @@ fn keep_checks(items: &mut [Item], current: &[Item]) {
     }
 }
 
-fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
+/// What [`build`] makes: the dialog and the state its handlers share.
+struct Built {
+    dlg: CommitDialog,
+    state: Rc<RefCell<State>>,
+    list_menu: Rc<FileListMenu>,
+    forced_whole: bool,
+}
+
+/// The dialog with its handlers, ready to show.
+fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     let dlg = CommitDialog::new()?;
     crate::window::apply_theme(&dlg);
     let repo = &ctx.repo;
@@ -612,6 +698,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         ignored_submodules: Vec::new(),
         asked_submodule: String::new(),
         decision: None,
+        has_parent: false,
     }));
 
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -661,6 +748,56 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         std::slice::from_ref(&list_menu),
     );
     wire_list_keys(&dlg, &list_menu);
+    // The patch pane ("View Patch>>"): the selected rows' patch, or the
+    // checked rows' when none is selected, loaded off the UI thread.
+    let patch = Rc::new(crate::patchpane::PatchPaneCtl::new(
+        &dlg,
+        &ctx.settings,
+        repo.git(),
+        {
+            let weak = dlg.as_weak();
+            move || {
+                if let Some(d) = weak.upgrade() {
+                    d.invoke_toggle_patch();
+                }
+            }
+        },
+    ));
+    let request_patch: Rc<dyn Fn()> = {
+        let patch = patch.clone();
+        let weak = dlg.as_weak();
+        let state = state.clone();
+        let list_menu = Rc::downgrade(&list_menu);
+        Rc::new(move || {
+            if weak.upgrade().is_none_or(|d| !d.get_patch_visible()) {
+                return;
+            }
+            let (weak, state, list_menu) = (weak.clone(), state.clone(), list_menu.clone());
+            patch.request(move || {
+                let d = weak.upgrade()?;
+                let list_menu = list_menu.upgrade()?;
+                if !d.get_patch_visible() {
+                    return None;
+                }
+                let paths = commit_patch_paths(&state.borrow().items, &list_menu.selected_rows());
+                if paths.is_empty() {
+                    return None;
+                }
+                let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
+                Some(crate::patchpane::PatchReq {
+                    args: commit_patch_args(base),
+                    paths,
+                })
+            });
+        })
+    };
+    {
+        let request_patch = request_patch.clone();
+        list_menu.set_on_selection(move || request_patch());
+    }
+    // Upstream remembers the pane's state in git config.
+    let patch_stored = Rc::new(std::cell::Cell::new(git_config_bool(repo, SHOW_PATCH_KEY)));
+    dlg.set_patch_visible(patch_stored.get());
     // Message editor context menu (worker C).
     {
         let key = history_key(repo.workdir());
@@ -725,7 +862,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                         min_size,
                         d.get_message_only(),
                         any_checked,
-                        false,
+                        amend_allows_empty(d.get_amend(), d.get_amend_diff_last()),
                         merge_active,
                     ),
             );
@@ -751,6 +888,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let state = state.clone();
         let sync = sync.clone();
         let weak = dlg.as_weak();
+        let request_patch = request_patch.clone();
         let workdir = repo.workdir().to_owned();
         let list_menu = list_menu.clone();
         Rc::new(LatestWorker::spawn(
@@ -760,6 +898,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     Some(r) => load_items(r, &req),
                     None => Loaded {
                         first: req.first,
+                        amend_base: req.amend_base,
                         ..Loaded::default()
                     },
                 });
@@ -778,9 +917,23 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     }
                     st.items = items;
                     st.numstat = loaded.numstat;
+                    // "Show diff to last commit" is forced on without a parent,
+                    // and starts off when HEAD gains one.
+                    if st.has_parent != loaded.has_parent {
+                        d.set_amend_diff_last(!loaded.has_parent);
+                    }
+                    st.has_parent = loaded.has_parent;
                 }
+                d.set_amend_diff_last_enabled(loaded.has_parent);
                 d.set_loading(false);
                 sync(true);
+                let base = amend_base(d.get_amend(), d.get_amend_diff_last());
+                list_menu.set_amend(base);
+                request_patch();
+                if loaded.amend_base != base {
+                    // The check box changed under the load: load again.
+                    d.invoke_refresh();
+                }
                 let st = state.borrow();
                 let ask = wants_unversioned_notice(
                     &loaded_flags,
@@ -820,7 +973,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     rel_paths.clone()
                 },
                 show_unversioned,
-                amend: d.get_amend(),
+                amend_base: amend_base(d.get_amend(), d.get_amend_diff_last()),
                 has_head,
                 select_files,
                 skip_missing,
@@ -855,9 +1008,11 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     let toggle_rows = {
         let state = state.clone();
         let sync = sync.clone();
+        let request_patch = request_patch.clone();
         Rc::new(move |rows: &[usize], checked: bool| {
             set_checked(&mut state.borrow_mut().items, rows, checked);
             sync(false);
+            request_patch();
         })
     };
     {
@@ -875,6 +1030,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     {
         let state = state.clone();
         let sync = sync.clone();
+        let request_patch = request_patch.clone();
         let weak = dlg.as_weak();
         dlg.on_check_links(move |i, shift| {
             if weak.upgrade().is_none_or(|d| d.get_loading()) {
@@ -884,6 +1040,38 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 link.apply(&mut state.borrow_mut().items, shift);
             }
             sync(true);
+            request_patch();
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let git = repo.git();
+        let request_patch = request_patch.clone();
+        dlg.on_toggle_patch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let show = !d.get_patch_visible();
+            d.set_patch_visible(show);
+            if patch_stored.get() != show {
+                patch_stored.set(show);
+                // A failure is ignored: the pane still opens or closes.
+                let git = git.clone();
+                crate::worker::background(
+                    move || {
+                        let _ = git.run([
+                            "config",
+                            SHOW_PATCH_KEY,
+                            if show { "true" } else { "false" },
+                        ]);
+                    },
+                    |()| {},
+                );
+            }
+            if show {
+                request_patch();
+            } else {
+                patch.clear();
+                d.invoke_focus_list();
+            }
         });
     }
     {
@@ -936,7 +1124,17 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 d.set_author(author_default.clone().into());
             }
             drop(st);
-            list_menu.set_amend(d.get_amend());
+            list_menu.set_amend(amend_base(d.get_amend(), d.get_amend_diff_last()));
+            d.invoke_refresh();
+        });
+    }
+    {
+        // "Show diff to last commit": the list and the diffs switch base.
+        let weak = dlg.as_weak();
+        let list_menu = list_menu.clone();
+        dlg.on_amend_diff_toggled(move || {
+            let Some(d) = weak.upgrade() else { return };
+            list_menu.set_amend(amend_base(d.get_amend(), d.get_amend_diff_last()));
             d.invoke_refresh();
         });
     }
@@ -1116,7 +1314,50 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         });
     }
 
-    crate::window::run(&dlg, crate::window::names::COMMIT)?;
+    Ok(Built {
+        dlg,
+        state,
+        list_menu,
+        forced_whole,
+    })
+}
+
+/// The dialog, ready to show, for tests that drive it without `run`.
+#[doc(hidden)]
+pub fn open_for_test(workdir: PathBuf) -> DialogResult<CommitDialog> {
+    let ctx = Context {
+        repo: Repo::discover(&workdir)?,
+        settings: koopagit_core::settings::Settings::default(),
+        invocation: koopagit_core::launcher::Invocation::new("commit"),
+        paths: Vec::new(),
+    };
+    Ok(build(&ctx, &mut Carry::default())?.dlg)
+}
+
+fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
+    let Built {
+        dlg,
+        state,
+        list_menu,
+        forced_whole,
+    } = build(ctx, carry)?;
+    let repo = &ctx.repo;
+    let extras = vec![crate::window::Extra::length(
+        "PatchDlgWidth",
+        {
+            let weak = dlg.as_weak();
+            move || weak.upgrade().map_or(480.0, |d| d.get_patch_width())
+        },
+        {
+            let weak = dlg.as_weak();
+            move |v| {
+                if let Some(d) = weak.upgrade() {
+                    d.set_patch_width(v);
+                }
+            }
+        },
+    )];
+    crate::window::run_with(&dlg, crate::window::names::COMMIT, extras)?;
 
     let decision = state.borrow_mut().decision.take();
     carry.backups = list_menu.take_backups();
@@ -1183,6 +1424,13 @@ struct CommitInputs {
     checks_conflict_hint: bool,
     is_git_svn: bool,
     bugtraq: koopagit_core::bugtraq::BugTraq,
+}
+
+/// A boolean git config value; false when unset.
+fn git_config_bool(repo: &Repo, key: &str) -> bool {
+    repo.git()
+        .run(["config", "--bool", "--get", key])
+        .is_ok_and(|v| v.trim() == "true")
 }
 
 fn git_config(repo: &Repo, key: &str) -> String {
@@ -1461,7 +1709,11 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             return;
         }
     }
-    let plan = commit::plan_index(&rows, ci.has_head, amend);
+    let plan = commit::plan_index(
+        &rows,
+        ci.has_head,
+        amend_base(amend, d.get_amend_diff_last()),
+    );
     let file = match crate::temp_message_file(&message) {
         Ok(f) => f,
         Err(e) => {
@@ -1607,7 +1859,7 @@ mod tests {
         git.run(["add", "--", "z.txt"]).unwrap();
         let repo = Repo::discover(dir.path()).unwrap();
         let req = LoadRequest {
-            amend: true,
+            amend_base: true,
             has_head: true,
             select_files: true,
             ..LoadRequest::default()
@@ -1616,17 +1868,110 @@ mod tests {
         let paths: Vec<&str> = loaded.items.iter().map(|i| i.entry.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "b.txt", "c.txt", "z.txt"]);
         assert!(loaded.items.iter().all(|i| i.checked));
-        // Without amend only the status is listed.
+        assert!(loaded.has_parent);
+        assert!(loaded.amend_base);
+        // Amending with "Show diff to last commit" lists only the status.
         let plain = load_items(
             &repo,
             &LoadRequest {
-                amend: false,
+                amend_base: false,
                 ..req
             },
         );
         let paths: Vec<&str> = plain.items.iter().map(|i| i.entry.path.as_str()).collect();
         assert_eq!(paths, ["a.txt", "z.txt"]);
         assert!(!plain.has_unversioned);
+    }
+
+    fn entry(path: &str, old: Option<&str>, action: Action) -> Item {
+        let (staged, unstaged) = match action {
+            Action::Renamed | Action::Added => (Some(action), None),
+            Action::Unversioned => (None, Some(action)),
+            _ => (None, Some(action)),
+        };
+        Item {
+            entry: StatusEntry {
+                path: path.into(),
+                old_path: old.map(Into::into),
+                staged,
+                unstaged,
+            },
+            checked: false,
+            is_dir: false,
+            meta: Default::default(),
+            parent_no: 0,
+        }
+    }
+
+    #[test]
+    fn commit_patch_paths_follow_selection_then_checks() {
+        let mut items = vec![
+            entry("a.rs", None, Action::Modified),
+            entry("new.rs", Some("old.rs"), Action::Renamed),
+            entry("u.txt", None, Action::Unversioned),
+            entry("d.rs", None, Action::Modified),
+        ];
+        items[0].checked = true;
+        items[2].checked = true;
+        // Selected rows win over checked rows.
+        assert_eq!(commit_patch_paths(&items, &[3]), ["d.rs"]);
+        // Checked rows when none is selected; unversioned rows are left out.
+        assert_eq!(commit_patch_paths(&items, &[]), ["a.rs"]);
+        // A rename adds its old path.
+        assert_eq!(commit_patch_paths(&items, &[1, 2, 9]), ["new.rs", "old.rs"]);
+        // Nothing left: no patch.
+        assert!(commit_patch_paths(&items, &[2]).is_empty());
+        assert_eq!(
+            commit_patch_args("HEAD~1").join(" "),
+            "diff --no-color -M HEAD~1"
+        );
+    }
+
+    #[test]
+    fn diff_base_picks_the_parent_head_or_the_empty_tree() {
+        assert_eq!(diff_base(true, true), "HEAD~1");
+        assert_eq!(diff_base(true, false), "HEAD");
+        assert_eq!(diff_base(false, false), EMPTY_TREE);
+        assert!(amend_allows_empty(true, true));
+        assert!(!amend_allows_empty(true, false));
+        assert!(!amend_allows_empty(false, true));
+        assert!(amend_base(true, false));
+        assert!(!amend_base(true, true));
+        assert!(!amend_base(false, false));
+    }
+
+    #[test]
+    fn a_root_commit_has_no_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        git.run([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "root",
+        ])
+        .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = LoadRequest {
+            has_head: true,
+            ..LoadRequest::default()
+        };
+        assert!(!load_items(&repo, &req).has_parent);
+        let none = load_items(
+            &repo,
+            &LoadRequest {
+                has_head: false,
+                ..req
+            },
+        );
+        assert!(!none.has_parent);
     }
 
     #[test]

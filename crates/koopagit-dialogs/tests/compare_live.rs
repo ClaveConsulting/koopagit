@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use koopagit_core::git_cli::Git;
 use koopagit_dialogs::diffpane::side_text;
-use koopagit_dialogs::{DiffPane, filediff};
+use koopagit_dialogs::{DiffPane, FileDiffDialog, PatchPane, filediff};
 use slint::{ComponentHandle, Model};
 
 fn commit(git: &Git, files: &[(&str, &str)], msg: &str) -> String {
@@ -89,11 +89,21 @@ fn compare_revisions_browses_diffs_in_place() {
     assert!(
         spin_until(move || {
             weak.upgrade().is_some_and(|d| {
-                let t = d.get_patch_text();
+                let t = patch_text(&d);
                 t.contains("+++ b/b.txt") && !t.contains("a.rs")
             })
         }),
         "the patch pane shows only the selected file: {}",
-        dlg.get_patch_text()
+        patch_text(&dlg)
     );
+}
+
+/// The patch pane's lines joined.
+fn patch_text(d: &FileDiffDialog) -> String {
+    d.global::<PatchPane>()
+        .get_lines()
+        .iter()
+        .map(|l| l.text.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
 }

@@ -7,6 +7,7 @@ import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
 import { Splitter } from "splitter.slint";
 import { DiffPane, DiffPaneView } from "diffpane.slint";
+import { PatchPane, PatchPaneView } from "patchpane.slint";
 
 export component FileDiffDialog inherits KoopaWindow {
     // File, Extension, Action and the line counts (fixed, no chooser).
@@ -38,7 +39,6 @@ export component FileDiffDialog inherits KoopaWindow {
     in-out property <bool> patch-visible;
     // Width of the file list column (remembered per window).
     in-out property <length> list-width: 520px;
-    in property <string> patch-text;
     callback rev-entered();
     // The "Reference Browser" / "Log" / "RefLog" menu button of version 1 or 2
     // (`CFileDiffDlg::ClickRevButton`) runs its current entry.
@@ -51,6 +51,9 @@ export component FileDiffDialog inherits KoopaWindow {
     callback row-selected(int);
     callback toggle-patch();
     callback close-dialog();
+    // The patch pane's Esc, or the link, hands the focus back to the file list.
+    public function focus-list() { list.focus(); }
+    public function focus-patch() { PatchPane.list-request += 1; }
 
     title: root.dialog-title;
     preferred-width: 1240px;
@@ -203,12 +206,8 @@ export component FileDiffDialog inherits KoopaWindow {
                             vertical-alignment: center;
                         }
                     }
-                    if root.patch-visible: TextEdit {
+                    if root.patch-visible: patch := PatchPaneView {
                         vertical-stretch: 2;
-                        text: root.patch-text;
-                        read-only: true;
-                        wrap: no-wrap;
-                        font-size: 12px;
                     }
                     HorizontalLayout {
                         alignment: end;

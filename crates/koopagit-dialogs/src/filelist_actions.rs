@@ -441,7 +441,8 @@ pub struct FileListEnv {
     pub workdir: PathBuf,
     pub mask: PopMask,
     pub has_wc: bool,
-    /// Commit dialog amending: diffs and reverts use `HEAD~1`.
+    /// Commit dialog amending without "Show diff to last commit": diffs and
+    /// reverts use `HEAD~1`.
     pub amend: bool,
     /// The revision shown; `None` = working tree.
     pub current_version: Option<String>,
@@ -662,6 +663,9 @@ pub struct FileListMenu {
     lfs_locks: RefCell<Option<std::collections::HashSet<String>>>,
     /// Counts lock loads, so only the latest one is kept.
     lfs_load: Cell<u64>,
+    /// Called when the set of selected rows changes.
+    on_selection: RefCell<Option<Rc<dyn Fn()>>>,
+    last_selected: RefCell<Vec<usize>>,
     me: RefCell<Weak<FileListMenu>>,
     /// The visible columns and widths (`ColumnManager`).
     layout: RefCell<ColumnLayout>,
@@ -689,6 +693,8 @@ impl FileListMenu {
             last_current: Cell::new(None),
             lfs_locks: RefCell::new(None),
             lfs_load: Cell::new(0),
+            on_selection: RefCell::new(None),
+            last_selected: RefCell::new(Vec::new()),
             me: RefCell::new(Weak::new()),
             layout: RefCell::new(ColumnLayout::new(ColumnConfig::FILE_DIFF, false)),
             sort_key: Cell::new(None),
@@ -954,6 +960,7 @@ impl FileListMenu {
         *self.selection.borrow_mut() = Selection::default();
         self.cache.invalidate();
         self.notify_current();
+        self.notify_selection();
     }
 
     /// The range the Log loaded its history with, for the log entries' `/range:`.
@@ -1177,6 +1184,24 @@ impl FileListMenu {
             }
         }
         self.notify_current();
+        self.notify_selection();
+    }
+
+    /// Calls `f` whenever the set of selected rows changes (the patch pane).
+    pub fn set_on_selection(&self, f: impl Fn() + 'static) {
+        *self.on_selection.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn notify_selection(&self) {
+        let rows = self.selection.borrow().to_vec();
+        if *self.last_selected.borrow() == rows {
+            return;
+        }
+        *self.last_selected.borrow_mut() = rows;
+        let hook = self.on_selection.borrow().clone();
+        if let Some(f) = hook {
+            f();
+        }
     }
 
     /// Makes `row` the only selected and current row.

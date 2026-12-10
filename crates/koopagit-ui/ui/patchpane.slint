@@ -1,0 +1,230 @@
+// The unified-diff pane shared by KoopaGitUDiff's look, Changed Files' and the
+// Commit dialog's "View Patch>>": coloured lines in a virtualized list and the
+// find bar of upstream's patch view (CPatchViewDlg / CFindBar). Each window
+// that uses `PatchPaneView` has its own `PatchPane` global, driven from Rust
+// (patchpane.rs).
+import "fonts/CascadiaCode-Regular.ttf";
+import { Button, CheckBox, LineEdit, ListView, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { KeyboardPrefs } from "keys.slint";
+import { ViewerStyle, ViewerKeys } from "diffpane.slint";
+
+export struct UDiffLine {
+    text: string,
+    // 0 default, 1 added, 2 removed, 3 position, 4 header, 5 command, 6 comment
+    kind: int,
+}
+
+export global PatchPane {
+    in-out property <[UDiffLine]> lines;
+    // Shown centred instead of the lines when not empty.
+    in-out property <string> placeholder;
+    in-out property <string> font-family: "Cascadia Code";
+    in-out property <length> font-size: 13px;
+    out property <length> row-height: max(16px, Math.round(font-size * 1.45 / 1px) * 1px);
+    // One character of the pane font; measured by the view.
+    in-out property <length> char-width: 8px;
+    in-out property <bool> find-visible;
+    in-out property <string> find-text;
+    in-out property <bool> match-case;
+    // The current match, in characters of the line's text; -1 for none.
+    in-out property <int> match-line: -1;
+    in-out property <int> match-col;
+    in-out property <int> match-len;
+    // The last search found nothing.
+    in-out property <bool> not-found;
+    // The list's scroll position (<= 0) and visible height.
+    in-out property <length> scroll-y;
+    in-out property <length> visible-height;
+    // True while the focus is inside the view.
+    in-out property <bool> focused;
+    in-out property <bool> find-focus;
+    // Counters: a change focuses the find edit (and selects it) or the list.
+    in-out property <int> find-request;
+    in-out property <int> list-request;
+    // true: next, false: previous.
+    callback find(bool);
+    callback find-edited();
+    callback close();
+}
+
+// The find bar: the edit, "< Previous", "Next >" and "Match case".
+component FindBar inherits Rectangle {
+    property <int> request: PatchPane.find-request;
+    property <bool> edit-focus: edit.has-focus;
+    changed edit-focus => { PatchPane.find-focus = self.edit-focus; }
+    background: Theme.diff-toolbar-bg;
+    min-height: 34px;
+    preferred-height: 34px;
+    max-height: 34px;
+    changed request => { edit.focus(); edit.select-all(); }
+    init => { edit.focus(); edit.select-all(); }
+    Rectangle { y: 0; height: 1px; background: Theme.diff-sep; }
+    HorizontalLayout {
+        padding: 4px;
+        spacing: 6px;
+        Rectangle {
+            horizontal-stretch: 1;
+            edit := LineEdit {
+                width: parent.width;
+                height: parent.height;
+                text <=> PatchPane.find-text;
+                placeholder-text: "Find";
+                edited => { PatchPane.find-edited(); }
+                // CFindBar::OnOK does nothing.
+                accepted => { }
+            }
+            // The border is the failure colour while the last search found nothing.
+            Rectangle {
+                visible: PatchPane.not-found;
+                border-width: 2px;
+                border-color: Theme.failure;
+                border-radius: 4px;
+            }
+        }
+        Button {
+            text: "< Previous";
+            clicked => { PatchPane.find(false); }
+        }
+        Button {
+            text: "Next >";
+            clicked => { PatchPane.find(true); }
+        }
+        CheckBox {
+            text: "Match case";
+            checked <=> PatchPane.match-case;
+            toggled => { PatchPane.find-edited(); }
+        }
+    }
+}
+
+export component PatchPaneView inherits Rectangle {
+    // True while the focus is in the list or the find bar.
+    out property <bool> focused: list-focus.has-focus || PatchPane.find-focus;
+    property <int> list-req: PatchPane.list-request;
+    property <bool> end-scrolled;
+    forward-focus: list-focus;
+
+    min-height: 60px;
+    background: Theme.diff-bg;
+    clip: true;
+
+    changed list-req => { list-focus.focus(); }
+    changed focused => { PatchPane.focused = self.focused; }
+    // The find bar's keys work with the focus anywhere inside: the edit takes
+    // the other keys itself. Alt keys are the find bar's access keys.
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if (ViewerKeys.chord(e) == "Ctrl+f") {
+                PatchPane.find-visible = true;
+                PatchPane.find-request += 1;
+                return accept;
+            }
+            if (ViewerKeys.chord(e) == Key.F3 || (KeyboardPrefs.access-keys && ViewerKeys.chord(e) == "Alt+n")) {
+                if (PatchPane.find-text == "") {
+                    PatchPane.find-visible = true;
+                    PatchPane.find-request += 1;
+                } else {
+                    PatchPane.find(true);
+                }
+                return accept;
+            }
+            if (ViewerKeys.chord(e) == "Shift+" + Key.F3 || (KeyboardPrefs.access-keys && ViewerKeys.chord(e) == "Alt+p")) {
+                if (PatchPane.find-text == "") {
+                    PatchPane.find-visible = true;
+                    PatchPane.find-request += 1;
+                } else {
+                    PatchPane.find(false);
+                }
+                return accept;
+            }
+            if (KeyboardPrefs.access-keys && ViewerKeys.chord(e) == "Alt+c") {
+                PatchPane.match-case = !PatchPane.match-case;
+                PatchPane.find-edited();
+                return accept;
+            }
+            if (ViewerKeys.chord(e) == Key.Escape) {
+                if (PatchPane.find-visible) {
+                    PatchPane.find-visible = false;
+                    PatchPane.find-focus = false;
+                    list-focus.focus();
+                } else {
+                    PatchPane.close();
+                }
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            Rectangle {
+                vertical-stretch: 1;
+                list-focus := FocusScope {
+                    // Enter does nothing in the patch view; a click gives it the focus.
+                    key-pressed(e) => {
+                        if (e.text == Key.Return && !e.modifiers.control) { return accept; }
+                        if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
+                            PatchPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), PatchPane.scroll-y, list.visible-height, list.content-height, PatchPane.row-height);
+                            root.end-scrolled = ViewerKeys.ends(ViewerKeys.chord(e));
+                            return accept;
+                        }
+                        reject
+                    }
+                    // ListView snaps a long jump to a row boundary once laid out;
+                    // on release it has, so jump again to land on the exact end.
+                    key-released(e) => {
+                        if (root.end-scrolled && ViewerKeys.ends(ViewerKeys.chord(e))) {
+                            root.end-scrolled = false;
+                            PatchPane.scroll-y = ViewerKeys.scrolled(Key.End, PatchPane.scroll-y, list.visible-height, list.content-height, PatchPane.row-height);
+                        }
+                        reject
+                    }
+                    list := ListView {
+                        for line[i] in PatchPane.lines: Rectangle {
+                            height: PatchPane.row-height;
+                            background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : line.kind == 5 ? Theme.diff-header : transparent;
+                            if i == PatchPane.match-line: Rectangle {
+                                x: 6px + PatchPane.match-col * PatchPane.char-width;
+                                width: PatchPane.match-len * PatchPane.char-width;
+                                background: Theme.selection;
+                            }
+                            Text {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                vertical-alignment: center;
+                                text: line.text;
+                                font-family: PatchPane.font-family;
+                                font-size: PatchPane.font-size;
+                                font-weight: line.kind == 4 || line.kind == 5 ? 700 : 400;
+                                color: line.kind == 3 ? Theme.diff-hunk-fg : line.kind == 6 ? Theme.diff-comment-fg : Palette.foreground;
+                            }
+                        }
+                        content-y <=> PatchPane.scroll-y;
+                        changed visible-height => { PatchPane.visible-height = self.visible-height; }
+                    }
+                }
+                Text {
+                    visible: PatchPane.placeholder != "";
+                    text: PatchPane.placeholder;
+                    color: Theme.faint;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                // Measures one character of the pane font.
+                measure := Text {
+                    visible: false;
+                    width: 0px;
+                    height: 0px;
+                    text: "0000000000";
+                    font-family: PatchPane.font-family;
+                    font-size: PatchPane.font-size;
+                    property <length> measured: self.preferred-width / 10;
+                    init => { PatchPane.char-width = self.measured; }
+                    changed measured => { PatchPane.char-width = self.measured; }
+                }
+            }
+            if PatchPane.find-visible: FindBar { }
+        }
+    }
+}
