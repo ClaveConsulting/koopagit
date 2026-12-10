@@ -1003,10 +1003,10 @@ mod tests {
                 assert_eq!(opt.long.replace('-', ""), opt.key, "{}", spec.name);
             }
         }
-        // `help` is the CLI's own; `autotexttest` is not implemented.
+        // `help` is the CLI's own.
         for (name, _) in crate::COMMANDS {
             assert!(
-                matches!(*name, "help" | "autotexttest") || SPECS.iter().any(|s| s.name == *name),
+                *name == "help" || SPECS.iter().any(|s| s.name == *name),
                 "{name} has no subcommand"
             );
         }

@@ -6,12 +6,15 @@ mod cli;
 mod update;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use koopagit_core::Repo;
+use koopagit_core::git_cli::{self, Git};
+use koopagit_core::gitconfig::{ConfigScope, GitConfig};
 use koopagit_core::launcher::Invocation;
-use koopagit_core::settings::Settings;
+use koopagit_core::settings::{Settings, keys};
+use koopagit_core::startup;
 use koopagit_dialogs::{Context, DialogResult, msgbox};
 
 /// Which repository a command needs (`Command::PathRequirement`).
@@ -29,7 +32,6 @@ enum Needs {
 const COMMANDS: &[(&str, Needs)] = &[
     ("about", Needs::Nothing),
     ("add", Needs::WorkingTree),
-    ("autotexttest", Needs::Nothing),
     ("blame", Needs::WorkingTree),
     ("branch", Needs::WorkingTree),
     ("cat", Needs::WorkingTree),
@@ -95,6 +97,55 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("firststart", Needs::Nothing),
 ];
 
+/// Names TortoiseGitProc reserves but KoopaGit does not run: upstream's
+/// compiled-out commands (`#if 0`) and `stashlist`, then KoopaGit's own
+/// unbuilt `autotexttest` and `registerwin11contextmenu`.
+const RESERVED: &[&str] = &[
+    "crash",
+    "dropcopy",
+    "pastecopy",
+    "pastemove",
+    "rebuildiconcache",
+    "unignore",
+    "stashlist",
+    "autotexttest",
+    "registerwin11contextmenu",
+];
+
+/// Commands that run without git and without a path (TortoiseProc.cpp:221).
+const NO_GIT: &[&str] = &[
+    "about",
+    "help",
+    "rtfm",
+    "pgpfp",
+    "updatecheck",
+    "firststart",
+];
+
+const NOT_IMPLEMENTED: &str = "Command not implemented";
+
+/// What a `/command:` name runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Run(&'static str, Needs),
+    /// A reserved name: "Command not implemented", then About.
+    NotImplemented,
+    /// A missing or unknown name.
+    About,
+}
+
+/// Finds a command by an exact, case-sensitive compare
+/// (`Commands/Command.cpp`).
+fn lookup(command: &str) -> Lookup {
+    if let Some(&(name, needs)) = COMMANDS.iter().find(|(n, _)| *n == command) {
+        Lookup::Run(name, needs)
+    } else if RESERVED.contains(&command) {
+        Lookup::NotImplemented
+    } else {
+        Lookup::About
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Help, version and usage errors go to the terminal, not a message box.
@@ -115,6 +166,11 @@ fn main() -> ExitCode {
         let root = koopagit_core::tools::temp_dir();
         let _ = koopagit_core::tempfiles::purge(&root, std::time::SystemTime::now());
     });
+    let settings = Settings::load_default();
+    // reg `Debug` = 1 shows the command line first (TortoiseProc.cpp:161).
+    if settings.dword(keys::DEBUG, 0) == 1 {
+        msgbox::info("KoopaGit", &startup::debug_text(&args));
+    }
     let invocation = match parsed {
         Some(i) => i,
         None => match Invocation::parse(args) {
@@ -125,12 +181,40 @@ fn main() -> ExitCode {
             }
         },
     };
-    // Unknown commands fall back to About, like TortoiseGitProc.
-    let (name, needs) = COMMANDS
-        .iter()
-        .find(|(n, _)| *n == invocation.command)
-        .copied()
-        .unwrap_or(("about", Needs::Nothing));
+    // `/urlhandler:<url>` replaces the whole command line with a clone.
+    let invocation = if invocation.has("urlhandler") {
+        let url = invocation.get("urlhandler").unwrap_or_default();
+        match Invocation::from_url_handler(url) {
+            Some(clone) => clone,
+            None => {
+                msgbox::error("KoopaGit", &unknown_url_text(url));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        invocation
+    };
+    // The configured git, before anything probes it (About, the git check).
+    apply_git_exe_path(&settings);
+    let (name, needs) = match lookup(&invocation.command) {
+        Lookup::Run(name, needs) => (name, needs),
+        // A missing or unknown name opens About, like TortoiseGitProc.
+        Lookup::About => ("about", Needs::Nothing),
+        Lookup::NotImplemented => {
+            msgbox::error("KoopaGit", NOT_IMPLEMENTED);
+            let _ = exit_code(koopagit_dialogs::about::run());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Commands that need no git (about, firststart, ...) skip the checks.
+    let needs_git = !NO_GIT.contains(&name);
+    if needs_git {
+        let exe = git_cli::resolve_exe();
+        if let Some(problem) = startup::git_problem(&git_cli::probe(&exe), &exe, cfg!(windows)) {
+            return ask_git_problem(&problem);
+        }
+    }
 
     let paths = match invocation.paths() {
         Ok(p) => p,
@@ -165,8 +249,6 @@ fn main() -> ExitCode {
         probe.iter().find_map(|p| Repo::discover(p).ok())
     };
 
-    let settings = Settings::load_default();
-    apply_git_exe_path(&settings);
     // Git and ssh ask for credentials through koopagit-askpass (TortoiseGit's
     // SshAskPass.exe next to TortoiseGitProc.exe). Child launchers inherit it.
     if let Some(helper) = askpass_to_set(
@@ -177,6 +259,27 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var(koopagit_core::git_cli::ASKPASS_ENV, helper) };
     }
 
+    // A config file that git cannot parse, before the repository requirement,
+    // so a broken `.git/config` shows its real cause (docs/divergences.md).
+    if needs_git {
+        let folder = match (&repo, probe.first()) {
+            (Some(repo), _) => repo.workdir().to_owned(),
+            (None, Some(p)) if p.is_dir() => p.clone(),
+            (None, Some(p)) => p.parent().map_or_else(|| cwd.clone(), Path::to_owned),
+            (None, None) => cwd.clone(),
+        };
+        if let Ok(out) = Git::new(&folder).output(["config", "--list", "-z"])
+            && let Some(text) = startup::config_problem(out.success(), &out.stderr)
+        {
+            ask_config_problem(&text, &folder);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    koopagit_dialogs::set_title_mode(
+        settings.dword(keys::DIALOG_TITLES, 0),
+        repo.as_ref().map(|r| r.workdir().to_owned()),
+    );
     let result = match (needs, repo) {
         (Needs::WorkingTree, None) => {
             msgbox::error("KoopaGit", "No working directory found.");
@@ -202,6 +305,11 @@ fn main() -> ExitCode {
         }
         (Needs::Nothing, None) => dispatch(name, None, &invocation),
     };
+    exit_code(result)
+}
+
+/// The process status for a dialog's result; an error is shown first.
+fn exit_code(result: DialogResult<i32>) -> ExitCode {
     match result {
         Ok(0) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
@@ -211,6 +319,60 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// The text for a `/urlhandler:` value KoopaGit does not open.
+fn unknown_url_text(url: &str) -> String {
+    format!(
+        "The URL '{url}' cannot be cloned.\nKoopaGit opens tgit://clone/, github-windows://openRepo/, x-github-client://openRepo/, smartgit://cloneRepo/ and git:// links."
+    )
+}
+
+/// `IDS_PROC_NOMSYSGIT` and its buttons (TortoiseProc.cpp:228-239): Set Git
+/// path opens the First Start wizard at its git page, the website button opens
+/// the download page, Abort stops. The process ends after each.
+fn ask_git_problem(problem: &startup::GitProblem) -> ExitCode {
+    match msgbox::ask("KoopaGit", &problem.text, &problem.buttons()) {
+        Some(0) => {
+            let wizard = Invocation::new("firststart").with("page", "2");
+            exit_code(dispatch("firststart", None, &wizard))
+        }
+        Some(1) => {
+            if koopagit_core::process::spawn_detached(&mut koopagit_dialogs::help::browser_command(
+                problem.website,
+            ))
+            .is_err()
+            {
+                msgbox::info("KoopaGit", problem.website);
+            }
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// The config parse error and its buttons (TortoiseProc.cpp:351-381). Edit
+/// .git/config is offered only when a git directory is found from `folder`.
+fn ask_config_problem(text: &str, folder: &Path) {
+    let local = Repo::git_dir_upwards(folder).map(|dir| dir.join("config"));
+    let mut buttons = Vec::new();
+    if local.is_some() {
+        buttons.push(EDIT_LOCAL);
+    }
+    buttons.extend([EDIT_GLOBAL, "A&bort"]);
+    let file = match msgbox::ask("KoopaGit", text, &buttons).and_then(|i| buttons.get(i)) {
+        Some(&EDIT_LOCAL) => local,
+        Some(&EDIT_GLOBAL) => GitConfig::new(None).file_of(ConfigScope::Global),
+        _ => return,
+    };
+    if let Some(file) = file
+        && let Err(e) = koopagit_dialogs::editor::open(&file)
+    {
+        msgbox::error("KoopaGit", &format!("{}: {e}", file.display()));
+    }
+}
+
+const EDIT_LOCAL: &str = "&Edit .git/config";
+const EDIT_GLOBAL: &str = "Edit &global .gitconfig";
 
 fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogResult<i32> {
     use koopagit_dialogs as d;
@@ -286,34 +448,19 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
         ("pgpfp", _) => d::extras::pgpfp(),
         ("updatecheck", _) => d::extras::updatecheck(),
         ("commitisonrefs", Some(ctx)) => d::extras::commit_is_on_refs(ctx),
-        ("firststart", ctx) => match ctx {
-            Some(ctx) => d::extras::firststart(Some(&ctx.repo), ctx.settings.clone()),
-            None => d::extras::firststart(None, Settings::load_default()),
-        },
+        ("firststart", ctx) => {
+            let page = inv.get_long("page").unwrap_or(0).clamp(0, 4) as i32;
+            match ctx {
+                Some(ctx) => d::extras::firststart(Some(&ctx.repo), ctx.settings.clone(), page),
+                None => d::extras::firststart(None, Settings::load_default(), page),
+            }
+        }
         ("dropmove", Some(ctx)) => d::extras::dropmove(ctx),
         ("dropcopyadd", Some(ctx)) => d::extras::dropcopyadd(ctx),
-        ("about", _) => {
-            msgbox::info(
-                "About KoopaGit",
-                &format!(
-                    "KoopaGit {}\n\nA cross-platform clone of TortoiseGit.",
-                    env!("CARGO_PKG_VERSION")
-                ),
-            );
-            Ok(0)
-        }
-        (other, _) => {
-            msgbox::error(
-                "KoopaGit",
-                &format!(
-                    "Command not implemented: /command:{other}\n\nArguments: {}",
-                    inv.to_args()
-                        .iter()
-                        .map(|a| a.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ),
-            );
+        ("about", _) => d::about::run(),
+        // A name in COMMANDS without a dialog for this context.
+        _ => {
+            msgbox::error("KoopaGit", NOT_IMPLEMENTED);
             Ok(1)
         }
     }
@@ -342,6 +489,39 @@ fn askpass_to_set(current: Option<OsString>, helper: Option<PathBuf>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_looked_up_exactly() {
+        assert_eq!(lookup("log"), Lookup::Run("log", Needs::WorkingTreeOrBare));
+        assert_eq!(lookup("clone"), Lookup::Run("clone", Needs::Nothing));
+        assert_eq!(lookup("Log"), Lookup::About);
+        assert_eq!(lookup("LOG"), Lookup::About);
+        assert_eq!(lookup("nosuchcommand"), Lookup::About);
+        assert_eq!(lookup(""), Lookup::About);
+        for name in [
+            "crash",
+            "dropcopy",
+            "pastecopy",
+            "pastemove",
+            "rebuildiconcache",
+            "unignore",
+            "stashlist",
+            "autotexttest",
+            "registerwin11contextmenu",
+        ] {
+            assert_eq!(lookup(name), Lookup::NotImplemented, "{name}");
+        }
+    }
+
+    #[test]
+    fn no_git_and_reserved_lists_agree_with_the_commands() {
+        for name in NO_GIT {
+            assert!(COMMANDS.iter().any(|(n, _)| n == name), "{name}");
+        }
+        for name in RESERVED {
+            assert!(!COMMANDS.iter().any(|(n, _)| n == name), "{name}");
+        }
+    }
 
     #[test]
     fn askpass_is_filled_only_when_unset() {

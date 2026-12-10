@@ -359,9 +359,11 @@ fn global_config(key: &str, value: &str) -> Result<(), String> {
     r.map_err(|e| e.to_string())
 }
 
-/// `/command:firststart` — the First Start Wizard.
-pub fn firststart(repo: Option<&Repo>, mut settings: Settings) -> DialogResult<i32> {
+/// `/command:firststart` — the First Start Wizard, opened on `page` (0 to 4,
+/// `/page:<n>`; 2 is the git page).
+pub fn firststart(repo: Option<&Repo>, mut settings: Settings, page: i32) -> DialogResult<i32> {
     let dlg = FirstStartDialog::new()?;
+    dlg.set_page(page.clamp(0, 4));
     let git_cfg = |k: &str| {
         koopagit_core::git_cli::Git::new(std::env::temp_dir())
             .run(["config", "--global", "--get", k])

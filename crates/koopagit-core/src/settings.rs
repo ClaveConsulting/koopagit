@@ -40,6 +40,11 @@ pub mod keys {
     pub const FETCH_VERBOSE: &str = "FetchVerbose";
     pub const DIFF: &str = "Diff";
     pub const MERGE: &str = "Merge";
+    /// DWORD, default 0: 1 shows the launcher's arguments before it starts.
+    pub const DEBUG: &str = "Debug";
+    /// DWORD, default 0: 1 shows paths in window titles from the repository
+    /// folder's name instead of in full.
+    pub const DIALOG_TITLES: &str = "DialogTitles";
 }
 
 /// The settings store.

@@ -1,6 +1,7 @@
 // Dialogs of the less common commands: git-svn, Send Mail, References commit
-// is on, First Start Wizard.
-import { Button, CheckBox, ComboBox, GroupBox, LineEdit, ListView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+// is on, First Start Wizard, About.
+import { Button, CheckBox, ComboBox, GroupBox, LineEdit, ListView, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { LinkLabel } from "common.slint";
 import { Radio } from "choose.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
@@ -520,6 +521,69 @@ export component FirstStartDialog inherits KoopaWindow {
                 if root.page < 4: Button { text: "Next >"; primary: true; clicked => { root.next(); } }
                 if root.page == 4: Button { text: "Finish"; primary: true; clicked => { root.finish(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}
+
+// IDD_ABOUT: caption "About TortoiseGit". Fixed size; no Help button (F1 opens
+// HIDD_ABOUT). The animated logo and the donation link are left out
+// (docs/divergences.md).
+export component AboutDialog inherits KoopaWindow {
+    in property <string> dialog-title: "About KoopaGit";
+    // IDC_VERSIONABOUT: version, launcher folder, git version and path.
+    in property <string> version-text;
+    callback ok();
+    callback check-updates();
+    callback visit-website();
+    title: root.dialog-title;
+    width: 540px;
+    height: 360px;
+    forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_ABOUT";
+    keys := DialogKeys {
+        help-topic: root.help-topic;
+        ok => { root.ok(); }
+        cancel => { root.ok(); }
+        VerticalBox {
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 12px;
+                    Image {
+                        source: @image-url("images/koopagit.png");
+                        width: 64px;
+                        height: 64px;
+                    }
+                }
+                GroupBox {
+                    title: "Version Information";
+                    TextEdit {
+                        text: root.version-text;
+                        read-only: true;
+                        wrap: no-wrap;
+                        min-height: 72px;
+                    }
+                }
+            }
+            Text { text: "Significant contributions by: (see Git repository for a complete list)"; wrap: word-wrap; }
+            Text { text: "The KoopaGit contributors"; }
+            Text { text: "KoopaGit is free software under the GNU General Public License, version 3 or later."; wrap: word-wrap; }
+            Text { text: "Based on TortoiseGit (https://tortoisegit.org/), which is based on TortoiseSVN (https://tortoisesvn.net/)."; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: start;
+                LinkLabel {
+                    text: "Visit our website";
+                    clicked(shift) => { root.visit-website(); }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalBox {
+                padding: 0;
+                alignment: end;
+                Button { text: "Check For Updates..."; clicked => { root.check-updates(); } }
+                Button { text: "OK"; primary: true; clicked => { root.ok(); } }
             }
         }
     }
