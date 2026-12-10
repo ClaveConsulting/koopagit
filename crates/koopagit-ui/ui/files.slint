@@ -224,9 +224,8 @@ export component LfsLocksDialog inherits KoopaWindow {
                     toggled(i, c) => {
                         root.row-toggled(i, c);
                     }
-                    activated(i) => {
-                        root.row-activated(i);
-                    }
+                    // Double-click does nothing (`m_bEnableDblClick = false`). Enter
+                    // reaches `row-activated` through the file-list menu.
                     if root.rows.length == 0 && !root.loading: Text {
                         text: root.empty-text;
                         width: parent.width;

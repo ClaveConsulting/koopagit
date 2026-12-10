@@ -463,3 +463,45 @@ fn lfs_locks_keys() {
     press(dlg.window(), K::Escape);
     assert_eq!(cancel.get(), 1);
 }
+
+/// Double-clicks every few pixels down the list's first rows.
+fn double_click_rows(win: &slint::Window) {
+    win.set_size(slint::LogicalSize::new(640.0, 440.0));
+    for y in (20..120).step_by(6) {
+        for _ in 0..2 {
+            click(
+                win,
+                120.0,
+                y as f32,
+                slint::platform::PointerEventButton::Left,
+            );
+        }
+    }
+}
+
+#[test]
+fn lfs_locks_double_click_does_nothing() {
+    init();
+    let row = to_row(&item("a.bin", Action::Modified), &HashMap::new());
+    // The file-list dialogs diff a double-clicked row, which shows the clicks reach a row.
+    let files = FileListDialog::new().unwrap();
+    files.set_rows(ModelRc::new(VecModel::from(vec![row.clone()])));
+    let (diffs, on_diff) = counter();
+    files.on_row_activated(move |_| on_diff());
+    files.show().unwrap();
+    double_click_rows(files.window());
+    assert!(diffs.get() > 0);
+    files.hide().unwrap();
+
+    let dlg = LfsLocksDialog::new().unwrap();
+    dlg.set_rows(ModelRc::new(VecModel::from(vec![row])));
+    let (diffs, on_diff) = counter();
+    dlg.on_row_activated(move |_| on_diff());
+    dlg.show().unwrap();
+    double_click_rows(dlg.window());
+    assert_eq!(
+        diffs.get(),
+        0,
+        "double-click does nothing (m_bEnableDblClick)"
+    );
+}
