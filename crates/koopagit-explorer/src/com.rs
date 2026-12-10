@@ -167,10 +167,49 @@ fn cached_overlay(path: PathBuf) -> Option<Overlay> {
         return overlay;
     }
     let mut settings = overlay_settings();
+    // "Disable status cache for elevated processes": an elevated Explorer
+    // (or file dialog) shows no overlays.
+    if settings.only_non_elevated && process_is_elevated() {
+        return None;
+    }
     settings.loaded = OverlaySet::from_bits(LOADED.load(Ordering::Relaxed));
     let overlay = overlay_for_path(&path, &settings);
     lock(&LAST_STATUS).put(path, overlay, Instant::now());
     overlay
+}
+
+/// Whether the process that loaded the extension runs elevated
+/// (`TokenElevation`), read once per process.
+fn process_is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        let mut token = HANDLE::default();
+        // SAFETY: the pseudo handle of this process; `token` is closed below.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        // SAFETY: the buffer is a TOKEN_ELEVATION of the size passed.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(std::ptr::from_mut(&mut elevation).cast::<c_void>()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+        }
+        .is_ok();
+        // SAFETY: `token` was opened above and is not used after this.
+        let _ = unsafe { CloseHandle(token) };
+        ok && elevation.TokenIsElevated != 0
+    })
 }
 
 #[implement(IShellIconOverlayIdentifier)]

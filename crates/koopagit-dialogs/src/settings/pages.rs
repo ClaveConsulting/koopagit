@@ -442,7 +442,7 @@ pub fn pages(env: &Env) -> Vec<Page> {
         0,
         Special::None,
         None,
-        overlays(),
+        overlays(env),
     );
     add("overlays", "Icon Set", 1, Special::Stub, None, vec![]);
     add("proxy", "Network", 0, Special::None, None, network());
@@ -773,8 +773,8 @@ fn remote(env: &Env) -> Vec<Opt> {
     v
 }
 
-fn overlays() -> Vec<Opt> {
-    vec![
+fn overlays(env: &Env) -> Vec<Opt> {
+    let mut v = vec![
         group("Icon Overlays"),
         check(
             "Unversioned files mark parent folder as modified",
@@ -786,11 +786,16 @@ fn overlays() -> Vec<Opt> {
             "TGitCacheRecurseSubmodules",
             false,
         ),
-        check(
+    ];
+    // Windows only: Explorer can run elevated (docs/divergences.md).
+    if env.is_windows {
+        v.push(check(
             "Disable status cache for elevated processes",
             "ShowOverlaysOnlyNonElevated",
             false,
-        ),
+        ));
+    }
+    v.extend(vec![
         group("Status cache"),
         Opt::new(
             "",
@@ -810,7 +815,8 @@ fn overlays() -> Vec<Opt> {
         group("Enabled Overlay Handlers"),
         check("Ignored", "ShowIgnoredOverlay", true),
         check("Unversioned", "ShowUnversionedOverlay", true),
-    ]
+    ]);
+    v
 }
 
 fn diff_viewer() -> Vec<Opt> {

@@ -110,6 +110,10 @@ pub struct OverlaySettings {
     pub show_ignored: bool,
     pub show_excluded_as_normal: bool,
     pub unversioned_as_modified: bool,
+    /// `TGitCacheRecurseSubmodules`, honoured only in the Default cache.
+    pub recurse_submodules: bool,
+    /// `ShowOverlaysOnlyNonElevated` (Windows): no overlays in an elevated process.
+    pub only_non_elevated: bool,
     pub filter: PathFilter,
     /// The slots that can show (spec §2.2's fallback chain). Nautilus and
     /// Finder have no slot limit: [`OverlaySet::ALL`].
@@ -124,6 +128,8 @@ impl Default for OverlaySettings {
             show_ignored: true,
             show_excluded_as_normal: true,
             unversioned_as_modified: false,
+            recurse_submodules: false,
+            only_non_elevated: false,
             filter: PathFilter::default(),
             loaded: OverlaySet::ALL,
         }
@@ -138,6 +144,9 @@ impl OverlaySettings {
             show_ignored: s.bool("ShowIgnoredOverlay", true),
             show_excluded_as_normal: s.bool(keys::SHOW_EXCLUDED_AS_NORMAL, true),
             unversioned_as_modified: s.bool(keys::UNVERSIONED_AS_MODIFIED, false),
+            recurse_submodules: s.dword(keys::CACHE_TYPE, 1) == 1
+                && s.bool("TGitCacheRecurseSubmodules", false),
+            only_non_elevated: s.bool("ShowOverlaysOnlyNonElevated", false),
             filter: PathFilter::new(
                 &s.string(keys::OVERLAY_INCLUDE_LIST, ""),
                 &s.string(keys::OVERLAY_EXCLUDE_LIST, ""),
@@ -221,7 +230,11 @@ pub fn overlays_for_paths(paths: &[PathBuf], s: &OverlaySettings) -> Vec<Option<
             continue;
         }
         let pending_paths: Vec<PathBuf> = pending.iter().map(|&(i, _)| paths[i].clone()).collect();
-        let Ok(states) = repo.path_states(&pending_paths, s.unversioned_as_modified) else {
+        let Ok(states) = repo.path_states_with(
+            &pending_paths,
+            s.unversioned_as_modified,
+            s.recurse_submodules,
+        ) else {
             continue;
         };
         for ((i, is_dir), st) in pending.into_iter().zip(states) {

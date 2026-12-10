@@ -273,7 +273,7 @@ impl Repo {
             .filter(|p| !p.is_empty())
             .map(|p| p.as_str().into())
             .collect();
-        Ok(self.collect(options, false, patterns, None)?.entries)
+        Ok(self.collect(options, false, patterns, None, None)?.entries)
     }
 
     /// One status run. With `collapsed`, untracked and ignored folders come
@@ -286,6 +286,7 @@ impl Repo {
         collapsed: bool,
         patterns: Vec<gix::bstr::BString>,
         index: Option<gix::worktree::Index>,
+        dirty_submodules: Option<bool>,
     ) -> Result<Collected> {
         use gix::dir::walk::{CollapsedEntriesEmissionMode, EmissionMode};
         let repo = self.gix();
@@ -308,6 +309,18 @@ impl Repo {
         if collapsed {
             platform = platform.dirwalk_options(|o| {
                 o.emit_collapsed(Some(CollapsedEntriesEmissionMode::OnStatusMismatch))
+            });
+        }
+        // Overlays: a submodule with uncommitted changes counts as modified only
+        // with `TGitCacheRecurseSubmodules`; otherwise only its checked-out commit.
+        if let Some(dirty) = dirty_submodules {
+            platform = platform.index_worktree_submodules(if dirty {
+                gix::status::Submodule::AsConfigured { check_dirty: true }
+            } else {
+                gix::status::Submodule::Given {
+                    ignore: gix::submodule::config::Ignore::Dirty,
+                    check_dirty: false,
+                }
             });
         }
         if let Some(index) = index {
@@ -514,6 +527,18 @@ impl Repo {
         paths: &[std::path::PathBuf],
         unversioned_as_modified: bool,
     ) -> Result<Vec<PathState>> {
+        self.path_states_with(paths, unversioned_as_modified, false)
+    }
+
+    /// [`Repo::path_states`]; with `recurse_submodules`
+    /// (`TGitCacheRecurseSubmodules`) a submodule with uncommitted changes is
+    /// modified, and so are the folders above it.
+    pub fn path_states_with(
+        &self,
+        paths: &[std::path::PathBuf],
+        unversioned_as_modified: bool,
+        recurse_submodules: bool,
+    ) -> Result<Vec<PathState>> {
         // (relative path, pathspec, is folder) for every path this run answers.
         // The pathspec is the relative path, or for a name that is not UTF-8
         // its nearest UTF-8 ancestor folder; empty is the root.
@@ -548,7 +573,13 @@ impl Repo {
             unversioned: true,
             ignored: true,
         };
-        let collected = self.collect(all, true, patterns, Some(index.clone()))?;
+        let collected = self.collect(
+            all,
+            true,
+            patterns,
+            Some(index.clone()),
+            Some(recurse_submodules),
+        )?;
 
         // Built on the first folder that needs it.
         let mut excludes = None;
@@ -1311,6 +1342,50 @@ mod tests {
         }
         assert_eq!(repo.folder_status(p("sm")).unwrap(), WcStatus::Normal);
         assert_matches_reference(&repo, dir.path(), &["sm"]);
+    }
+
+    #[test]
+    fn a_dirty_submodule_marks_its_parent_only_when_recursing() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let mut all = vec![
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@x",
+                "-c",
+                "protocol.file.allow=always",
+            ];
+            all.extend_from_slice(args);
+            crate::git_cli::Git::new(cwd).run(all).unwrap();
+        };
+        let sub = dir.path().join("sub");
+        let top = dir.path().join("top");
+        for d in [&sub, &top] {
+            std::fs::create_dir(d).unwrap();
+            run(d, &["init", "-q"]);
+        }
+        std::fs::write(sub.join("f"), "1").unwrap();
+        run(&sub, &["add", "f"]);
+        run(&sub, &["commit", "-qm", "s"]);
+        std::fs::create_dir(top.join("d")).unwrap();
+        run(
+            &top,
+            &[
+                "submodule",
+                "add",
+                "-q",
+                &crate::git_cli::path_arg(&sub),
+                "d/sm",
+            ],
+        );
+        run(&top, &["commit", "-qm", "t"]);
+        std::fs::write(top.join("d/sm/f"), "2").unwrap();
+        let repo = Repo::discover(&top).unwrap();
+        let d = [top.join("d")];
+        let state = |recurse| repo.path_states_with(&d, false, recurse).unwrap()[0].status;
+        assert_eq!(state(false), WcStatus::Normal);
+        assert_eq!(state(true), WcStatus::Modified);
     }
 
     #[cfg(unix)]
