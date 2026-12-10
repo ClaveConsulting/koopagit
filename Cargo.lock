@@ -3565,6 +3565,7 @@ version = "0.1.0"
 dependencies = [
  "koopagit-core",
  "koopagit-shell",
+ "tempfile",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]

@@ -47,6 +47,8 @@ $MinRust = [version]'1.92'
 $RepoUrl = 'https://github.com/ClaveConsulting/koopagit.git'
 $MenuClsid = '{5e1a8f00-6b4c-4d1f-9a2e-7c0d3b1e4a00}'
 $Binaries = 'koopagit-proc.exe', 'koopagit-merge.exe', 'koopagit-askpass.exe', 'koopagit_explorer.dll'
+# Overlay icon names. Mirrors Overlay::icon_name in crates/koopagit-shell/src/overlay.rs.
+$OverlayIcons = 'Conflict', 'Modified', 'Deleted', 'ReadOnly', 'Locked', 'Added', 'Normal', 'Ignored', 'Unversioned'
 $Crates = 'koopagit-proc', 'koopagit-merge', 'koopagit-askpass', 'koopagit-explorer'
 $ProgramFilesDest = "$env:ProgramFiles\KoopaGit"
 $UserDest = "$env:LOCALAPPDATA\Programs\KoopaGit"
@@ -381,11 +383,29 @@ function Copy-Replacing($from, $to) {
     Copy-Item $from $to
 }
 
+# The KoopaGit files that exist in $dest. The only place that knows their names.
+function Get-KoopaGitFiles($dest) {
+    if (-not (Test-Path -LiteralPath $dest)) { return }
+    foreach ($f in $Binaries) {
+        $p = Join-Path $dest $f
+        if (Test-Path -LiteralPath $p -PathType Leaf) { $p }
+        Get-ChildItem -LiteralPath $dest -Filter "$f.old-*" -File | ForEach-Object { $_.FullName }
+    }
+    $cmd = Join-Path $dest 'koopagit.cmd'
+    if (Test-Path -LiteralPath $cmd -PathType Leaf) { $cmd }
+    foreach ($n in $OverlayIcons) {
+        $p = Join-Path $dest "icons\${n}Icon.ico"
+        if (Test-Path -LiteralPath $p -PathType Leaf) { $p }
+    }
+}
+
 function Install-Files($srcRoot, $dest, [bool]$register) {
     $bin = Join-Path $srcRoot 'target\release'
     New-Item -ItemType Directory -Force $dest | Out-Null
     foreach ($f in $Binaries) { Copy-Replacing (Join-Path $bin $f) (Join-Path $dest $f) }
-    Get-ChildItem $dest -Filter '*.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($f in $Binaries) {
+        Get-ChildItem -LiteralPath $dest -Filter "$f.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     # `koopagit` command, like the macOS and Linux installs.
     Set-Content (Join-Path $dest 'koopagit.cmd') '@"%~dp0koopagit-proc.exe" %*' -Encoding ASCII
     Ok "Copied the program files to $dest"
@@ -410,14 +430,37 @@ function Uninstall-Files($srcRoot, $dest) {
         Ok 'Unregistered the Explorer extension'
         Restart-Explorer
     }
-    if (Test-Path $dest) {
-        try {
-            Remove-Item -Recurse -Force $dest
-            Ok "Removed $dest"
-        } catch {
-            Warn "Could not remove $dest (Explorer may still have the DLL loaded)."
-            Info 'Restart Explorer or sign out, then delete the folder.'
+    if (-not (Test-Path -LiteralPath $dest)) { return }
+    $left = @()
+    foreach ($p in @(Get-KoopaGitFiles $dest)) {
+        try { Remove-Item -LiteralPath $p -Force }
+        catch {
+            $name = Split-Path $p -Leaf
+            $isBinary = $false
+            foreach ($b in $Binaries) { if ($name.StartsWith($b)) { $isBinary = $true } }
+            if ($isBinary) {
+                $moved = "{0}.old-{1}" -f $p, [DateTime]::Now.Ticks
+                try { Rename-Item -LiteralPath $p -NewName (Split-Path $moved -Leaf); $left += $moved }
+                catch { $left += $p }
+            } else { $left += $p }
         }
+    }
+    $icons = Join-Path $dest 'icons'
+    if ((Test-Path -LiteralPath $icons) -and -not (Get-ChildItem -LiteralPath $icons -Force)) {
+        Remove-Item -LiteralPath $icons
+    }
+    $rest = @(Get-ChildItem -LiteralPath $dest -Force)
+    if ($rest.Count -eq 0) {
+        Remove-Item -LiteralPath $dest
+        Ok "Removed $dest"
+    } elseif ($left.Count -eq 0) {
+        Ok "Removed KoopaGit's files from $dest"
+        Info 'Kept the folder: it holds other files.'
+    }
+    if ($left.Count -gt 0) {
+        Warn "Could not remove some of KoopaGit's files (Explorer may still have the DLL loaded):"
+        foreach ($f in $left) { Info $f }
+        Info 'Restart Explorer or sign out, then run the uninstaller again.'
     }
 }
 
@@ -438,7 +481,7 @@ function Invoke-Elevated([string]$stepName, [bool]$register) {
     try { $p = Start-Process $exe -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -PassThru }
     catch { Fail 'administrator rights were refused' }
     $null = $p.Handle
-    $label = if ($stepName -eq 'install') { "Installing into $script:Dest" } else { "Removing $script:Dest" }
+    $label = if ($stepName -eq 'install') { "Installing into $script:Dest" } else { "Removing KoopaGit from $script:Dest" }
     if ($Fancy) { $code = Wait-Task $label $p '' 0 $false } else { $p.WaitForExit(); $code = $p.ExitCode }
     if (Test-Path $logFile) {
         Get-Content $logFile | Where-Object { $_ -match '^\s+\S ' } | ForEach-Object { Write-Host $_ }
@@ -793,11 +836,11 @@ function Invoke-Uninstall {
     Show-Screen 1 'Uninstall KoopaGit'
     $installed = Get-InstalledDest
     $script:Dest = if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest }
-    if (-not (Test-Path $script:Dest) -and -not (Test-ExplorerRegistered)) {
+    if (-not @(Get-KoopaGitFiles $script:Dest) -and -not (Test-ExplorerRegistered)) {
         Info "KoopaGit is not installed in $script:Dest."
         return
     }
-    Info "$script:Dest"
+    Info "KoopaGit's files in $script:Dest"
     if (Test-ExplorerRegistered) { Info 'The Explorer extension' }
     Write-Host ''
     if ((Select-Menu 1 @('Remove KoopaGit|', 'Cancel|')) -ne 1) { return }
