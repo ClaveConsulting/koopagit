@@ -399,6 +399,15 @@ impl GitConfig {
         }
     }
 
+    /// The environment every git child of this config gets ("Show
+    /// Environment Variables"), sorted by name.
+    pub fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut env: std::collections::BTreeMap<OsString, OsString> =
+            self.git.environment().into_iter().collect();
+        env.extend(self.envs.iter().cloned());
+        env.into_iter().collect()
+    }
+
     /// The project properties of the work tree, read with this config's
     /// environment. `None` without a repository.
     pub fn project_config(&self) -> Option<ProjectConfig> {

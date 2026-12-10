@@ -543,7 +543,9 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
     }
 }
 
-/// Points `KOOPAGIT_GIT` at the `GitExePath` setting's git, when it is set.
+/// Points `KOOPAGIT_GIT` at the `GitExePath` setting's git, when it is set,
+/// and appends "Extra PATH" (`MSysGitExtra`) to `PATH`, as
+/// `CGit::CheckMsysGitDir` does for every git child. Child launchers inherit both.
 fn apply_git_exe_path(settings: &Settings) {
     if let Some(git) = Some(settings.string(koopagit_core::settings::keys::GIT_EXE_PATH, ""))
         .filter(|g| !g.is_empty())
@@ -551,6 +553,13 @@ fn apply_git_exe_path(settings: &Settings) {
         let exe = PathBuf::from(&git).join(if cfg!(windows) { "git.exe" } else { "git" });
         // SAFETY: no other thread reads the environment at this point.
         unsafe { std::env::set_var(koopagit_core::git_cli::GIT_EXE_ENV, exe) };
+    }
+    if let Some(path) = extend_path(
+        std::env::var_os("PATH").as_deref(),
+        &settings.string("MSysGitExtra", ""),
+    ) {
+        // SAFETY: no other thread reads the environment at this point.
+        unsafe { std::env::set_var("PATH", path) };
     }
 }
 
@@ -563,8 +572,43 @@ fn askpass_to_set(current: Option<OsString>, helper: Option<PathBuf>) -> Option<
     }
 }
 
+/// `PATH` with each folder of `extra` appended that is not in it yet
+/// (`CEnvironment::AddToPath`). `None` when nothing changes.
+fn extend_path(current: Option<&std::ffi::OsStr>, extra: &str) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = current
+        .map(|c| std::env::split_paths(c).collect())
+        .unwrap_or_default();
+    let before = dirs.len();
+    for dir in std::env::split_paths(extra) {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if dirs.len() == before {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::extend_path;
+
+    #[test]
+    fn extra_path_is_appended_once() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let cur = std::ffi::OsString::from(format!("/a{sep}/b"));
+        let extra = format!("/c{sep}/a{sep}/c");
+        assert_eq!(
+            extend_path(Some(&cur), &extra),
+            Some(format!("/a{sep}/b{sep}/c").into())
+        );
+        let now = extend_path(Some(&cur), &extra).unwrap();
+        assert_eq!(extend_path(Some(&now), &extra), None);
+        assert_eq!(extend_path(Some(&cur), ""), None);
+        assert_eq!(extend_path(None, "/c"), Some("/c".into()));
+    }
+
     use super::*;
 
     fn needs(name: &str) -> Option<Needs> {

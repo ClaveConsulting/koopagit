@@ -1176,6 +1176,11 @@ impl State {
                 drop(file);
                 open(Some(path))
             }
+            Action::ShowEnvironment => {
+                let path = write_environment(&self.cfg.environment())
+                    .map_err(|e| format!("Could not get environment variables:\n{e}"))?;
+                open(Some(path))
+            }
             Action::RemoteSave => self.save_remote(),
             Action::RemoteRename => self.rename_remote(),
             Action::RemoteRemove => {
@@ -1265,6 +1270,26 @@ impl State {
             }
         }
     }
+}
+
+/// Writes `NAME=value` lines, in the given order, to a read-only temp file
+/// `environment.txt` (`SetMainPage.cpp`, `OnBnClickedButtonShowEnv`).
+fn write_environment(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> std::io::Result<PathBuf> {
+    let (path, mut file) = tempfiles::new_file("environment", ".txt")?;
+    let mut text = String::new();
+    for (k, v) in env {
+        text.push_str(&format!(
+            "{}={}\n",
+            k.to_string_lossy(),
+            v.to_string_lossy()
+        ));
+    }
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    let mut perm = file.metadata()?.permissions();
+    perm.set_readonly(true);
+    drop(file);
+    std::fs::set_permissions(&path, perm)?;
+    Ok(path)
 }
 
 fn kind_code(k: &Kind) -> i32 {
@@ -2013,6 +2038,27 @@ mod tests {
         assert_eq!(st.remote.list, ["mine", "origin"]);
         st.remove_remote("mine").unwrap();
         assert_eq!(st.remote.list, ["origin"]);
+    }
+
+    #[test]
+    fn environment_file_is_sorted_and_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(&dir, false);
+        let env = st.cfg.environment();
+        assert!(env.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1")
+        );
+        let path = write_environment(&env).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("GIT_TERMINAL_PROMPT=0\n"));
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+        let mut p = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(&path, p).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

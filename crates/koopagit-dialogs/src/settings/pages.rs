@@ -57,6 +57,8 @@ pub enum Action {
     EditGlobalConfig,
     EditXdgConfig,
     ViewSystemConfig,
+    /// "Show Environment Variables" (General).
+    ShowEnvironment,
     RemoteSave,
     RemoteRemove,
     RemoteRename,
@@ -504,6 +506,7 @@ fn general(env: &Env) -> Vec<Opt> {
         button("Browse...", Action::BrowseFolder("MSysGit")),
         text("Extra PATH:", "MSysGitExtra", ""),
         note(&format!("Version: {}", env.git_version)),
+        button("Show Environment Variables", Action::ShowEnvironment),
     ]
 }
 
