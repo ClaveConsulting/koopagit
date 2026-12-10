@@ -1380,6 +1380,18 @@ impl FileListMenu {
 
     /// Runs git command lines in a progress window, refreshing the list after.
     fn progress(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
+        self.progress_then(title, commands, post, || {});
+    }
+
+    /// [`Self::progress`], running `on_success` before the refresh when every
+    /// command succeeded.
+    fn progress_then(
+        &self,
+        title: &str,
+        commands: Vec<Vec<String>>,
+        post: Vec<PostAction>,
+        on_success: impl Fn() + 'static,
+    ) {
         let job = ProgressJob {
             end: EndRules::default(),
             prepare: None,
@@ -1390,7 +1402,13 @@ impl FileListMenu {
             close_on_end: CloseOnEnd::IfNoOptions,
         };
         let refresh = self.refresh_later();
-        match crate::progress::start(job, move |_| refresh()) {
+        let done = move |ok: bool| {
+            if ok {
+                on_success();
+            }
+            refresh();
+        };
+        match crate::progress::start(job, done) {
             Ok(d) => keep_alive(d),
             Err(e) => eprintln!("koopagit: {e}"),
         }
@@ -1448,7 +1466,10 @@ impl FileListMenu {
                             A::ResolveMine => listops::resolve_side(false, &rels),
                             _ => fileops::resolve(&rels),
                         };
-                        m.progress("Resolve", cmds, vec![]);
+                        let workdir = m.env.borrow().workdir.clone();
+                        m.progress_then("Resolve", cmds, vec![], move || {
+                            crate::fileops::remove_merge_temp_files(&workdir, &rels);
+                        });
                     },
                 );
             }

@@ -758,9 +758,13 @@ pub fn split_resolve(requested: &[String], unmerged: &[String]) -> (Vec<String>,
     (to_resolve, skipped)
 }
 
-/// Deletes `<file>.BASE/.LOCAL/.REMOTE/.BACKUP` leftovers of merge tools.
-fn remove_merge_temp_files(workdir: &Path, paths: &[String]) {
+/// Deletes merge-tool leftovers of each path: the conflict editor's
+/// `<file>.BASE<ext>`, `.LOCAL<ext>` and `.REMOTE<ext>`
+/// ([`koopagit_core::tools::merge_temp_path`]), and `<file>.BASE`, `.LOCAL`,
+/// `.REMOTE`, `.BACKUP` and `.orig`.
+pub(crate) fn remove_merge_temp_files(workdir: &Path, paths: &[String]) {
     for p in paths {
+        koopagit_core::tools::remove_merge_temp_files(&workdir.join(p));
         for suffix in ["BASE", "LOCAL", "REMOTE", "BACKUP", "orig"] {
             let _ = std::fs::remove_file(workdir.join(format!("{p}.{suffix}")));
         }
@@ -1412,5 +1416,26 @@ mod tests {
         let (to, skipped) = split_resolve(&v(&["dir/x", "dir"]), &unmerged);
         assert_eq!(to, v(&["dir/x", "dir/y"]));
         assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn resolve_cleanup_removes_the_conflict_editor_stage_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let names = [
+            "d/a.txt.BASE.txt",
+            "d/a.txt.LOCAL.txt",
+            "d/a.txt.REMOTE.txt",
+            "d/a.txt.BASE",
+            "d/a.txt.orig",
+        ];
+        for f in names.iter().chain(&["d/a.txt"]) {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        remove_merge_temp_files(dir.path(), &["d/a.txt".to_owned()]);
+        for f in names {
+            assert!(!dir.path().join(f).exists(), "{f}");
+        }
+        assert!(dir.path().join("d/a.txt").exists());
     }
 }
