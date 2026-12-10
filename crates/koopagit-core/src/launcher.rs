@@ -3,6 +3,7 @@
 //! Shell extensions build these command lines; the launcher (`koopagit-proc`)
 //! parses them. Keeping both sides here guarantees they agree.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -30,7 +31,8 @@ pub const PATH_KEYS: &[&str] = &[
 /// A parsed launcher invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Invocation {
-    /// The `/command:` value, lowercased.
+    /// The `/command:` value as given (TortoiseGit compares it case-sensitively
+    /// with its lower-case names); [`Invocation::new`] lower-cases it.
     pub command: String,
     /// Every other `/key:value` (or bare `/key`, stored with an empty value),
     /// except `/path:`. Keys are lowercased like TortoiseGit's `CCmdLineParser`.
@@ -88,6 +90,10 @@ impl Invocation {
     /// Keys are case-insensitive; if a key is repeated the first occurrence wins,
     /// except `/path:` outside Windows, where every occurrence is one more path.
     /// A value that is not valid UTF-8 is accepted only for a [`PATH_KEYS`] key.
+    /// A value that starts with `"` ends at the next lone `"`, and `""` inside it
+    /// is one `"`. On Linux and macOS a [`PATH_KEYS`] key in the `/key value`
+    /// form also takes a value that starts with `/` (an absolute path), unless
+    /// it has the shape `/<name>:`, which is the next key.
     pub fn parse<I, S>(args: I) -> Result<Self>
     where
         I: IntoIterator<Item = S>,
@@ -108,15 +114,15 @@ impl Invocation {
                     String::from_utf8_lossy(arg)
                 )));
             };
-            let (key, value): (&[u8], &[u8]) = match body.iter().position(|&b| b == b':') {
+            let (key, value): (&[u8], Cow<[u8]>) = match body.iter().position(|&b| b == b':') {
                 Some(colon) => (&body[..colon], unquote(&body[colon + 1..])),
                 // `/key value`: the next argument is the value unless it is an option.
                 None => match args.get(i) {
-                    Some(next) if !next.starts_with(b"/") && !next.starts_with(b"-") => {
+                    Some(next) if takes_value(body, next) => {
                         i += 1;
-                        (body, next)
+                        (body, unquote(next))
                     }
-                    _ => (body, b""),
+                    _ => (body, Cow::Borrowed(&b""[..])),
                 },
             };
             let Ok(key) = std::str::from_utf8(key) else {
@@ -133,9 +139,10 @@ impl Invocation {
             }
             let key = key.to_lowercase();
             // SAFETY: `value` is a whole argument or the part of one after its
-            // first ASCII ':' with ASCII quotes removed, all of which are valid
-            // split points of the platform's encoded bytes.
-            let value = unsafe { OsString::from_encoded_bytes_unchecked(value.to_vec()) };
+            // first ASCII ':', with ASCII quotes removed at its ends or out of a
+            // `""` pair (whose other `"` stays between the pieces), so every cut
+            // is at an ASCII byte: a valid split point of the encoded bytes.
+            let value = unsafe { OsString::from_encoded_bytes_unchecked(value.into_owned()) };
             if value.to_str().is_none() && !PATH_KEYS.contains(&key.as_str()) {
                 return Err(Error::InvalidCommandLine(format!(
                     "the value of /{key} is not valid UTF-8"
@@ -150,7 +157,7 @@ impl Invocation {
             }
         }
         match inv.params.remove("command") {
-            Some(c) if !c.is_empty() => inv.command = c.to_string_lossy().to_lowercase(),
+            Some(c) if !c.is_empty() => inv.command = c.to_string_lossy().into_owned(),
             // TortoiseGitProc without /command shows the About dialog.
             _ => inv.command = "about".to_owned(),
         }
@@ -163,7 +170,7 @@ impl Invocation {
             let mut a = OsString::from(format!("/{k}"));
             if !v.is_empty() {
                 a.push(":");
-                a.push(v);
+                a.push(escape_value(v));
             }
             a
         };
@@ -288,10 +295,69 @@ impl CloseOnEnd {
     }
 }
 
-fn unquote(v: &[u8]) -> &[u8] {
-    v.strip_prefix(b"\"")
-        .and_then(|v| v.strip_suffix(b"\""))
-        .unwrap_or(v)
+/// Reads a value as `CCmdLineParser` does: one that starts with `"` runs to the
+/// next `"` not followed by another `"`, with `""` read as one `"` and the bytes
+/// after the closing `"` dropped. Any other value is returned unchanged.
+fn unquote(v: &[u8]) -> Cow<'_, [u8]> {
+    let Some(rest) = v.strip_prefix(b"\"") else {
+        return Cow::Borrowed(v);
+    };
+    let mut out = Vec::with_capacity(rest.len());
+    let mut bytes = rest.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        if b == b'"' && bytes.next_if_eq(&b'"').is_none() {
+            break;
+        }
+        out.push(b);
+    }
+    Cow::Owned(out)
+}
+
+/// `CCmdLineParser::EscapeValue` for a value that starts with `"`: wrapped in
+/// quotes with every `"` doubled, so [`unquote`] gives it back. Other values
+/// are written as they are.
+fn escape_value(v: &OsStr) -> Cow<'_, OsStr> {
+    let bytes = v.as_encoded_bytes();
+    if !bytes.starts_with(b"\"") {
+        return Cow::Borrowed(v);
+    }
+    let mut out = vec![b'"'];
+    for &b in bytes {
+        if b == b'"' {
+            out.push(b'"');
+        }
+        out.push(b);
+    }
+    out.push(b'"');
+    // SAFETY: only ASCII quotes were inserted, between whole encoded characters.
+    Cow::Owned(unsafe { OsString::from_encoded_bytes_unchecked(out) })
+}
+
+/// Whether `next` is the value of the bare key `/key` (the `/key value` form).
+fn takes_value(key: &[u8], next: &[u8]) -> bool {
+    if next.starts_with(b"-") {
+        return false;
+    }
+    if !next.starts_with(b"/") {
+        return true;
+    }
+    // On Linux and macOS an absolute path starts with `/`. A path key is never
+    // a bare switch, so it takes such a value unless it looks like `/<name>:`.
+    cfg!(unix)
+        && std::str::from_utf8(key).is_ok_and(|k| PATH_KEYS.contains(&k.to_lowercase().as_str()))
+        && !looks_like_key(next)
+}
+
+/// `/<name>:<anything>` with a name of one or more ASCII letters or digits.
+fn looks_like_key(arg: &[u8]) -> bool {
+    let Some(body) = arg.strip_prefix(b"/") else {
+        return false;
+    };
+    let name_len = body
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    name_len > 0 && body.get(name_len) == Some(&b':')
 }
 
 /// Writes a pathfile `decode_pathfile` reads: UTF-8 lines on Windows, each
@@ -377,7 +443,7 @@ mod tests {
             "-Amend",
         ])
         .unwrap();
-        assert_eq!(inv.command, "log");
+        assert_eq!(inv.command, "Log");
         assert_eq!(
             inv.paths().unwrap(),
             [PathBuf::from(r"C:\repo\a.txt"), PathBuf::from(r"C:\repo\b")]
@@ -403,6 +469,81 @@ mod tests {
         assert_eq!(inv.close_on_end(), Some(CloseOnEnd::Manual));
         let both = Invocation::parse(["/command:add", "/path:a", "/pathfile:b"]).unwrap();
         assert!(both.paths().is_err());
+    }
+
+    fn parsed(args: &[&str]) -> Invocation {
+        Invocation::parse(args).unwrap()
+    }
+
+    #[test]
+    fn the_command_keeps_its_case() {
+        assert_eq!(parsed(&["/command:Log"]).command, "Log");
+        assert_eq!(parsed(&["/command:log"]).command, "log");
+        assert_eq!(parsed(&["/path:x"]).command, "about");
+        assert_eq!(parsed(&["/command:"]).command, "about");
+    }
+
+    #[test]
+    fn quoted_values() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[r#"/logmsg:"a ""b"" c""#], r#"a "b" c"#),
+            (&["/logmsg", r#""x""#], "x"),
+            (&[r#"/logmsg:"open"#], "open"),
+            (&[r#"/logmsg:"a"tail"#], "a"),
+            (&[r#"/logmsg:x"y"#], r#"x"y"#),
+            (&["/logmsg", r#""say ""hi""""#], r#"say "hi""#),
+            (&[r#"/logmsg:"""#], ""),
+        ];
+        for (args, want) in cases {
+            assert_eq!(parsed(args).get("logmsg"), Some(*want), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn values_with_quotes_round_trip() {
+        for value in [r#""quoted""#, r#"a"b"#, r#"""#, r#""a""b"#] {
+            let inv = Invocation::new("commit").with("logmsg", value);
+            let args = inv.to_args();
+            assert_eq!(Invocation::parse(args.clone()).unwrap(), inv, "{args:?}");
+        }
+        let args = Invocation::new("commit").with("logmsg", r#""q""#).to_args();
+        assert_eq!(args[1], r#"/logmsg:"""q""""#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_key_takes_a_slash_value_on_unix() {
+        let inv = parsed(&["/command:log", "/path", "/home/me/repo"]);
+        assert_eq!(inv.paths().unwrap(), [PathBuf::from("/home/me/repo")]);
+        let inv = parsed(&["/path", "/tmp", "/command:log"]);
+        assert_eq!(inv.paths().unwrap(), [PathBuf::from("/tmp")]);
+        assert_eq!(inv.command, "log");
+        let inv = parsed(&["/path", "/command:log"]);
+        assert_eq!(inv.get("path"), Some(""));
+        assert!(inv.paths().is_err());
+        assert_eq!(inv.command, "log");
+        let inv = parsed(&["/logmsg", "/x"]);
+        assert_eq!(inv.get("logmsg"), Some(""));
+        assert!(inv.has("x"));
+        let inv = parsed(&["/path", "-x"]);
+        assert_eq!(inv.get("path"), Some(""));
+        assert!(inv.has("x"));
+        let inv = parsed(&["/PathFile", "/tmp/list", "/merged", "/r/m"]);
+        assert_eq!(inv.get("pathfile"), Some("/tmp/list"));
+        assert_eq!(inv.get("merged"), Some("/r/m"));
+        let inv = parsed(&["/path", "/a:b"]);
+        assert_eq!(inv.get("path"), Some(""));
+        assert!(inv.has("a"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slash_value_is_the_next_key_on_windows() {
+        let inv = parsed(&["/path", r"C:\r"]);
+        assert_eq!(inv.get("path"), Some(r"C:\r"));
+        let inv = parsed(&["/path", "/x"]);
+        assert_eq!(inv.get("path"), Some(""));
+        assert!(inv.has("x"));
     }
 
     #[test]
