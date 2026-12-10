@@ -1304,11 +1304,11 @@ fn status_actions(a: koopagit_core::status::Action) -> u8 {
     use koopagit_core::status::Action as A;
     match a {
         A::Added | A::Copied => Actions::ADDED,
-        A::Modified => Actions::MODIFIED,
+        A::Modified | A::Merged => Actions::MODIFIED,
         A::Deleted | A::Missing => Actions::DELETED,
         A::Renamed => Actions::RENAMED,
         A::Unmerged => Actions::CONFLICTED,
-        A::Unversioned | A::Ignored => 0,
+        A::Unversioned | A::Ignored | A::AssumeValid | A::SkipWorktree => 0,
     }
 }
 
@@ -4168,6 +4168,9 @@ mod tests {
             repo_state: RepoState::default(),
             highlight: None,
             shift: false,
+            bugtraq: None,
+            upstreams: Upstreams::new(),
+            single_remote: None,
         }
     }
 

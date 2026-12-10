@@ -104,6 +104,11 @@ fn unrelated_paths_and_unversioned_files() {
     d.set_whole_project(false);
     d.invoke_view_files_changed();
     wait_files(&d, &[("docs/a.md", 3), ("top.txt", 7)]);
+    // A header sort keeps the unrelated path gray (Path, twice: descending).
+    let bridge = d.global::<koopagit_dialogs::FileListBridge>();
+    bridge.invoke_header_clicked(1, 0);
+    bridge.invoke_header_clicked(1, 0);
+    wait_files(&d, &[("top.txt", 7), ("docs/a.md", 3)]);
     d.hide().unwrap();
     drop(d);
 
