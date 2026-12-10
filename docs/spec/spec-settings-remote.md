@@ -625,7 +625,7 @@ Pull button behaviour (`TP/SyncDlg.cpp:137-512`):
 - **Pull (0)**: remoteBranch is cleared if it equals the configured tracking branch for the named remote.
   `git.exe pull -v --progress[ --force] -- <Quote(url)> [<Quote(remoteBranch)>]` (`TP/SyncDlg.cpp:390`)
 - **Fetch (1) / Fetch&Rebase (2) / Fetch all refs (3)**: refspec = empty for entry 3; = `<remoteBranch>` for URL or empty branch; else `<rb>:remotes/<url>/<rb>` if that tracking ref exists, else `<rb>`.
-  `git.exe fetch --progress[ -v if FetchVerbose][ --force] -- <Quote(url)> [<Quote(refspec)>]` (`TP/SyncDlg.cpp:457`). After entry 2 (or pull.rebase), FetchComplete does the same unchanged/FF checks and `merge --ff-only` / Rebase dialog flow as 2.3 (`TP/SyncDlg.cpp:582-676`).
+  `git.exe fetch --progress[ -v if FetchVerbose][ --force] -- <Quote(url)> [<Quote(refspec)>]` (`TP/SyncDlg.cpp:457`). After entry 2, FetchComplete asks the unchanged question (`OpenRebaseRemoteBranchUnchanged`; the upstream's hash is unchanged and was known before the fetch, HEAD is not compared; No shows the In Commits) and the fast-forward question (`OpenRebaseRemoteBranchFastForwards`, Merge runs `merge --ff-only`). It has no up-to-date question. The Rebase dialog opens without autostart. With pull.rebase it opens the Rebase dialog at once, with autostart and Preserve merges for `merges`; an empty Remote Branch is refused first (`TP/SyncDlg.cpp:582-676`).
 - **Remote Update (4)**: `git.exe remote update` (Pageant for all remotes).
 - **Clean up stale (5)**: `git.exe remote prune -- <Quote(url)>`.
 - **Compare tags (6)**: no git process; fills tag comparison list via ls-remote equivalent.

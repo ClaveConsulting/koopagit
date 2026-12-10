@@ -97,7 +97,7 @@ pub fn pre_push_or_ask(workdir: &Path) -> bool {
         Err(e) => {
             msgbox::ask(
                 "KoopaGit",
-                &format!("Hook script failed\n{e}"),
+                &pre_push_failed_text(&e),
                 &["Abort", "Proceed anyway"],
             ) == Some(1)
         }
@@ -119,14 +119,24 @@ pub fn pre_rebase(workdir: &Path, upstream: &str, branch: &str) -> Result<(), St
 
 /// post-push; failures are reported.
 pub fn post_push(workdir: &Path) {
+    if let Err(e) = post_push_result(workdir) {
+        msgbox::error("KoopaGit", &e);
+    }
+}
+
+/// post-push; `Err` is the error text to show.
+pub fn post_push_result(workdir: &Path) -> Result<(), String> {
     let Some(h) = find(HookType::PostPush, workdir) else {
-        return;
+        return Ok(());
     };
     match hooks::run(&h, workdir, HookArgs::Push { error: "" }) {
-        Ok(r) if r.exit_code != 0 => {
-            msgbox::error("KoopaGit", &report(h.kind, r.exit_code, &r.error))
-        }
-        Err(e) => msgbox::error("KoopaGit", &e.to_string()),
-        _ => {}
+        Ok(r) if r.exit_code != 0 => Err(report(h.kind, r.exit_code, &r.error)),
+        Err(e) => Err(e.to_string()),
+        _ => Ok(()),
     }
+}
+
+/// The question `pre_push_or_ask` asks when the pre-push hook failed.
+pub fn pre_push_failed_text(error: &str) -> String {
+    format!("Hook script failed\n{error}")
 }
