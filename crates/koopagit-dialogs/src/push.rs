@@ -566,6 +566,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Snapshot) {
             recurse_submodules: recurse(d.get_recurse_submodules()),
             configured_recurse_submodules: recurse(snap.configured_recurse),
             push_option: d.get_push_option().trim().to_owned(),
+            show_revision_number: false,
         };
         commands_list.extend(commands::push(&o));
     }
