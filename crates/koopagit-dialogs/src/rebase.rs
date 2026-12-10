@@ -494,6 +494,17 @@ fn failed_reply(output: &str, action: RebaseAction, auto_skip: bool) -> FailedRe
     }
 }
 
+/// Adds "Skipped <short hash> (do the same for the rest)." to the sequencer's
+/// log, which the output tab is rebuilt from on every update. Returns the line.
+fn note_auto_skip(seq: &mut Sequencer, id: &str) -> String {
+    let line = format!(
+        "Skipped {} (do the same for the rest).",
+        &id[..id.len().min(8)]
+    );
+    seq.log.push(line.clone());
+    line
+}
+
 /// IDS_CHERRYPICK_MERGECOMMIT for the merge commit `id`.
 fn parent_question(id: &str, subject: &str) -> String {
     format!("\"{id}\" - \"{subject}\"\nis a merge commit.\nWhich parent do you want to pick?")
@@ -1145,15 +1156,15 @@ impl Ui {
                 }
             }
             FailedReply::AutoSkip => {
+                let line = self
+                    .state
+                    .borrow_mut()
+                    .seq
+                    .as_mut()
+                    .map(|seq| note_auto_skip(seq, &id))
+                    .unwrap_or_default();
                 if let Some(d) = self.dlg() {
-                    let short = &id[..id.len().min(8)];
-                    d.set_output_text(
-                        format!(
-                            "{}\nSkipped {short} (do the same for the rest).",
-                            d.get_output_text()
-                        )
-                        .into(),
-                    );
+                    d.set_output_text(format!("{}\n{line}", d.get_output_text()).into());
                 }
                 self.run_job(Job::Skip);
             }
@@ -2556,6 +2567,17 @@ mod tests {
             "changed\n"
         );
         assert_eq!(git.run(["stash", "list"]).unwrap().trim(), "");
+    }
+
+    #[test]
+    fn auto_skip_note_stays_in_the_log() {
+        let (_dir, repo) = topic_repo(false);
+        let mut seq = Sequencer::start(&repo, topic_plan(&repo)).unwrap();
+        let id = "0123456789abcdef";
+        let line = note_auto_skip(&mut seq, id);
+        assert_eq!(line, "Skipped 01234567 (do the same for the rest).");
+        assert_eq!(seq.log.last(), Some(&line));
+        seq.abort(&repo).unwrap();
     }
 
     #[test]
