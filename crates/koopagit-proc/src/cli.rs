@@ -638,6 +638,17 @@ const SPECS: &[Spec] = &[
             value("upstream", "upstream", "REV", "Upstream to rebase onto"),
             switch("force", "force", "Turn on Force"),
             switch("cherrypick", "cherry-pick", "Cherry-pick commits instead"),
+            switch(
+                "afterfetch",
+                "after-fetch",
+                "Offer the after-fetch post buttons when done",
+            ),
+            switch("autostart", "auto-start", "Start the rebase at once"),
+            switch(
+                "preservemerges",
+                "preserve-merges",
+                "Turn on Preserve merges",
+            ),
             value(
                 "revs",
                 "revs",

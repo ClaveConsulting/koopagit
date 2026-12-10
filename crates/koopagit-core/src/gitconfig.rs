@@ -64,6 +64,11 @@ impl ConfigMap {
         self.values.get(&canonical_key(key)?).map(String::as_str)
     }
 
+    /// Every `(key, value)`, in no order; keys as `git config --list` prints them.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
     /// The trimmed value, or `None` when it is missing or empty.
     pub fn non_empty(&self, key: &str) -> Option<String> {
         self.get(key)

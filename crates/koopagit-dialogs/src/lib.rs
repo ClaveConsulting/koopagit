@@ -5,6 +5,7 @@
 pub use koopagit_ui::*;
 
 pub mod about;
+pub mod afterfetch;
 pub mod applypatch;
 pub mod askpass;
 pub mod clone;

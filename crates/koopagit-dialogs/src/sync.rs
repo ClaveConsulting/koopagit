@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use koopagit_core::Repo;
+use koopagit_core::afterfetch::{Checks, PullRebase, Step};
 use koopagit_core::extras::{ChangedFile, DiffOptions};
 use koopagit_core::launcher::Invocation;
 use koopagit_core::log::{LogEntry, LogOptions};
@@ -43,11 +44,42 @@ type Answer = Box<dyn Fn(i32)>;
 /// `done`, `refresh`, and the dialog state whose `job` the end clears.
 type OnDone = (Box<dyn Fn(bool)>, Rc<dyn Fn()>, Rc<RefCell<State>>);
 
+type AfterWork = Box<dyn FnOnce(Box<dyn std::any::Any + Send>)>;
+
 thread_local! {
     /// Completion handler of the running command (one at a time; the buttons
     /// are disabled while `running`).
     static ON_DONE: RefCell<Option<OnDone>> = const { RefCell::new(None) };
+    /// What runs on the UI thread after a [`on_worker`] job, by job id.
+    static AFTER_WORK: RefCell<std::collections::HashMap<u64, AfterWork>> =
+        RefCell::new(std::collections::HashMap::new());
 }
+
+/// Runs `work` on a worker thread, then `then` with its result on the UI thread.
+fn on_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(T) + 'static,
+) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let then: AfterWork = Box::new(move |v| {
+        if let Ok(v) = v.downcast::<T>() {
+            then(*v);
+        }
+    });
+    AFTER_WORK.with(|m| m.borrow_mut().insert(id, then));
+    std::thread::spawn(move || {
+        let v = work();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(f) = AFTER_WORK.with(|m| m.borrow_mut().remove(&id)) {
+                f(Box::new(v));
+            }
+        });
+    });
+}
+
+/// The In Commits tab.
+const IN_COMMITS_TAB: i32 = 1;
 
 struct State {
     settings: Settings,
@@ -950,6 +982,7 @@ impl Controller {
         };
         let mut o = options(&d, &repo);
         let mut kind = SyncPull::ALL[d.get_pull_choice().clamp(0, 5) as usize];
+        let mut pull_cfg = PullRebase::Off;
         if o.url.is_empty() {
             self.error("Remote URL must not be empty.");
             return;
@@ -983,10 +1016,15 @@ impl Controller {
                     return;
                 }
             }
-            let rebase_cfg = repo
-                .config_get(&format!("branch.{current}.rebase"))
-                .or_else(|| repo.config_get("pull.rebase"));
-            if matches!(rebase_cfg.as_deref(), Some("true" | "merges")) {
+            pull_cfg = crate::pullfetch::configured_pull_rebase(
+                &repo,
+                (!current.is_empty()).then_some(current.as_str()),
+            );
+            if pull_cfg != PullRebase::Off {
+                if o.remote_branch.is_empty() {
+                    self.error("You asked to pull, but did not specify a remote branch.");
+                    return;
+                }
                 kind = SyncPull::FetchRebase;
             } else if o.is_named_remote
                 && repo
@@ -1002,19 +1040,50 @@ impl Controller {
         } else {
             "FETCH_HEAD".to_owned()
         };
-        let workdir = self.workdir.clone();
+        // `m_oldRemoteHash`: read when the fetch writes the tracking ref.
+        let old_hash = (kind == SyncPull::FetchRebase
+            && o.is_named_remote
+            && !o.remote_branch.is_empty()
+            && o.tracking_ref_exists)
+            .then(|| repo.resolve_commit(&upstream))
+            .flatten();
+        let configured = pull_cfg != PullRebase::Off;
+        let after = crate::afterfetch::AfterFetch {
+            workdir: self.workdir.clone(),
+            upstream: Some(upstream),
+            old_hash,
+            checks: if configured {
+                Checks::None
+            } else {
+                Checks::Sync
+            },
+            autostart: configured,
+            preserve_merges: pull_cfg == PullRebase::Merges,
+        };
+        let me = self.clone();
         self.run_git(
             vec![args],
             Box::new(move |ok| {
                 if ok && kind == SyncPull::FetchRebase {
-                    spawn_launcher(
-                        &Invocation::new("rebase")
-                            .with_paths([workdir.clone()])
-                            .with("upstream", upstream.clone()),
-                    );
+                    let me = me.clone();
+                    crate::afterfetch::run(after.clone(), move |step| me.after_fetch_end(step));
                 }
             }),
         );
+    }
+
+    /// `FetchComplete` after the questions: No to "unchanged" shows the In
+    /// Commits; a merge refreshes once its git has ended.
+    fn after_fetch_end(&self, step: Step) {
+        match step {
+            Step::ShowIncoming => {
+                if let Some(d) = self.weak.upgrade() {
+                    d.set_current_tab(IN_COMMITS_TAB);
+                }
+            }
+            Step::Merge => (self.refresh)(),
+            _ => {}
+        }
     }
 
     fn push(self: &Rc<Self>, tracking_answered: bool) {
@@ -1034,7 +1103,60 @@ impl Controller {
                 return;
             }
         }
-        self.run_git(vec![sync_push(&o, tags)], Box::new(|_| {}));
+        self.push_with_hooks(sync_push(&o, tags));
+    }
+
+    /// The pre-push hook on a worker, then the push; Abort (the default) or
+    /// a closed box stops when the hook failed.
+    fn push_with_hooks(self: &Rc<Self>, args: Vec<String>) {
+        let Some(d) = self.weak.upgrade() else { return };
+        d.set_running(true);
+        d.set_aborting(false);
+        let me = self.clone();
+        let workdir = self.workdir.clone();
+        on_worker(
+            move || crate::hookrun::pre_push(&workdir),
+            move |result| {
+                let Some(d) = me.weak.upgrade() else { return };
+                match result {
+                    Ok(()) => me.push_now(args),
+                    Err(e) => {
+                        d.set_running(false);
+                        let me = me.clone();
+                        crate::msgbox::ask_async_default(
+                            "KoopaGit",
+                            &crate::hookrun::pre_push_failed_text(&e),
+                            &["Abort", "Proceed anyway"],
+                            0,
+                            move |answer| {
+                                if answer == Some(1) {
+                                    me.push_now(args);
+                                }
+                            },
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// The push, then the post-push hook on a worker, with or without success.
+    fn push_now(self: &Rc<Self>, args: Vec<String>) {
+        let workdir = self.workdir.clone();
+        self.run_git(
+            vec![args],
+            Box::new(move |_| {
+                let workdir = workdir.clone();
+                on_worker(
+                    move || crate::hookrun::post_push_result(&workdir),
+                    |result| {
+                        if let Err(e) = result {
+                            crate::msgbox::ask_async("KoopaGit", &e, &["OK"], |_| {});
+                        }
+                    },
+                );
+            }),
+        );
     }
 
     /// Runs git commands, streaming into the Log tab; `done` runs on the UI

@@ -1,4 +1,5 @@
-//! `/command:rebase [/upstream:<ref>] [/force]` and the cherry-pick mode
+//! `/command:rebase [/upstream:<ref>] [/force] [/afterfetch] [/autostart]
+//! [/preservemerges]` and the cherry-pick mode
 //! `/command:rebase /cherrypick /revs:<sha>,<sha>,...` (oldest first) —
 //! `CRebaseDlg`.
 //!
@@ -620,6 +621,10 @@ struct State {
     /// An abort is under way: the flag is set, or an Abort job runs.
     aborting: bool,
     settings: Settings,
+    /// `/afterfetch`: opened by `RebaseAfterFetch`, with its post buttons.
+    after_fetch: Option<Invocation>,
+    /// `/autostart`: Start is pressed once when the first list has loaded.
+    autostart: bool,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -656,6 +661,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_branches(string_model(&branches));
     dlg.set_upstreams(string_model(&upstreams));
     dlg.set_force(inv.has("force"));
+    dlg.set_preserve_merges(!cherry_pick && inv.has("preservemerges"));
     dlg.set_add_cherry_picked_from(ctx.settings.bool(ADD_CHERRY_PICKED_FROM, false));
     dlg.set_continue_text(if cherry_pick { "Start" } else { "Start Rebase" }.into());
     dlg.set_branch_index(
@@ -713,6 +719,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         abort_flag: Arc::new(AtomicBool::new(false)),
         aborting: false,
         settings: ctx.settings.clone(),
+        after_fetch: (!cherry_pick && inv.has("afterfetch"))
+            .then(|| again_invocation(&inv, repo.workdir())),
+        autostart: !cherry_pick && inv.has("autostart"),
     }));
     let sel = Rc::new(ListSel::default());
     let model = Rc::new(VecModel::<RebaseRow>::default());
@@ -1016,6 +1025,10 @@ impl Ui {
         self.sel.reset(n, false);
         self.paint();
         self.onto_changed();
+        let autostart = std::mem::take(&mut self.state.borrow_mut().autostart);
+        if autostart && self.dlg().is_some_and(|d| d.get_continue_enabled()) {
+            self.start(false);
+        }
     }
 
     /// The Onto check box or text changed: only the status line follows.
@@ -1577,7 +1590,9 @@ impl Ui {
         d.set_status_text(text.into());
         match stashed {
             Stashed::Auto => {
-                self.stash_pop();
+                if self.stash_pop() {
+                    self.finished_notice();
+                }
             }
             Stashed::Asked => self.notice(
                 Pending::PopAfter,
@@ -1585,8 +1600,21 @@ impl Ui {
                 &["Yes", "No"],
                 false,
             ),
-            Stashed::No => self.notice(Pending::Finished, text, &["Show Log", "Push"], false),
+            Stashed::No => self.finished_notice(),
         }
+    }
+
+    /// The finished notice with its post buttons, after any stash step; a
+    /// failed stash pop shows its error instead.
+    fn finished_notice(&self) {
+        let Some(d) = self.dlg() else { return };
+        let after_fetch = self.state.borrow().after_fetch.is_some();
+        self.notice(
+            Pending::Finished,
+            &d.get_status_text(),
+            finished_buttons(after_fetch),
+            false,
+        )
     }
 
     /// Pops the held stash. On failure the error is shown, and the stash stays
@@ -1666,6 +1694,43 @@ impl Ui {
         }
     }
 
+    /// "Send Mail..." after a rebase after fetch: `git format-patch` of the
+    /// rebased commits into the work tree, then Send Mail with the files.
+    fn send_mail(&self) {
+        let Some((branch, upstream)) = self.selection() else {
+            return;
+        };
+        let workdir = self.state.borrow().workdir.clone();
+        let git = Git::new(&workdir);
+        let result = git
+            .run(format_patch_args(&workdir, &upstream, &branch))
+            .map_err(|e| e.to_string())
+            .and_then(|out| {
+                let mut files: Vec<PathBuf> =
+                    koopagit_core::misccmds::format_patch_files(&out, &workdir)
+                        .into_iter()
+                        .filter(|p| p.is_file())
+                        .collect();
+                files.push(workdir.clone());
+                let (pathfile, mut f) = koopagit_core::tempfiles::new_file("sendmail", ".txt")
+                    .map_err(|e| e.to_string())?;
+                std::io::Write::write_all(
+                    &mut f,
+                    &koopagit_core::launcher::encode_pathfile(&files),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(pathfile)
+            });
+        match result {
+            Ok(pathfile) => spawn_launcher(
+                &Invocation::new("sendmail")
+                    .with("pathfile", pathfile.as_os_str())
+                    .with_switch("deletepathfile"),
+            ),
+            Err(e) => self.notice(Pending::None, &e, &[], true),
+        }
+    }
+
     fn hide(&self) {
         if let Some(d) = self.dlg() {
             let _ = d.hide();
@@ -1690,9 +1755,14 @@ impl Ui {
                 self.start(false);
             }
             (Pending::PopAfter, 0) => {
-                self.stash_pop();
+                if self.stash_pop() {
+                    self.finished_notice();
+                }
             }
-            (Pending::PopAfter, 1) => self.state.borrow_mut().stashed = Stashed::No,
+            (Pending::PopAfter, 1) => {
+                self.state.borrow_mut().stashed = Stashed::No;
+                self.finished_notice();
+            }
             (Pending::PopOnClose, 0) => {
                 if self.stash_pop() {
                     self.hide();
@@ -1705,6 +1775,14 @@ impl Ui {
             }
             (Pending::Finished, 0) => spawn_launcher(&self.launch("log")),
             (Pending::Finished, 1) => spawn_launcher(&self.launch("push")),
+            (Pending::Finished, 2) => self.send_mail(),
+            (Pending::Finished, 3) => {
+                let again = self.state.borrow().after_fetch.clone();
+                if let Some(inv) = again {
+                    spawn_launcher(&inv);
+                    self.hide();
+                }
+            }
             (Pending::Conflict, 0) => spawn_launcher(&self.launch("resolve")),
             (Pending::Conflict, 1) => spawn_launcher(&self.launch("repostatus")),
             (Pending::ConfirmAbort, 0) => self.confirm_abort(),
@@ -1714,6 +1792,43 @@ impl Ui {
             _ => {}
         }
     }
+}
+
+/// The finished notice's buttons: `RebaseAfterFetch`'s post buttons
+/// (IDS_MENULOG, IDS_MENUPUSH, IDS_MENUDESSENDMAIL, IDS_MENUREBASE) after a
+/// fetch, else "Show Log" and "Push".
+fn finished_buttons(after_fetch: bool) -> &'static [&'static str] {
+    if after_fetch {
+        &["Show log", "Push...", "Send Mail...", "Rebase..."]
+    } else {
+        &["Show Log", "Push"]
+    }
+}
+
+/// `git.exe format-patch -o <workdir> --end-of-options <upstream>..<branch>`.
+fn format_patch_args(workdir: &Path, upstream: &str, branch: &str) -> Vec<String> {
+    vec![
+        "format-patch".into(),
+        "-o".into(),
+        workdir.to_string_lossy().into_owned(),
+        "--end-of-options".into(),
+        format!("{upstream}..{branch}"),
+    ]
+}
+
+/// "Rebase..." after a rebase after fetch: the same dialog again, with the
+/// same upstream and switches.
+fn again_invocation(inv: &Invocation, workdir: &Path) -> Invocation {
+    let mut again = Invocation::new("rebase").with_paths([workdir.to_owned()]);
+    if let Some(u) = inv.get("upstream") {
+        again = again.with("upstream", u);
+    }
+    for switch in ["afterfetch", "autostart", "preservemerges"] {
+        if inv.has(switch) {
+            again = again.with_switch(switch);
+        }
+    }
+    again
 }
 
 /// What a worker thread sends to the UI thread.
@@ -2199,6 +2314,33 @@ mod tests {
             "Aborting failed: boom\n\
              The repository is still in the middle of the cherry-pick. HEAD is at abc1234."
         );
+    }
+
+    #[test]
+    fn after_fetch_post_buttons() {
+        assert_eq!(
+            finished_buttons(true),
+            ["Show log", "Push...", "Send Mail...", "Rebase..."]
+        );
+        assert_eq!(finished_buttons(false), ["Show Log", "Push"]);
+        assert_eq!(
+            format_patch_args(Path::new("/w"), "remotes/origin/main", "topic"),
+            [
+                "format-patch",
+                "-o",
+                "/w",
+                "--end-of-options",
+                "remotes/origin/main..topic"
+            ]
+        );
+        let inv = Invocation::new("rebase")
+            .with_paths([PathBuf::from("/w")])
+            .with("upstream", "FETCH_HEAD")
+            .with_switch("afterfetch")
+            .with_switch("autostart");
+        let again = again_invocation(&inv, Path::new("/w"));
+        assert_eq!(again.to_args(), inv.to_args());
+        assert!(!again.has("preservemerges"));
     }
 
     #[test]

@@ -48,7 +48,37 @@ pub fn show(
     rev: &str,
     on_done: impl Fn(bool) + 'static,
 ) -> Result<(), slint::PlatformError> {
+    show_inner(workdir, rev, None, on_done)
+}
+
+/// [`show`] with `kind` selected (`CAppUtils::GitReset(rev, type)`).
+pub fn show_with_type(
+    workdir: PathBuf,
+    rev: &str,
+    kind: ResetType,
+    on_done: impl Fn(bool) + 'static,
+) -> Result<(), slint::PlatformError> {
+    show_inner(workdir, rev, Some(kind), on_done)
+}
+
+fn type_index(kind: ResetType) -> i32 {
+    match kind {
+        ResetType::Soft => 0,
+        ResetType::Hard => 2,
+        _ => 1,
+    }
+}
+
+fn show_inner(
+    workdir: PathBuf,
+    rev: &str,
+    kind: Option<ResetType>,
+    on_done: impl Fn(bool) + 'static,
+) -> Result<(), slint::PlatformError> {
     let dlg = ResetDialog::new()?;
+    if let Some(kind) = kind {
+        dlg.set_reset_type(type_index(kind));
+    }
     let repo = Repo::discover(&workdir).ok();
     let branch = repo
         .as_ref()

@@ -4,6 +4,7 @@
 //! shell out to the `git` CLI (see [`git_cli`]) with the same arguments
 //! TortoiseGit builds; read-only queries (discovery, status, log) use `gix`.
 
+pub mod afterfetch;
 pub mod blame;
 pub mod commands;
 pub mod commit;

@@ -163,38 +163,122 @@ pub fn ask_async_default(
     default: usize,
     on_answer: impl FnOnce(Option<usize>) + 'static,
 ) {
+    ask_async_with_check(title, text, buttons, default, None, move |a, _| {
+        on_answer(a)
+    });
+}
+
+/// The non-blocking [`ask_with_check`]: `on_answer` receives the clicked
+/// button (`None` if closed) and the check box state.
+pub fn ask_async_with_check(
+    title: &str,
+    text: &str,
+    buttons: &[&str],
+    default: usize,
+    check: Option<&str>,
+    on_answer: impl FnOnce(Option<usize>, bool) + 'static,
+) {
     let Ok(dlg) = MessageBox::new() else {
-        on_answer(None);
+        on_answer(None, false);
         return;
     };
     crate::window::apply_theme(&dlg);
     configure(&dlg, title, text, buttons, default);
+    dlg.set_check_text(check.unwrap_or_default().into());
+    type OnAnswer = Box<dyn FnOnce(Option<usize>, bool)>;
     let answer = std::rc::Rc::new(std::cell::RefCell::new(Some(
-        Box::new(on_answer) as Box<dyn FnOnce(Option<usize>)>
+        Box::new(on_answer) as OnAnswer
     )));
     {
         let answer = answer.clone();
         let weak = dlg.as_weak();
         dlg.on_clicked(move |i| {
-            if let Some(d) = weak.upgrade() {
+            let checked = weak.upgrade().is_some_and(|d| {
                 let _ = d.hide();
-            }
+                d.get_checked()
+            });
             if let Some(f) = answer.borrow_mut().take() {
-                f(Some(i as usize));
+                f(Some(i as usize), checked);
             }
         });
     }
     {
         let answer = answer.clone();
+        let weak = dlg.as_weak();
         dlg.window().on_close_requested(move || {
+            let checked = weak.upgrade().is_some_and(|d| d.get_checked());
             if let Some(f) = answer.borrow_mut().take() {
-                f(None);
+                f(None, checked);
             }
             slint::CloseRequestResponse::HideWindow
         });
     }
     if dlg.show().is_ok() {
         crate::keep_alive(dlg);
+    }
+}
+
+/// The check box of a remembered question (`IDS_MSGBOX_DONOTSHOWAGAIN`).
+pub const DONT_SHOW_AGAIN: &str = "Don't show this message again";
+
+/// A question whose answer `CMessageBox::ShowCheck` can remember.
+pub struct Remembered<'a> {
+    /// Root-level settings key the answer is stored under.
+    pub key: &'a str,
+    pub text: &'a str,
+    pub buttons: &'a [&'a str],
+    /// The value stored for each button (`IDYES` 6 / `IDNO` 7, `IDOK` 1, or 1 to 3).
+    pub values: &'a [u32],
+    pub default: usize,
+}
+
+/// The button a stored `value` stands for; 0 (or an unknown value) is none.
+pub fn remembered_button(values: &[u32], value: u32) -> Option<usize> {
+    if value == 0 {
+        return None;
+    }
+    values.iter().position(|v| *v == value)
+}
+
+/// The value to store for `button` when the box was ticked.
+pub fn value_to_store(values: &[u32], button: Option<usize>, checked: bool) -> Option<u32> {
+    if !checked {
+        return None;
+    }
+    values.get(button?).copied()
+}
+
+/// Asks `q` without blocking, unless an answer is stored under its key: then
+/// `on_answer` gets that button at once. A ticked box stores the answer.
+pub fn ask_remembered(q: Remembered<'_>, on_answer: impl FnOnce(Option<usize>) + 'static) {
+    let settings = koopagit_core::settings::Settings::load_default();
+    if let Some(i) = remembered_button(q.values, settings.dword(q.key, 0)) {
+        on_answer(Some(i));
+        return;
+    }
+    let key = q.key.to_owned();
+    let values = q.values.to_vec();
+    ask_async_with_check(
+        "KoopaGit",
+        q.text,
+        q.buttons,
+        q.default,
+        Some(DONT_SHOW_AGAIN),
+        move |button, checked| {
+            if let Some(v) = value_to_store(&values, button, checked) {
+                store_answer(&key, v);
+            }
+            on_answer(button);
+        },
+    );
+}
+
+/// Writes one root-level answer to the settings file.
+pub fn store_answer(key: &str, value: u32) {
+    let mut settings = koopagit_core::settings::Settings::load_default();
+    settings.set(key, value);
+    if let Err(e) = settings.save_where(|k| k == key) {
+        eprintln!("koopagit: {e}");
     }
 }
 
@@ -221,5 +305,19 @@ mod tests {
         assert_eq!(cancel_index(&labels(&["Merge", "Rebase", "Abort"])), 2);
         assert_eq!(cancel_index(&labels(&["OK"])), 0);
         assert_eq!(cancel_index(&labels(&["Commit", "Push"])), -1);
+    }
+
+    #[test]
+    fn remembered_values() {
+        let yes_no = [6, 7];
+        assert_eq!(remembered_button(&yes_no, 6), Some(0));
+        assert_eq!(remembered_button(&yes_no, 7), Some(1));
+        assert_eq!(remembered_button(&yes_no, 0), None);
+        assert_eq!(remembered_button(&yes_no, 1), None);
+        assert_eq!(remembered_button(&[1, 2, 3], 3), Some(2));
+        assert_eq!(value_to_store(&yes_no, Some(1), true), Some(7));
+        assert_eq!(value_to_store(&yes_no, Some(0), false), None);
+        assert_eq!(value_to_store(&yes_no, None, true), None);
+        assert_eq!(value_to_store(&[1], Some(0), true), Some(1));
     }
 }

@@ -486,7 +486,7 @@ Entry: `CAppUtils::Push` (`TP/AppUtils.cpp:2913-2924`) -> `CPushDlg` -> `CAppUti
 | Ref | `&Remote:` | editable combo (remote branch name) | history `History\RemoteBranch\<WD>` value `branch`; plus `branch.<local>.pushbranch` or tracked branch (`GetRemotePushBranch`) (`TP/PushDlg.cpp:329-331`) |
 | Ref | `...` | button | opens remote-ref browser |
 | Destination | `Re&mote:` (radio, default selected) + dropdown list of remotes + `Mana&ge` button | | selection: `branch.<local>.pushremote` / tracked remote; else reg `History\PushRemote\<WD>`; if only one remote -> it; "- all -" selected if reg `TortoiseProc\Push\<WD>\AllRemotes` or last saved remote was "- all -" (`TP/PushDlg.cpp:218-333`) |
-| Destination | `Arbitrary &URL:` (radio) + URL combo | | disabled until radio chosen; history `History\PushURLS\<WD>` value `url`; when chosen it prefills from clipboard if it contains a `git push` link |
+| Destination | `Arbitrary &URL:` (radio) + URL combo | | disabled until radio chosen; history `History\PushURLS\<WD>` value `url`; when chosen it prefills from clipboard if it contains a `git pull` or `git fetch` link (`TP/PushDlg.cpp:371-373`) |
 | Options | `Force &with lease` | checkbox | FALSE; disabled when Force or Include Tags checked (`TP/PushDlg.cpp:604-621`) |
 | Options | `&Force` | checkbox | FALSE; disabled when Force with lease checked |
 | Options | `Include &Tags` | checkbox | FALSE; disabled when Force with lease checked |
@@ -502,7 +502,7 @@ Mutual exclusion (`TP/PushDlg.cpp:336-356, 623-638`): "Set upstream" and the two
 
 OK validation (`TP/PushDlg.cpp:406-499`):
 - Remote radio with empty remote -> error `IDS_PROC_GITCONFIG_REMOTEEMPTY`. `AllRemotes = (sel==0 && count>1)`.
-- Push all branches -> confirm "Do you really want to push all local branches?" (RC:5175, don't-ask-again key `PushAllBranches`, default No).
+- Push all branches -> confirm "Do you really want to push all local branches?" (RC:5175, don't-ask-again key `PushAllBranches`, default No). A ticked box stores `IDYES` (6) even on No, so from then on all branches are pushed without asking (`TP/PushDlg.cpp:423-431`).
 - Both Local and Remote empty -> Yes/No "The local branch name and the remote branch name are empty.\nContinue?" (RC:3839).
 - Local empty, Remote set -> Yes/No "The local branch/tag name is empty. This results in a remote removal.\nContinue?" (RC:3838).
 - Remote branch name invalid -> error `IDS_B_T_INVALID`; local name ambiguous (branch and tag) -> `IDS_B_T_NOT_UNIQUE`.
@@ -625,7 +625,7 @@ Pull button behaviour (`TP/SyncDlg.cpp:137-512`):
 - **Pull (0)**: remoteBranch is cleared if it equals the configured tracking branch for the named remote.
   `git.exe pull -v --progress[ --force] -- <Quote(url)> [<Quote(remoteBranch)>]` (`TP/SyncDlg.cpp:390`)
 - **Fetch (1) / Fetch&Rebase (2) / Fetch all refs (3)**: refspec = empty for entry 3; = `<remoteBranch>` for URL or empty branch; else `<rb>:remotes/<url>/<rb>` if that tracking ref exists, else `<rb>`.
-  `git.exe fetch --progress[ -v if FetchVerbose][ --force] -- <Quote(url)> [<Quote(refspec)>]` (`TP/SyncDlg.cpp:457`). After entry 2 (or pull.rebase), FetchComplete does the same unchanged/FF checks and `merge --ff-only` / Rebase dialog flow as 2.3 (`TP/SyncDlg.cpp:582-676`).
+  `git.exe fetch --progress[ -v if FetchVerbose][ --force] -- <Quote(url)> [<Quote(refspec)>]` (`TP/SyncDlg.cpp:457`). After entry 2, FetchComplete asks the unchanged question (`OpenRebaseRemoteBranchUnchanged`; the upstream's hash is unchanged and was known before the fetch, HEAD is not compared; No shows the In Commits) and the fast-forward question (`OpenRebaseRemoteBranchFastForwards`, Merge runs `merge --ff-only`). It has no up-to-date question. The Rebase dialog opens without autostart. With pull.rebase it opens the Rebase dialog at once, with autostart and Preserve merges for `merges`; an empty Remote Branch is refused first (`TP/SyncDlg.cpp:582-676`).
 - **Remote Update (4)**: `git.exe remote update` (Pageant for all remotes).
 - **Clean up stale (5)**: `git.exe remote prune -- <Quote(url)>`.
 - **Compare tags (6)**: no git process; fills tag comparison list via ls-remote equivalent.

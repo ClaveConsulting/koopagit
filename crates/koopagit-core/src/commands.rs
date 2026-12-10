@@ -64,6 +64,9 @@ pub struct PushOptions {
     /// The value from git config; the flag is only passed when it differs.
     pub configured_recurse_submodules: RecurseSubmodules,
     pub push_option: String,
+    /// `ShowBranchRevisionNumber`: a `rev-list --count` of the pushed branch
+    /// after each push command.
+    pub show_revision_number: bool,
 }
 
 /// `CAppUtils::DoPush`. Returns one or two command lines (push-all with tags
@@ -123,7 +126,19 @@ pub fn push(o: &PushOptions) -> Vec<Vec<String>> {
         }
         cmd.push(refspec);
     }
-    vec![cmd]
+    let mut cmds = vec![cmd];
+    // `rev-list` of an empty name fails after a successful remote delete.
+    if o.show_revision_number && !o.local.is_empty() {
+        cmds.push(vec![
+            s("rev-list"),
+            s("--count"),
+            s("--first-parent"),
+            s("--end-of-options"),
+            o.local.clone(),
+            s("--"),
+        ]);
+    }
+    cmds
 }
 
 /// Options of the Pull/Fetch dialog (`CPullFetchDlg`).
@@ -460,6 +475,38 @@ mod tests {
 
     fn line(v: &[String]) -> String {
         v.join(" ")
+    }
+
+    #[test]
+    fn push_revision_number_step() {
+        let o = PushOptions {
+            remote: s("origin"),
+            local: s("main"),
+            remote_branch: s("main"),
+            show_revision_number: true,
+            ..Default::default()
+        };
+        let cmds = push(&o);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            line(&cmds[1]),
+            "rev-list --count --first-parent --end-of-options main --"
+        );
+        let off = push(&PushOptions {
+            show_revision_number: false,
+            ..o.clone()
+        });
+        assert_eq!(off.len(), 1);
+        let all = push(&PushOptions {
+            all_branches: true,
+            ..o.clone()
+        });
+        assert!(all.iter().all(|c| c[0] == "push"));
+        let delete = push(&PushOptions {
+            local: String::new(),
+            ..o
+        });
+        assert_eq!(delete.len(), 1);
     }
 
     #[test]
