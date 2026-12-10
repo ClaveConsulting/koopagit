@@ -454,6 +454,58 @@ fn abort_late(driven: &Driven, asked: bool) -> bool {
         )
 }
 
+/// IDS_CHERRYPICKFAILEDSKIP.
+const FAILED_SKIP: &str = "Cherry-pick failed (please see log in the cherry pick/rebase dialog for details)! Skip this commit?";
+/// IDS_CHERRYPICK_EMPTY.
+const EMPTY_PICK: &str = "The current commit will be empty (e.g., due to conflict resolution). Skip the commit or keep the message only commit?";
+const SAME_FOR_THE_REST: &str = "Do the same for the rest";
+const CHOOSE_PARENT_STATUS: &str = "Choose a parent with Continue, or Skip or Abort.";
+
+/// What the dialog does after a step failed without conflicts (`DoRebase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedReply {
+    /// "Cherry-pick failed ...! Skip this commit?": Skip / Retry / Cancel + check box.
+    AskSkip,
+    /// "The current commit will be empty ...": Commit / Skip / Cancel.
+    AskEmpty,
+    /// "Do the same for the rest" was chosen with Skip earlier: skip without asking.
+    AutoSkip,
+    /// A failed Squash or Edit step: the status line and buttons.
+    Show,
+}
+
+fn failed_reply(output: &str, action: RebaseAction, auto_skip: bool) -> FailedReply {
+    if output.contains("commit --allow-empty") {
+        FailedReply::AskEmpty
+    } else if action == RebaseAction::Pick {
+        if auto_skip {
+            FailedReply::AutoSkip
+        } else {
+            FailedReply::AskSkip
+        }
+    } else {
+        FailedReply::Show
+    }
+}
+
+/// IDS_CHERRYPICK_MERGECOMMIT for the merge commit `id`.
+fn parent_question(id: &str, subject: &str) -> String {
+    format!("\"{id}\" - \"{subject}\"\nis a merge commit.\nWhich parent do you want to pick?")
+}
+
+/// A parent button's title: the subject cut to 20 characters, then the short hash.
+fn parent_title(subject: Option<&str>, id: &str) -> String {
+    let short = &id[..id.len().min(8)];
+    match subject {
+        Some(subject) if subject.chars().count() > 20 => {
+            let cut: String = subject.chars().take(20).collect();
+            format!("{cut}... ({short})")
+        }
+        Some(subject) => format!("{subject} ({short})"),
+        None => format!("({short})"),
+    }
+}
+
 fn abort_sequence(repo: &Repo, seq: &mut Sequencer) -> Driven {
     match seq.abort(repo) {
         Ok(()) => Driven::Aborted,
@@ -657,6 +709,13 @@ enum Pending {
     ConfirmAbort,
     /// Aborting failed: Retry / Close anyway.
     AbortFailed,
+    /// "... is a merge commit. Which parent do you want to pick?" for step `index`:
+    /// Parent 1 / Parent 2 / Cancel.
+    ChooseParent(usize),
+    /// "Cherry-pick failed ...! Skip this commit?": Skip / Retry / Cancel.
+    FailedSkip,
+    /// "The current commit will be empty ...": Commit / Skip / Cancel.
+    FailedEmpty,
 }
 
 struct State {
@@ -684,6 +743,8 @@ struct State {
     abort_flag: Arc<AtomicBool>,
     /// An abort is under way: the flag is set, or an Abort job runs.
     aborting: bool,
+    /// "Do the same for the rest" was checked with Skip: later failed picks are skipped.
+    auto_skip_failed: bool,
     settings: Settings,
     /// `/afterfetch`: opened by `RebaseAfterFetch`, with its post buttons.
     after_fetch: Option<Invocation>,
@@ -782,6 +843,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         stashed: Stashed::No,
         pending: Pending::None,
         hook_overridden: false,
+        auto_skip_failed: false,
         job: 0,
         abort_flag: Arc::new(AtomicBool::new(false)),
         aborting: false,
@@ -990,6 +1052,91 @@ impl Ui {
             let labels: Vec<SharedString> = buttons.iter().map(|b| (*b).into()).collect();
             d.set_notice_buttons(ModelRc::new(VecModel::from(labels)));
             d.set_notice_error(error);
+            d.set_notice_check_text(SharedString::new());
+            d.set_notice_checked(false);
+        }
+    }
+
+    /// The merge-parent question for step `index` (cherry-pick mode).
+    fn ask_parent(&self, index: usize, parents: &[String]) {
+        let (workdir, id, subject) = {
+            let st = self.state.borrow();
+            let step = st.seq.as_ref().and_then(|q| q.plan.steps.get(index));
+            (
+                st.workdir.clone(),
+                step.map(|s| s.id.clone()).unwrap_or_default(),
+                step.map(|s| s.subject.clone()).unwrap_or_default(),
+            )
+        };
+        // Only parents 1 and 2 are offered, as in TortoiseGit.
+        let parents: Vec<String> = parents.iter().take(2).cloned().collect();
+        let read = Repo::discover(&workdir)
+            .and_then(|r| r.log_entries(&parents))
+            .unwrap_or_default();
+        let titles: Vec<String> = parents
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let subject = read.iter().find(|e| &e.id == p).map(|e| e.subject.as_str());
+                format!("Parent {}: {}", i + 1, parent_title(subject, p))
+            })
+            .collect();
+        let mut buttons: Vec<&str> = titles.iter().map(String::as_str).collect();
+        buttons.push("Cancel");
+        if let Some(d) = self.dlg() {
+            d.set_status_text(CHOOSE_PARENT_STATUS.into());
+        }
+        self.notice(
+            Pending::ChooseParent(index),
+            &parent_question(&id, &subject),
+            &buttons,
+            false,
+        );
+    }
+
+    /// A step failed without conflicts: ask, skip at once, or only show it.
+    fn failed_step(&self, index: usize, output: &str) {
+        let (action, auto_skip, id) = {
+            let st = self.state.borrow();
+            let step = st.seq.as_ref().and_then(|q| q.plan.steps.get(index));
+            (
+                step.map(|s| s.action).unwrap_or(RebaseAction::Pick),
+                st.auto_skip_failed,
+                step.map(|s| s.id.clone()).unwrap_or_default(),
+            )
+        };
+        match failed_reply(output, action, auto_skip) {
+            FailedReply::AskEmpty => self.notice(
+                Pending::FailedEmpty,
+                EMPTY_PICK,
+                &["Commit", "Skip", "Cancel"],
+                false,
+            ),
+            FailedReply::AskSkip => {
+                self.notice(
+                    Pending::FailedSkip,
+                    FAILED_SKIP,
+                    &["Skip", "Retry", "Cancel"],
+                    true,
+                );
+                if let Some(d) = self.dlg() {
+                    d.set_notice_check_text(SAME_FOR_THE_REST.into());
+                }
+            }
+            FailedReply::AutoSkip => {
+                if let Some(d) = self.dlg() {
+                    let short = &id[..id.len().min(8)];
+                    d.set_output_text(
+                        format!(
+                            "{}\nSkipped {short} (do the same for the rest).",
+                            d.get_output_text()
+                        )
+                        .into(),
+                    );
+                }
+                self.run_job(Job::Skip);
+            }
+            FailedReply::Show => {}
         }
     }
 
@@ -1692,7 +1839,9 @@ impl Ui {
                             )
                             .into(),
                         );
+                        self.failed_step(index, &output);
                     }
+                    Stop::ChooseParent { index, parents } => self.ask_parent(index, &parents),
                 }
             }
         }
@@ -1874,6 +2023,7 @@ impl Ui {
 
     fn notice_clicked(&self, i: i32) {
         let pending = self.state.borrow().pending;
+        let checked = self.dlg().is_some_and(|d| d.get_notice_checked());
         self.notice(Pending::None, "", &[], false);
         match (pending, i) {
             (Pending::StashBeforeStart, 0) => self.start(true),
@@ -1924,6 +2074,30 @@ impl Ui {
             (Pending::AbortFailed, 0) => self.run_job(Job::Abort),
             // Close anyway: the stash stays in the stash list, the repository as it is.
             (Pending::AbortFailed, 1) => self.hide(),
+            (Pending::ChooseParent(index), 0 | 1) => {
+                if let Some(seq) = self.state.borrow_mut().seq.as_mut() {
+                    seq.set_mainline(index, i as u32 + 1);
+                }
+                self.run_job(Job::Continue(None));
+            }
+            // Cancel: stay stopped at this step; Continue asks again.
+            (Pending::ChooseParent(_), _) => {
+                if let Some(d) = self.dlg() {
+                    d.set_status_text(CHOOSE_PARENT_STATUS.into());
+                }
+            }
+            (Pending::FailedSkip, 0) => {
+                if checked {
+                    self.state.borrow_mut().auto_skip_failed = true;
+                }
+                self.run_job(Job::Skip);
+            }
+            (Pending::FailedSkip, 1) => {
+                self.state.borrow_mut().auto_skip_failed = false;
+                self.run_job(Job::Continue(None));
+            }
+            (Pending::FailedEmpty, 0) => self.run_job(Job::Continue(None)),
+            (Pending::FailedEmpty, 1) => self.run_job(Job::Skip),
             _ => {}
         }
     }
@@ -2064,6 +2238,57 @@ mod tests {
         assert_eq!(plan[2].action, RebaseAction::Skip, "row 0 is plan step 2");
         assert_eq!(plan[1].action, RebaseAction::Pick, "the current step stays");
         assert_eq!(plan[0].action, RebaseAction::Pick, "a done step stays");
+    }
+
+    #[test]
+    fn failed_reply_rules() {
+        let empty = "The previous cherry-pick is now empty.\n    git commit --allow-empty\n";
+        // The empty-commit question comes first, whatever the action and the flag.
+        assert_eq!(
+            failed_reply(empty, RebaseAction::Pick, true),
+            FailedReply::AskEmpty
+        );
+        assert_eq!(
+            failed_reply(empty, RebaseAction::Squash, false),
+            FailedReply::AskEmpty
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Pick, false),
+            FailedReply::AskSkip
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Pick, true),
+            FailedReply::AutoSkip
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Squash, true),
+            FailedReply::Show
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Edit, false),
+            FailedReply::Show
+        );
+    }
+
+    #[test]
+    fn parent_question_texts() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parent_question(id, "merge side"),
+            format!(
+                "\"{id}\" - \"merge side\"\nis a merge commit.\nWhich parent do you want to pick?"
+            )
+        );
+        assert_eq!(parent_title(Some("short"), id), "short (01234567)");
+        assert_eq!(
+            parent_title(Some("exactly twenty chars"), id),
+            "exactly twenty chars (01234567)"
+        );
+        assert_eq!(
+            parent_title(Some("a subject longer than twenty"), id),
+            "a subject longer tha... (01234567)"
+        );
+        assert_eq!(parent_title(None, id), "(01234567)");
     }
 
     #[test]
