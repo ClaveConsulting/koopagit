@@ -438,7 +438,10 @@ pub fn ref_chips(
     let mut attached: HashMap<&str, (&str, &str, &str)> = HashMap::new();
     if labels.shows(RefKind::RemoteBranch) {
         // Only a shown local label takes its upstream along.
-        for r in refs.iter().filter(|r| is_local(r.kind) && labels.shows(r.kind)) {
+        for r in refs
+            .iter()
+            .filter(|r| is_local(r.kind) && labels.shows(r.kind))
+        {
             if let Some((remote, branch)) = upstreams.get(&r.name) {
                 let full = format!("{remote}/{branch}");
                 if let Some(t) = refs
