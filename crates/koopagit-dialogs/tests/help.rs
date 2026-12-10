@@ -428,6 +428,14 @@ fn f1_rows(failures: &mut Vec<String>, covered: &mut Vec<&'static str>) {
     row!(
         failures,
         covered,
+        AboutDialog,
+        "HIDD_ABOUT",
+        "tgit-introduction.html",
+        NO_BUTTON
+    );
+    row!(
+        failures,
+        covered,
         FileDiffDialog,
         "HIDD_DIFFFILES",
         "tgit-dug-diff.html#tgit-dug-compare-revs",
