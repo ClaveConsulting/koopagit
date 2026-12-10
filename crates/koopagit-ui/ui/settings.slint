@@ -165,6 +165,8 @@ export component SettingsDialog inherits KoopaWindow {
     in property <string> notice-text;
     in property <[string]> notice-buttons;
     in property <bool> notice-error;
+    in property <string> notice-check-text;
+    in-out property <bool> notice-checked;
 
     callback page-selected(int);
     callback opt-text(int, string);
@@ -292,6 +294,8 @@ export component SettingsDialog inherits KoopaWindow {
                         text: root.notice-text;
                         buttons: root.notice-buttons;
                         error: root.notice-error;
+                        check-text: root.notice-check-text;
+                        checked <=> root.notice-checked;
                         clicked(i) => { root.notice-clicked(i); }
                     }
                     if root.show-config-source: HorizontalLayout {

@@ -37,7 +37,7 @@ pub enum HookField {
     Hide,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteField {
     Name,
     Url,

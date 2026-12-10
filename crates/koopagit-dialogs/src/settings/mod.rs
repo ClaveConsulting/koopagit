@@ -67,8 +67,34 @@ struct RemoteEdit {
     tags: usize,
     push_default: bool,
     prune: Option<bool>,
-    dirty: bool,
+    /// The fields edited since a remote was selected; save writes only these.
+    changed: HashSet<RemoteField>,
+    /// The name collides with another remote's fetch refspec.
+    collides: bool,
+    /// Show the hint for an empty remote list.
+    hint: bool,
 }
+
+/// Every field "Add New/Save" writes for a new remote.
+const REMOTE_FIELDS: [RemoteField; 7] = [
+    RemoteField::Name,
+    RemoteField::Url,
+    RemoteField::PushUrl,
+    RemoteField::PuttyKey,
+    RemoteField::Tags,
+    RemoteField::PushDefault,
+    RemoteField::Prune,
+];
+
+/// The stored answer to the tag question: 6 Yes, 7 No (`IDYES`, `IDNO`).
+const TAG_OPT_DECISION: &str = "TagOptNoTagsWarning";
+
+const REMOTE_COLLIDES: &str =
+    "This remote name collides with fetch refspec of other remotes\nPlease use another name";
+
+const REMOTE_HINT: &str = "When you type the URL, the remote name will be automatically filled with \"origin\" if the remote name is empty, so you do not have to.";
+
+const DONT_SHOW_AGAIN: &str = "Don't show this message again";
 
 struct State {
     pages: Vec<Page>,
@@ -239,6 +265,38 @@ impl State {
             self.remotes_loaded = true;
             self.reload_remotes(None);
         }
+        // The hint shows each time the page opens on an empty list.
+        self.remote.hint = self.pages[page].special == Special::Remote
+            && self.remote.list.is_empty()
+            && self.remote.name.is_empty();
+    }
+
+    /// The Remote page's notice without buttons: the collision warning, else
+    /// the empty-list hint.
+    fn remote_notice(&self) -> Option<&'static str> {
+        if self.page().special != Special::Remote {
+            return None;
+        }
+        if self.remote.collides {
+            Some(REMOTE_COLLIDES)
+        } else if self.remote.hint {
+            Some(REMOTE_HINT)
+        } else {
+            None
+        }
+    }
+
+    /// Checks the name against the Local config's refspecs.
+    fn check_collision(&mut self) {
+        let name = self.remote.name.trim().to_owned();
+        self.remote.collides = !name.is_empty()
+            && gitconfig::remote_name_collides(self.level(ConfigScope::Local), &name);
+    }
+
+    /// Marks a remote field edited; the hint goes away at the first edit.
+    fn remote_changed(&mut self, field: RemoteField) {
+        self.remote.changed.insert(field);
+        self.remote.hint = false;
     }
 
     /// The map of one level, read on first use.
@@ -682,6 +740,7 @@ impl State {
             }
             Store::Remote(field) => {
                 let r = &mut self.remote;
+                let mut name_changed = field == RemoteField::Name;
                 match field {
                     RemoteField::Name => r.name = text.to_owned(),
                     RemoteField::Url => {
@@ -689,13 +748,18 @@ impl State {
                         // Typing a URL with no remotes and no name pre-fills "origin".
                         if r.name.is_empty() && r.list.is_empty() {
                             r.name = "origin".to_owned();
+                            name_changed = true;
                         }
                     }
                     RemoteField::PushUrl => r.push_url = text.to_owned(),
                     RemoteField::PuttyKey => r.putty_key = text.to_owned(),
                     _ => {}
                 }
-                r.dirty = true;
+                self.remote_changed(field);
+                if name_changed {
+                    self.remote_changed(RemoteField::Name);
+                    self.check_collision();
+                }
             }
             _ => {}
         }
@@ -744,7 +808,7 @@ impl State {
             }
             Store::Remote(RemoteField::PushDefault) => {
                 self.remote.push_default = checked;
-                self.remote.dirty = true;
+                self.remote_changed(RemoteField::PushDefault);
             }
             _ => {}
         }
@@ -763,7 +827,7 @@ impl State {
             Store::Git(key) => self.set_git(key, value.map(|b| b.to_string())),
             Store::Remote(RemoteField::Prune) => {
                 self.remote.prune = value;
-                self.remote.dirty = true;
+                self.remote_changed(RemoteField::Prune);
             }
             _ => {}
         }
@@ -794,7 +858,7 @@ impl State {
             }
             Store::Remote(RemoteField::Tags) => {
                 self.remote.tags = index;
-                self.remote.dirty = true;
+                self.remote_changed(RemoteField::Tags);
             }
             Store::Hook(HookField::Type) => {
                 if let Some(t) = HookType::ALL.get(index) {
@@ -1025,7 +1089,7 @@ impl State {
                 tags: gitconfig::tagopt_index(get(format!("remote.{n}.tagopt")).as_deref()),
                 push_default: get("remote.pushdefault".to_owned()).as_deref() == Some(n.as_str()),
                 prune: gitconfig::tristate(get(format!("remote.{n}.prune")).as_deref()),
-                dirty: false,
+                ..Default::default()
             },
             None => RemoteEdit {
                 list: std::mem::take(&mut self.remote.list),
@@ -1033,6 +1097,7 @@ impl State {
             },
         };
         self.remote = r;
+        self.check_collision();
     }
 
     /// "Add New/Save" (`CSettingGitRemote::Save`). Returns an error message, or
@@ -1057,8 +1122,17 @@ impl State {
             return Ok(());
         }
         let added = !exists;
+        // A new remote writes every field; a selected one only the edited ones.
+        if added || self.remote.selected.is_none() {
+            self.remote.changed.extend(REMOTE_FIELDS);
+        }
         if added && !self.remote.list.is_empty() && self.remote.tags != 1 {
-            match self.tag_answer {
+            let stored = match self.settings.dword(TAG_OPT_DECISION, 0) {
+                6 => Some(true),
+                7 => Some(false),
+                _ => None,
+            };
+            match self.tag_answer.or(stored) {
                 None => {
                     self.pending = Pending::TagOpt;
                     return Ok(());
@@ -1079,8 +1153,21 @@ impl State {
         Ok(())
     }
 
+    /// The answer to the tag question. With "Don't show this message again"
+    /// ticked, it is stored at once, as upstream's `CMessageBox::ShowCheck`.
+    fn answer_tag(&mut self, yes: bool, remember: bool) -> Result<(), String> {
+        if remember {
+            self.settings.set(TAG_OPT_DECISION, if yes { 6 } else { 7 });
+            self.settings
+                .save_where(|k| k == TAG_OPT_DECISION)
+                .map_err(|e| e.to_string())?;
+        }
+        self.tag_answer = Some(yes);
+        self.save_remote()
+    }
+
     /// The git writes of "Add New/Save": `git remote add` for a new remote,
-    /// then the remote's keys at the Local level.
+    /// then the edited fields' keys at the Local level.
     fn write_remote(&self, name: &str, url: &str, added: bool) -> Result<(), String> {
         if added {
             self.cfg
@@ -1098,30 +1185,42 @@ impl State {
                     )
                 })
         };
-        set(format!("remote.{name}.url"), Some(url))?;
-        set(
-            format!("remote.{name}.pushurl"),
-            (!r.push_url.trim().is_empty()).then(|| r.push_url.trim()),
-        )?;
-        if cfg!(windows) {
+        let changed = |f: RemoteField| r.changed.contains(&f);
+        // `git remote add` wrote the URL.
+        if changed(RemoteField::Url) && !added {
+            set(format!("remote.{name}.url"), Some(url))?;
+        }
+        if changed(RemoteField::PushUrl) {
+            set(
+                format!("remote.{name}.pushurl"),
+                (!r.push_url.trim().is_empty()).then(|| r.push_url.trim()),
+            )?;
+        }
+        if cfg!(windows) && changed(RemoteField::PuttyKey) {
             set(
                 format!("remote.{name}.puttykeyfile"),
                 (!r.putty_key.trim().is_empty()).then(|| r.putty_key.trim()),
             )?;
         }
-        set(
-            format!("remote.{name}.tagopt"),
-            gitconfig::tagopt_value(r.tags),
-        )?;
-        let prune = r.prune.map(|b| b.to_string());
-        set(format!("remote.{name}.prune"), prune.as_deref())?;
-        let current_default = self
-            .cfg
-            .get(ConfigScope::Local, "remote.pushdefault", false);
-        if r.push_default {
-            set("remote.pushdefault".to_owned(), Some(name))?;
-        } else if current_default.as_deref() == Some(name) {
-            set("remote.pushdefault".to_owned(), None)?;
+        if changed(RemoteField::Tags) {
+            set(
+                format!("remote.{name}.tagopt"),
+                gitconfig::tagopt_value(r.tags),
+            )?;
+        }
+        if changed(RemoteField::Prune) {
+            let prune = r.prune.map(|b| b.to_string());
+            set(format!("remote.{name}.prune"), prune.as_deref())?;
+        }
+        if changed(RemoteField::PushDefault) {
+            let current_default = self
+                .cfg
+                .get(ConfigScope::Local, "remote.pushdefault", false);
+            if r.push_default {
+                set("remote.pushdefault".to_owned(), Some(name))?;
+            } else if current_default.as_deref() == Some(name) {
+                set("remote.pushdefault".to_owned(), None)?;
+            }
         }
         Ok(())
     }
@@ -1160,7 +1259,9 @@ impl State {
     // ----- apply -----
 
     fn dirty(&self) -> bool {
-        self.reg_dirty || self.remote.dirty || self.git.values().any(|g| !g.dirty.is_empty())
+        self.reg_dirty
+            || !self.remote.changed.is_empty()
+            || self.git.values().any(|g| !g.dirty.is_empty())
     }
 
     /// Writes all pending changes. Sets [`Pending::SaveTo`] instead when a git
@@ -1202,9 +1303,9 @@ impl State {
             }
             self.git.get_mut(&p).expect("page").dirty.clear();
         }
-        if self.remote.dirty && self.remote.selected.is_some() {
+        // A saved remote is selected again, which clears its changed fields.
+        if !self.remote.changed.is_empty() && self.remote.selected.is_some() {
             self.save_remote()?;
-            self.remote.dirty = false;
         }
         Ok(())
     }
@@ -1662,8 +1763,22 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
                     false,
                 ),
             };
-            // Errors are shown by `report` and kept until the next action.
+            d.set_notice_check_text(
+                if st.pending == Pending::TagOpt {
+                    DONT_SHOW_AGAIN
+                } else {
+                    ""
+                }
+                .into(),
+            );
+            // A question first, then an error (shown by `report` and kept
+            // until the next action), then the Remote page's notices.
             if !(text.is_empty() && d.get_notice_error()) {
+                let text = if text.is_empty() {
+                    st.remote_notice().unwrap_or_default().to_owned()
+                } else {
+                    text
+                };
                 d.set_notice_text(text.into());
                 let b: Vec<SharedString> = buttons.iter().map(|s| (*s).into()).collect();
                 d.set_notice_buttons(ModelRc::new(VecModel::from(b)));
@@ -1865,7 +1980,13 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         let state = state.clone();
         let refresh = refresh.clone();
         let report = report.clone();
+        let weak = dlg.as_weak();
         dlg.on_notice_clicked(move |i| {
+            let remember = weak.upgrade().is_some_and(|d| {
+                let checked = d.get_notice_checked();
+                d.set_notice_checked(false);
+                checked
+            });
             let pending = std::mem::replace(&mut state.borrow_mut().pending, Pending::None);
             let r = {
                 let st = &mut *state.borrow_mut();
@@ -1874,10 +1995,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
                         st.save_to_confirmed = true;
                         st.apply()
                     }
-                    (Pending::TagOpt, a) => {
-                        st.tag_answer = Some(a == 0);
-                        st.save_remote()
-                    }
+                    (Pending::TagOpt, a) => st.answer_tag(a == 0, remember),
                     (Pending::Overwrite, 0) => {
                         st.overwrite_confirmed = true;
                         st.save_remote()
@@ -2214,6 +2332,102 @@ mod tests {
         assert_eq!(st.remote.list, ["mine", "origin"]);
         st.remove_remote("mine").unwrap();
         assert_eq!(st.remote.list, ["origin"]);
+    }
+
+    #[test]
+    fn remote_save_writes_only_changed_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        st.cfg
+            .run_git(&gitconfig::remote_add("origin", "/srv/a"))
+            .unwrap();
+        goto(&mut st, "gitremote");
+        st.select_remote(Some(0));
+        // Another writer changes the remote behind the dialog's back.
+        st.cfg
+            .set(ConfigScope::Local, "remote.origin.url", "/srv/b")
+            .unwrap();
+        st.cfg
+            .set(ConfigScope::Local, "remote.origin.prune", "true")
+            .unwrap();
+        st.edit_text(row_index(&st, "Push URL:"), "/srv/push");
+        assert_eq!(st.remote.changed, HashSet::from([RemoteField::PushUrl]));
+        st.save_remote().unwrap();
+        let get = |k| st.cfg.get(ConfigScope::Local, k, false);
+        assert_eq!(get("remote.origin.pushurl").as_deref(), Some("/srv/push"));
+        assert_eq!(get("remote.origin.url").as_deref(), Some("/srv/b"));
+        assert_eq!(get("remote.origin.prune").as_deref(), Some("true"));
+        assert!(st.remote.changed.is_empty(), "selecting clears the set");
+    }
+
+    #[test]
+    fn remote_page_hint_and_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "gitremote");
+        assert_eq!(st.remote_notice(), Some(REMOTE_HINT));
+        let name = row_index(&st, "Remote:");
+        st.edit_text(name, "o");
+        assert_eq!(st.remote_notice(), None, "the first edit hides the hint");
+
+        st.cfg
+            .run_git(&gitconfig::remote_add("origin", "/srv/a"))
+            .unwrap();
+        st.cfg
+            .run_git(&[
+                "config".to_owned(),
+                "--add".to_owned(),
+                "remote.origin.fetch".to_owned(),
+                "+refs/heads/x:refs/remotes/taken".to_owned(),
+            ])
+            .unwrap();
+        st.reload_remotes(None);
+        goto(&mut st, "gitconfig");
+        goto(&mut st, "gitremote");
+        assert_eq!(st.remote_notice(), None, "no hint with remotes");
+        st.edit_text(name, "taken");
+        assert_eq!(st.remote_notice(), Some(REMOTE_COLLIDES));
+        st.edit_text(name, "taken2");
+        assert_eq!(st.remote_notice(), None);
+        st.select_remote(Some(0));
+        assert_eq!(st.remote_notice(), None, "its own fetch does not collide");
+    }
+
+    #[test]
+    fn stored_tag_answer_skips_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        st.cfg
+            .run_git(&gitconfig::remote_add("origin", "/srv/a"))
+            .unwrap();
+        goto(&mut st, "gitremote");
+        st.remote.name = "fork".into();
+        st.remote.url = "/x".into();
+        st.settings.set(TAG_OPT_DECISION, 6);
+        st.save_remote().unwrap();
+        assert_eq!(st.pending, Pending::Fetch("fork".into()));
+        assert_eq!(
+            st.cfg
+                .get(ConfigScope::Local, "remote.fork.tagopt", false)
+                .as_deref(),
+            Some("--no-tags")
+        );
+
+        // "Don't show this message again" stores the answer at once.
+        st.settings.remove(TAG_OPT_DECISION);
+        st.select_remote(None);
+        st.remote.name = "third".into();
+        st.remote.url = "/y".into();
+        st.save_remote().unwrap();
+        assert_eq!(st.pending, Pending::TagOpt);
+        st.pending = Pending::None;
+        st.answer_tag(false, true).unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.dword(TAG_OPT_DECISION, 0), 7);
+        assert_eq!(
+            st.cfg.get(ConfigScope::Local, "remote.third.tagopt", false),
+            None
+        );
     }
 
     #[test]

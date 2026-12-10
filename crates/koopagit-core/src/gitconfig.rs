@@ -40,6 +40,8 @@ impl ConfigScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigMap {
     values: HashMap<String, String>,
+    /// Every entry in output order, repeated keys included.
+    entries: Vec<(String, String)>,
 }
 
 impl ConfigMap {
@@ -47,7 +49,7 @@ impl ConfigMap {
     /// ends at the first newline, and a key without one has an empty value.
     /// A repeated key keeps its last value, as `git config --get` returns.
     pub fn parse(output: &str) -> Self {
-        let values = output
+        let entries: Vec<(String, String)> = output
             .split('\0')
             .filter(|e| !e.is_empty())
             .map(|e| match e.split_once('\n') {
@@ -55,7 +57,8 @@ impl ConfigMap {
                 None => (e.to_owned(), String::new()),
             })
             .collect();
-        ConfigMap { values }
+        let values = entries.iter().cloned().collect();
+        ConfigMap { values, entries }
     }
 
     /// The value of `key`, matched as git matches it: section and variable
@@ -77,9 +80,10 @@ impl ConfigMap {
             .map(str::to_owned)
     }
 
-    /// Every entry as `(key, value)`, keys as `git config --list` prints them.
+    /// Every entry as `(key, value)`, in output order and with every value of
+    /// a repeated key, keys as `git config --list` prints them.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }
 
@@ -511,6 +515,30 @@ pub fn remote_add(name: &str, url: &str) -> Vec<String> {
     ]
 }
 
+/// The Remote page's check (`CSettingGitRemote::IsRemoteCollideWithRefspec`):
+/// another remote's `fetch`, or an svn-remote's `fetch`, `branches` or `tags`,
+/// in the Local config maps into `refs/remotes/<name>`.
+pub fn remote_name_collides(local: &ConfigMap, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let own = format!("remote.{name}.fetch");
+    let target = format!(":refs/remotes/{name}");
+    local.iter().any(|(key, value)| {
+        let refspec_key = (key.starts_with("remote.") && key.ends_with(".fetch"))
+            || (key.starts_with("svn-remote.")
+                && [".fetch", ".branches", ".tags"]
+                    .iter()
+                    .any(|s| key.ends_with(s)));
+        refspec_key
+            && key != own
+            && value.match_indices(&target).any(|(i, m)| {
+                let rest = &value[i + m.len()..];
+                rest.is_empty() || rest.starts_with('/')
+            })
+    })
+}
+
 /// `git remote rm -- <name>`.
 pub fn remote_remove(name: &str) -> Vec<String> {
     vec!["remote".into(), "rm".into(), "--".into(), name.into()]
@@ -629,6 +657,41 @@ mod tests {
         assert_eq!(m.get("nodot"), None);
         assert_eq!(ConfigMap::parse(""), ConfigMap::default());
         assert_eq!(ConfigMap::parse("").get("user.name"), None);
+    }
+
+    #[test]
+    fn config_map_iter_keeps_every_entry() {
+        let m = ConfigMap::parse("a.b\n1\0a.b\n2\0c.d\n3\0");
+        let all: Vec<_> = m.iter().collect();
+        assert_eq!(all, [("a.b", "1"), ("a.b", "2"), ("c.d", "3")]);
+    }
+
+    #[test]
+    fn remote_name_collision_rule() {
+        let m = ConfigMap::parse(concat!(
+            "remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0",
+            "remote.up.fetch\n+refs/heads/a:refs/remotes/upx\0",
+            "remote.up.fetch\n+refs/heads/*:refs/remotes/fork/*\0",
+            "svn-remote.svn.branches\nbranches/*:refs/remotes/svnb/*\0",
+            "svn-remote.svn.tags\ntags/*:refs/remotes/svnt\0",
+            "remote.origin.url\nx:refs/remotes/byurl\0",
+        ));
+        // Another remote's fetch, from the second value of a repeated key.
+        assert!(remote_name_collides(&m, "fork"));
+        // Only origin's own fetch maps into refs/remotes/origin.
+        assert!(!remote_name_collides(&m, "origin"));
+        // svn-remote branches and tags; the name must end or be followed by `/`.
+        assert!(remote_name_collides(&m, "svnb"));
+        assert!(remote_name_collides(&m, "svnt"));
+        assert!(remote_name_collides(&m, "upx"));
+        assert!(!remote_name_collides(&m, "up"));
+        assert!(!remote_name_collides(&m, "svn"));
+        // Only refspec keys count.
+        assert!(!remote_name_collides(&m, "byurl"));
+        assert!(!remote_name_collides(&m, ""));
+        // The remote's own fetch is skipped.
+        let own = ConfigMap::parse("remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0");
+        assert!(!remote_name_collides(&own, "origin"));
     }
 
     #[test]
