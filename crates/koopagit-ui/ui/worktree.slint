@@ -6,7 +6,7 @@ import { NoticeBar } from "msgbox.slint";
 import { Colors } from "common.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { Theme } from "theme.slint";
 import { HeaderText, ListHeader, RowBackground } from "common.slint";
 
@@ -39,7 +39,9 @@ export component NewWorktreeDialog inherits KoopaWindow {
     min-width: 420px;
 
     forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_WORKTREE_CREATE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_WORKTREE_CREATE captions: "&Location", "Bro&wse...", &HEAD/&Branch/&Tag/&Commit,
@@ -124,6 +126,7 @@ export component NewWorktreeDialog inherits KoopaWindow {
                 alignment: end;
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
@@ -169,7 +172,9 @@ export component WorktreeListDialog inherits KoopaWindow {
     min-height: 240px;
 
     forward-focus: keys;
+    in-out property <string> help-topic: "HIDD_WORKTREE_LIST";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.ok(); }
         // IDD_WORKTREE_LIST captions: "&Add", "&Prune".
@@ -247,6 +252,7 @@ export component WorktreeListDialog inherits KoopaWindow {
                 Button { text: "Prune"; clicked => { root.prune(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }

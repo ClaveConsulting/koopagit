@@ -54,21 +54,32 @@ pub fn subsync(ctx: &mut Context) -> DialogResult<i32> {
     run_job(ctx, "Submodule Sync", vec![cmd], vec![])
 }
 
+/// Help topic of the Bisect start prompts (`IDD_BISECTSTART`): upstream's one
+/// dialog with a Help button is two input boxes here, so F1 is the way to it.
+pub const BISECT_START_HELP: &str = "HIDD_BISECTSTART";
+
 /// `/command:bisect /start|/good|/bad|/skip|/reset`.
 pub fn bisect(ctx: &mut Context) -> DialogResult<i32> {
     let inv = &ctx.invocation;
     let log = ctx.launch("log");
     if inv.has("start") {
-        let Some(good) =
-            crate::fileops::input("Bisect start", "Good revision (known to work):", "", |v| {
-                v.trim().is_empty().then(|| s("Enter a revision"))
-            })?
+        let Some(good) = crate::fileops::input(
+            BISECT_START_HELP,
+            "Bisect start",
+            "Good revision (known to work):",
+            "",
+            |v| v.trim().is_empty().then(|| s("Enter a revision")),
+        )?
         else {
             return Ok(1);
         };
-        let bad = crate::fileops::input("Bisect start", "Bad revision:", "HEAD", |v| {
-            v.trim().is_empty().then(|| s("Enter a revision"))
-        })?
+        let bad = crate::fileops::input(
+            BISECT_START_HELP,
+            "Bisect start",
+            "Bad revision:",
+            "HEAD",
+            |v| v.trim().is_empty().then(|| s("Enter a revision")),
+        )?
         .unwrap_or_else(|| s("HEAD"));
         let cmd = vec![s("bisect"), s("start"), s("--")];
         let mark_bad = vec![s("bisect"), s("bad"), bad.trim().to_owned()];
@@ -148,19 +159,8 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
 }
 
 /// `/command:help` / `/command:rtfm`: opens the TortoiseGit manual (the
-/// behaviour KoopaGit clones) in the default browser.
+/// behaviour KoopaGit clones) in the default browser, at its front page.
 pub fn help() -> DialogResult<i32> {
-    let url = "https://tortoisegit.org/docs/tortoisegit/";
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    if koopagit_core::process::spawn_detached(std::process::Command::new(opener).arg(url)).is_err()
-    {
-        msgbox::info("KoopaGit", url);
-    }
+    crate::help::open("");
     Ok(0)
 }

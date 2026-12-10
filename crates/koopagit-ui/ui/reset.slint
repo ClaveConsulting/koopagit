@@ -1,7 +1,7 @@
 // CResetDlg (IDD_RESET): caption "Reset".
 import { Button, LineEdit, GroupBox, VerticalBox, HorizontalBox } from "std-widgets.slint";
 import { ChooseVersion, Radio } from "choose.slint";
-import { DialogKeys } from "keys.slint";
+import { DialogKeys, HelpButton } from "keys.slint";
 import { KoopaWindow } from "window.slint";
 import { Theme } from "theme.slint";
 
@@ -24,9 +24,11 @@ export component ResetDialog inherits KoopaWindow {
     callback cancel();
 
     title: root.dialog-title;
+    in-out property <string> help-topic: "HIDD_RESET";
     min-width: 480px;
     forward-focus: keys;
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_RESET captions: &Branch/&Tag/&Commit, &Soft/&Mixed/&Hard, "Show modified files in &working tree".
@@ -85,6 +87,7 @@ export component ResetDialog inherits KoopaWindow {
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
+                HelpButton { topic: root.help-topic; }
             }
         }
     }
