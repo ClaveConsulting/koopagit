@@ -33,7 +33,7 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("about", Needs::Nothing),
     ("add", Needs::WorkingTree),
     ("blame", Needs::WorkingTree),
-    ("branch", Needs::WorkingTree),
+    ("branch", Needs::WorkingTreeOrBare),
     ("cat", Needs::WorkingTree),
     ("cleanup", Needs::WorkingTree),
     ("clone", Needs::Nothing),
@@ -65,7 +65,7 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("settings", Needs::Nothing),
     ("showcompare", Needs::WorkingTree),
     ("switch", Needs::WorkingTree),
-    ("tag", Needs::WorkingTree),
+    ("tag", Needs::WorkingTreeOrBare),
     ("updatecheck", Needs::Nothing),
     ("stashsave", Needs::WorkingTree),
     ("stashapply", Needs::WorkingTree),
@@ -502,6 +502,16 @@ fn askpass_to_set(current: Option<OsString>, helper: Option<PathBuf>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn needs(name: &str) -> Option<Needs> {
+        COMMANDS.iter().find(|(n, _)| *n == name).map(|(_, n)| *n)
+    }
+
+    #[test]
+    fn create_branch_and_tag_open_bare_repositories() {
+        assert_eq!(needs("branch"), Some(Needs::WorkingTreeOrBare));
+        assert_eq!(needs("tag"), Some(Needs::WorkingTreeOrBare));
+    }
 
     #[test]
     fn commands_are_looked_up_exactly() {

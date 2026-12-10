@@ -462,9 +462,11 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
             dlg.set_commit_text(rev.into());
         }
     }
-    // KoopaGit only opens work trees, so "Switch to new branch" is always available.
-    dlg.set_switch_enabled(true);
-    dlg.set_switch_to(ctx.settings.bool("NewBranchSwitchTo", false));
+    let bare = repo.is_bare();
+    let (switch_enabled, switch_to) =
+        switch_to_new_branch(bare, ctx.settings.bool("NewBranchSwitchTo", false));
+    dlg.set_switch_enabled(switch_enabled);
+    dlg.set_switch_to(switch_to);
     dlg.set_push(ctx.settings.bool("PushTag", false));
     let signing_key = repo
         .git()
@@ -528,17 +530,32 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
         message: String,
     }
     let chosen: Rc<RefCell<Option<Choice>>> = Rc::default();
-    {
+    // The choice OK would use while the name-clash question is open.
+    let pending: Rc<RefCell<Option<Choice>>> = Rc::default();
+    let finish = {
         let weak = dlg.as_weak();
         let chosen = chosen.clone();
+        move |c: Choice| {
+            *chosen.borrow_mut() = Some(c);
+            if let Some(d) = weak.upgrade() {
+                let _ = d.hide();
+            }
+        }
+    };
+    let finish = Rc::new(finish);
+    {
+        let weak = dlg.as_weak();
         let versions = versions.clone();
         let workdir = repo.workdir().to_owned();
         let current = current.clone();
+        let pending = pending.clone();
+        let finish = finish.clone();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
-            let Ok(repo) = Repo::discover(&workdir) else {
+            let Ok(repo) = Repo::discover_including_bare(&workdir) else {
                 return;
             };
+            clear_branch_tag_question(&d.as_weak());
             let name = d.get_name().trim().to_owned();
             let message = d.get_message().to_string();
             let sign = is_tag && d.get_sign();
@@ -559,10 +576,10 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
                 d.set_notice_text("Branch/Tag name must not be empty or is invalid.".into());
                 return;
             }
-            let full = if is_tag {
-                format!("refs/tags/{name}")
+            let (full, other) = if is_tag {
+                (format!("refs/tags/{name}"), format!("refs/heads/{name}"))
             } else {
-                format!("refs/heads/{name}")
+                (format!("refs/heads/{name}"), format!("refs/tags/{name}"))
             };
             if ref_exists(&repo, &full) {
                 if !is_tag && name == current {
@@ -577,7 +594,7 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
                     return;
                 }
             }
-            *chosen.borrow_mut() = Some(Choice {
+            let choice = Choice {
                 name,
                 base: versions.selected(
                     d.get_mode(),
@@ -591,12 +608,29 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
                 } else {
                     TriState::Default
                 },
-                switch_to: !is_tag && d.get_switch_to(),
+                switch_to: !is_tag && d.get_switch_enabled() && d.get_switch_to(),
                 sign,
                 push: is_tag && d.get_push(),
                 message,
-            });
-            let _ = d.hide();
+            };
+            // `CCreateBranchTagDlg::OnOK`: the short name would be ambiguous.
+            if ref_exists(&repo, &other) {
+                *pending.borrow_mut() = Some(choice);
+                d.set_notice_text(clash_text(is_tag).into());
+                d.set_notice_buttons(string_model(&["Continue".into(), "Abort".into()]));
+                return;
+            }
+            finish(choice);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        dlg.on_notice_clicked(move |i| {
+            clear_branch_tag_question(&weak);
+            let choice = pending.borrow_mut().take();
+            if let (0, Some(c)) = (i, choice) {
+                finish(c);
+            }
         });
     }
     {
@@ -614,7 +648,7 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
     };
     if is_tag {
         ctx.settings.set_bool("PushTag", c.push);
-    } else {
+    } else if !bare {
         ctx.settings.set_bool("NewBranchSwitchTo", c.switch_to);
     }
     let _ = ctx.settings.save();
@@ -675,6 +709,37 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
         return Ok(if ok { 0 } else { 1 });
     }
     Ok(0)
+}
+
+/// Withdraws the Create Branch/Tag notice bar's text and question buttons.
+fn clear_branch_tag_question(weak: &slint::Weak<BranchTagDialog>) {
+    if let Some(d) = weak.upgrade() {
+        d.set_notice_text("".into());
+        d.set_notice_buttons(string_model(&[]));
+    }
+}
+
+/// The Continue / Abort question when the name exists in the other namespace:
+/// `IDS_T_SAMEBRANCHNAMEEXISTS` for a tag, `IDS_B_SAMETAGNAMEEXISTS` for a branch.
+pub fn clash_text(is_tag: bool) -> &'static str {
+    if is_tag {
+        SAME_BRANCH_NAME
+    } else {
+        SAME_TAG_NAME
+    }
+}
+
+/// `IDS_T_SAMEBRANCHNAMEEXISTS`.
+const SAME_BRANCH_NAME: &str = "A branch with the same name as your entered tag name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it.";
+
+/// "Switch to new branch": `(enabled, checked)`. A bare repository has no
+/// working tree to switch (`GitAdminDir::IsBareRepo`).
+pub fn switch_to_new_branch(bare: bool, setting: bool) -> (bool, bool) {
+    if bare {
+        (false, false)
+    } else {
+        (true, setting)
+    }
 }
 
 // ---------------------------------------------------------------- Merge
@@ -1154,6 +1219,22 @@ mod tests {
         let job = switch_job(&switch_facts(false), &merge);
         assert_eq!(job.commands, follow.commands);
         assert_eq!(shown(&job, false, &conflicts), ["Resolve", "Retry"]);
+    }
+
+    #[test]
+    fn create_branch_tag_rules() {
+        assert_eq!(
+            clash_text(false),
+            "A tag with the same name as your entered branch name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it."
+        );
+        assert_eq!(
+            clash_text(true),
+            "A branch with the same name as your entered tag name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it."
+        );
+        assert_eq!(switch_to_new_branch(true, true), (false, false));
+        assert_eq!(switch_to_new_branch(true, false), (false, false));
+        assert_eq!(switch_to_new_branch(false, true), (true, true));
+        assert_eq!(switch_to_new_branch(false, false), (true, false));
     }
 
     #[test]
