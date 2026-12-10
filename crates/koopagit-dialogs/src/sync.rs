@@ -33,6 +33,7 @@ use crate::log_menu::{self, LogMask};
 use crate::logactions::LogActions;
 use crate::menus::MenuCache;
 use crate::output::{OutputBuffer, output_limit};
+use crate::refbrowse::{PICK_HEAD, PICK_REMOTE};
 use crate::remote_util::{merged, remote_branches_of, save, strings, wd_key};
 use crate::selection::{Mods, Selection};
 use crate::worker::{Emit, LatestWorker};
@@ -577,6 +578,73 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     {
         let refresh = refresh.clone();
         dlg.on_refs_changed(move || refresh());
+    }
+    {
+        // `CBranchCombox::OnBnClickedButtonLocalBranch`: pick a local branch.
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        dlg.on_pick_local(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let current = d
+                .get_local_branches()
+                .row_data(d.get_local_index().max(0) as usize)
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let inv = Invocation::new("refbrowse")
+                .with_paths([workdir.clone()])
+                .with("rev", current)
+                .with("pickkind", PICK_HEAD.to_string());
+            let weak = weak.clone();
+            let workdir = workdir.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                if d.get_running() {
+                    return;
+                }
+                // The list is re-read so that its order matches what `options` reads.
+                let mut locals = Repo::discover(&workdir)
+                    .and_then(|r| r.local_branches())
+                    .unwrap_or_default();
+                let index =
+                    crate::pick::select_or_add(&mut locals, &crate::pick::combo_text(&picked));
+                d.set_local_branches(strings(&locals));
+                d.set_local_index(index as i32);
+                d.invoke_refs_changed();
+            });
+        });
+    }
+    {
+        // `CBranchCombox::OnBnClickedButtonRemoteBranch`: pick a remote-tracking
+        // branch for Remote URL and Remote Branch.
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        dlg.on_pick_remote_branch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let inv = Invocation::new("refbrowse")
+                .with_paths([workdir.clone()])
+                .with(
+                    "rev",
+                    format!(
+                        "refs/remotes/{}/{}",
+                        d.get_url().trim(),
+                        d.get_remote_branch().trim()
+                    ),
+                )
+                .with("pickkind", PICK_REMOTE.to_string());
+            let weak = weak.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                if d.get_running() {
+                    return;
+                }
+                let Some((remote, branch)) = crate::pick::split_remote_ref(&picked) else {
+                    return;
+                };
+                d.set_url(remote.into());
+                d.set_remote_branch(branch.into());
+                d.invoke_refs_changed();
+            });
+        });
     }
     {
         // Typing in the Remote Branch box refreshes 1000 ms after the last

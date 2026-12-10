@@ -40,6 +40,8 @@ export component PullFetchDialog inherits KoopaWindow {
     in property <bool> notice-error;
     callback notice-clicked(int);
     callback remote-changed();
+    // The `...` button next to Remote Branch.
+    callback pick-remote-branch();
     // "Arbitrary URL" was chosen: prefill from the clipboard (OnBnClickedRd).
     callback url-chosen();
     callback manage();
@@ -126,6 +128,12 @@ export component PullFetchDialog inherits KoopaWindow {
                             text <=> root.remote-branch;
                             items: root.remote-branch-items;
                             enabled: root.remote-branch-enabled;
+                        }
+                        Button {
+                            text: "...";
+                            width: 32px;
+                            enabled: root.remote-branch-enabled;
+                            clicked => { root.pick-remote-branch(); }
                         }
                     }
                 }

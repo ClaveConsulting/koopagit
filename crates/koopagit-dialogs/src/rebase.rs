@@ -747,6 +747,16 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_refs_changed(move || ui.refresh_list());
     }
     {
+        // `OnBnClickedButtonBrowse`: Browse References in all kinds picks the
+        // upstream; it is added to the list when missing.
+        let ui = ui.clone();
+        dlg.on_pick_upstream(move || ui.pick_upstream());
+    }
+    {
+        let ui = ui.clone();
+        dlg.on_upstream_picked(move |picked| ui.apply_upstream(&picked));
+    }
+    {
         let ui = ui.clone();
         dlg.on_onto_changed(move || ui.onto_changed());
     }
@@ -902,6 +912,46 @@ impl Ui {
         drop(st);
         self.model.set_vec(rows);
         self.sel.cache.invalidate();
+    }
+
+    /// The `...` button next to Upstream.
+    fn pick_upstream(&self) {
+        let Some(d) = self.dlg() else { return };
+        let (workdir, current) = {
+            let st = self.state.borrow();
+            let current = st
+                .upstreams
+                .get(d.get_upstream_index().max(0) as usize)
+                .filter(|_| d.get_upstream_index() >= 0)
+                .cloned()
+                .unwrap_or_else(|| "HEAD".to_owned());
+            (st.workdir.clone(), current)
+        };
+        let inv = Invocation::new("refbrowse")
+            .with_paths([workdir])
+            .with("rev", current);
+        let weak = self.weak.clone();
+        crate::pick::launcher_picker(inv, move |picked| {
+            if let Some(d) = weak.upgrade() {
+                d.invoke_upstream_picked(picked.into());
+            }
+        });
+    }
+
+    /// A pick from Browse References arrived: select it in the Upstream list
+    /// while the dialog is still choosing commits.
+    fn apply_upstream(&self, picked: &str) {
+        let Some(d) = self.dlg() else { return };
+        if !d.get_editable() || d.get_cherry_pick() {
+            return;
+        }
+        let index = {
+            let mut st = self.state.borrow_mut();
+            crate::pick::select_or_add(&mut st.upstreams, &crate::pick::combo_text(picked))
+        };
+        d.set_upstreams(string_model(&self.state.borrow().upstreams));
+        d.set_upstream_index(index as i32);
+        self.refresh_list();
     }
 
     /// The list key the controls show now (rebase mode).

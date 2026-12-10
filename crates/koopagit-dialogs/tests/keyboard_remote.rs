@@ -472,3 +472,131 @@ fn message_box_copies_its_text() {
     ctrl(dlg.window(), K::Insert);
     assert_eq!(copied.get(), 2);
 }
+
+// ------------------------------------------------------ Ref picker buttons
+
+#[test]
+fn push_picker_buttons_are_tab_stops_and_the_menu_opens_with_space_and_f4() {
+    init();
+    let dlg = PushDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let (picks, on_pick) = recorder::<i32>();
+    let (remote_picks, on_remote_pick) = counter();
+    let (cancel, on_cancel) = counter();
+    dlg.on_pick_local(on_pick);
+    dlg.on_pick_remote_branch(on_remote_pick);
+    dlg.on_cancel(on_cancel);
+    dlg.show().unwrap();
+
+    // Local is empty and has no items, so its drop-down arrow is disabled and
+    // one Tab from the combo reaches the menu button.
+    alt(dlg.window(), "l");
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    press(dlg.window(), K::DownArrow);
+    press(dlg.window(), K::Return);
+    assert_eq!(*picks.borrow(), [0]);
+    // Enter on the button opens the menu too: Reference Browser, Log, RefLog.
+    press(dlg.window(), K::Return);
+    for _ in 0..3 {
+        press(dlg.window(), K::DownArrow);
+    }
+    press(dlg.window(), K::Return);
+    assert_eq!(*picks.borrow(), [0, 2]);
+    // F4 opens it, and Escape closes it without a call or closing the dialog.
+    press(dlg.window(), K::F4);
+    press(dlg.window(), K::Escape);
+    assert_eq!(picks.borrow().len(), 2);
+    assert_eq!(cancel.get(), 0);
+
+    // From the Remote Branch combo, Tab and Space press `...`.
+    alt(dlg.window(), "r");
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    assert_eq!(remote_picks.get(), 1);
+
+    // Push all branches: neither button calls back.
+    dlg.set_all_branches(true);
+    for _ in 0..3 {
+        press(dlg.window(), K::Tab);
+        press(dlg.window(), " ");
+        press(dlg.window(), K::Return);
+    }
+    assert_eq!(picks.borrow().len(), 2);
+    assert_eq!(remote_picks.get(), 1);
+}
+
+#[test]
+fn pullfetch_remote_branch_button_is_a_tab_stop() {
+    init();
+    let dlg = PullFetchDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let (picks, on_pick) = counter();
+    dlg.on_pick_remote_branch(on_pick);
+    dlg.show().unwrap();
+    alt(dlg.window(), "b");
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    assert_eq!(picks.get(), 1);
+
+    // Disabled with the combo: Tab skips it and Space does nothing.
+    dlg.set_remote_branch_enabled(false);
+    for _ in 0..30 {
+        press(dlg.window(), K::Tab);
+        press(dlg.window(), " ");
+    }
+    assert_eq!(picks.get(), 1);
+}
+
+#[test]
+fn sync_branch_buttons_are_tab_stops() {
+    init();
+    let dlg = sync_dialog();
+    enable_access_keys!(dlg);
+    let (locals, on_local) = counter();
+    let (remotes, on_remote) = counter();
+    dlg.on_pick_local(on_local);
+    dlg.on_pick_remote_branch(on_remote);
+    dlg.show().unwrap();
+    // Alt+L focuses Local Branch, and its `...` is the next tab stop.
+    alt(dlg.window(), "l");
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    assert_eq!((locals.get(), remotes.get()), (1, 0));
+    // Remote Branch has no items, so its arrow is disabled: Tab reaches `...`.
+    alt(dlg.window(), "r");
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    assert_eq!((locals.get(), remotes.get()), (1, 1));
+
+    // While a command runs neither button calls back.
+    dlg.set_running(true);
+    alt(dlg.window(), "l");
+    for _ in 0..3 {
+        press(dlg.window(), K::Tab);
+        press(dlg.window(), " ");
+    }
+    assert_eq!((locals.get(), remotes.get()), (1, 1));
+}
+
+#[test]
+fn rebase_upstream_button_is_a_tab_stop() {
+    init();
+    let dlg = RebaseDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let (picks, on_pick) = counter();
+    dlg.on_pick_upstream(on_pick);
+    dlg.show().unwrap();
+    alt(dlg.window(), "u");
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    assert_eq!(picks.get(), 1);
+
+    // Once rebasing has started the button is disabled.
+    dlg.set_editable(false);
+    for _ in 0..30 {
+        press(dlg.window(), K::Tab);
+        press(dlg.window(), " ");
+    }
+    assert_eq!(picks.get(), 1);
+}

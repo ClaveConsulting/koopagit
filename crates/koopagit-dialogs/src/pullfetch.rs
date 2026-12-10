@@ -12,6 +12,7 @@ use koopagit_core::settings::Settings;
 use slint::ComponentHandle;
 
 use crate::progress::{PostAction, ProgressJob, When};
+use crate::refbrowse::PICK_REMOTE;
 use crate::remote_util::{
     merged, prune_default_label, pull_url_from_clipboard, remote_branches_of, save, strings,
     tags_default_label, tri, wd_key,
@@ -147,6 +148,53 @@ fn run(ctx: &mut Context, is_fetch: bool) -> DialogResult<i32> {
     };
     update_defaults();
     dlg.on_remote_changed(update_defaults);
+    {
+        // `OnBnClickedButtonBrowseRef`: Browse References with the
+        // remote-tracking branches (KoopaGit has no remote-ref picker).
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        let choices = choices.clone();
+        dlg.on_pick_remote_branch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            if !d.get_remote_branch_enabled() {
+                return;
+            }
+            let remote = choices
+                .get(d.get_remote_index().max(0) as usize)
+                .filter(|r| *r != ALL_REMOTES)
+                .or_else(|| choices.iter().find(|r| *r != ALL_REMOTES))
+                .cloned()
+                .unwrap_or_default();
+            let branch = d.get_remote_branch().trim().to_owned();
+            let rev = if branch.is_empty() {
+                format!("refs/remotes/{remote}")
+            } else {
+                format!("refs/remotes/{remote}/{branch}")
+            };
+            let inv = Invocation::new("refbrowse")
+                .with_paths([workdir.clone()])
+                .with("rev", rev)
+                .with("pickkind", PICK_REMOTE.to_string());
+            let weak = weak.clone();
+            let choices = choices.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                if !d.get_remote_branch_enabled() {
+                    return;
+                }
+                let Some((remote, branch)) = crate::pick::split_remote_ref(&picked) else {
+                    return;
+                };
+                d.set_remote_branch(branch.into());
+                if !d.get_use_url()
+                    && let Some(i) = choices.iter().position(|c| *c == remote)
+                {
+                    d.set_remote_index(i as i32);
+                    d.invoke_remote_changed();
+                }
+            });
+        });
+    }
     {
         // PullFetchDlg.cpp:391: a `git pull`/`git fetch` line on the
         // clipboard fills the URL and remote branch, else the history.

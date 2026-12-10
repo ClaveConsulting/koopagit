@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::*;
@@ -790,4 +790,54 @@ fn submodule_update_keys() {
     assert_eq!(select_all.get(), 1);
     press(dlg.window(), K::Escape);
     assert_eq!(cancel.get(), 1);
+}
+
+// ------------------------------------------------- Ref picker buttons (misc)
+
+#[test]
+fn request_pull_start_button_is_a_tab_stop() {
+    init();
+    let dlg = RequestPullDialog::new().unwrap();
+    let (picks, on_pick) = counter();
+    dlg.on_pick_start(on_pick);
+    dlg.show().unwrap();
+    // No control has the focus when the dialog opens: the first Tab lands on
+    // the Start edit. With no history its drop-down arrow is disabled, so the
+    // second Tab reaches `...`.
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    assert_eq!(picks.get(), 1);
+    // Busy: Tab skips `...` and Space does nothing.
+    dlg.set_busy(true);
+    for _ in 0..10 {
+        press(dlg.window(), K::Tab);
+        press(dlg.window(), " ");
+    }
+    assert_eq!(picks.get(), 1);
+}
+
+#[test]
+fn commit_is_on_refs_menu_button() {
+    init();
+    let dlg = CommitIsOnRefsDialog::new().unwrap();
+    let (picks, on_pick) = {
+        let log = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let l = log.clone();
+        (log, move |i| l.borrow_mut().push(i))
+    };
+    dlg.on_pick_commit(on_pick);
+    dlg.show().unwrap();
+    // The commit edit has the focus; Tab reaches the menu button.
+    press(dlg.window(), K::Tab);
+    press(dlg.window(), " ");
+    press(dlg.window(), K::DownArrow);
+    press(dlg.window(), K::Return);
+    assert_eq!(*picks.borrow(), [0]);
+    press(dlg.window(), K::F4);
+    for _ in 0..3 {
+        press(dlg.window(), K::DownArrow);
+    }
+    press(dlg.window(), K::Return);
+    assert_eq!(*picks.borrow(), [0, 2]);
 }

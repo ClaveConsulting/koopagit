@@ -410,3 +410,39 @@ export component KeyMenu inherits PopupWindow {
         }
     }
 }
+
+// CMenuButton as Push and Commit Is On Refs set it up (`m_bRightArrow`, no
+// default click, no current item shown): a small arrow button that always
+// opens its drop-down. A click, Space, Enter or F4 on it opens the menu.
+export component PickMenuButton inherits FocusScope {
+    in property <[string]> entries: ["Reference Browser", "Log", "RefLog"];
+    // An entry was chosen from the drop-down.
+    callback picked(int);
+    width: 28px;
+    vertical-stretch: 0;
+    forward-focus: arrow;
+    focus-on-tab-navigation: false;
+    focus-on-click: false;
+
+    function open() {
+        if (root.enabled) { menu.show(); }
+    }
+
+    KeyBinding {
+        keys: @keys(F4);
+        activated => { root.open(); }
+    }
+    arrow := Button {
+        text: "▸";
+        enabled: root.enabled;
+        clicked => { root.open(); }
+    }
+    menu := KeyMenu {
+        x: 0px;
+        y: root.height;
+        item-width: 240px;
+        entries: root.entries;
+        keys: ["", "", "", "", "", "", "", ""];
+        picked(i) => { root.picked(i); }
+    }
+}

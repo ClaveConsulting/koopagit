@@ -56,6 +56,10 @@ export component RebaseDialog inherits KoopaWindow {
     in property <[string]> notice-buttons;
     in property <bool> notice-error;
     callback refs-changed();
+    // The `...` button next to Upstream.
+    callback pick-upstream();
+    // Browse References closed with OK: the picked ref's full name.
+    callback upstream-picked(string);
     // The Onto check box or text changed: only the status line follows.
     callback onto-changed();
     callback swap();
@@ -191,6 +195,12 @@ export component RebaseDialog inherits KoopaWindow {
                             model: root.upstreams;
                             current-index <=> root.upstream-index;
                             selected => { root.refs-changed(); }
+                        }
+                        Button {
+                            text: "...";
+                            width: 32px;
+                            enabled: root.editable && !root.cherry-pick;
+                            clicked => { root.pick-upstream(); }
                         }
                         onto-check := CheckBox {
                             text: "Onto";

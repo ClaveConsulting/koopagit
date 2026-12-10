@@ -96,6 +96,8 @@ export component RequestPullDialog inherits KoopaWindow {
     in property <bool> notice-error: true;
     // `git request-pull` runs: everything but Cancel is disabled.
     in property <bool> busy;
+    // The `...` button next to Start: the Log picker.
+    callback pick-start();
     callback ok();
     callback cancel();
 
@@ -116,6 +118,7 @@ export component RequestPullDialog inherits KoopaWindow {
                 spacing: 6px;
                 Text { text: "Start"; vertical-alignment: center; width: 110px; }
                 EditCombo { text <=> root.start; items: root.start-items; enabled: !root.busy; accepted => { root.ok(); } }
+                Button { text: "..."; width: 32px; enabled: !root.busy; clicked => { root.pick-start(); } }
             }
             HorizontalLayout {
                 spacing: 6px;

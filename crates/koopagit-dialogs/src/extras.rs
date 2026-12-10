@@ -215,6 +215,34 @@ pub fn commit_is_on_refs(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_commit_entered(move || load());
     }
     {
+        // `OnBnClickedSelRevBtn`: Reference Browser (the full ref name), Log or
+        // RefLog picks the commit, then the refs are computed again.
+        let weak = dlg.as_weak();
+        let workdir = workdir.clone();
+        dlg.on_pick_commit(move |entry| {
+            let Some(d) = weak.upgrade() else { return };
+            let commit = d.get_commit().trim().to_owned();
+            let inv = Invocation::new(match entry {
+                0 => "refbrowse",
+                1 => "log",
+                _ => "reflog",
+            })
+            .with_paths([workdir.clone()]);
+            let inv = match entry {
+                0 => inv.with("rev", "HEAD"),
+                1 if !commit.is_empty() => inv.with("range", commit.clone()).with("rev", commit),
+                _ => inv,
+            };
+            let weak = weak.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                d.set_commit(picked.into());
+                d.invoke_focus_commit();
+                d.invoke_commit_entered();
+            });
+        });
+    }
+    {
         // F5 (CommitIsOnRefsDlg.cpp:557-561).
         let load = load.clone();
         dlg.on_refresh(move || load());

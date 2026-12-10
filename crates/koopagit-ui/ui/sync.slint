@@ -127,6 +127,9 @@ export component SyncDialog inherits KoopaWindow {
     callback commit-action(int, int, int);
     callback refs-changed();
     callback remote-branch-edited();
+    // The `...` buttons next to Local Branch and Remote Branch.
+    callback pick-local();
+    callback pick-remote-branch();
     callback pull();
     callback push();
     callback manage();
@@ -191,6 +194,12 @@ export component SyncDialog inherits KoopaWindow {
                     current-index <=> root.local-index;
                     selected => { root.refs-changed(); }
                 }
+                Button {
+                    text: "...";
+                    width: 32px;
+                    enabled: !root.running;
+                    clicked => { root.pick-local(); }
+                }
                 Text { text: "Remote Branch:"; vertical-alignment: center; }
                 // m_bWantReturn: Enter stays in the Remote Branch and URL combos.
                 remote-branch-combo := EditCombo {
@@ -200,6 +209,12 @@ export component SyncDialog inherits KoopaWindow {
                     // SyncDlg's IDT_INPUT: refresh 1000 ms after the last keystroke.
                     edited => { root.remote-branch-edited(); }
                     selected => { root.refs-changed(); }
+                }
+                Button {
+                    text: "...";
+                    width: 32px;
+                    enabled: !root.running;
+                    clicked => { root.pick-remote-branch(); }
                 }
             }
             HorizontalLayout {

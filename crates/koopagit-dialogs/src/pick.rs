@@ -79,3 +79,65 @@ pub fn launcher_picker(inv: Invocation, done: impl FnOnce(String) + Send + 'stat
         }
     });
 }
+
+/// What `CBrowseRefsDlg::PickRefForCombo` puts into a combo: a local branch
+/// by its short name, any other ref with `refs/` removed (`StripRefName`).
+/// A SHA-1 from the Log or RefLog stays as it is.
+pub fn combo_text(full: &str) -> String {
+    crate::menus::refbrowse::strip_ref_name(full).to_owned()
+}
+
+/// `refs/remotes/<remote>/<branch>` split at the first `/` after
+/// `refs/remotes/`. Anything else returns `None`.
+pub fn split_remote_ref(full: &str) -> Option<(String, String)> {
+    let (remote, branch) = full.strip_prefix("refs/remotes/")?.split_once('/')?;
+    if remote.is_empty() || branch.is_empty() {
+        return None;
+    }
+    Some((remote.to_owned(), branch.to_owned()))
+}
+
+/// The index of `text` in `items`, after appending it when it is missing.
+pub fn select_or_add(items: &mut Vec<String>, text: &str) -> usize {
+    match items.iter().position(|i| i == text) {
+        Some(i) => i,
+        None => {
+            items.push(text.to_owned());
+            items.len() - 1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combo_text_strips_refs() {
+        assert_eq!(combo_text("refs/heads/a/b"), "a/b");
+        assert_eq!(combo_text("refs/remotes/o/m"), "remotes/o/m");
+        assert_eq!(combo_text("refs/tags/v1"), "tags/v1");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(combo_text(sha), sha);
+    }
+
+    #[test]
+    fn split_remote_ref_splits_at_the_first_slash() {
+        assert_eq!(
+            split_remote_ref("refs/remotes/origin/feature/x"),
+            Some(("origin".into(), "feature/x".into()))
+        );
+        assert_eq!(split_remote_ref("refs/heads/x"), None);
+        assert_eq!(split_remote_ref("refs/remotes/origin"), None);
+        assert_eq!(split_remote_ref("refs/remotes/origin/"), None);
+    }
+
+    #[test]
+    fn select_or_add_appends_a_missing_entry() {
+        let mut items = vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(select_or_add(&mut items, "b"), 1);
+        assert_eq!(items, ["a", "b"]);
+        assert_eq!(select_or_add(&mut items, "c"), 2);
+        assert_eq!(items, ["a", "b", "c"]);
+    }
+}
