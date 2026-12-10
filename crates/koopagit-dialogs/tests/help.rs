@@ -436,6 +436,14 @@ fn f1_rows(failures: &mut Vec<String>, covered: &mut Vec<&'static str>) {
     row!(
         failures,
         covered,
+        BugtraqRegexTester,
+        "HIDD_BUGTRAQREGEXTESTER",
+        "tgit-dug-bugtracker.html#tgit-dug-bugtracker-link-regex",
+        NO_BUTTON
+    );
+    row!(
+        failures,
+        covered,
         AboutDialog,
         "HIDD_ABOUT",
         "tgit-introduction.html",
