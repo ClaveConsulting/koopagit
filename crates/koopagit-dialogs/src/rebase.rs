@@ -2095,9 +2095,7 @@ impl Ui {
             }
             (Pending::Finished, 0) => spawn_launcher(&self.launch("log")),
             (Pending::Finished, 1) => spawn_launcher(&self.launch("push")),
-            (Pending::Finished, 2) if self.state.borrow().after_fetch.is_some() => {
-                self.send_mail()
-            }
+            (Pending::Finished, 2) if self.state.borrow().after_fetch.is_some() => self.send_mail(),
             (Pending::Finished, 2) => {
                 self.state.borrow_mut().restart = true;
                 self.hide();
