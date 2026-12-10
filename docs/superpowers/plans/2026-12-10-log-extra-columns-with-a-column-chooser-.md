@@ -20,6 +20,14 @@ menu entries, Gravatar, and honours the Dialogs 1 display settings that are save
   an empty set.
 - `relative_time` stays for the other dialogs, as the spec says; `LogActions` gains a
   `date: Option<DateFormat>` used by the Log's "Copy to clipboard", replacing `relative_dates`.
+- `message_cell`, `ref_chips`, `ChipText` and a `parse_upstreams` helper live in `logcolumns.rs`
+  beside `svn_rev`, not in `log.rs`. The upstream map holds `(remote, branch)` per local branch,
+  not a ref name, so a remote name with a `/` splits correctly against the remote list.
+- `hide-paths` is two two-way bound checkbox properties, `hide-unrelated` and `gray-unrelated`
+  (at most one is checked); `log.rs` turns them into the 0/1/2 value. A Slint checkbox loses a
+  one-way `checked` binding on its first click.
+- The Gravatar test counts requests through `gravatar::REQUESTS` (hidden from the docs) and
+  points `GravatarUrl` at a closed local port, so no test reaches the network.
 
 ## Global constraints
 
