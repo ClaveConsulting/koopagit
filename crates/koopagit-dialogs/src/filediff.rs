@@ -447,6 +447,8 @@ fn build(
                 Some(PatchReq {
                     args: patch_args(&st.rev1, &st.rev2, &list_options(&d), paths.is_empty()),
                     paths,
+                    cut_note: crate::patchpane::PATCH_CUT_NOTE,
+                    stageable: false,
                 })
             });
         })

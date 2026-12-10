@@ -223,3 +223,152 @@ fn show_diff_to_last_commit_exists_only_while_amending() {
     dlg.set_amend(false);
     assert_eq!(labelled(&dlg, label), 0);
 }
+
+/// The first element of `dlg` labelled `label`.
+fn element<C: ComponentHandle>(dlg: &C, label: &str) -> i_slint_backend_testing::ElementHandle {
+    use i_slint_backend_testing::ElementRoot;
+    let wanted = label.to_owned();
+    dlg.root_element()
+        .query_descendants()
+        .match_predicate(move |e| e.accessible_label().as_deref() == Some(wanted.as_str()))
+        .find_first()
+        .unwrap_or_else(|| panic!("no element labelled {label:?}"))
+}
+
+/// Clicks the pane line showing `text`, with Shift held when `shift_held`.
+fn click_line<C: ComponentHandle>(dlg: &C, text: &str, shift_held: bool) {
+    let e = element(dlg, text);
+    let (p, size) = (e.absolute_position(), e.size());
+    let w = dlg.window();
+    if shift_held {
+        w.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Shift.into(),
+        });
+    }
+    click(
+        w,
+        p.x + 20.0,
+        p.y + size.height / 2.0,
+        slint::platform::PointerEventButton::Left,
+    );
+    if shift_held {
+        w.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+            text: slint::platform::Key::Shift.into(),
+        });
+    }
+}
+
+/// Partial Staging in the Commit dialog's pane: lines are selected with a
+/// click, Shift+click and Shift+Up/Down, and the strip's buttons run the
+/// staging commands while a selection exists and staging is enabled.
+#[test]
+fn staging_pane_selects_lines_and_runs_the_commands() {
+    init();
+    let dlg = CommitDialog::new().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1300.0, 800.0));
+    dlg.set_patch_visible(true);
+    dlg.show().unwrap();
+    let g = dlg.global::<PatchPane>();
+    let calls = Rc::new(std::cell::RefCell::new(Vec::<bool>::new()));
+    {
+        let calls = calls.clone();
+        g.on_stage(move |hunks| calls.borrow_mut().push(hunks));
+    }
+    g.set_lines(ModelRc::new(VecModel::from(
+        (0..20)
+            .map(|i| UDiffLine {
+                text: format!("line {i}").into(),
+                kind: 0,
+            })
+            .collect::<Vec<_>>(),
+    )));
+    let w = dlg.window();
+
+    // "View Patch": no strip, and a click selects nothing.
+    assert_eq!(labelled(&dlg, "Stage selected lines"), 0);
+    click_line(&dlg, "line 3", false);
+    assert_eq!((g.get_sel_anchor(), g.get_sel_end()), (-1, -1));
+
+    // Stage mode: the strip shows the caption's text and two disabled buttons.
+    g.set_staging(1);
+    g.set_staging_enabled(true);
+    assert_eq!(labelled(&dlg, "View Patch - index to working tree"), 1);
+    let lines_button = || element(&dlg, "Stage selected lines");
+    let hunks_button = || element(&dlg, "Stage selected hunks");
+    assert_eq!(lines_button().accessible_enabled(), Some(false));
+    assert_eq!(hunks_button().accessible_enabled(), Some(false));
+
+    // A click sets the anchor and the end; Shift+click moves the end.
+    click_line(&dlg, "line 3", false);
+    assert_eq!((g.get_sel_anchor(), g.get_sel_end()), (3, 3));
+    click_line(&dlg, "line 6", true);
+    assert_eq!((g.get_sel_anchor(), g.get_sel_end()), (3, 6));
+    // Shift+Down and Shift+Up move the end; Down only scrolls.
+    shift(w, K::DownArrow);
+    assert_eq!(g.get_sel_end(), 7);
+    shift(w, K::UpArrow);
+    shift(w, K::UpArrow);
+    assert_eq!(g.get_sel_end(), 5);
+    press(w, K::DownArrow);
+    assert_eq!((g.get_sel_anchor(), g.get_sel_end()), (3, 5));
+    // A click selects one line again, upwards too.
+    click_line(&dlg, "line 9", false);
+    shift(w, K::UpArrow);
+    assert_eq!((g.get_sel_anchor(), g.get_sel_end()), (9, 8));
+
+    // The buttons run the commands.
+    assert_eq!(lines_button().accessible_enabled(), Some(true));
+    lines_button().invoke_accessible_default_action();
+    hunks_button().invoke_accessible_default_action();
+    assert_eq!(*calls.borrow(), [false, true]);
+
+    // Not enabled by the dialog: the buttons wait.
+    g.set_staging_enabled(false);
+    assert_eq!(lines_button().accessible_enabled(), Some(false));
+    assert_eq!(hunks_button().accessible_enabled(), Some(false));
+
+    // Unstage mode names its own commands.
+    g.set_staging(2);
+    assert_eq!(labelled(&dlg, "View Patch - HEAD to index"), 1);
+    assert_eq!(labelled(&dlg, "Unstage selected lines"), 1);
+    assert_eq!(labelled(&dlg, "Unstage selected hunks"), 1);
+    assert_eq!(labelled(&dlg, "Stage selected lines"), 0);
+}
+
+/// `patch_for_staging` gives the selection sorted, and a new patch clears it.
+#[test]
+fn patch_for_staging_sorts_the_selection() {
+    init();
+    let dlg = FileDiffDialog::new().unwrap();
+    dlg.set_patch_visible(true);
+    dlg.show().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ctl = koopagit_dialogs::patchpane::PatchPaneCtl::new(
+        &dlg,
+        &koopagit_core::settings::Settings::default(),
+        koopagit_core::git_cli::Git::new(dir.path()),
+        || {},
+    );
+    ctl.set_staging(1);
+    let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n";
+    ctl.show_text(patch);
+    let g = dlg.global::<PatchPane>();
+    assert!(g.get_staging_enabled());
+    assert!(ctl.patch_for_staging().is_none(), "nothing is selected");
+    // A selection made upwards.
+    g.set_sel_anchor(5);
+    g.set_sel_end(3);
+    let (p, first, last) = ctl.patch_for_staging().unwrap();
+    assert_eq!((first, last), (3, 5));
+    assert_eq!(p.hunks.len(), 1);
+    // A staging command runs: the commands wait.
+    ctl.set_busy(true);
+    assert!(!g.get_staging_enabled());
+    ctl.set_busy(false);
+    assert!(g.get_staging_enabled());
+    // A new patch clears the selection.
+    ctl.show_text(patch);
+    assert_eq!((g.get_sel_anchor(), g.get_sel_end()), (-1, -1));
+    assert!(ctl.patch_for_staging().is_none());
+}

@@ -83,6 +83,10 @@ const STAGING_KEY: &str = "tgit.commitstagingsupport";
 /// The pane's placeholder in a staging mode with no file to show.
 const SELECT_FILE_TEXT: &str = "Select a file in the list.";
 
+/// A staging command whose selection holds no change line.
+const INVALID_SELECTION_TEXT: &str =
+    "Invalid selection.\n\nSelect at least one added or removed line.";
+
 /// Pending answer to a question shown in the notice bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -654,7 +658,53 @@ pub(crate) fn staging_patch_req(
     Some(crate::patchpane::PatchReq {
         args: staging::staging_diff_args(dir, base),
         paths,
+        cut_note: crate::patchpane::STAGING_CUT_NOTE,
+        stageable: staging_allowed(item, dir),
     })
+}
+
+/// Whether the pane's staging commands apply to `item` in direction `dir`
+/// (`EnableStaging`): not to an added, deleted, missing, conflicted,
+/// unversioned or ignored row or a submodule, and unstaging not to a renamed
+/// or copied row (its patch holds the rename).
+pub(crate) fn staging_allowed(item: &Item, dir: Direction) -> bool {
+    if item.is_dir {
+        return false;
+    }
+    match item.entry.action() {
+        Action::Added
+        | Action::Deleted
+        | Action::Missing
+        | Action::Unmerged
+        | Action::Unversioned
+        | Action::Ignored => false,
+        Action::Renamed | Action::Copied => dir == Direction::Stage,
+        _ => true,
+    }
+}
+
+/// Each row whose path is in `paths` gets its staging state and mark from
+/// `sets` (staged, unstaged); with no sets, not staged.
+fn restage(
+    items: &mut [Item],
+    paths: &HashSet<&str>,
+    sets: Option<&(HashSet<String>, HashSet<String>)>,
+) {
+    for item in items.iter_mut() {
+        if !paths.contains(item.entry.path.as_str()) {
+            continue;
+        }
+        let state = sets.map_or(Staging::NotStaged, |(s, u)| {
+            staging::staging_state(
+                &item.entry.path,
+                item.entry.action() == Action::Unmerged,
+                s,
+                u,
+            )
+        });
+        item.staging = Some(state);
+        item.checked = state != Staging::NotStaged;
+    }
 }
 
 /// The pane mode's direction: 1 stages, 2 unstages.
@@ -868,44 +918,48 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
             }
         },
     ));
-    let request_patch: Rc<dyn Fn()> = {
-        let patch = patch.clone();
+    // The pane's request now: `None` empties it.
+    let make_patch_req: Rc<dyn Fn() -> Option<crate::patchpane::PatchReq>> = {
         let weak = dlg.as_weak();
         let state = state.clone();
         let list_menu = Rc::downgrade(&list_menu);
         Rc::new(move || {
+            let d = weak.upgrade()?;
+            let list_menu = list_menu.upgrade()?;
+            if !d.get_patch_visible() {
+                return None;
+            }
+            let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
+            if let Some(dir) = mode_direction(d.get_patch_mode()) {
+                let req =
+                    staging_patch_req(&state.borrow().items, &list_menu.selected_rows(), dir, base);
+                d.global::<crate::PatchPane>()
+                    .set_placeholder(if req.is_none() { SELECT_FILE_TEXT } else { "" }.into());
+                return req;
+            }
+            d.global::<crate::PatchPane>().set_placeholder("".into());
+            let paths = commit_patch_paths(&state.borrow().items, &list_menu.selected_rows());
+            if paths.is_empty() {
+                return None;
+            }
+            Some(crate::patchpane::PatchReq {
+                args: commit_patch_args(base),
+                paths,
+                cut_note: crate::patchpane::PATCH_CUT_NOTE,
+                stageable: false,
+            })
+        })
+    };
+    let request_patch: Rc<dyn Fn()> = {
+        let patch = patch.clone();
+        let weak = dlg.as_weak();
+        let make = make_patch_req.clone();
+        Rc::new(move || {
             if weak.upgrade().is_none_or(|d| !d.get_patch_visible()) {
                 return;
             }
-            let (weak, state, list_menu) = (weak.clone(), state.clone(), list_menu.clone());
-            patch.request(move || {
-                let d = weak.upgrade()?;
-                let list_menu = list_menu.upgrade()?;
-                if !d.get_patch_visible() {
-                    return None;
-                }
-                let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
-                if let Some(dir) = mode_direction(d.get_patch_mode()) {
-                    let req = staging_patch_req(
-                        &state.borrow().items,
-                        &list_menu.selected_rows(),
-                        dir,
-                        base,
-                    );
-                    d.global::<crate::PatchPane>()
-                        .set_placeholder(if req.is_none() { SELECT_FILE_TEXT } else { "" }.into());
-                    return req;
-                }
-                d.global::<crate::PatchPane>().set_placeholder("".into());
-                let paths = commit_patch_paths(&state.borrow().items, &list_menu.selected_rows());
-                if paths.is_empty() {
-                    return None;
-                }
-                Some(crate::patchpane::PatchReq {
-                    args: commit_patch_args(base),
-                    paths,
-                })
-            });
+            let make = make.clone();
+            patch.request(move || make());
         })
     };
     {
@@ -921,6 +975,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     dlg.set_staging_support(staging_on);
     if staging_on {
         dlg.set_patch_mode(1);
+        patch.set_staging(1);
         show_staging_hint();
     }
     // Message editor context menu (worker C).
@@ -1159,6 +1214,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         let state = state.clone();
         let sync = sync.clone();
         let request_patch = request_patch.clone();
+        let patch = patch.clone();
         let weak = dlg.as_weak();
         let workdir = repo.workdir().to_owned();
         Rc::new(move |rows: &[usize], stage: bool| {
@@ -1198,14 +1254,16 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
             let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
             let commands = staging::stage_commands(&commit_rows, stage, base, has_head);
             d.set_staging_busy(true);
+            patch.set_busy(true);
             sync(false);
             let workdir = workdir.clone();
             let base = base.to_owned();
-            let (weak, state, sync, request_patch) = (
+            let (weak, state, sync, request_patch, patch) = (
                 weak.clone(),
                 state.clone(),
                 sync.clone(),
                 request_patch.clone(),
+                patch.clone(),
             );
             crate::worker::background(
                 move || {
@@ -1219,24 +1277,9 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                 move |(ran, sets)| {
                     let Some(d) = weak.upgrade() else { return };
                     {
-                        let mut st = state.borrow_mut();
                         let wanted: HashSet<&str> =
                             commit_rows.iter().map(|r| r.entry.path.as_str()).collect();
-                        for item in st.items.iter_mut() {
-                            if !wanted.contains(item.entry.path.as_str()) {
-                                continue;
-                            }
-                            let state = sets.as_ref().map_or(Staging::NotStaged, |(s, u)| {
-                                staging::staging_state(
-                                    &item.entry.path,
-                                    item.entry.action() == Action::Unmerged,
-                                    s,
-                                    u,
-                                )
-                            });
-                            item.staging = Some(state);
-                            item.checked = state != Staging::NotStaged;
-                        }
+                        restage(&mut state.borrow_mut().items, &wanted, sets.as_ref());
                     }
                     if let Err(e) = ran {
                         notice(
@@ -1249,6 +1292,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                         );
                     }
                     d.set_staging_busy(false);
+                    patch.set_busy(false);
                     sync(true);
                     request_patch();
                     if std::mem::take(&mut state.borrow_mut().reload_waiting) {
@@ -1258,6 +1302,85 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
             );
         })
     };
+    // The pane's "Stage/Unstage selected lines/hunks": the patch built from
+    // the selection goes to `git apply --cached` on a background thread, then
+    // the row's state is read from git and the pane shows the new patch.
+    {
+        let state = state.clone();
+        let sync = sync.clone();
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        let pane = patch.clone();
+        let make = make_patch_req.clone();
+        patch.on_stage(move |hunks| {
+            let Some(d) = weak.upgrade() else { return };
+            if d.get_staging_busy() || d.get_loading() {
+                return;
+            }
+            let Some(dir) = mode_direction(d.get_patch_mode()) else {
+                return;
+            };
+            let Some((p, first, last)) = pane.patch_for_staging() else {
+                return;
+            };
+            let built = if hunks {
+                staging::hunks_patch(&p, first, last)
+            } else {
+                staging::lines_patch(&p, first, last, dir)
+            };
+            let Some(bytes) = built else {
+                notice(&d, &state, Pending::None, INVALID_SELECTION_TEXT, &[], true);
+                return;
+            };
+            let paths = pane.shown_paths();
+            let base =
+                diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last())).to_owned();
+            d.set_staging_busy(true);
+            pane.set_busy(true);
+            sync(false);
+            let workdir = workdir.clone();
+            let (weak, state, sync, pane, make) = (
+                weak.clone(),
+                state.clone(),
+                sync.clone(),
+                pane.clone(),
+                make.clone(),
+            );
+            crate::worker::background(
+                move || {
+                    let git = koopagit_core::git_cli::Git::new(&workdir);
+                    let ran = match git.output_bytes_with_input(staging::apply_args(dir), &bytes) {
+                        Ok(out) if out.status.success() => Ok(()),
+                        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim_end().to_owned()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let sets = Repo::discover(&workdir)
+                        .and_then(|r| r.staged_paths(&base, &paths))
+                        .ok();
+                    (ran, paths, sets)
+                },
+                move |(ran, paths, sets)| {
+                    let Some(d) = weak.upgrade() else { return };
+                    {
+                        let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+                        restage(&mut state.borrow_mut().items, &wanted, sets.as_ref());
+                    }
+                    if let Err(e) = ran {
+                        notice(&d, &state, Pending::None, &e, &[], true);
+                    }
+                    d.set_staging_busy(false);
+                    pane.set_busy(false);
+                    sync(true);
+                    if d.get_patch_visible() {
+                        pane.request_keeping_scroll(move || make());
+                    }
+                    if std::mem::take(&mut state.borrow_mut().reload_waiting) {
+                        d.invoke_refresh();
+                    }
+                },
+            );
+        });
+    }
     // A checkbox click and Space both end here: one sync per batch.
     let toggle_rows = {
         let state = state.clone();
@@ -1321,6 +1444,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         Rc::new(move |show: bool, mode: i32| {
             let Some(d) = weak.upgrade() else { return };
             d.set_patch_mode(mode);
+            patch.set_staging(mode);
             d.set_patch_visible(show);
             if patch_stored.get() != show {
                 patch_stored.set(show);
@@ -2386,6 +2510,44 @@ mod tests {
         );
         assert!(staging_patch_req(&items, &[2], Direction::Stage, "HEAD").is_none());
         assert!(staging_patch_req(&items, &[], Direction::Stage, "HEAD").is_none());
+        // The staging cut note, and the enable rule of the row.
+        let req = staging_patch_req(&items, &[0], Direction::Stage, "HEAD").unwrap();
+        assert_eq!(req.cut_note, crate::patchpane::STAGING_CUT_NOTE);
+        assert!(req.stageable);
+        let req = staging_patch_req(&items, &[1], Direction::Unstage, "HEAD").unwrap();
+        assert!(!req.stageable);
+    }
+
+    #[test]
+    fn staging_commands_apply_to_changed_files_only() {
+        use Direction::{Stage, Unstage};
+        let rule = |action: Action, old: Option<&str>| {
+            let item = entry("f", old, action);
+            (
+                staging_allowed(&item, Stage),
+                staging_allowed(&item, Unstage),
+            )
+        };
+        assert_eq!(rule(Action::Modified, None), (true, true));
+        // A rename's working tree changes can be staged; its staged patch
+        // holds the rename and is not unstaged in parts.
+        assert_eq!(rule(Action::Renamed, Some("e")), (true, false));
+        assert_eq!(rule(Action::Copied, Some("e")), (true, false));
+        for action in [
+            Action::Added,
+            Action::Deleted,
+            Action::Missing,
+            Action::Unmerged,
+            Action::Unversioned,
+            Action::Ignored,
+        ] {
+            assert_eq!(rule(action, None), (false, false), "{action:?}");
+        }
+        // A submodule.
+        let mut sub = entry("sub", None, Action::Modified);
+        sub.is_dir = true;
+        assert!(!staging_allowed(&sub, Stage));
+        assert!(!staging_allowed(&sub, Unstage));
     }
 
     #[test]
