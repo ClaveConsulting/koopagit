@@ -1533,7 +1533,7 @@ struct State {
     highlight: Option<String>,
     /// Row whose menu was built with Shift held (not observable; always false).
     shift: bool,
-    /// The repository's `bugtraq.*`, read with the first history load.
+    /// The repository's `bugtraq.*`, read with the first history load that lands.
     bugtraq: Option<BugTraq>,
     /// The local branches' upstreams, read with each load while
     /// `SymbolizeRefNames` is on.
@@ -2912,7 +2912,6 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     // (Re)loads history on the history worker.
     let reload: Rc<dyn Fn()> = {
         let state = state.clone();
-        let read_bugtraq = std::cell::Cell::new(true);
         let weak = dlg.as_weak();
         let setup = setup.clone();
         let files_menu = files_menu.clone();
@@ -2965,7 +2964,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 with_wc,
                 show_filter: show_filter_of(d.get_show_filter()),
                 labels: labels_of(&d),
-                bugtraq: read_bugtraq.replace(false),
+                // Until a load has delivered it: a stale load's result
+                // is dropped, with its `bugtraq.*`.
+                bugtraq: state.borrow().bugtraq.is_none(),
                 symbolize,
             });
         })

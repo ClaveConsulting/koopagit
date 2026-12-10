@@ -155,4 +155,25 @@ fn columns_chooser_saved_state_and_actions() {
     dlg.invoke_notice_clicked(0);
     assert_eq!(column_ids(&dlg), [0, 4, 5, 6, 7, 12]);
     assert_eq!(dlg.get_notice_text(), "");
+    drop(dlg);
+
+    // A refresh before the first load lands drops that load's result; the
+    // newer load still reads `bugtraq.*`, so Bug-ID becomes available.
+    let (dlg, _finish) = log::open_for_test_finish(
+        wd.clone(),
+        Vec::new(),
+        Invocation::new("log"),
+        Settings::load(&settings_path).unwrap(),
+    )
+    .unwrap();
+    dlg.show().unwrap();
+    dlg.invoke_refresh();
+    let weak = dlg.as_weak();
+    assert!(
+        spin_until(move || weak
+            .upgrade()
+            .is_some_and(|d| !d.get_loading() && d.get_rows().row_count() >= 4)),
+        "the Log loads"
+    );
+    assert!(choice_ids(&dlg).contains(&12), "{:?}", choice_ids(&dlg));
 }
