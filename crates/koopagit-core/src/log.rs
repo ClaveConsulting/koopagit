@@ -81,12 +81,151 @@ pub struct LogOptions {
     /// --remotes --glob=stash` ("All basic refs") or `--branches` ("All local
     /// branches"). Ignored with `all_branches`.
     pub revs: Vec<String>,
+    /// Walk Behavior "Follow renames" (`--follow`). Ignored unless `paths`
+    /// holds one path.
+    pub follow: bool,
+    /// Walk Behavior "Full history" (`--full-history` instead of `--parents`).
+    pub full_history: bool,
+    /// `LogOrderBy`.
+    pub order: LogOrder,
+}
+
+/// The order of the Log (`LogOrderBy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogOrder {
+    /// No order option: git's default, newest first by commit date.
+    Default,
+    #[default]
+    Topo,
+    Date,
+    AuthorDate,
+}
+
+impl LogOrder {
+    /// `LogOrderBy`: 1 topo, 2 date, 3 author date, any other value git's
+    /// default.
+    pub fn from_setting(value: u32) -> LogOrder {
+        match value {
+            1 => LogOrder::Topo,
+            2 => LogOrder::Date,
+            3 => LogOrder::AuthorDate,
+            _ => LogOrder::Default,
+        }
+    }
+
+    fn arg(self) -> Option<&'static str> {
+        match self {
+            LogOrder::Default => None,
+            LogOrder::Topo => Some("--topo-order"),
+            LogOrder::Date => Some("--date-order"),
+            LogOrder::AuthorDate => Some("--author-date-order"),
+        }
+    }
+}
+
+/// How [`Repo::log_cancellable`] walks for some options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalkCommand {
+    /// The incremental gix walk (`Repo::topo_walk`).
+    Plain,
+    /// `git <args>`: one commit per output line, the id first, then the
+    /// parents git lists when `args` holds `--parents`.
+    Git(Vec<String>),
+}
+
+/// Whether a walk for `options` follows renames: only with one path.
+fn follows(options: &LogOptions) -> bool {
+    options.follow && options.paths.len() == 1
+}
+
+/// The walk for `options`, with the arguments upstream's `CGit::GetLogCmd`
+/// builds. A following walk drops every all-branch mode, as upstream does.
+pub fn walk_command(options: &LogOptions) -> WalkCommand {
+    let follow = follows(options);
+    let all = options.all_branches && !follow;
+    let revs: &[String] = if follow { &[] } else { &options.revs };
+    if options.paths.is_empty()
+        && !options.no_merges
+        && options.range.is_none()
+        && revs.is_empty()
+        && options.until.is_none()
+        && options.order == LogOrder::Topo
+        && !follow
+    {
+        return WalkCommand::Plain;
+    }
+    let mut args: Vec<String> = Vec::new();
+    if follow {
+        // `git rev-list` rejects `--follow`.
+        args.push("log".to_owned());
+        args.push("--no-show-signature".to_owned());
+        args.push(
+            if options.full_history {
+                "--format=%H"
+            } else {
+                "--format=%H %P"
+            }
+            .to_owned(),
+        );
+    } else {
+        args.push("rev-list".to_owned());
+    }
+    if all {
+        args.push("--all".to_owned());
+    } else {
+        args.extend(revs.iter().cloned());
+    }
+    if options.first_parent {
+        args.push("--first-parent".to_owned());
+    }
+    if options.no_merges {
+        args.push("--no-merges".to_owned());
+    }
+    args.push(
+        if options.full_history {
+            "--full-history"
+        } else {
+            "--parents"
+        }
+        .to_owned(),
+    );
+    if follow {
+        args.push("--follow".to_owned());
+    }
+    if let Some(since) = options.since {
+        args.push(format!("--max-age={since}"));
+    }
+    if let Some(until) = options.until {
+        args.push(format!("--min-age={until}"));
+    }
+    if let Some(n) = options.limit {
+        args.push(format!("-n{n}"));
+    }
+    args.extend(options.order.arg().map(str::to_owned));
+    if !all && revs.is_empty() {
+        args.push("--end-of-options".to_owned());
+        args.push(options.range.clone().unwrap_or_else(|| "HEAD".to_owned()));
+    }
+    args.push("--".to_owned());
+    args.extend(options.paths.iter().cloned());
+    WalkCommand::Git(args)
+}
+
+/// `id parent parent ...` lines; empty lines skipped.
+pub(crate) fn parse_walk_output(out: &str) -> Vec<(String, Vec<String>)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let id = words.next()?.to_owned();
+            Some((id, words.map(str::to_owned).collect()))
+        })
+        .collect()
 }
 
 impl Repo {
-    /// Commit history for the Log dialog. The plain case walks with gix; ranges,
-    /// path limits and "No merges" ask `git rev-list --topo-order` for the ids
-    /// (it implements git's history simplification) and read details with gix.
+    /// Commit history for the Log dialog. The plain case walks with gix; every
+    /// other walk asks git for the ids and parents ([`walk_command`]: it
+    /// implements git's history simplification) and reads details with gix.
     pub fn log(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
         self.log_cancellable(options, &|| false)
     }
@@ -99,63 +238,48 @@ impl Repo {
         options: &LogOptions,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<LogEntry>> {
-        if options.paths.is_empty()
-            && !options.no_merges
-            && options.range.is_none()
-            && options.revs.is_empty()
-            && options.until.is_none()
-        {
-            return self.log_plain(options, cancelled);
+        let args = match walk_command(options) {
+            WalkCommand::Plain => return self.log_plain(options, cancelled),
+            WalkCommand::Git(args) => args,
+        };
+        let follow = follows(options);
+        let from_head = !(options.all_branches && !follow)
+            && (follow || options.revs.is_empty())
+            && options.range.is_none();
+        if from_head && self.head_id()?.is_none() {
+            return Ok(Vec::new());
         }
-        let mut args = vec!["rev-list".to_owned(), "--topo-order".to_owned()];
-        if options.all_branches {
-            args.push("--all".to_owned());
-        }
-        if options.first_parent {
-            args.push("--first-parent".to_owned());
-        }
-        if options.no_merges {
-            args.push("--no-merges".to_owned());
-        }
-        if let Some(since) = options.since {
-            args.push(format!("--max-age={since}"));
-        }
-        if let Some(until) = options.until {
-            args.push(format!("--min-age={until}"));
-        }
-        if let Some(n) = options.limit {
-            args.push(format!("-n{n}"));
-        }
-        if !options.all_branches && !options.revs.is_empty() {
-            args.extend(options.revs.iter().cloned());
-        } else if !options.all_branches {
-            if self.head_id()?.is_none() && options.range.is_none() {
-                return Ok(Vec::new());
-            }
-            args.push("--end-of-options".to_owned());
-            args.push(options.range.clone().unwrap_or_else(|| "HEAD".to_owned()));
-        }
-        args.push("--".to_owned());
-        args.extend(options.paths.iter().cloned());
+        let listed_parents = args.iter().any(|a| a == "--parents");
         let out = run_cancellable(&self.git(), &args, cancelled)?;
         let labels = self.ref_labels()?;
         let repo = self.gix();
         let mut entries = Vec::new();
-        for id in out.lines().filter(|l| !l.is_empty()) {
+        for (id, listed) in parse_walk_output(&out) {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
             let oid = gix::ObjectId::from_hex(id.as_bytes()).map_err(Error::gix)?;
             let commit = repo.find_commit(oid).map_err(Error::gix)?;
             let decoded = commit.decode().map_err(Error::gix)?;
+            // `--parents` lists the rewritten parents of a path-limited walk;
+            // with Full history the commit object's parents are the list.
+            let mut parents = if listed_parents {
+                listed
+            } else {
+                decoded.parents().map(|p| p.to_string()).collect()
+            };
+            // Git prints every parent even with `--first-parent`.
+            if options.first_parent {
+                parents.truncate(1);
+            }
             entries.push(LogEntry {
-                parents: decoded.parents().map(|p| p.to_string()).collect(),
+                parents,
                 author: signature(decoded.author().map_err(Error::gix)?)?,
                 committer: signature(decoded.committer().map_err(Error::gix)?)?,
                 subject: decoded.message_summary().to_str_lossy().into_owned(),
                 message: decoded.message.to_str_lossy().into_owned(),
-                refs: labels.get(id).cloned().unwrap_or_default(),
-                id: id.to_owned(),
+                refs: labels.get(&id).cloned().unwrap_or_default(),
+                id,
             });
         }
         Ok(entries)
@@ -1206,11 +1330,411 @@ mod cancel_tests {
         );
         match r {
             Err(Error::GitFailed { args, code, stderr }) => {
-                assert!(args.starts_with("rev-list --topo-order"), "{args}");
+                assert!(args.starts_with("rev-list "), "{args}");
+                assert!(args.contains(" --topo-order "), "{args}");
                 assert_ne!(code, Some(0));
                 assert!(!stderr.is_empty());
             }
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    fn git(args: &[&str]) -> WalkCommand {
+        WalkCommand::Git(args.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn the_plain_case_stays_plain() {
+        assert_eq!(walk_command(&LogOptions::default()), WalkCommand::Plain);
+        let o = LogOptions {
+            all_branches: true,
+            first_parent: true,
+            limit: Some(5),
+            since: Some(10),
+            full_history: true,
+            ..Default::default()
+        };
+        assert_eq!(walk_command(&o), WalkCommand::Plain);
+    }
+
+    #[test]
+    fn each_option_adds_its_argument_in_upstreams_order() {
+        let o = LogOptions {
+            first_parent: true,
+            no_merges: true,
+            paths: vec!["a.txt".into()],
+            limit: Some(7),
+            range: Some("v1..v2".into()),
+            since: Some(100),
+            until: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&o),
+            git(&[
+                "rev-list",
+                "--first-parent",
+                "--no-merges",
+                "--parents",
+                "--max-age=100",
+                "--min-age=200",
+                "-n7",
+                "--topo-order",
+                "--end-of-options",
+                "v1..v2",
+                "--",
+                "a.txt",
+            ])
+        );
+        let all = LogOptions {
+            all_branches: true,
+            no_merges: true,
+            revs: vec!["--branches".into()],
+            range: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&all),
+            git(&[
+                "rev-list",
+                "--all",
+                "--no-merges",
+                "--parents",
+                "--topo-order",
+                "--"
+            ])
+        );
+        let revs = LogOptions {
+            no_merges: true,
+            revs: vec!["--branches".into(), "--tags".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&revs),
+            git(&[
+                "rev-list",
+                "--branches",
+                "--tags",
+                "--no-merges",
+                "--parents",
+                "--topo-order",
+                "--",
+            ])
+        );
+    }
+
+    #[test]
+    fn full_history_replaces_parents() {
+        let o = LogOptions {
+            paths: vec!["a".into()],
+            full_history: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&o),
+            git(&[
+                "rev-list",
+                "--full-history",
+                "--topo-order",
+                "--end-of-options",
+                "HEAD",
+                "--",
+                "a",
+            ])
+        );
+    }
+
+    #[test]
+    fn each_order_gives_its_option_and_is_never_plain() {
+        for (order, arg) in [
+            (LogOrder::Date, Some("--date-order")),
+            (LogOrder::AuthorDate, Some("--author-date-order")),
+            (LogOrder::Default, None),
+        ] {
+            let WalkCommand::Git(args) = walk_command(&LogOptions {
+                order,
+                ..Default::default()
+            }) else {
+                panic!("{order:?} is plain");
+            };
+            let mut want: Vec<&str> = vec!["rev-list", "--parents"];
+            want.extend(arg);
+            want.extend(["--end-of-options", "HEAD", "--"]);
+            assert_eq!(args, want, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn follow_with_one_path_runs_git_log() {
+        let o = LogOptions {
+            follow: true,
+            all_branches: true,
+            revs: vec!["--branches".into()],
+            paths: vec!["new.txt".into()],
+            range: Some("v1..v2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&o),
+            git(&[
+                "log",
+                "--no-show-signature",
+                "--format=%H %P",
+                "--parents",
+                "--follow",
+                "--topo-order",
+                "--end-of-options",
+                "v1..v2",
+                "--",
+                "new.txt",
+            ])
+        );
+        let full = LogOptions {
+            follow: true,
+            full_history: true,
+            paths: vec!["new.txt".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&full),
+            git(&[
+                "log",
+                "--no-show-signature",
+                "--format=%H",
+                "--full-history",
+                "--follow",
+                "--topo-order",
+                "--end-of-options",
+                "HEAD",
+                "--",
+                "new.txt",
+            ])
+        );
+    }
+
+    #[test]
+    fn follow_without_exactly_one_path_is_ignored() {
+        let none = LogOptions {
+            follow: true,
+            ..Default::default()
+        };
+        assert_eq!(walk_command(&none), WalkCommand::Plain);
+        let two = LogOptions {
+            follow: true,
+            all_branches: true,
+            paths: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_command(&two),
+            git(&[
+                "rev-list",
+                "--all",
+                "--parents",
+                "--topo-order",
+                "--",
+                "a",
+                "b"
+            ])
+        );
+    }
+
+    #[test]
+    fn order_from_the_setting() {
+        assert_eq!(LogOrder::from_setting(1), LogOrder::Topo);
+        assert_eq!(LogOrder::from_setting(2), LogOrder::Date);
+        assert_eq!(LogOrder::from_setting(3), LogOrder::AuthorDate);
+        assert_eq!(LogOrder::from_setting(0), LogOrder::Default);
+        assert_eq!(LogOrder::from_setting(4), LogOrder::Default);
+        assert_eq!(LogOrder::default(), LogOrder::Topo);
+    }
+
+    #[test]
+    fn walk_output_lines() {
+        assert_eq!(
+            parse_walk_output("a\n\nb\n"),
+            [("a".to_owned(), vec![]), ("b".to_owned(), vec![])]
+        );
+        assert_eq!(
+            parse_walk_output("m p1 p2\nr \n"),
+            [
+                ("m".to_owned(), vec!["p1".to_owned(), "p2".to_owned()]),
+                ("r".to_owned(), vec![]),
+            ]
+        );
+        assert!(parse_walk_output("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod walk_option_tests {
+    use super::*;
+    use crate::repo::tests::fixture;
+
+    fn commit(dir: &std::path::Path, repo: &Repo, file: &str, text: &str, msg: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        repo.git().run(["add", "-A"]).unwrap();
+        repo.git().run(["commit", "-qm", msg]).unwrap();
+    }
+
+    fn subjects(log: &[LogEntry]) -> Vec<&str> {
+        log.iter().map(|e| e.subject.as_str()).collect()
+    }
+
+    #[test]
+    fn follow_lists_commits_before_a_rename() {
+        let (dir, repo) = fixture();
+        let text = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        commit(dir.path(), &repo, "old.txt", text, "create");
+        repo.git().run(["mv", "old.txt", "new.txt"]).unwrap();
+        repo.git().run(["commit", "-qm", "rename"]).unwrap();
+        commit(
+            dir.path(),
+            &repo,
+            "new.txt",
+            &format!("{text}seven\n"),
+            "change",
+        );
+        let repo = Repo::discover(dir.path()).unwrap();
+        let base = LogOptions {
+            paths: vec!["new.txt".into()],
+            ..Default::default()
+        };
+        let plain = repo.log(&base).unwrap();
+        assert_eq!(subjects(&plain), ["change", "rename"]);
+        let followed = repo
+            .log(&LogOptions {
+                follow: true,
+                ..base.clone()
+            })
+            .unwrap();
+        assert_eq!(subjects(&followed), ["change", "rename", "create"]);
+        let full = repo
+            .log(&LogOptions {
+                follow: true,
+                full_history: true,
+                ..base
+            })
+            .unwrap();
+        assert_eq!(subjects(&full), ["change", "rename", "create"]);
+    }
+
+    #[test]
+    fn parents_are_the_ones_git_lists_unless_full_history() {
+        let (dir, repo) = fixture();
+        commit(dir.path(), &repo, "b.txt", "1\n", "b1");
+        commit(dir.path(), &repo, "a.txt", "2\n", "a2");
+        commit(dir.path(), &repo, "b.txt", "3\n", "b3");
+        commit(dir.path(), &repo, "a.txt", "4\n", "a4");
+        let repo = Repo::discover(dir.path()).unwrap();
+        let base = LogOptions {
+            paths: vec!["a.txt".into()],
+            ..Default::default()
+        };
+        let log = repo.log(&base).unwrap();
+        assert_eq!(subjects(&log), ["a4", "a2", "initial"]);
+        let ids: Vec<&str> = log.iter().map(|e| e.id.as_str()).collect();
+        for e in &log {
+            for p in &e.parents {
+                assert!(ids.contains(&p.as_str()), "{} lists {p}", e.subject);
+            }
+        }
+        assert_eq!(log[0].parents, [log[1].id.clone()]);
+        let full = repo
+            .log(&LogOptions {
+                full_history: true,
+                ..base
+            })
+            .unwrap();
+        assert_eq!(subjects(&full), ["a4", "a2", "initial"]);
+        let g = repo.gix();
+        for e in &full {
+            let oid = gix::ObjectId::from_hex(e.id.as_bytes()).unwrap();
+            let real: Vec<String> = g
+                .find_commit(oid)
+                .unwrap()
+                .parent_ids()
+                .map(|p| p.to_string())
+                .collect();
+            assert_eq!(e.parents, real, "{}", e.subject);
+        }
+    }
+
+    #[test]
+    fn date_order_matches_git() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        let at = |n: i64| format!("@{} +0000", 1_700_000_000 + n * 60);
+        let commit_at = |file: &str, n: i64| {
+            std::fs::write(dir.path().join(file), format!("{n}\n")).unwrap();
+            git.run(["add", "-A"]).unwrap();
+            let date = at(n);
+            let mut cmd = git.command(["commit", "-qm", &format!("c{n}")]).unwrap();
+            cmd.env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date);
+            assert!(cmd.status().unwrap().success());
+        };
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        commit_at("s.txt", 1);
+        git.run(["checkout", "-q", "main"]).unwrap();
+        commit_at("m.txt", 2);
+        git.run(["checkout", "-q", "side"]).unwrap();
+        commit_at("s.txt", 3);
+        git.run(["checkout", "-q", "main"]).unwrap();
+        commit_at("m.txt", 4);
+        git.run(["merge", "-q", "--no-ff", "-m", "merge", "side"])
+            .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let want: Vec<String> = git
+            .run(["log", "--date-order", "--format=%H"])
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let got: Vec<String> = repo
+            .log(&LogOptions {
+                order: LogOrder::Date,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(got, want);
+        let topo: Vec<String> = repo
+            .log(&LogOptions::default())
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_ne!(got, topo, "the fixture interleaves the branches");
+    }
+
+    #[test]
+    fn first_parent_on_the_rev_list_path_lists_one_parent() {
+        let (dir, repo) = fixture();
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side"]).unwrap();
+        commit(dir.path(), &repo, "s.txt", "s\n", "side");
+        git.run(["checkout", "-q", "main"]).unwrap();
+        commit(dir.path(), &repo, "m.txt", "m\n", "main");
+        git.run(["merge", "-q", "--no-ff", "-m", "merge", "side"])
+            .unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let log = repo
+            .log(&LogOptions {
+                first_parent: true,
+                order: LogOrder::Date,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(subjects(&log), ["merge", "main", "initial"]);
+        assert!(log.iter().all(|e| e.parents.len() <= 1));
+        assert_eq!(log[0].parents, [log[1].id.clone()]);
     }
 }

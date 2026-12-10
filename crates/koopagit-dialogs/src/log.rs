@@ -1897,6 +1897,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 since,
                 until,
                 revs: mode.revs(),
+                ..Default::default()
             };
             let with_wc = setup.include_wc
                 && matches!(mode, RefMode::Head | RefMode::All)
