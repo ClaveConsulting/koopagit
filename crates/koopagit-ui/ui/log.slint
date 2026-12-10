@@ -149,6 +149,8 @@ export component LogDialog inherits KoopaWindow {
     callback ref-picked(string);
     pure callback from-menu() -> [MenuBlock];
     callback from-menu-action(int);
+    // The message pane's menu opens only with exactly one row selected.
+    in property <bool> message-menu-enabled;
     pure callback message-menu(bool) -> [MenuBlock];
     callback message-menu-action(int);
     callback file-activated(int);
@@ -495,6 +497,7 @@ export component LogDialog inherits KoopaWindow {
                         max-height: max(40px, root.message-height);
                         vertical-stretch: 0;
                         DynMenuArea {
+                            enabled: root.message-menu-enabled;
                             blocks() => {
                                 return root.message-menu(msg-input.anchor-position-byte-offset != msg-input.cursor-position-byte-offset);
                             }

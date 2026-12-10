@@ -120,9 +120,11 @@ impl LogMask {
         )
     }
 
-    /// Sync dialog In/Out Commits: the default mask (SyncDlg.cpp:1030-1089).
+    /// Sync dialog In/Out Commits: the default mask (SyncDlg.cpp:1030-1089)
+    /// without "Search log messages...". Sync has no filter box to focus and
+    /// KoopaGit has no Find dialog (see docs/divergences.md).
     pub fn sync() -> Self {
-        Self::default_log()
+        LogMask(Self::default_log().0 & !Self::bit(LogAction::FindEntry))
     }
 
     /// RefLog list: default plus Log, minus Compare change sets (refloglist.cpp:32-33).
@@ -1178,6 +1180,16 @@ mod tests {
         assert!(l.contains(&"Create Branch at this version...".to_owned()));
         assert!(LogMask::sync().has(LogAction::CompareTwo));
         assert!(!LogMask::sync().has(LogAction::Log));
+    }
+
+    #[test]
+    fn sync_lists_have_no_search_entry() {
+        assert!(!LogMask::sync().has(LogAction::FindEntry));
+        assert!(LogMask::default_log().has(LogAction::FindEntry));
+        let mut inp = input(vec![commit("abc12345", 1)]);
+        assert!(labels(&build(&inp)).contains(&"Search log messages...".to_owned()));
+        inp.mask = LogMask::sync();
+        assert!(!labels(&build(&inp)).contains(&"Search log messages...".to_owned()));
     }
 
     #[test]

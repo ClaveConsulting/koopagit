@@ -157,7 +157,9 @@ platform forces a change.
 | Date pickers | From/To date-time pickers. | `YYYY-MM-DD` text fields (Enter applies), with the From menu. | Slint has no date picker. |
 | Statistics | Statistics, graph and pie pages (`CStatGraphDlg`). | Summary values and per-author / per-week tables only. The data collection's progress shows in the Log's status line, where TortoiseGit shows a progress window. | Charts not implemented. The status line is where the Log already reports its own background work. |
 | Jump bar "(FF)" types | Follow fast-forward history. | Follow first parents. | Equivalent for linear history; approximate otherwise. |
-| Unified diff "All Parents" / "Only Merged Files" | Combined diff in TortoiseGitUDiff. | `git diff-tree -p -m` / `--cc` shown with `koopagit-merge /diff:` in its own window. | The in-process viewer blocks. |
+| Unified diff "All Parents" / "Only Merged Files" | Combined diff in TortoiseGitUDiff. | `git diff-tree -r -p -m --stat` / `-c --stat` (upstream's commands) shown with `koopagit-merge /diff:` in its own window. | The in-process viewer blocks. |
+| Sync In/Out Commits: Search log messages | Opens the Find dialog. | The entry is not shown. | Sync has no filter box and KoopaGit has no Find dialog yet. The RefLog hides it for the same reason. |
+| Revert changes by these commits | A small progress window shows the current commit, with Cancel. | No progress window. The reverts run in the background and the Log stays usable. | KoopaGit has no such window. |
 | Working-tree row | Shows author/date of the working tree. | No author or date. | No meaningful time zone-correct value without a tz database. |
 | Shift-held menu variants | Shift shows hidden "Show log" / "Push" entries and selects the alternative diff tool. | Not detected when a menu opens. | Slint does not pass modifiers to `ContextMenuArea`. |
 ## Additional dialogs
