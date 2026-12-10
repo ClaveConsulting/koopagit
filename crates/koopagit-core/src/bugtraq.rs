@@ -196,6 +196,7 @@ mod tests {
         assert!(!b.number && b.append && !b.warn_if_no_issue);
     }
 
+    #[test]
     fn empty_bug_id_is_valid_and_issue_is_found() {
         let b = BugTraq {
             number: true,
