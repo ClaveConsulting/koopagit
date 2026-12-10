@@ -26,6 +26,7 @@ pub mod lfs;
 pub mod linecols;
 pub mod listops;
 pub mod log;
+pub mod merge3;
 pub mod mergeargs;
 pub mod mergeview;
 pub mod misccmds;
