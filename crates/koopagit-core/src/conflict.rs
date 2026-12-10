@@ -3,7 +3,7 @@
 //! Lines are [`Line`]s from [`TextFile`], so a save writes every line back
 //! with its own bytes and terminator.
 
-use crate::textfile::{Eol, Line, ReadOnly, TextFile};
+use crate::textfile::{Encoding, Eol, Line, ReadOnly, TextFile};
 
 /// One conflict block (`<<<<<<<` … `>>>>>>>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub enum Segment {
 pub struct ConflictFile {
     /// A UTF-8 BOM, written back first.
     pub prefix: Vec<u8>,
+    /// The encoding of the file's bytes.
+    pub encoding: Encoding,
     /// The terminator most lines end with (LF when there is none).
     pub usual_eol: Eol,
     /// Set when the file cannot be written back.
@@ -138,6 +140,7 @@ pub fn parse(bytes: &[u8]) -> ConflictFile {
     }
     ConflictFile {
         prefix: file.prefix,
+        encoding: file.encoding,
         usual_eol: file.usual_eol.unwrap_or(Eol::Lf),
         read_only: file.read_only,
         segments: segs,
@@ -257,6 +260,7 @@ mod tests {
         let text: &[u8] = b"\xEF\xBB\xBFcaf\xE9\r\n<<<<<<< HEAD\r\nm\xEEne\r\n=======\r\nth\xEBirs \x80\r\n>>>>>>> b\xE4r\r\nmid\r\n<<<<<<< HEAD\r\nm2\r\n=======\r\nt\xFC2\r\n>>>>>>> other\r\nend";
         let f = parse(text);
         assert_eq!(f.usual_eol, Eol::CrLf);
+        assert_eq!(f.encoding, Encoding::Windows1252);
         let Segment::Conflict(c) = &f.segments[1] else {
             panic!()
         };

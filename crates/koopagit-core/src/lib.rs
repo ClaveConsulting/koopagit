@@ -28,6 +28,7 @@ pub mod listops;
 pub mod log;
 pub mod merge3;
 pub mod mergeargs;
+pub mod mergedoc;
 pub mod mergeview;
 pub mod misccmds;
 pub mod process;
