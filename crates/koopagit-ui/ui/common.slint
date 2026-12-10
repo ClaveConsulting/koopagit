@@ -6,6 +6,9 @@ import { Theme } from "theme.slint";
 
 export struct FileRow {
     checked: bool,
+    // The Commit dialog's staging mode: partially staged. The row counts as
+    // checked and its check box shows a square.
+    partial: bool,
     // Part of the multi-row selection (`selection.rs`).
     selected: bool,
     path: string,
@@ -162,6 +165,35 @@ export component PopupPanel inherits Rectangle {
     border-radius: Theme.modern ? 8px : 0px;
 }
 
+// The check box of a partially staged row (upstream's grey square): it
+// counts as checked, and a click unchecks it.
+component PartialCheck inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: true;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-width: 1px;
+        border-radius: 3px;
+        border-color: Palette.border;
+        background: Palette.control-background;
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            border-radius: 1px;
+            background: root.enabled ? Palette.accent-background : Theme.disabled;
+        }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
 // CLinkControl: a hyperlink-style label that is a Tab stop. Space, Enter or a
 // click activates it; `clicked(shift)` reports whether Shift was held.
 export component LinkLabel {
@@ -215,6 +247,9 @@ export component FileList inherits Rectangle {
     in-out property <[FileRow]> rows;
     in property <bool> checkable: true;
     in property <bool> enabled: true;
+    // False while the Commit dialog loads or runs a staging command: the
+    // check boxes and Space do nothing, the rest of the list stays usable.
+    in property <bool> checks-enabled: true;
     // Identifies this list in FileListBridge; enables the context menu when set up.
     in property <int> list-id: 0;
     in property <bool> menu-enabled: false;
@@ -356,7 +391,7 @@ export component FileList inherits Rectangle {
                     return accept;
                 }
                 if (e.text == " " && root.checkable) {
-                    if (root.enabled && !root.busy) { FileListBridge.space(root.list-id); }
+                    if (root.enabled && root.checks-enabled && !root.busy) { FileListBridge.space(root.list-id); }
                     return accept;
                 }
                 if (e.text == Key.Delete) {
@@ -403,11 +438,20 @@ export component FileList inherits Rectangle {
                     HorizontalLayout {
                         padding-left: 6px + Theme.row-inset;
                         padding-right: Theme.row-inset;
-                        if root.checkable: CheckBox {
+                        if root.checkable && !row.partial: CheckBox {
                             width: 20px;
-                            enabled: root.enabled;
+                            enabled: root.enabled && root.checks-enabled;
                             checked <=> row.checked;
                             toggled => { root.toggled(i, self.checked); }
+                        }
+                        if root.checkable && row.partial: PartialCheck {
+                            width: 20px;
+                            enabled: root.enabled && root.checks-enabled;
+                            clicked => {
+                                row.checked = false;
+                                row.partial = false;
+                                root.toggled(i, false);
+                            }
                         }
                         if root.checkable: Rectangle { width: 4px; }
                         // The same widths as the header cells above.

@@ -27,6 +27,7 @@ fn item(path: &str, a: Action) -> Item {
         },
         checked: false,
         parent_no: 0,
+        staging: None,
         is_dir: false,
     }
 }

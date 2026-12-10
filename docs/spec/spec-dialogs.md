@@ -170,6 +170,67 @@ Controls in layout order:
 - After the commit, the re-add and re-delete run if reg `ReaddUnselectedAddedFilesAfterCommit` is TRUE (the default) (:965-970).
 - When staging support is on, the index is used exactly as it is.
 
+**Staging support** (`CCommitDlg` with `tgit.commitstagingsupport` true; TortoiseGit `master` at `6f26b379`: `CommitDlg.cpp`, `PatchViewDlg.cpp`, `StagingOperations.cpp`, `DiffLinesForStaging.cpp`, `Git/GitStatusListCtrl.cpp`, `Git/Git.cpp`, `TortoiseProcENG.rc`). KoopaGit's differences are in `docs/divergences.md` ("Commit: Partial Staging window" and the rows after it).
+- **Start** (`CommitDlg.cpp:449-461`). When git config `tgit.commitstagingsupport` is true, the
+  check box starts checked and `PrepareStagingSupport` runs. When `tgit.commitshowpatch` is also
+  true, the patch window opens in staging mode ("Partial Staging"), not as "View Patch".
+- **Toggling the check box** (`:3099-3137`). It closes the patch window (which writes
+  `tgit.commitshowpatch` false), writes `tgit.commitstagingsupport` true or false, switches the
+  list's check boxes to three states or back, and reloads the list. Turning it on shows the
+  message `IDS_TIPSTAGINGMODE` (RC:5221) with "Do not show again", stored as `HintStagingMode`.
+  It hides "View Patch>>" and shows "Partial Staging>>" and "Partial Unstaging>>"; turning it off
+  does the reverse. The check box is disabled while the list loads (`:1371`, `:1482`).
+- **Staging state** (`Git.cpp:3535-3577`, `:1366-1396`). With head = `HEAD`, or `HEAD~1` while
+  amending without "Show diff to last commit": a path in both `git diff-index --cached <head>`
+  and `git diff-files` is partially staged; only in the first, totally staged; only in the
+  second, totally unstaged. Conflicted paths are always unstaged. In a repository without a
+  commit, every index entry is staged, and partially staged when it is also in `git diff-files`.
+- **Check marks** (`GitStatusListCtrl.cpp:678-684`). In this mode a row is checked when it is
+  totally or partially staged. `SelectFilesForCommit` and the other pre-check rules do not
+  apply. A partially staged row shows the indeterminate image (a grey square).
+- **Clicking a check box** (`:1276-1335`). The image rotates unchecked, checked, indeterminate,
+  then back to unchecked, but a click on a checked box goes to unchecked. So a click on a
+  partially staged row unchecks it. Checking runs `GitStageEntry`; unchecking runs
+  `GitUnstageEntry`. The same applies to every selected row when the clicked row is selected,
+  and to Space. The "Check:" links (`:3300-3320`) stage unchecked or indeterminate rows and
+  unstage checked rows, through `SetEntryCheck` (`:3508-3528`).
+- **`GitStageEntry`** (`:931-945`): `git add -- <path>`. On failure: "Error staging file".
+- **`GitUnstageEntry`** (`:947-983`): added → `git rm -f --cached -- <path>`; deleted or modified
+  → `git reset -- <path>`; renamed → `git rm -f --cached -- <path>` and
+  `git reset -- <old path>`; anything else → nothing. On failure: "Error unstaging file:\n" and
+  git's output.
+- **After a stage or unstage** the row's state is set from what was done. The status and group
+  columns do not change until F5 (RC:5221).
+- **Links** (`CommitDlg.cpp:2877-2911`, `CommitDlg.h:79-107`). "Partial Staging>>" opens the patch
+  window titled "View Patch - index to working tree" and reads "Hide Staging<<" while it is open.
+  "Partial Unstaging>>" opens it titled "View Patch - HEAD to index" and reads
+  "Hide Unstaging<<". Clicking the other link switches the window to the other mode. Opening
+  writes `tgit.commitshowpatch` true; closing writes false (`:2913-2935`).
+- **The patch** (`:2409-2488`). Only the first selected row, never an unversioned row. Staging:
+  `git diff -- [<old path>] <path>`. Unstaging: `git diff <head> --cached -- [<old path>] <path>`.
+  The stage and unstage commands are enabled only for a row that is not added, deleted,
+  missing, conflicted or a submodule (`EnableStaging`, `PatchViewDlg.cpp:104-131`).
+- **Commands** (`PatchViewDlg.cpp:406-490`, `:502-535`, RC:3443-3455). The window's menu bar has
+  "&Staging" with "Stage selected &lines" and "Stage selected &hunks", and "&Unstaging" with
+  "Unstage selected &lines" and "Unstage selected &hunks". The context menu has "Save as..." and
+  the two commands of the current mode. The selection is the range of lines from the selection
+  start to the selection end.
+- **Hunks** (`StagingOperations.cpp:150-178`). The file header plus every hunk from the one that
+  holds the selection's first line to the one that holds its last line, unchanged.
+- **Lines** (`:180-338`). The same hunks; in the first and last of them, a change line outside the
+  selection is changed: when staging, an unselected `-` line becomes a context line and an
+  unselected `+` line is dropped; when unstaging, the reverse. The hunk header's counts are
+  rewritten. A hunk with no selected change line is left out.
+- **Applying** (`Git.cpp:812-840`). The patch is written to a temporary file and applied with
+  `git apply --cached -- <file>` or `git apply --cached -R -- <file>`. An empty patch shows
+  `IDS_ERROR_PARTIALSTAGING` "Invalid selection.\n\nIf this is a single-line file that has been
+  modified, you must click the checkbox to stage or unstage the whole file." A git failure shows
+  git's output. On success the row's state becomes totally staged or unstaged when the patch was
+  the whole diff, else partially staged, and the patch is shown again
+  (`CommitDlg.cpp:2550-2563`).
+- **Commit** (`:754-773`, `:841`, `:968`). The index is used as it is. The commit runs even with
+  nothing checked, and the re-add of unchecked added files after the commit is skipped.
+
 **New branch**: `git branch -- <name>`, then `git checkout --end-of-options <name> --` (:775-793).
 **Detached HEAD** (reg-gated `m_bWarnDetachedHead`): ask Yes/No/Cancel "Current HEAD is detached, you are working on (no branch).\nDo you want to create a branch now?" (:2957-2972).
 
