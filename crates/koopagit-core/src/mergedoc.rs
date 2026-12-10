@@ -591,11 +591,16 @@ impl MergeDoc {
             eol: self.usual,
         };
         let mut lines: Vec<Line> = Vec::with_capacity(self.merged_len());
+        // The 1-based merged line number each written line stands for; the
+        // lines of a marker group stand for its first conflicted line.
+        let mut origin: Vec<usize> = Vec::with_capacity(self.merged_len());
         for (c, merged) in self.merged.iter().enumerate() {
             let mut k = 0;
             while k < merged.len() {
+                let number = self.line_starts[c] + k + 1;
                 if let MLine::Text { line, .. } = &merged[k] {
                     lines.push(line.clone());
+                    origin.push(number);
                     k += 1;
                     continue;
                 }
@@ -622,6 +627,7 @@ impl MergeDoc {
                 } else {
                     lines.extend((k..end).map(|_| marker("")));
                 }
+                origin.resize(lines.len(), number);
                 k = end;
             }
         }
@@ -639,6 +645,13 @@ impl MergeDoc {
             ..Default::default()
         }
         .to_bytes()
+        .map_err(|e| match e {
+            SaveError::Unencodable { line, encoding } => SaveError::Unencodable {
+                line: origin[line - 1],
+                encoding,
+            },
+            e => e,
+        })
     }
 
     /// The id of the step the document is at; 0 before any step.
@@ -972,6 +985,26 @@ mod tests {
                 encoding: Encoding::Windows1252
             })
         );
+    }
+
+    #[test]
+    fn to_bytes_names_the_merged_line_when_markers_come_before_it() {
+        // Mine is Windows-1252, with a conflict on line 2 and "ł" typed on
+        // merged line 4: the marker lines do not count.
+        let mut d = MergeDoc::from_bytes(
+            b"caf\xE9\nb\nc\nd\n",
+            b"caf\xE9\nM\nc\nd\n",
+            "café\nT\nc\nd\n".as_bytes(),
+            &DiffOptions::default(),
+        );
+        let at = Pos { line: 3, ch: 0 };
+        d.replace(at, at, "ł", at);
+        let err = SaveError::Unencodable {
+            line: 4,
+            encoding: Encoding::Windows1252,
+        };
+        assert_eq!(d.to_bytes(false), Err(err.clone()));
+        assert_eq!(d.to_bytes(true), Err(err));
     }
 
     #[test]
