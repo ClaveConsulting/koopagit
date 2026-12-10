@@ -551,7 +551,14 @@ const SPECS: &[Spec] = &[
         "lfsunlock",
         "Unlock files with git lfs unlock",
         required(paths("FILE", "Files to unlock")),
-        &[CLOSE],
+        &[
+            CLOSE,
+            switch(
+                "force",
+                "force",
+                "Pass --force to git lfs unlock (unlock another user's lock)",
+            ),
+        ],
     ),
     spec(
         "log",
@@ -883,6 +890,18 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn lfsunlock_takes_force_and_lfslock_does_not() {
+        let friendly = parse(["lfsunlock", "--force", "x"]).unwrap();
+        assert!(friendly.has("force"));
+        let upstream = Invocation::parse(["/command:lfsunlock", "/force", "/path:x"]).unwrap();
+        assert!(upstream.has("force"));
+        assert_eq!(
+            parse(["lfslock", "--force", "x"]).unwrap_err().kind(),
+            ErrorKind::UnknownArgument
+        );
+    }
 
     #[test]
     fn detects_upstream_syntax() {

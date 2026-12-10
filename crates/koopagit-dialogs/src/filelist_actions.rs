@@ -1748,7 +1748,7 @@ impl FileListMenu {
                 let lock = action == A::LfsLock;
                 self.progress(
                     if lock { "LFS Lock" } else { "LFS Unlock" },
-                    listops::lfs_lock(lock, &rels),
+                    listops::lfs_lock(lock, false, &rels),
                     vec![],
                 );
             }

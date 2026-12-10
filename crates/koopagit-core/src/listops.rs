@@ -77,17 +77,19 @@ pub fn unstage_if_present(paths: &[String]) -> Vec<Vec<String>> {
     with_paths(&["rm", "--cached", "--ignore-unmatch", "-q"], paths)
 }
 
-/// "LFS Lock" / "LFS Unlock": one command per path.
-pub fn lfs_lock(lock: bool, paths: &[String]) -> Vec<Vec<String>> {
+/// "LFS Lock" / "LFS Unlock": one command per path. `force` adds `--force` to
+/// an unlock (`git lfs lock` has no such option, so a lock ignores it).
+pub fn lfs_lock(lock: bool, force: bool, paths: &[String]) -> Vec<Vec<String>> {
     paths
         .iter()
         .map(|p| {
-            vec![
-                s("lfs"),
-                s(if lock { "lock" } else { "unlock" }),
-                s("--"),
-                p.clone(),
-            ]
+            let mut cmd = vec![s("lfs"), s(if lock { "lock" } else { "unlock" })];
+            if force && !lock {
+                cmd.push(s("--force"));
+            }
+            cmd.push(s("--"));
+            cmd.push(p.clone());
+            cmd
         })
         .collect()
 }
@@ -383,7 +385,19 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "theirs\n"
         );
-        assert_eq!(lfs_lock(true, &[s("x")])[0].join(" "), "lfs lock -- x");
+        assert_eq!(
+            lfs_lock(true, false, &[s("x")])[0].join(" "),
+            "lfs lock -- x"
+        );
+        assert_eq!(
+            lfs_lock(true, true, &[s("x")])[0].join(" "),
+            "lfs lock -- x"
+        );
+        assert_eq!(
+            lfs_lock(false, true, &[s("x")])[0].join(" "),
+            "lfs unlock --force -- x"
+        );
+        assert_eq!(lfs_lock(false, false, &[s("x"), s("y")]).len(), 2);
     }
 
     fn strings(v: &[&str]) -> Vec<String> {
