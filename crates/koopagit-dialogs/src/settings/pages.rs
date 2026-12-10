@@ -59,6 +59,8 @@ pub enum Action {
     ViewSystemConfig,
     /// "Show Environment Variables" (General).
     ShowEnvironment,
+    /// "Test" beside `bugtraq.logregex`: the Bugtraq Regex Tester.
+    BugtraqTest,
     RemoteSave,
     RemoteRemove,
     RemoteRename,
@@ -1031,7 +1033,13 @@ fn bugtraq_config() -> Vec<Opt> {
         yes_no("bugtraq.append", "bugtraq.append"),
         git_text("bugtraq.label", "bugtraq.label"),
         yes_no("bugtraq.number", "bugtraq.number"),
-        git_text("bugtraq.logregex", "bugtraq.logregex"),
+        Opt::new(
+            "bugtraq.logregex",
+            Kind::Multiline,
+            Store::Git("bugtraq.logregex"),
+        )
+        .inherit(),
+        button("Test", Action::BugtraqTest),
         group("IBugTraqProvider"),
         git_text("Provider uuid win32:", "bugtraq.provideruuid"),
         git_text("Provider uuid x64:", "bugtraq.provideruuid64"),

@@ -101,6 +101,8 @@ struct State {
     ssh_dirty: bool,
     /// The Email page's "From": `<user.name> <<user.email>>`, or empty.
     sender: String,
+    /// "Test" was clicked: open the Bugtraq Regex Tester with this value.
+    open_tester: Option<String>,
 }
 
 fn new_hook() -> Hook {
@@ -182,6 +184,7 @@ impl State {
             proxy_dirty: false,
             ssh_dirty: false,
             sender,
+            open_tester: None,
         };
         st.hooks = hooks::parse(&st.settings.string(hooks::SETTINGS_KEY, ""));
         for i in 0..st.pages.len() {
@@ -589,6 +592,17 @@ impl State {
             if matches!(a, Action::HookRemove | Action::HookCopy) {
                 row.enabled &= self.hook_selected.is_some();
             }
+            // Test: not on a read-only level, and not while logregex inherits.
+            if *a == Action::BugtraqTest {
+                row.enabled &= !read_only
+                    && git.is_some_and(|g| {
+                        g.values
+                            .get("bugtraq.logregex")
+                            .cloned()
+                            .flatten()
+                            .is_some()
+                    });
+            }
             // Upstream enables Show and Clear only while the log file exists.
             if matches!(a, Action::ShowActionLog | Action::ClearActionLog) {
                 row.enabled &= koopagit_core::actionlog::path().exists();
@@ -858,6 +872,18 @@ impl State {
                 Some(current.unwrap_or_default())
             },
         );
+    }
+
+    /// The `bugtraq.logregex` field of the current page.
+    fn logregex(&self) -> String {
+        self.git_page()
+            .and_then(|g| g.values.get("bugtraq.logregex").cloned().flatten())
+            .unwrap_or_default()
+    }
+
+    /// The tester's OK: the expressions go back into the field, marked changed.
+    fn set_logregex(&mut self, part: &str, id: &str) {
+        self.set_git("bugtraq.logregex", Some(join_logregex(part, id)));
     }
 
     fn set_git(&mut self, key: &'static str, value: Option<String>) {
@@ -1181,6 +1207,10 @@ impl State {
                     .map_err(|e| format!("Could not get environment variables:\n{e}"))?;
                 open(Some(path))
             }
+            Action::BugtraqTest => {
+                self.open_tester = Some(self.logregex());
+                Ok(())
+            }
             Action::RemoteSave => self.save_remote(),
             Action::RemoteRename => self.rename_remote(),
             Action::RemoteRemove => {
@@ -1270,6 +1300,73 @@ impl State {
             }
         }
     }
+}
+
+/// Upstream's sample message of the Bugtraq Regex Tester (`IDS_SAMPLEBUGTRAQTESTMSG`).
+const BUGTRAQ_SAMPLE: &str = "Sample log message to test the bugtraq: regex strings.\n\nTesting mentions of issues inside a text: Mention single issue #55. Mention issues #77, #78, and #79. Mention more issues #123, #124 and #125 and some more separate ones: Issue #45, issue #46 and issue #47.\n\n\nUpdate issue #101\nFixes issue #202\nFixed issue #123\nResolves issue #88.\nCloses issue #99.\n";
+
+/// The tester's two fields from a `bugtraq.logregex` value: the message part
+/// expression and the Bug-ID expression. One line is the Bug-ID expression.
+fn split_logregex(v: &str) -> (String, String) {
+    let lines: Vec<&str> = v.lines().filter(|l| !l.trim().is_empty()).collect();
+    match lines.as_slice() {
+        [] => (String::new(), String::new()),
+        [id] => (String::new(), (*id).to_owned()),
+        [part, id, ..] => ((*part).to_owned(), (*id).to_owned()),
+    }
+}
+
+/// The value the tester's OK stores: the message part first, then the
+/// Bug-ID expression, without an empty first line.
+fn join_logregex(part: &str, id: &str) -> String {
+    if part.trim().is_empty() {
+        id.to_owned()
+    } else {
+        format!("{part}\n{id}")
+    }
+}
+
+/// The tester's "Found Bug-IDs:" line.
+fn found_ids(part: &str, id: &str, sample: &str) -> String {
+    match koopagit_core::bugtraq::BugTraq::find_ids(&join_logregex(part, id), sample) {
+        Ok(ids) => ids.join(", "),
+        Err(e) => e,
+    }
+}
+
+/// Opens the Bugtraq Regex Tester for `value`; OK hands the two expressions
+/// to `on_ok`.
+fn open_tester(
+    value: &str,
+    on_ok: impl Fn(String, String) + 'static,
+) -> Result<crate::BugtraqRegexTester, String> {
+    let w = crate::BugtraqRegexTester::new().map_err(|e| e.to_string())?;
+    let (part, id) = split_logregex(value);
+    w.set_sample(BUGTRAQ_SAMPLE.into());
+    w.set_found(found_ids(&part, &id, BUGTRAQ_SAMPLE).into());
+    w.set_message_part(part.into());
+    w.set_bug_id(id.into());
+    let weak = w.as_weak();
+    w.on_changed(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_found(found_ids(&w.get_message_part(), &w.get_bug_id(), &w.get_sample()).into());
+        }
+    });
+    let weak = w.as_weak();
+    w.on_ok(move || {
+        if let Some(w) = weak.upgrade() {
+            on_ok(w.get_message_part().into(), w.get_bug_id().into());
+            let _ = w.hide();
+        }
+    });
+    let weak = w.as_weak();
+    w.on_cancel(move || {
+        if let Some(w) = weak.upgrade() {
+            let _ = w.hide();
+        }
+    });
+    crate::window::show(&w, "BugtraqRegexTesterDlg").map_err(|e| e.to_string())?;
+    Ok(w)
 }
 
 /// Writes `NAME=value` lines, in the given order, to a read-only temp file
@@ -1615,6 +1712,35 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         },
         false
     );
+    // The tester is opened outside the state borrow; it stays open beside the dialog.
+    let tester: Rc<RefCell<Option<crate::BugtraqRegexTester>>> = Rc::default();
+    let _tester_timer = {
+        let (state, refresh, report, tester) = (
+            state.clone(),
+            refresh.clone(),
+            report.clone(),
+            tester.clone(),
+        );
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(100),
+            move || {
+                let Some(value) = state.borrow_mut().open_tester.take() else {
+                    return;
+                };
+                let (st, refresh) = (state.clone(), refresh.clone());
+                match open_tester(&value, move |part, id| {
+                    st.borrow_mut().set_logregex(&part, &id);
+                    refresh(true);
+                }) {
+                    Ok(w) => *tester.borrow_mut() = Some(w),
+                    Err(e) => report(Err(e)),
+                }
+            },
+        );
+        timer
+    };
     on!(
         on_checklist_toggled,
         |st, i: i32, c: bool| {
@@ -2059,6 +2185,42 @@ mod tests {
         p.set_readonly(false);
         std::fs::set_permissions(&path, p).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn logregex_test_button_and_fields() {
+        assert_eq!(split_logregex("a\nb"), ("a".into(), "b".into()));
+        assert_eq!(split_logregex("b"), (String::new(), "b".into()));
+        assert_eq!(join_logregex("", "b"), "b");
+        assert_eq!(join_logregex("a", "b"), "a\nb");
+        assert_eq!(found_ids("", "#(\\d+)", "x #1 #22"), "1, 22");
+        assert!(!found_ids("", "(", "x").is_empty());
+        assert_eq!(
+            found_ids("[Ii]ssues? #\\d+", "(\\d+)", BUGTRAQ_SAMPLE),
+            "55, 77, 123, 45, 46, 47, 101, 202, 123, 88, 99"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "bugtraqconfig");
+        let test = row_index(&st, "Test");
+        assert!(!st.rows()[test].enabled, "Effective is read-only");
+        let page = st.current;
+        st.set_scope(page, ConfigScope::Local);
+        assert!(!st.rows()[test].enabled, "logregex inherits");
+        let re = row_index(&st, "bugtraq.logregex");
+        st.edit_inherit(re, false);
+        assert!(st.rows()[test].enabled);
+        st.button(Action::BugtraqTest).unwrap();
+        assert_eq!(st.open_tester.as_deref(), Some(""));
+        st.set_logregex("part", "#(\\d+)");
+        st.apply().unwrap();
+        assert_eq!(
+            st.cfg
+                .get(ConfigScope::Local, "bugtraq.logregex", false)
+                .as_deref(),
+            Some("part\n#(\\d+)")
+        );
     }
 
     #[test]

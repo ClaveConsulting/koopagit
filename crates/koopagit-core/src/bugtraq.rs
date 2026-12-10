@@ -175,6 +175,46 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+impl BugTraq {
+    /// The Bug-IDs `logregex` finds in `text` (`ProjectProperties::FindBugID`).
+    /// Two lines: the first finds the message parts, the second the IDs in
+    /// each part (group 1 when it has groups). One line: the IDs are every
+    /// group of every match, or the whole match without groups.
+    pub fn find_ids(logregex: &str, text: &str) -> Result<Vec<String>, String> {
+        let lines: Vec<&str> = logregex
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let compile = |re: &str| regex::Regex::new(re).map_err(|e| e.to_string());
+        let mut ids = Vec::new();
+        match lines.as_slice() {
+            [] => {}
+            [one] => {
+                let re = compile(one)?;
+                for caps in re.captures_iter(text) {
+                    if caps.len() > 1 {
+                        ids.extend(caps.iter().skip(1).flatten().map(|m| m.as_str().to_owned()));
+                    } else {
+                        ids.push(caps[0].to_owned());
+                    }
+                }
+            }
+            [part, id, ..] => {
+                let (part, id) = (compile(part)?, compile(id)?);
+                for p in part.find_iter(text) {
+                    for caps in id.captures_iter(p.as_str()) {
+                        let m = caps.get(1).unwrap_or_else(|| caps.get(0).expect("match"));
+                        ids.push(m.as_str().to_owned());
+                    }
+                }
+            }
+        }
+        ids.retain(|i| !i.is_empty());
+        Ok(ids)
+    }
+}
+
 fn truthy(v: &str, default: bool) -> bool {
     match v.trim().to_ascii_lowercase().as_str() {
         "" => default,
@@ -233,6 +273,25 @@ mod tests {
         };
         assert_eq!(pre.apply("Fix", "ABC-1"), "Issue: ABC-1\nFix");
         assert!(pre.valid_id("ABC-1"));
+    }
+
+    #[test]
+    fn find_ids_one_and_two_expressions() {
+        let text = "Fixed issue #12 and issues #34, #56.\nSee also #78.";
+        let ids = |re: &str| BugTraq::find_ids(re, text);
+        assert_eq!(ids("#\\d+").unwrap(), ["#12", "#34", "#56", "#78"]);
+        assert_eq!(ids("#(\\d+)").unwrap(), ["12", "34", "56", "78"]);
+        assert_eq!(
+            ids("[Ii]ssues? #\\d+(,? #\\d+)*\n(\\d+)").unwrap(),
+            ["12", "34", "56"]
+        );
+        assert_eq!(
+            ids("[Ii]ssues? #\\d+(,? #\\d+)*\n#\\d+").unwrap(),
+            ["#12", "#34", "#56"]
+        );
+        assert!(ids("(unclosed").unwrap_err().contains("unclosed"));
+        assert!(ids("ok\n(").is_err());
+        assert_eq!(ids("").unwrap(), Vec::<String>::new());
     }
 
     #[test]

@@ -1,0 +1,54 @@
+// CBugtraqRegexTestDlg (IDD_BUGTRAQREGEXTESTER): tries bugtraq.logregex on a sample.
+import { Button, LineEdit, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { KoopaWindow } from "window.slint";
+import { DialogKeys } from "keys.slint";
+
+export component BugtraqRegexTester inherits KoopaWindow {
+    in-out property <string> sample;
+    in-out property <string> message-part;
+    in-out property <string> bug-id;
+    // The IDs found, or the error of an expression that does not compile.
+    in property <string> found;
+    callback changed();
+    callback ok();
+    callback cancel();
+    title: "Bugtraq Regex Tester - KoopaGit";
+    min-width: 520px;
+    min-height: 380px;
+    forward-focus: sample-edit;
+    keys := DialogKeys {
+        help-topic: "HIDD_BUGTRAQREGEXTESTER";
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
+        VerticalBox {
+            Text { text: "Sample text:"; }
+            sample-edit := TextEdit {
+                vertical-stretch: 1;
+                min-height: 140px;
+                text <=> root.sample;
+                edited => { root.changed(); }
+            }
+            Text { text: "Message part expression:"; }
+            LineEdit {
+                text <=> root.message-part;
+                edited => { root.changed(); }
+            }
+            Text { text: "Bug-ID expression:"; }
+            LineEdit {
+                text <=> root.bug-id;
+                edited => { root.changed(); }
+            }
+            HorizontalBox {
+                padding: 0;
+                Text { text: "Found Bug-IDs:"; vertical-alignment: center; }
+                LineEdit { text: root.found; read-only: true; }
+            }
+            HorizontalBox {
+                padding: 0;
+                alignment: end;
+                Button { text: "OK"; primary: true; clicked => { root.ok(); } }
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}
