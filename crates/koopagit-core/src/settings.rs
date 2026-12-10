@@ -35,6 +35,7 @@ pub mod keys {
     pub const MAX_HISTORY_ITEMS: &str = "MaxHistoryItems";
     pub const SELECT_FILES_FOR_COMMIT: &str = "SelectFilesForCommit";
     pub const AUTOSELECT_MISSING_FILES: &str = "AutoselectMissingFiles";
+    pub const DO_NOT_AUTOSELECT_SUBMODULES: &str = "DoNotAutoselectSubmodules";
     pub const STRIP_COMMENTED_LINES: &str = "StripCommentedLines";
     pub const FETCH_VERBOSE: &str = "FetchVerbose";
     pub const DIFF: &str = "Diff";

@@ -20,12 +20,7 @@ fn run_job(
         git: ctx.repo.git(),
         commands,
         post_actions: post,
-        close_on_end: ctx.invocation.close_on_end().unwrap_or_else(|| {
-            koopagit_core::launcher::CloseOnEnd::from_value(i64::from(
-                ctx.settings
-                    .dword(koopagit_core::settings::keys::AUTO_CLOSE_GIT_PROGRESS, 0),
-            ))
-        }),
+        close_on_end: ctx.close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
 }

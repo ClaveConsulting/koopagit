@@ -148,6 +148,78 @@ pub fn commit_args(o: &CommitOptions, message_file: &str) -> Vec<String> {
     a
 }
 
+/// Resolves the four identity values the way `CheckUserData` does and returns
+/// true when any is empty. An empty environment value counts as unset.
+/// `env` and `config` look a variable or a config key up.
+pub fn missing_identity(
+    env: impl Fn(&str) -> Option<String>,
+    config: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let value = |var: &str, keys: [&str; 2]| {
+        let from_env = env(var).filter(|v| !v.trim().is_empty());
+        from_env
+            .or_else(|| {
+                keys.iter()
+                    .find_map(|k| config(k).filter(|v| !v.trim().is_empty()))
+            })
+            .unwrap_or_default()
+    };
+    [
+        value("GIT_AUTHOR_NAME", ["author.name", "user.name"]),
+        value("GIT_AUTHOR_EMAIL", ["author.email", "user.email"]),
+        value("GIT_COMMITTER_NAME", ["committer.name", "user.name"]),
+        value("GIT_COMMITTER_EMAIL", ["committer.email", "user.email"]),
+    ]
+    .iter()
+    .any(|v| v.trim().is_empty())
+}
+
+/// Whether the message holds git's conflict hint after the first line
+/// (`"\n# Conflicts:\n#\t"`, found at a position above 0).
+pub fn has_conflict_hints(message: &str, comment_char: char) -> bool {
+    let needle = format!("\n{comment_char} Conflicts:\n{comment_char}\t");
+    message.find(&needle).is_some_and(|at| at > 0)
+}
+
+/// Whether `text` is a valid "Set author date" value: `YYYY-MM-DDTHH:MM:SS`,
+/// year 1970 to 2099, a real calendar day.
+pub fn valid_author_date(text: &str) -> bool {
+    let b = text.trim().as_bytes();
+    if b.len() != 19 {
+        return false;
+    }
+    let sep = |i: usize, c: u8| b[i] == c;
+    if !(sep(4, b'-') && sep(7, b'-') && sep(10, b'T') && sep(13, b':') && sep(16, b':')) {
+        return false;
+    }
+    let num = |from: usize, to: usize| -> Option<u32> {
+        let digits = &b[from..to];
+        digits
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| digits.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0')))
+    };
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
+        num(0, 4),
+        num(5, 7),
+        num(8, 10),
+        num(11, 13),
+        num(14, 16),
+        num(17, 19),
+    ) else {
+        return false;
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1970..=2099).contains(&y) && (1..=days).contains(&d) && h < 24 && mi < 60 && se < 60
+}
+
 /// "Add Signed-off-by": appends the trailer unless already present.
 pub fn add_sign_off(message: &str, name: &str, email: &str) -> String {
     let clean = |v: &str| v.replace(['\r', '\n'], "");
@@ -210,6 +282,42 @@ impl Repo {
     /// Whether a merge is in progress (`MERGE_HEAD` exists).
     pub fn merge_active(&self) -> bool {
         self.git_dir().join("MERGE_HEAD").exists()
+    }
+
+    /// Whether a cherry-pick is in progress (`CHERRY_PICK_HEAD` exists).
+    pub fn cherry_pick_active(&self) -> bool {
+        self.git_dir().join("CHERRY_PICK_HEAD").exists()
+    }
+
+    /// `CheckUserData`: whether the author or committer name or email is
+    /// missing, looking at the environment first and then git config.
+    pub fn missing_identity(&self) -> bool {
+        let git = self.git();
+        missing_identity(
+            |k| std::env::var(k).ok(),
+            |k| git.run(["config", "--get", k]).ok(),
+        )
+    }
+
+    /// `CGit::GetSubmodulesDirty`'s check for one submodule. With `unversioned`
+    /// any `git status --porcelain` output inside it counts; otherwise the
+    /// superproject's `git diff -- <path>` must end with `-dirty`. A git
+    /// failure counts as not dirty.
+    pub fn submodule_dirty(&self, path: &str, unversioned: bool) -> bool {
+        if unversioned {
+            // A plain directory has no `.git`; `git status` there would report
+            // the superproject instead.
+            let dir = self.workdir().join(path);
+            if !dir.join(".git").exists() {
+                return false;
+            }
+            return crate::git_cli::Git::new(dir)
+                .run(["status", "--porcelain"])
+                .is_ok_and(|out| !out.trim().is_empty());
+        }
+        self.git()
+            .run(["diff", "--", path])
+            .is_ok_and(|out| out.ends_with("-dirty\n"))
     }
 
     /// The initial commit message: `commit.template`, then `SQUASH_MSG`, then
@@ -468,5 +576,165 @@ mod tests {
         let (dir, repo) = fixture();
         std::fs::write(dir.path().join("HEAD"), "x\n").unwrap();
         assert_eq!(repo.head_message().unwrap(), "initial\n");
+    }
+
+    #[test]
+    fn cherry_pick_active_follows_the_head_file() {
+        let (_dir, repo) = fixture();
+        assert!(!repo.cherry_pick_active());
+        std::fs::write(repo.git_dir().join("CHERRY_PICK_HEAD"), "x\n").unwrap();
+        assert!(repo.cherry_pick_active());
+    }
+
+    fn identity(env: &[(&str, &str)], config: &[(&str, &str)]) -> bool {
+        let look = |list: &[(&str, &str)], k: &str| {
+            list.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        missing_identity(|k| look(env, k), |k| look(config, k))
+    }
+
+    #[test]
+    fn identity_needs_all_four_values() {
+        let full = [("user.name", "N"), ("user.email", "e@x")];
+        assert!(!identity(&[], &full));
+        assert!(identity(&[], &[("user.email", "e@x")]));
+        assert!(identity(&[], &[("user.name", "N")]));
+        assert!(identity(&[], &[("user.name", "  "), ("user.email", "e@x")]));
+        // Each value on its own: a missing email only in one role still counts.
+        let committer_email_gone = [
+            ("author.email", "a@x"),
+            ("user.name", "N"),
+            ("committer.name", "C"),
+        ];
+        assert!(identity(&[], &committer_email_gone));
+        let author_name_gone = [("committer.name", "C"), ("user.email", "e@x")];
+        assert!(identity(&[], &author_name_gone));
+        assert!(!identity(
+            &[("GIT_AUTHOR_NAME", "A"), ("GIT_COMMITTER_NAME", "C")],
+            &[("user.email", "e@x")]
+        ));
+    }
+
+    #[test]
+    fn identity_env_wins_and_empty_env_falls_through() {
+        assert!(!identity(
+            &[("GIT_AUTHOR_NAME", "A")],
+            &[("author.name", ""), ("user.name", "N"), ("user.email", "e")],
+        ));
+        // An empty env value is unset: config answers.
+        assert!(!identity(
+            &[("GIT_AUTHOR_NAME", ""), ("GIT_COMMITTER_EMAIL", " ")],
+            &[("user.name", "N"), ("user.email", "e")],
+        ));
+        // committer.* wins over user.*; user.* still fills the gaps.
+        assert!(!identity(
+            &[],
+            &[
+                ("committer.email", "c@x"),
+                ("user.name", "N"),
+                ("author.email", "a@x")
+            ],
+        ));
+        // An empty author.name falls through to user.name.
+        assert!(identity(&[], &[("author.name", ""), ("user.email", "e")],));
+        // The committer email is read from GIT_COMMITTER_EMAIL, not the author's.
+        assert!(identity(
+            &[("GIT_AUTHOR_EMAIL", "a@x"), ("GIT_AUTHOR_NAME", "A")],
+            &[
+                ("user.name", "N"),
+                ("committer.name", "C"),
+                ("author.email", "a@x")
+            ],
+        ));
+    }
+
+    #[test]
+    fn conflict_hint_after_the_subject_only() {
+        let msg = "Merge branch 'x'\n\n# Conflicts:\n#\tfile.txt\n";
+        assert!(has_conflict_hints(msg, '#'));
+        assert!(!has_conflict_hints(msg, ';'));
+        assert!(has_conflict_hints(
+            "subject\n; Conflicts:\n;\tfile.txt",
+            ';'
+        ));
+        // At position 0 there is no preceding line break.
+        assert!(!has_conflict_hints("# Conflicts:\n#\tfile.txt\n", '#'));
+        assert!(!has_conflict_hints("subject\n# Conflicts:\n# none\n", '#'));
+    }
+
+    #[test]
+    fn author_date_format_and_range() {
+        for ok in [
+            "2024-02-29T12:30:45",
+            "1970-01-01T00:00:00",
+            "2099-12-31T23:59:59",
+            "  2023-02-28T01:02:03  ",
+        ] {
+            assert!(valid_author_date(ok), "{ok}");
+        }
+        for bad in [
+            "1969-12-31T23:59:59",
+            "2100-01-01T00:00:00",
+            "2023-02-29T12:00:00",
+            "2024-13-01T00:00:00",
+            "2024-00-10T00:00:00",
+            "2024-04-31T00:00:00",
+            "2024-01-01T24:00:00",
+            "2024-01-01T00:60:00",
+            "2024-01-01T00:00:60",
+            "2024-01-01 00:00:00",
+            "2024-01-01T00:00:00 x",
+            "2024-01-01T00:00",
+            "",
+            "20x4-01-01T00:00:00",
+        ] {
+            assert!(!valid_author_date(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dirty_submodule_is_found_by_diff_and_by_status() {
+        let (dir, repo) = fixture();
+        let other = tempfile::tempdir().unwrap();
+        let sub_git = crate::git_cli::Git::new(other.path());
+        sub_git.run(["init", "-q", "-b", "main"]).unwrap();
+        std::fs::write(other.path().join("f.txt"), "one\n").unwrap();
+        sub_git.run(["add", "f.txt"]).unwrap();
+        sub_git
+            .run([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "s",
+            ])
+            .unwrap();
+        let git = repo.git();
+        git.run([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &other.path().to_string_lossy(),
+            "sub",
+        ])
+        .unwrap();
+        assert!(!repo.submodule_dirty("sub", false));
+        assert!(!repo.submodule_dirty("sub", true));
+        std::fs::write(dir.path().join("sub").join("f.txt"), "two\n").unwrap();
+        assert!(repo.submodule_dirty("sub", false));
+        assert!(repo.submodule_dirty("sub", true));
+        // Not a submodule, or not there: not dirty.
+        assert!(!repo.submodule_dirty("missing", true));
+        assert!(!repo.submodule_dirty("a.txt", false));
+        std::fs::create_dir(dir.path().join("plain")).unwrap();
+        std::fs::write(dir.path().join("plain").join("x.txt"), "x").unwrap();
+        assert!(!repo.submodule_dirty("plain", true));
     }
 }

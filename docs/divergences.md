@@ -126,7 +126,10 @@ platform forces a change.
 
 | Area | TortoiseGit | KoopaGit | Reason |
 |---|---|---|---|
-| Questions inside dialogs | Separate message boxes. | Shown in a notice bar inside the dialog. Because the dialog stays usable, a question is withdrawn when the list reloads or another notice replaces it, and a delete is checked against the repository again when confirmed. | Slint does not support nested modal event loops. |
+| Questions inside dialogs | Separate message boxes. | Shown in a notice bar inside the dialog. Because the dialog stays usable, a question is withdrawn when the list reloads or another notice replaces it, and a delete is checked against the repository again when confirmed. The Commit dialog's questions and hints (dirty submodule, detached HEAD, no issue number, conflict hint, tag of the same name, merge hint, unversioned files, cancel) have no "Don't show this message again" check box, so they show each time. | Slint does not support nested modal event loops. |
+| Commit: detached HEAD | The question's Yes opens the Create Branch dialog. | Yes checks "new branch" in the Commit dialog and waits for a name and a second click on Commit. | Slint does not support nested modal event loops. |
+| Commit: order of the checks on OK | The pre-commit hook runs before the dirty-submodule question. | The hook runs after all questions, just before the commit job is built. | Each notice-bar answer runs the checks again from the top, and the hook must run only once per commit. |
+| Commit: committer email | `CheckUserData` reads `GIT_AUTHOR_EMAIL` for the committer email. | It reads `GIT_COMMITTER_EMAIL`. | Git itself uses `GIT_COMMITTER_EMAIL`; upstream's use looks like a slip. |
 | Revert pre-check | Only directly selected and added files are pre-checked. | When the whole repository is selected every row starts checked. | Avoids an all-unchecked list. |
 | Git Init special folders | Drive roots, Desktop, Profile, Documents, Windows, System, Program Files. | `/`, the home folder, `~/Desktop`, `~/Documents` (Windows equivalents on Windows). | Platform equivalents. |
 

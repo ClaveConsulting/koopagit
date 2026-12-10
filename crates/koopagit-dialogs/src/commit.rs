@@ -54,6 +54,21 @@ struct Carry {
     backups: HashMap<String, PathBuf>,
 }
 
+/// `IDS_COMMITDLG_NOTHINGTOCOMMIT`: shown in an empty list.
+const EMPTY_LIST_TEXT: &str = "No files were changed or added since\nthe last commit.";
+
+/// `IDS_COMMIT_MERGE_HINT`.
+const MERGE_HINT_TEXT: &str = "The commit you are composing is a special commit. It is a merge commit and, thus contains your changes and the changes of the merged branch(es).\nDo not uncheck any files unless you really know what you are doing. Conflicts have to be resolved manually. See the help for more information.";
+
+/// `IDS_REALLYCANCEL` and `IDS_HINTLASTMESSAGES`.
+const CANCEL_TEXT: &str = "Are you sure you want to cancel?\n\nHint: Recently used commit messages are available using the context menu of the text field.";
+
+/// `IDS_COMMITDLG_SUBMODULEDIRTY`; `%s` is the submodule's path.
+const SUBMODULE_DIRTY_TEXT: &str = "The submodule \"%s\" is dirty.\nMerely committing the superproject cannot track or save such changes to the submodule.\nDo you want to commit the submodule now, or ignore its changes?";
+
+/// `IDS_CONFLICT_HINT_IN_COMMIT_MESSAGE`.
+const CONFLICT_HINT_TEXT: &str = "It looks as if there is a conflict hint (a line like \"# Conflicts:\") in your commit message.\nGit adds this hint for command-line users; it is not needed in the message.\nDo you want to ignore this warning and keep the lines, or abort and edit the message?\nThe lines can be removed automatically with the setting \"Strip lines starting with \"#\" in commit messages\".";
+
 /// `IDS_PROC_COMMIT_RESTOREFILES`.
 const RESTORE_TEXT: &str = "You marked some files as \"Restore after commit\".\nDo you want to restore them now? You might lose all changes to this file after marking it.";
 
@@ -64,6 +79,20 @@ enum Pending {
     Conflicts,
     SignOff,
     Template,
+    /// A tag of the same name as the new branch (`IDS_B_SAMETAGNAMEEXISTS`).
+    SameTag,
+    /// `IDS_COMMITDLG_NOISSUEWARNING`.
+    NoIssue,
+    /// `IDS_CONFLICT_HINT_IN_COMMIT_MESSAGE`.
+    ConflictHint,
+    /// `IDS_COMMITDLG_SUBMODULEDIRTY`; the path is `State::asked_submodule`.
+    Submodule,
+    /// `IDS_PROC_COMMIT_DETACHEDWARNING`.
+    Detached,
+    /// `IDS_COMMIT_MERGE_HINT`, shown when the dialog opens during a merge.
+    MergeHint,
+    /// `IDS_COMMITDLG_NOTHINGTOCOMMITUNVERSIONED`: show the unversioned files?
+    ShowUnversioned,
     Cancel,
     /// The cancel-time "Restore after commit" question.
     Restore,
@@ -75,9 +104,15 @@ struct State {
     amend_message: String,
     no_amend_message: String,
     template: String,
+    /// HEAD's message, what "Amend" loads.
+    head_message: String,
     pending: Pending,
     /// Validation steps already confirmed by the user for this OK click.
     confirmed: Vec<Pending>,
+    /// Dirty submodules the user chose to ignore for this OK click.
+    ignored_submodules: Vec<String>,
+    /// The submodule the open dirty-submodule question is about.
+    asked_submodule: String,
     decision: Option<Decision>,
 }
 
@@ -155,21 +190,108 @@ fn restore_after_commit(workdir: &Path, backups: &mut HashMap<String, PathBuf>, 
     backups.clear();
 }
 
-/// `CheckUserData`: user.name and user.email must be set.
+/// `CheckUserData`: the author and committer name and email must be set.
+/// Yes opens Settings at the Git config page and checks again when it closes.
 fn check_user_data(ctx: &Context) -> bool {
-    let (name, email) = ctx.repo.user_identity();
-    if !name.is_empty() && !email.is_empty() {
-        return true;
+    while ctx.repo.missing_identity() {
+        if msgbox::ask(
+            "KoopaGit",
+            "User name and email must be set before commit.\nDo you want to set these now?",
+            &["Yes", "No"],
+        ) != Some(0)
+        {
+            return false;
+        }
+        let _ = crate::settings::run(
+            Some(&ctx.repo),
+            ctx.settings.clone(),
+            &ctx.launch("settings").with("page", "gitconfig"),
+        );
     }
-    if msgbox::ask(
-        "KoopaGit",
-        "User name and email must be set before commit.\nDo you want to set these now?",
-        &["Yes", "No"],
-    ) == Some(0)
-    {
-        spawn_launcher(&ctx.launch("settings").with("page", "gitconfig"));
+    true
+}
+
+/// The comment character git uses in commit messages: the first character of
+/// `core.commentchar`, `#` when it is unset, empty or `auto`.
+fn comment_char(value: &str) -> char {
+    let v = value.trim();
+    if v == "auto" {
+        '#'
+    } else {
+        v.chars().next().unwrap_or('#')
     }
-    false
+}
+
+/// The caret's 1-based line and column (in characters) for a byte offset. An
+/// offset past the end, or inside a character, moves back to the nearest valid
+/// one.
+fn caret_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let mut at = byte_offset.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, col)
+}
+
+/// `tgit.logwidthmarker`: N characters wide when it is a number above 0, else
+/// none. Capped, so a typo cannot build a huge string.
+fn width_marker_text(value: &str) -> String {
+    let n = value.trim().parse::<usize>().unwrap_or(0).min(1000);
+    "0".repeat(n)
+}
+
+/// What `OnCancel` calls a changed message: not empty, and different from the
+/// template, or from HEAD's message while amending.
+fn message_changed(message: &str, template: &str, amend: bool, head_message: &str) -> bool {
+    let m = message.trim();
+    !m.is_empty() && m != if amend { head_message } else { template }.trim()
+}
+
+/// The messages to push to the history when the dialog closes through Cancel,
+/// in push order (the last one ends at the front): the saved non-amend message
+/// while amending, then the current message. Both only when they hold
+/// something the user wrote.
+fn cancel_history(
+    message: &str,
+    template: &str,
+    amend: bool,
+    head_message: &str,
+    no_amend_message: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let saved = no_amend_message.trim();
+    if amend && !saved.is_empty() && saved != template.trim() {
+        out.push(saved.to_owned());
+    }
+    if message_changed(message, template, amend, head_message) {
+        out.push(message.trim().to_owned());
+    }
+    out
+}
+
+/// How the progress window closes (`CommitDlg.cpp:902`): a plain Commit follows
+/// `/closeonend`, else `AutoCloseGitProgress`; ReCommit and Commit & Push close
+/// when there are no errors.
+fn commit_close_on_end(
+    action: CommitAction,
+    cli: Option<CloseOnEnd>,
+    auto_close: u32,
+) -> CloseOnEnd {
+    match action {
+        CommitAction::Commit => {
+            cli.unwrap_or_else(|| CloseOnEnd::from_value(i64::from(auto_close)))
+        }
+        CommitAction::ReCommit | CommitAction::CommitPush => CloseOnEnd::IfNoErrors,
+    }
+}
+
+/// Whether the conflict-hint question can apply: not when commented lines are
+/// stripped, nor when `core.cleanup` keeps `#` lines in the message.
+fn checks_conflict_hint(strip_comments: bool, cleanup: &str) -> bool {
+    !strip_comments && !matches!(cleanup.trim(), "verbatim" | "whitespace" | "scissors")
 }
 
 /// Commit & Push: push directly when an upstream is configured and not amending,
@@ -245,6 +367,8 @@ struct LoadRequest {
     select_files: bool,
     /// `AutoSelectMissingFiles`.
     skip_missing: bool,
+    /// `DoNotAutoselectSubmodules`: directory rows are not pre-checked.
+    skip_submodules: bool,
     /// Find out whether unversioned files exist when the list comes back empty
     /// (the first load's "No files were changed" notice).
     check_unversioned: bool,
@@ -322,7 +446,8 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
             let is_dir = repo.workdir().join(&entry.path).is_dir();
             let checked = req.select_files
                 && action != Action::Unversioned
-                && !(req.skip_missing && action == Action::Missing);
+                && !(req.skip_missing && action == Action::Missing)
+                && !(req.skip_submodules && is_dir);
             Item {
                 entry,
                 checked,
@@ -388,7 +513,10 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     crate::window::apply_theme(&dlg);
     let repo = &ctx.repo;
     let forced_whole = whole_project_forced(ctx);
-    let whole = forced_whole || ctx.settings.bool(&whole_project_key(ctx), false);
+    // `/wholeproject` starts with the box checked; the box stays usable.
+    let whole = forced_whole
+        || ctx.invocation.has("wholeproject")
+        || ctx.settings.bool(&whole_project_key(ctx), false);
     let show_unversioned = ctx.settings.bool("AddBeforeCommit", true);
     let has_head = repo.head_id()?.is_some();
     let merge_active = repo.merge_active();
@@ -413,7 +541,36 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     dlg.set_whole_project(whole);
     dlg.set_whole_project_enabled(!forced_whole);
     dlg.set_show_unversioned(show_unversioned);
-    dlg.set_amend_enabled(has_head);
+    dlg.set_no_autoselect_submodules(ctx.settings.bool(keys::DO_NOT_AUTOSELECT_SUBMODULES, false));
+    dlg.set_amend_enabled(has_head && !repo.cherry_pick_active());
+    dlg.set_empty_text(EMPTY_LIST_TEXT.into());
+    {
+        // The editor's font, in pixels from points, and its width marker.
+        let (family, points) = crate::diffpane::font_setting(
+            &ctx.settings,
+            "LogFontName",
+            "LogFontSize",
+            "Cascadia Code",
+            9.0,
+        );
+        dlg.set_message_font_family(family.into());
+        dlg.set_message_font_size(points * 4.0 / 3.0);
+        dlg.set_width_marker_text(
+            width_marker_text(&git_config(repo, "tgit.logwidthmarker")).into(),
+        );
+        dlg.on_caret_moved({
+            let weak = dlg.as_weak();
+            move |offset| {
+                if let Some(d) = weak.upgrade() {
+                    let (line, col) = caret_line_col(
+                        d.get_message().as_str(),
+                        usize::try_from(offset).unwrap_or(0),
+                    );
+                    d.set_caret_text(format!("{line}/{col}").into());
+                }
+            }
+        });
+    }
     let (name, email) = repo.user_identity();
     dlg.set_author(format!("{name} <{email}>").into());
     dlg.set_date_text(crate::format::iso_datetime(crate::format::now(), 0).into());
@@ -430,8 +587,11 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         amend_message: String::new(),
         no_amend_message: String::new(),
         template,
+        head_message: repo.head_message().unwrap_or_default(),
         pending: Pending::None,
         confirmed: Vec::new(),
+        ignored_submodules: Vec::new(),
+        asked_submodule: String::new(),
         decision: None,
     }));
 
@@ -583,9 +743,9 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     notice(
                         &d,
                         &state,
-                        Pending::None,
+                        Pending::ShowUnversioned,
                         "No files were changed or added since\nthe last commit.\nDo you want to see the unversioned files?",
-                        &[],
+                        &["Yes", "No"],
                         false,
                     );
                 }
@@ -612,6 +772,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 has_head,
                 select_files,
                 skip_missing,
+                skip_submodules: d.get_no_autoselect_submodules(),
                 check_unversioned: first && !merge_active && !show_unversioned,
                 first,
             };
@@ -621,6 +782,16 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         })
     };
     request(true);
+    if merge_active {
+        notice(
+            &dlg,
+            &state,
+            Pending::MergeHint,
+            MERGE_HINT_TEXT,
+            &["OK"],
+            false,
+        );
+    }
 
     {
         let sync = sync.clone();
@@ -683,7 +854,7 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let state = state.clone();
         let weak = dlg.as_weak();
         let list_menu = list_menu.clone();
-        let head_msg = repo.head_message().unwrap_or_default();
+        let head_msg = state.borrow().head_message.clone();
         let head_author = repo
             .git()
             .run(["log", "-1", "--format=%an <%ae>%n%at", "HEAD"])
@@ -739,14 +910,19 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 clear_notice(&d, &state);
                 return;
             }
-            let changed = d.get_message().as_str().trim() != st.template.trim();
+            let changed = message_changed(
+                d.get_message().as_str(),
+                &st.template,
+                d.get_amend(),
+                &st.head_message,
+            );
             if (changed || !st.items.is_empty()) && st.pending != Pending::Cancel {
                 drop(st);
                 notice(
                     &d,
                     &state,
                     Pending::Cancel,
-                    "Are you sure you want to cancel?",
+                    CANCEL_TEXT,
                     &["Yes", "No"],
                     false,
                 );
@@ -779,6 +955,14 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
             .is_ok_and(|v| v.trim() == "true"),
         strip_comments: ctx.settings.bool(keys::STRIP_COMMENTED_LINES, false),
         merge_active,
+        detached: has_head && repo.current_branch()?.is_none(),
+        comment_char: comment_char(&git_config(repo, "core.commentchar")),
+        cli_close_on_end: ctx.invocation.close_on_end(),
+        auto_close: ctx.settings.dword(keys::AUTO_CLOSE_GIT_PROGRESS, 0),
+        checks_conflict_hint: checks_conflict_hint(
+            ctx.settings.bool(keys::STRIP_COMMENTED_LINES, false),
+            &git_config(repo, "core.cleanup"),
+        ),
         is_git_svn: repo.common_dir().join("svn").exists(),
         bugtraq: repo.bugtraq(),
     };
@@ -795,7 +979,11 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
         let ci = commit_ctx.clone();
         dlg.on_commit(move || {
             if let Some(d) = weak.upgrade() {
-                state.borrow_mut().confirmed.clear();
+                {
+                    let mut st = state.borrow_mut();
+                    st.confirmed.clear();
+                    st.ignored_submodules.clear();
+                }
                 try_commit(&d, &state, &ci);
             }
         });
@@ -818,7 +1006,13 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                 (Pending::Restore, 1) => {
                     let _ = d.hide();
                 }
-                (Pending::Conflicts, 1) | (Pending::Template, 0) | (Pending::SignOff, 1) => {
+                (Pending::Conflicts, 1)
+                | (Pending::Template, 0)
+                | (Pending::SignOff, 1)
+                | (Pending::SameTag, 0)
+                | (Pending::NoIssue, 0)
+                | (Pending::ConflictHint, 0)
+                | (Pending::Detached, 1) => {
                     state.borrow_mut().confirmed.push(pending);
                     try_commit(&d, &state, &ci);
                 }
@@ -828,6 +1022,30 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
                     );
                     state.borrow_mut().confirmed.push(pending);
                     try_commit(&d, &state, &ci);
+                }
+                (Pending::ConflictHint, 1) => d.invoke_message_focus(),
+                (Pending::ShowUnversioned, 0) => {
+                    d.set_show_unversioned(true);
+                    d.invoke_refresh();
+                }
+                (Pending::Submodule, 0) => {
+                    // A separate Commit dialog for the submodule; this commit waits.
+                    let path = state.borrow().asked_submodule.clone();
+                    spawn_launcher(
+                        &koopagit_core::launcher::Invocation::new("commit")
+                            .with_paths([ci.workdir.join(path)]),
+                    );
+                }
+                (Pending::Submodule, 1) => {
+                    let mut st = state.borrow_mut();
+                    let path = st.asked_submodule.clone();
+                    st.ignored_submodules.push(path);
+                    drop(st);
+                    try_commit(&d, &state, &ci);
+                }
+                (Pending::Detached, 0) => {
+                    d.set_new_branch(true);
+                    d.invoke_options_changed();
                 }
                 (Pending::Conflicts, 0) => {
                     let first = state
@@ -849,10 +1067,32 @@ fn show(ctx: &Context, carry: &mut Carry) -> DialogResult<Option<Decision>> {
     let decision = state.borrow_mut().decision.take();
     carry.backups = list_menu.take_backups();
     let mut settings = ctx.settings.clone();
+    if decision.is_none() {
+        // Closed through Cancel: keep the messages the user typed, as they
+        // were when the dialog closed (the restore question leaves the editor
+        // usable).
+        let max = settings.dword(keys::MAX_HISTORY_ITEMS, 25) as usize;
+        let key = format!(r"History\commit{}", workdir_key(repo.workdir()));
+        let st = state.borrow();
+        let messages = cancel_history(
+            dlg.get_message().as_str(),
+            &st.template,
+            dlg.get_amend(),
+            &st.head_message,
+            &st.no_amend_message,
+        );
+        for m in &messages {
+            settings.push_history(&key, "logmsgs", m, max);
+        }
+    }
     if !forced_whole {
         settings.set_bool(&whole_project_key(ctx), dlg.get_whole_project());
     }
     settings.set_bool("AddBeforeCommit", dlg.get_show_unversioned());
+    settings.set_bool(
+        keys::DO_NOT_AUTOSELECT_SUBMODULES,
+        dlg.get_no_autoselect_submodules(),
+    );
     settings.set("CommitLastAction", dlg.get_commit_action());
     let _ = settings.save();
     Ok(decision)
@@ -878,8 +1118,24 @@ struct CommitInputs {
     warn_no_signoff: bool,
     strip_comments: bool,
     merge_active: bool,
+    /// HEAD has a commit but is on no branch.
+    detached: bool,
+    comment_char: char,
+    /// `/closeonend` of the invocation.
+    cli_close_on_end: Option<CloseOnEnd>,
+    /// `AutoCloseGitProgress`.
+    auto_close: u32,
+    /// The conflict-hint question applies to this repository's settings.
+    checks_conflict_hint: bool,
     is_git_svn: bool,
     bugtraq: koopagit_core::bugtraq::BugTraq,
+}
+
+fn git_config(repo: &Repo, key: &str) -> String {
+    repo.git()
+        .run(["config", "--get", key])
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn notice(
@@ -981,6 +1237,34 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             );
             return;
         }
+        if !confirmed.contains(&Pending::SameTag)
+            && git
+                .output(["show-ref", "--verify", "--quiet", &format!("refs/tags/{b}")])
+                .is_ok_and(|o| o.success())
+        {
+            notice(
+                d,
+                state,
+                Pending::SameTag,
+                "A tag with the same name as your entered branch name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it.",
+                &["Continue", "Abort"],
+                false,
+            );
+            return;
+        }
+    }
+    // Bug-ID field (`bugtraq.message`).
+    let bug_id = d.get_bug_id().to_string();
+    if !ci.bugtraq.valid_id(&bug_id) {
+        notice(
+            d,
+            state,
+            Pending::None,
+            "Only numbers (optionally separated by commas)\nare allowed!",
+            &[],
+            true,
+        );
+        return;
     }
     let mut message = d.get_message().to_string();
     if ci.strip_comments {
@@ -994,6 +1278,20 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             "You must enter a log message for the commit",
             &[],
             true,
+        );
+        return;
+    }
+    if ci.bugtraq.warn_if_no_issue
+        && !confirmed.contains(&Pending::NoIssue)
+        && !ci.bugtraq.has_issue(&bug_id, &message)
+    {
+        notice(
+            d,
+            state,
+            Pending::NoIssue,
+            "You haven't entered an issue number!\nAre you sure you want to commit without an issue number?",
+            &["Yes", "No"],
+            false,
         );
         return;
     }
@@ -1026,6 +1324,20 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
         );
         return;
     }
+    if ci.checks_conflict_hint
+        && !confirmed.contains(&Pending::ConflictHint)
+        && commit::has_conflict_hints(&message, ci.comment_char)
+    {
+        notice(
+            d,
+            state,
+            Pending::ConflictHint,
+            CONFLICT_HINT_TEXT,
+            &["Ignore", "Abort"],
+            false,
+        );
+        return;
+    }
 
     let amend = d.get_amend();
     let rows: Vec<CommitRow> = items
@@ -1040,19 +1352,47 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
         notice(d, state, Pending::None, "Nothing to commit", &[], true);
         return;
     }
-    // Bug-ID field (`bugtraq.message`) and the pre-commit hook script.
-    let bug_id = d.get_bug_id().to_string();
-    if !ci.bugtraq.valid_id(&bug_id) {
+    if !message_only {
+        let ignored = state.borrow().ignored_submodules.clone();
+        let repo = Repo::discover(&ci.workdir).ok();
+        let dirty = rows.iter().filter(|r| r.checked && r.is_dir).find(|r| {
+            !ignored.contains(&r.entry.path)
+                && repo.as_ref().is_some_and(|repo| {
+                    repo.submodule_dirty(&r.entry.path, r.entry.action() == Action::Unversioned)
+                })
+        });
+        if let Some(row) = dirty {
+            state.borrow_mut().asked_submodule = row.entry.path.clone();
+            notice(
+                d,
+                state,
+                Pending::Submodule,
+                &SUBMODULE_DIRTY_TEXT.replace("%s", &row.entry.path),
+                &["Commit", "Ignore", "Cancel"],
+                false,
+            );
+            return;
+        }
+    }
+    if d.get_set_date()
+        && !(amend && d.get_date_reset())
+        && !commit::valid_author_date(d.get_date_text().as_str())
+    {
+        notice(d, state, Pending::None, "Invalid time", &[], true);
+        return;
+    }
+    if ci.detached && !d.get_new_branch() && !confirmed.contains(&Pending::Detached) {
         notice(
             d,
             state,
-            Pending::None,
-            "Only numbers (optionally separated by commas)\nare allowed!",
-            &[],
-            true,
+            Pending::Detached,
+            "Current HEAD is detached, you are working on (no branch).\nDo you want to create a branch now?",
+            &["Yes", "No", "Cancel"],
+            false,
         );
         return;
     }
+    // The pre-commit hook runs last, so that no answer above runs it twice.
     let mut message = ci.bugtraq.apply(&message, &bug_id);
     let checked: Vec<String> = rows
         .iter()
@@ -1122,11 +1462,7 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
     post.push(PostAction::on_success("Pull...", launch("pull")));
     post.push(PostAction::on_success("ReCommit", launch("commit")));
     post.push(PostAction::on_success("Create Tag...", launch("tag")));
-    let close_on_end = if action == CommitAction::Commit {
-        CloseOnEnd::Manual
-    } else {
-        CloseOnEnd::IfNoErrors
-    };
+    let close_on_end = commit_close_on_end(action, ci.cli_close_on_end, ci.auto_close);
     state.borrow_mut().decision = Some(Decision {
         action,
         job: ProgressJob {
@@ -1237,6 +1573,77 @@ mod tests {
     }
 
     #[test]
+    fn submodule_rows_are_not_prechecked_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let commit = |g: &koopagit_core::git_cli::Git| {
+            g.run([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "m",
+            ])
+            .unwrap();
+        };
+        let sub = koopagit_core::git_cli::Git::new(other.path());
+        sub.run(["init", "-q"]).unwrap();
+        std::fs::write(other.path().join("f.txt"), "one\n").unwrap();
+        sub.run(["add", "f.txt"]).unwrap();
+        commit(&sub);
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        commit(&git);
+        git.run([
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &other.path().to_string_lossy(),
+            "sub",
+        ])
+        .unwrap();
+        commit(&git);
+        // The submodule moves to a new commit; a.txt changes too.
+        std::fs::write(dir.path().join("sub").join("f.txt"), "two\n").unwrap();
+        let inner = koopagit_core::git_cli::Git::new(dir.path().join("sub"));
+        inner.run(["add", "f.txt"]).unwrap();
+        commit(&inner);
+        std::fs::write(dir.path().join("a.txt"), "b\n").unwrap();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = LoadRequest {
+            has_head: true,
+            select_files: true,
+            ..LoadRequest::default()
+        };
+        let checks = |req: &LoadRequest| -> Vec<(String, bool, bool)> {
+            load_items(&repo, req)
+                .items
+                .iter()
+                .map(|i| (i.entry.path.clone(), i.is_dir, i.checked))
+                .collect()
+        };
+        assert_eq!(
+            checks(&req),
+            [("a.txt".into(), false, true), ("sub".into(), true, true)]
+        );
+        assert_eq!(
+            checks(&LoadRequest {
+                skip_submodules: true,
+                ..req
+            }),
+            [("a.txt".into(), false, true), ("sub".into(), true, false)]
+        );
+    }
+
+    #[test]
     fn reload_keeps_current_check_marks() {
         let mut fresh: Vec<Item> = ["a", "b", "c"].iter().map(|p| item(p)).collect();
         let mut now: Vec<Item> = ["a", "b"].iter().map(|p| item(p)).collect();
@@ -1245,6 +1652,98 @@ mod tests {
         keep_checks(&mut fresh, &now);
         let flags: Vec<bool> = fresh.iter().map(|i| i.checked).collect();
         assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn caret_position_counts_from_one_in_characters() {
+        assert_eq!(caret_line_col("", 0), (1, 1));
+        assert_eq!(caret_line_col("abc", 0), (1, 1));
+        assert_eq!(caret_line_col("abc", 2), (1, 3));
+        assert_eq!(caret_line_col("ab\ncd", 3), (2, 1));
+        assert_eq!(caret_line_col("ab\ncd", 5), (2, 3));
+        assert_eq!(caret_line_col("ab\n", 3), (2, 1));
+        // "é" is two bytes but one character.
+        assert_eq!(caret_line_col("éa", 2), (1, 2));
+        assert_eq!(caret_line_col("a\néb", 4), (2, 2));
+        // Inside a character: back to its start. Past the end: the end.
+        assert_eq!(caret_line_col("éa", 1), (1, 1));
+        assert_eq!(caret_line_col("ab\ncd", 99), (2, 3));
+    }
+
+    #[test]
+    fn width_marker_is_a_positive_number() {
+        assert_eq!(width_marker_text("5"), "00000");
+        assert_eq!(width_marker_text(" 3 "), "000");
+        for none in ["", "0", "-4", "abc", "7x", "1.5"] {
+            assert_eq!(width_marker_text(none), "", "{none}");
+        }
+        assert_eq!(width_marker_text("99999").len(), 1000);
+    }
+
+    #[test]
+    fn close_on_end_per_action() {
+        use CommitAction::*;
+        assert_eq!(commit_close_on_end(Commit, None, 0), CloseOnEnd::Manual);
+        assert_eq!(
+            commit_close_on_end(Commit, None, 1),
+            CloseOnEnd::IfNoOptions
+        );
+        assert_eq!(commit_close_on_end(Commit, None, 2), CloseOnEnd::IfNoErrors);
+        assert_eq!(commit_close_on_end(Commit, None, 3), CloseOnEnd::Manual);
+        // /closeonend wins over the setting.
+        assert_eq!(
+            commit_close_on_end(Commit, Some(CloseOnEnd::IfNoOptions), 2),
+            CloseOnEnd::IfNoOptions
+        );
+        assert_eq!(
+            commit_close_on_end(Commit, Some(CloseOnEnd::Manual), 2),
+            CloseOnEnd::Manual
+        );
+        for a in [ReCommit, CommitPush] {
+            for cli in [None, Some(CloseOnEnd::Manual)] {
+                assert_eq!(commit_close_on_end(a, cli, 0), CloseOnEnd::IfNoErrors);
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_history_keeps_what_the_user_wrote() {
+        // Unchanged: nothing to keep.
+        assert!(cancel_history("tmpl\n", "tmpl", false, "head", "").is_empty());
+        assert!(cancel_history("  ", "tmpl", false, "head", "").is_empty());
+        // Changed.
+        assert_eq!(
+            cancel_history("my text\n", "tmpl", false, "head", ""),
+            ["my text"]
+        );
+        // Amending: HEAD's own message is not a change; the saved non-amend one is kept.
+        assert_eq!(
+            cancel_history("head", "tmpl", true, "head", "draft"),
+            ["draft"]
+        );
+        assert_eq!(
+            cancel_history("edited head", "tmpl", true, "head", "draft"),
+            ["draft", "edited head"]
+        );
+        // A saved message equal to the template, or empty, is not kept.
+        assert!(cancel_history("head", "tmpl", true, "head", "tmpl").is_empty());
+        assert!(cancel_history("head", "tmpl", true, "head", " ").is_empty());
+        // Not amending: the saved message is stale and ignored.
+        assert!(cancel_history("tmpl", "tmpl", false, "head", "draft").is_empty());
+    }
+
+    #[test]
+    fn comment_char_and_conflict_hint_gate() {
+        assert_eq!(comment_char(""), '#');
+        assert_eq!(comment_char("auto"), '#');
+        assert_eq!(comment_char(";"), ';');
+        assert_eq!(comment_char("; x"), ';');
+        assert!(checks_conflict_hint(false, ""));
+        assert!(checks_conflict_hint(false, "strip"));
+        assert!(!checks_conflict_hint(true, ""));
+        for c in ["verbatim", "whitespace", "scissors"] {
+            assert!(!checks_conflict_hint(false, c), "{c}");
+        }
     }
 
     #[test]

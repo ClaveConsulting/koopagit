@@ -1,6 +1,7 @@
 // CCommitDlg (IDD_COMMITDLG): caption "Commit".
-import { Button, CheckBox, LineEdit, TextEdit, GroupBox, VerticalBox, HorizontalBox } from "std-widgets.slint";
-import { FileList, FileRow, LinkLabel } from "common.slint";
+import "fonts/CascadiaCode-Regular.ttf";
+import { Button, CheckBox, LineEdit, GroupBox, ScrollView, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { FileList, FileRow, LinkLabel, Panel } from "common.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { DialogKeys, KeyboardPrefs, HelpButton } from "keys.slint";
@@ -14,6 +15,17 @@ export component CommitDialog inherits KoopaWindow {
     in-out property <string> new-branch-name;
     in property <bool> merge-active;
     in-out property <string> message;
+    // The message editor's font (LogFontName / LogFontSize) and its extras.
+    in property <string> message-font-family: "Cascadia Code";
+    in property <length> message-font-size: 12px;
+    // N "0" characters set from Rust (tgit.logwidthmarker); empty for no line.
+    in property <string> width-marker-text;
+    // The caret's "line/column", counted from 1.
+    in property <string> caret-text: "1/1";
+    // x of the width marker inside the editor.
+    out property <length> width-marker-x: marker-measure.preferred-width + editor-frame.pad-x;
+    // The caret's byte offset in `message`.
+    callback caret-moved(int);
     in property <bool> bug-id-visible;
     in property <string> bug-id-label: "Bug-ID / Issue-Nr:";
     in-out property <string> bug-id;
@@ -30,7 +42,11 @@ export component CommitDialog inherits KoopaWindow {
     in-out property <bool> whole-project;
     in property <bool> whole-project-enabled: true;
     in-out property <bool> message-only;
+    // DoNotAutoselectSubmodules: directory rows are not pre-checked on later loads.
+    in-out property <bool> no-autoselect-submodules;
     in property <string> stats-text;
+    // Shown in the list when it is loaded and has no rows.
+    in property <string> empty-text;
     in property <bool> ok-enabled;
     // The file list is (re)loading on a worker: "Please wait..." in the list.
     in property <bool> loading;
@@ -155,6 +171,8 @@ export component CommitDialog inherits KoopaWindow {
                         accepted => { root.press-ok(); }
                     }
                     if root.new-branch: LineEdit {
+                        // Upstream focuses the name when "new branch" is checked.
+                        init => { self.focus(); }
                         text <=> root.new-branch-name;
                         placeholder-text: "new branch name";
                         edited => { root.options-changed(); }
@@ -179,17 +197,71 @@ export component CommitDialog inherits KoopaWindow {
                 GroupBox {
                     title: "Message:";
                     vertical-stretch: 2;
-                    // The message editor's context menu (CSciEdit + CCommitDlg entries).
-                    DynMenuArea {
-                        blocks() => { return root.message-menu(); }
-                        chosen(id) => { root.message-menu-action(id); }
-                        msg := TextEdit {
+                    VerticalLayout {
+                        // IDC_TEXT_INFO: the caret's line/column above the editor's right edge.
+                        Text {
+                            text: root.caret-text;
+                            horizontal-alignment: right;
+                            color: Theme.muted;
+                        }
+                        // The message editor's context menu (CSciEdit + CCommitDlg entries).
+                        DynMenuArea {
+                            vertical-stretch: 1;
+                            blocks() => { return root.message-menu(); }
+                            chosen(id) => { root.message-menu-action(id); }
                             // A ContextMenuArea is not a layout: size the editor to it, or it collapses.
-                            width: parent.width;
-                            height: parent.height;
-                            text <=> root.message;
-                            wrap: word-wrap;
-                            edited => { root.options-changed(); }
+                            editor-frame := Panel {
+                                width: parent.width;
+                                height: parent.height;
+                                background: Palette.control-background;
+                                clip: true;
+                                property <length> pad-x: Theme.modern ? 12px : 6px;
+                                property <length> pad-y: Theme.modern ? 10px : 4px;
+                                // A TextInput exposes the caret, which TextEdit does not.
+                                sv := ScrollView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    content-width: self.visible-width;
+                                    content-height: max(self.visible-height, msg.height + 2 * editor-frame.pad-y);
+                                    msg := TextInput {
+                                        x: editor-frame.pad-x;
+                                        y: editor-frame.pad-y;
+                                        width: sv.visible-width - 2 * editor-frame.pad-x;
+                                        height: max(sv.visible-height - 2 * editor-frame.pad-y, self.preferred-height);
+                                        text <=> root.message;
+                                        wrap: word-wrap;
+                                        single-line: false;
+                                        color: Palette.foreground;
+                                        font-family: root.message-font-family;
+                                        font-size: root.message-font-size;
+                                        edited => { root.options-changed(); }
+                                        changed text => { root.caret-moved(self.cursor-position-byte-offset); }
+                                        cursor-position-changed(pos) => {
+                                            root.caret-moved(self.cursor-position-byte-offset);
+                                            // Scroll the caret into view, as TextEdit does.
+                                            if (pos.y + editor-frame.pad-y + sv.content-y < 0) {
+                                                sv.content-y = -(pos.y + editor-frame.pad-y);
+                                            } else if (pos.y + editor-frame.pad-y + self.font-size * 1.5 + sv.content-y > sv.visible-height) {
+                                                sv.content-y = min(0px, sv.visible-height - (pos.y + editor-frame.pad-y + self.font-size * 1.5));
+                                            }
+                                        }
+                                    }
+                                }
+                                // Measures N characters in the editor's font.
+                                marker-measure := Text {
+                                    visible: false;
+                                    text: root.width-marker-text;
+                                    font-family: root.message-font-family;
+                                    font-size: root.message-font-size;
+                                }
+                                if root.width-marker-text != "": Rectangle {
+                                    x: root.width-marker-x;
+                                    y: 0;
+                                    width: 1px;
+                                    height: parent.height;
+                                    background: Theme.border-strong;
+                                }
+                            }
                         }
                     }
                 }
@@ -236,6 +308,7 @@ export component CommitDialog inherits KoopaWindow {
                     menu-enabled: true;
                     enabled: !root.message-only;
                     busy: root.loading;
+                    empty-text: root.empty-text;
                     toggled(i, c) => { root.row-toggled(i, c); }
                     activated(i) => { root.row-activated(i); }
                 }
@@ -247,6 +320,11 @@ export component CommitDialog inherits KoopaWindow {
                         toggled => { root.refresh(); }
                     }
                     Text { text: root.stats-text; vertical-alignment: center; horizontal-stretch: 1; }
+                    CheckBox {
+                        text: "Do not autoselect submodules";
+                        enabled: !root.loading;
+                        checked <=> root.no-autoselect-submodules;
+                    }
                     whole-check := CheckBox {
                         text: "Show Whole Project";
                         enabled: root.whole-project-enabled;
