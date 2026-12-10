@@ -249,7 +249,9 @@ impl Repo {
         if from_head && self.head_id()?.is_none() {
             return Ok(Vec::new());
         }
-        let listed_parents = args.iter().any(|a| a == "--parents");
+        // `walk_command` passes `--parents` (or `%P`) unless Full history is
+        // on; the arguments themselves may hold a path named `--parents`.
+        let listed_parents = !options.full_history;
         let out = run_cancellable(&self.git(), &args, cancelled)?;
         let labels = self.ref_labels()?;
         let repo = self.gix();
@@ -1663,6 +1665,28 @@ mod walk_option_tests {
                 .collect();
             assert_eq!(e.parents, real, "{}", e.subject);
         }
+    }
+
+    #[test]
+    fn full_history_reads_parents_for_a_path_named_like_the_option() {
+        let (dir, repo) = fixture();
+        commit(dir.path(), &repo, "--parents", "1\n", "p1");
+        commit(dir.path(), &repo, "--parents", "2\n", "p2");
+        let repo = Repo::discover(dir.path()).unwrap();
+        let full = repo
+            .log(&LogOptions {
+                paths: vec!["--parents".into()],
+                full_history: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(subjects(&full), ["p2", "p1"]);
+        assert_eq!(full[0].parents, [full[1].id.clone()]);
+        assert_eq!(
+            full[1].parents.len(),
+            1,
+            "p1's parent is the initial commit"
+        );
     }
 
     #[test]
