@@ -863,7 +863,17 @@ const SPECS: &[Spec] = &[
             CLOSE,
         ],
     ),
-    spec("sync", "Open the Sync dialog", REPO, &[]),
+    spec(
+        "sync",
+        "Open the Sync dialog",
+        REPO,
+        &[value(
+            "seq",
+            "seq",
+            "N",
+            "Sequence number: moves the window up when SyncDialogRandomPos is on",
+        )],
+    ),
     spec(
         "tag",
         "Open the Create Tag dialog",

@@ -444,6 +444,17 @@ fn merge_base(repo: &Repo, a: &str, b: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The Sync window's top after `SyncDialogRandomPos` (`SyncDlg.cpp`): with
+/// `seq > 0`, up by `(seq % 5) * 30` logical px; when that leaves the
+/// screen's top, 150 px are added back.
+pub fn random_pos_y(seq: u32, y: i32, enabled: bool) -> i32 {
+    if !enabled || seq == 0 {
+        return y;
+    }
+    let y = y - (seq % 5) as i32 * 30;
+    if y < 0 { y + 150 } else { y }
+}
+
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     let repo = &ctx.repo;
     let dlg = SyncDialog::new()?;
@@ -857,6 +868,36 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         });
     }
 
+    // `/seq:<n>` with `SyncDialogRandomPos`: once the stored position is
+    // applied, the window moves up so several Sync windows do not cover each other.
+    let seq: u32 = ctx
+        .invocation
+        .get("seq")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let random_pos = ctx.settings.bool("SyncDialogRandomPos", false);
+    let _offset_timer = (seq > 0 && random_pos).then(|| {
+        let weak = dlg.as_weak();
+        let t = slint::Timer::default();
+        t.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::ZERO,
+            move || {
+                if let Some(d) = weak.upgrade() {
+                    let w = d.window();
+                    let scale = w.scale_factor();
+                    let pos = w.position();
+                    let y = (pos.y as f32 / scale).round() as i32;
+                    let new_y = random_pos_y(seq, y, true);
+                    w.set_position(slint::PhysicalPosition::new(
+                        pos.x,
+                        (new_y as f32 * scale).round() as i32,
+                    ));
+                }
+            },
+        );
+        t
+    });
     let shown = crate::window::run(&dlg, crate::window::names::SYNC);
     // The event loop can end for reasons outside this dialog: never leave git running.
     let job = state.borrow_mut().job.take();
@@ -1249,6 +1290,17 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn random_start_position() {
+        assert_eq!(random_pos_y(3, 200, false), 200);
+        assert_eq!(random_pos_y(0, 200, true), 200);
+        assert_eq!(random_pos_y(3, 200, true), 110);
+        assert_eq!(random_pos_y(7, 200, true), 140);
+        assert_eq!(random_pos_y(5, 200, true), 200);
+        assert_eq!(random_pos_y(4, 50, true), 80);
+    }
+
     use super::*;
     use koopagit_core::git_cli::Git;
 
