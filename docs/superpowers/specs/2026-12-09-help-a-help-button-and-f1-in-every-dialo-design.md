@@ -101,6 +101,7 @@ Upstream gives these dialogs no Help button. F1 still opens their page.
 | Window | Upstream dialog | Help topic | Page |
 |---|---|---|---|
 | `FileDiffDialog` | `IDD_DIFFFILES` | `HIDD_DIFFFILES` | `tgit-dug-diff.html#tgit-dug-compare-revs` |
+| `SubmoduleDiffDialog` | `IDD_DIFFSUBMODULE` | `HIDD_DIFFSUBMODULE` | `tgit-dug-diff.html#tgit-dug-submodulediff` |
 | `WorkingTreeDialog` | `IDD_CHANGEDFILES` | `HIDD_CHANGEDFILES` | `tgit-dug-wcstatus.html#tgit-dug-wcstatus-2` |
 | `StatisticsDialog` | `IDD_STATGRAPH` | `HIDD_STATGRAPH` | `tgit-dug-showlog.html#tgit-dug-showlog-5` |
 | `NotesDialog` | `IDD_INPUTDLG` | `HIDD_INPUTDLG` | `tgit-dug-ignore.html` |

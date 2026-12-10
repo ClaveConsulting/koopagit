@@ -436,6 +436,14 @@ fn f1_rows(failures: &mut Vec<String>, covered: &mut Vec<&'static str>) {
     row!(
         failures,
         covered,
+        SubmoduleDiffDialog,
+        "HIDD_DIFFSUBMODULE",
+        "tgit-dug-diff.html#tgit-dug-submodulediff",
+        NO_BUTTON
+    );
+    row!(
+        failures,
+        covered,
         WorkingTreeDialog,
         "HIDD_CHANGEDFILES",
         "tgit-dug-wcstatus.html#tgit-dug-wcstatus-2",

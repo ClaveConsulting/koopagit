@@ -74,7 +74,10 @@ export component SubmoduleDiffDialog inherits KoopaWindow {
     forward-focus: inner;
     // The dialog has no OK button: Enter does nothing, Escape closes, and F5
     // reads the two commits again (SubmoduleDiffDlg.cpp:207-216).
+    // Upstream's IDD_DIFFSUBMODULE has no Help button, so F1 is the only way in.
+    in-out property <string> help-topic: "HIDD_DIFFSUBMODULE";
     keys := DialogKeys {
+        help-topic: root.help-topic;
         ok-enabled: false;
         cancel => { root.close-dialog(); }
       inner := FocusScope {
