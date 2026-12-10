@@ -194,6 +194,8 @@ fn main() -> ExitCode {
     } else {
         invocation
     };
+    // The configured git, before anything probes it (About, the git check).
+    apply_git_exe_path(&settings);
     let (name, needs) = match lookup(&invocation.command) {
         Lookup::Run(name, needs) => (name, needs),
         // A missing or unknown name opens About, like TortoiseGitProc.
@@ -205,7 +207,6 @@ fn main() -> ExitCode {
         }
     };
 
-    apply_git_exe_path(&settings);
     // Commands that need no git (about, firststart, ...) skip the checks.
     let needs_git = !NO_GIT.contains(&name);
     if needs_git {

@@ -155,11 +155,12 @@ pub fn window_title(path: &Path, dialog: &str) -> String {
 }
 
 fn title_with_mode(path: &Path, dialog: &str, mode: u32, root: Option<&Path>) -> String {
-    // The work tree is canonical; a path given through a link is not.
+    // The work tree is canonical; a path given through a link is not. Only a
+    // canonical form under the work tree is used; any other path stays as given.
     let canonical;
     let path = match root {
         Some(root) if mode == 1 && !path.starts_with(root) => {
-            canonical = path.canonicalize().ok();
+            canonical = path.canonicalize().ok().filter(|c| c.starts_with(root));
             canonical.as_deref().unwrap_or(path)
         }
         _ => path,
@@ -259,6 +260,15 @@ mod tests {
             assert_eq!(
                 title_with_mode(&link, "Commit", 1, Some(&real)),
                 "repo - Commit - KoopaGit"
+            );
+            // A path outside the work tree keeps the form it was given in.
+            let other = dir.path().canonicalize().unwrap().join("other");
+            std::fs::create_dir(&other).unwrap();
+            let other_link = dir.path().join("other-link");
+            std::os::unix::fs::symlink(&other, &other_link).unwrap();
+            assert_eq!(
+                title_with_mode(&other_link, "Commit", 1, Some(&real)),
+                format!("{} - Commit - KoopaGit", other_link.display())
             );
         }
     }
