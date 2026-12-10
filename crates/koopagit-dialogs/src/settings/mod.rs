@@ -589,6 +589,10 @@ impl State {
             if matches!(a, Action::HookRemove | Action::HookCopy) {
                 row.enabled &= self.hook_selected.is_some();
             }
+            // Upstream enables Show and Clear only while the log file exists.
+            if matches!(a, Action::ShowActionLog | Action::ClearActionLog) {
+                row.enabled &= koopagit_core::actionlog::path().exists();
+            }
         }
         row
     }
@@ -1184,9 +1188,9 @@ impl State {
                 }
                 Ok(())
             }
-            Action::ShowActionLog => open(Some(action_log())),
+            Action::ShowActionLog => open(Some(koopagit_core::actionlog::path())),
             Action::ClearActionLog => {
-                let _ = std::fs::remove_file(action_log());
+                let _ = std::fs::remove_file(koopagit_core::actionlog::path());
                 Ok(())
             }
             Action::RestoreDefaults => {
@@ -1261,14 +1265,6 @@ impl State {
             }
         }
     }
-}
-
-/// KoopaGit does not write an action log yet; the path mirrors upstream's
-/// `%LOCALAPPDATA%\TortoiseGit\logfile.txt` next to the settings file.
-fn action_log() -> PathBuf {
-    Settings::default_path()
-        .and_then(|p| p.parent().map(|d| d.join("logfile.txt")))
-        .unwrap_or_else(|| tools::temp_dir().join("logfile.txt"))
 }
 
 fn kind_code(k: &Kind) -> i32 {

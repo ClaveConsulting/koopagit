@@ -85,6 +85,7 @@ platform forces a change.
 | Stub pages | Credential, Issue Tracker Integration (COM providers), Icon Set. | Show "Not available in KoopaGit yet." | Credential helpers are set by the First Start Wizard; providers and icon sets are Windows-specific. |
 | Small UI differences | Tri-state "Select/deselect all"; hierarchical-config hint box. | Plain button; no hint box. Switching config level discards unsaved edits on that page. | Slint widget set. |
 | Saved Data: Temp files "Clear" | Deletes every temp file it can. | Skips the files of running KoopaGit processes (session directories with a held lock); the count beside the button leaves them out. | The issue asks for it, and Linux and macOS do not stop the deletion of an open file the way Windows does. |
+| Saved Data: action log | The progress dialog and the progress list write `<LocalAppData>\TortoiseGit\logfile.txt`; the time line uses the user's short date and time format. | Only the progress dialog writes it. The time line is `YYYY-MM-DD - HH:MM:SS`. The file sits beside `settings.ini`. | KoopaGit has no separate progress list; no locale date formatting without a time-zone and locale library. |
 | Dialogs 1: "Enable log cache" | A checkbox that switches TortoiseGit's log cache. | Not shown; a stored `EnableLogCache` value is kept and ignored. | KoopaGit keeps no log cache, so there is nothing to switch. |
 
 ## Diff, merge and blame viewers
