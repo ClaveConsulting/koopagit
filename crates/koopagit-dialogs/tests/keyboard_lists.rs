@@ -390,15 +390,16 @@ fn file_diff_keys() {
     let (copies, on_copy) = recorder();
     bridge.on_copy(move |list, status| on_copy((list, status)));
     let (activations, on_activate) = recorder();
-    bridge.on_activate(move |list| {
-        on_activate(list);
+    bridge.on_activate(move |list, shift| {
+        on_activate((list, shift));
         true
     });
     dlg.show().unwrap();
-    // The file list has the focus.
+    // The file list has the focus. Shift+Enter asks for the alternative diff tool.
     press(dlg.window(), K::Return);
+    shift(dlg.window(), K::Return);
     ctrl(dlg.window(), "c");
-    assert_eq!(*activations.borrow(), [1]);
+    assert_eq!(*activations.borrow(), [(1, false), (1, true)]);
     assert_eq!(*copies.borrow(), [(1, false)]);
     press(dlg.window(), K::F5);
     assert_eq!(refresh.get(), 1);

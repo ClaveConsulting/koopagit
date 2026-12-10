@@ -850,8 +850,8 @@ impl FileListHandler for LogFilesRoute {
     fn key(&self, code: i32, shift: bool) -> i32 {
         self.files.key(code, shift)
     }
-    fn activate(&self) -> bool {
-        self.files.activate()
+    fn activate(&self, shift: bool) -> bool {
+        self.files.activate(shift)
     }
     fn space(&self) {
         self.files.space();
@@ -3198,6 +3198,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                             &pair.base.rev(),
                             &pair.target.rev(),
                             f,
+                            false,
                         )
                     });
                 if let Err(e) = result {

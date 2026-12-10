@@ -60,8 +60,9 @@ export global FileListBridge {
     // key codes: 0 up, 1 down, 2 select all, 3 home, 4 end; returns the new current row
     callback key(int, int, bool) -> int;
     // Enter: runs the dialog's activation on every selected row; false = not
-    // handled, and the list activates its current row itself.
-    callback activate(int) -> bool;
+    // handled, and the list activates its current row itself. The bool is
+    // true when Shift is held (the alternative diff tool).
+    callback activate(int, bool) -> bool;
     // Space: toggles the current row's check mark, and every selected row's with it.
     callback space(int);
     // Ctrl+C / Ctrl+Insert (true = with Shift: path and status columns).
@@ -240,8 +241,11 @@ export component FileList inherits Rectangle {
     in property <length> font-size;
     in-out property <int> current: -1;
     callback toggled(int, bool);
-    callback activated(int);
+    // A double-click or Enter on a row; the bool is true when Shift is held.
+    callback activated(int, bool);
     callback context(int);
+    // Shift state of the last pointer press on a row (the one that ends a double-click).
+    property <bool> press-shift;
 
     pure function cell-text(row: FileRow, id: int) -> string {
         return id == 0 ? row.path : id == 1 ? row.filename : id == 2 ? row.extension
@@ -348,7 +352,7 @@ export component FileList inherits Rectangle {
                     return reject;
                 }
                 if (e.text == Key.Return) {
-                    if (!root.busy && !FileListBridge.activate(root.list-id) && root.current >= 0) { root.activated(root.current); }
+                    if (!root.busy && !FileListBridge.activate(root.list-id, e.modifiers.shift) && root.current >= 0) { root.activated(root.current, e.modifiers.shift); }
                     return accept;
                 }
                 if (e.text == " " && root.checkable) {
@@ -376,9 +380,10 @@ export component FileList inherits Rectangle {
                         blocks() => { return FileListBridge.menu(root.list-id, i); }
                         chosen(id) => { FileListBridge.chosen(root.list-id, i, id); }
                         row-touch := TouchArea {
-                            double-clicked => { root.current = i; root.activated(i); }
+                            double-clicked => { root.current = i; root.activated(i, root.press-shift); }
                             pointer-event(e) => {
                                 if (e.kind == PointerEventKind.down) {
+                                    root.press-shift = e.modifiers.shift;
                                     keys.focus();
                                     root.current = i;
                                     if (e.button == PointerEventButton.left) {

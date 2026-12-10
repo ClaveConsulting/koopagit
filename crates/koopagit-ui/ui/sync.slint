@@ -261,7 +261,7 @@ export component SyncDialog inherits KoopaWindow {
                         chooser: root.in-chooser;
                         column-menu: true;
                         menu-enabled: true;
-                        activated(i) => { root.file-activated(0, i); }
+                        activated(i, _shift) => { root.file-activated(0, i); }
                     }
                 }
                 Tab {
@@ -288,7 +288,7 @@ export component SyncDialog inherits KoopaWindow {
                         chooser: root.out-chooser;
                         column-menu: true;
                         menu-enabled: true;
-                        activated(i) => { root.file-activated(1, i); }
+                        activated(i, _shift) => { root.file-activated(1, i); }
                     }
                 }
             }

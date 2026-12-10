@@ -492,8 +492,9 @@ pub trait FileListHandler {
     fn chosen(&self, id: i32);
     /// FileListBridge key codes; returns the new current row (-1 = none).
     fn key(&self, code: i32, shift: bool) -> i32;
-    /// Enter; `false` lets the list activate its current row itself.
-    fn activate(&self) -> bool;
+    /// Enter (`shift`: Shift is held); `false` lets the list activate its
+    /// current row itself.
+    fn activate(&self, shift: bool) -> bool;
     fn space(&self) {}
     fn copy(&self, with_status: bool);
     fn delete(&self, _permanent: bool) {}
@@ -545,7 +546,7 @@ pub fn install_routed(bridge: &FileListBridge<'_>, route: Route) {
     }
     {
         let route = route.clone();
-        bridge.on_activate(move |list| route(list).is_some_and(|h| h.activate()));
+        bridge.on_activate(move |list, shift| route(list).is_some_and(|h| h.activate(shift)));
     }
     {
         let route = route.clone();
@@ -619,7 +620,7 @@ impl FileListHandler for FileListMenu {
     fn key(&self, code: i32, shift: bool) -> i32 {
         FileListMenu::key(self, code, shift)
     }
-    fn activate(&self) -> bool {
+    fn activate(&self, _shift: bool) -> bool {
         FileListMenu::activate(self)
     }
     fn space(&self) {

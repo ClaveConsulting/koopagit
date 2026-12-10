@@ -345,7 +345,7 @@ export component CommitDialog inherits KoopaWindow {
                     busy: root.loading;
                     empty-text: root.empty-text;
                     toggled(i, c) => { root.row-toggled(i, c); }
-                    activated(i) => { root.row-activated(i); }
+                    activated(i, _shift) => { root.row-activated(i); }
                 }
                 HorizontalBox {
                     padding: 0;
