@@ -84,12 +84,7 @@ pub fn bisect(ctx: &mut Context) -> DialogResult<i32> {
 
 /// `/command:lfslock` / `/command:lfsunlock [/force]`.
 pub fn lfs(ctx: &mut Context, lock: bool) -> DialogResult<i32> {
-    let close_on_end = ctx.invocation.close_on_end().unwrap_or_else(|| {
-        koopagit_core::launcher::CloseOnEnd::from_value(i64::from(
-            ctx.settings
-                .dword(koopagit_core::settings::keys::AUTO_CLOSE_GIT_PROGRESS, 0),
-        ))
-    });
+    let close_on_end = crate::lfs::close_on_end(ctx);
     let job = crate::lfs::lock_job(
         ctx.repo.git(),
         ctx.window_title(if lock { "LFS Lock" } else { "LFS Unlock" }),
@@ -100,11 +95,6 @@ pub fn lfs(ctx: &mut Context, lock: bool) -> DialogResult<i32> {
         close_on_end,
     );
     Ok(if crate::progress::run(job)? { 0 } else { 1 })
-}
-
-/// `/command:lfslocks`: `git lfs locks`.
-pub fn lfs_locks(ctx: &mut Context) -> DialogResult<i32> {
-    run_job(ctx, "LFS Locks", vec![vec![s("lfs"), s("locks")]], vec![])
 }
 
 /// `/command:cat /path:<file> /savepath:<out> [/revision:<rev>]`: writes a file
