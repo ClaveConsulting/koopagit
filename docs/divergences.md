@@ -108,6 +108,8 @@ platform forces a change.
 | Delete remote tags | Lists the remote's tags with `ls-remote` before the dialog can be used. | Lists them on a background thread. The status line shows "Loading..." until they arrive, and F5 lists them again the same way. | A slow or unreachable remote would freeze the window, which Slint cannot repaint while it waits. |
 | Repository Browser revert | One `git checkout <rev> -- <path>` per selected item. | One `git checkout` for all selected items, with the paths on standard input. When a path does not exist in the revision, no item is reverted. | One process instead of hundreds, and no command-line length limit on Windows. |
 | Compressed Graph roll-up | The commit menu offers "Toggle roll-up" while Compressed Graph is on, to show or hide the commits between two kept ones. | No such entry: hidden commits stay hidden until the option is turned off. | Roll-up is not implemented in KoopaGit (as the RefLog row records). |
+| `/findtype` | Applies `/findtype` to the first filter only. The filter menu keeps showing the saved fields, and the next re-filter uses the saved fields. | The filter menu shows the `/findtype` fields, and the Log uses them until the person changes the menu, which then saves them. | Upstream's results change while typing, with no visible cause. |
+| Log filter "Tag Info" text | The tag text includes the tagger date in the Log's date format. | The tag text has the tag name, the tagger's name and email, and the message, without the date. | The filter worker has no date format, and searching a formatted date is not what the field is for. |
 
 ## Reflog, refs, rebase and viewer menus
 

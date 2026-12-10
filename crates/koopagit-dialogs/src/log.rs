@@ -369,11 +369,13 @@ enum Slot {
     Loaded(Extra),
 }
 
-/// The filter worker's paths and notes, for one loaded history.
+/// The filter worker's paths, notes and tag text, for one loaded history.
 struct ExtraCache {
     load: u64,
     /// One slot per entry of that load, by entry index.
     slots: Vec<Slot>,
+    /// The Tag Info text by commit id, read once when first needed.
+    tags: Option<HashMap<String, String>>,
 }
 
 impl ExtraCache {
@@ -386,11 +388,12 @@ impl ExtraCache {
         cache.get_or_insert_with(|| ExtraCache {
             load,
             slots: (0..len).map(|_| Slot::NotLoaded).collect(),
+            tags: None,
         })
     }
 
-    /// No filter runs: keep the cache only for the same load with Paths or
-    /// Notes ticked.
+    /// No filter runs: keep the cache only for the same load with Paths,
+    /// Notes or Tag Info ticked.
     fn idle(cache: &mut Option<ExtraCache>, load: u64, keep_extra: bool) {
         if !keep_extra || cache.as_ref().is_some_and(|c| c.load != load) {
             *cache = None;
@@ -438,27 +441,54 @@ impl ExtraCache {
             _ => (None, None),
         }
     }
+
+    /// The Tag Info text of commit `id`, `None` when it has none or the
+    /// text is not loaded.
+    fn tag(&self, id: &str) -> Option<&str> {
+        self.tags.as_ref()?.get(id).map(String::as_str)
+    }
+}
+
+/// The Tag Info text of every annotated tag in `workdir`; a failed run
+/// gives an empty map.
+fn load_tag_infos(workdir: &Path) -> HashMap<String, String> {
+    Repo::discover_including_bare(workdir)
+        .and_then(|r| r.tag_infos())
+        .unwrap_or_default()
 }
 
 /// Entries between two stale checks of a filter run.
 const STALE_CHECK: usize = 1024;
 
-/// The visible entries of load `load` for `matcher`, loading paths and notes
-/// into `cache` first when the matcher needs them; `None` when the request
-/// turned stale. The working-tree row is always visible.
+/// Reads paths and notes for some commits, and the Tag Info text of every
+/// commit, for [`run_filter`].
+struct ExtraLoaders<'a> {
+    chunk: &'a mut dyn FnMut(&[&str]) -> HashMap<String, Extra>,
+    tags: &'a mut dyn FnMut() -> HashMap<String, String>,
+}
+
+/// The visible entries of load `load` for `matcher`, loading paths and notes,
+/// or the tag text, into `cache` first when the matcher needs them; `None`
+/// when the request turned stale. The working-tree row is always visible.
 fn run_filter(
     cache: &mut Option<ExtraCache>,
     load: u64,
     entries: &[LogEntry],
     matcher: &history::LogMatcher,
     chunk: usize,
-    load_chunk: &mut dyn FnMut(&[&str]) -> HashMap<String, Extra>,
+    loaders: ExtraLoaders,
     stale: &dyn Fn() -> bool,
 ) -> Option<Vec<usize>> {
-    if matcher.needs_extra() {
-        if !ExtraCache::for_load(cache, load, entries.len()).fill(entries, chunk, load_chunk, stale)
-        {
+    if matcher.needs_extra() || matcher.needs_tag_info() {
+        let c = ExtraCache::for_load(cache, load, entries.len());
+        if matcher.needs_extra() && !c.fill(entries, chunk, loaders.chunk, stale) {
             return None;
+        }
+        if matcher.needs_tag_info() && c.tags.is_none() {
+            if stale() {
+                return None;
+            }
+            c.tags = Some((loaders.tags)());
         }
     } else {
         *cache = None;
@@ -469,7 +499,8 @@ fn run_filter(
             return None;
         }
         let (paths, notes) = cache.as_ref().map_or((None, None), |c| c.get(i));
-        if is_wc(e) || matcher.matches(e, paths, notes, None) {
+        let tag = cache.as_ref().and_then(|c| c.tag(&e.id));
+        if is_wc(e) || matcher.matches(e, paths, notes, tag) {
             visible.push(i);
         }
     }
@@ -479,7 +510,7 @@ fn run_filter(
 /// A request to the filter worker.
 enum FilterWork {
     /// No filtering: makes a running filter stale and lets the worker drop
-    /// its cache. `keep_extra`: Paths or Notes is ticked.
+    /// its cache. `keep_extra`: Paths, Notes or Tag Info is ticked.
     Idle { load: u64, keep_extra: bool },
     Filter {
         load: u64,
@@ -511,7 +542,10 @@ fn filter_work(cache: &mut Option<ExtraCache>, req: FilterWork, emit: &Emit<Filt
                 &entries,
                 &matcher,
                 EXTRA_CHUNK,
-                &mut |ids| load_extra_chunk(&workdir, ids),
+                ExtraLoaders {
+                    chunk: &mut |ids| load_extra_chunk(&workdir, ids),
+                    tags: &mut || load_tag_infos(&workdir),
+                },
                 &|| emit.is_stale(),
             );
             if let Some(visible) = visible {
@@ -524,6 +558,9 @@ fn filter_work(cache: &mut Option<ExtraCache>, req: FilterWork, emit: &Emit<Filt
 /// Installs a filter result: load number, visible entries, whether a filter
 /// text is set, and the invalid regular expression's message.
 type Install = dyn Fn(u64, Vec<usize>, bool, Option<String>);
+
+/// Ticks and saves the filter fields, then filters.
+type SaveFields = dyn Fn(&LogDialog, FilterFields);
 
 /// A loaded history waiting for its filter result.
 struct PendingLoad {
@@ -1158,6 +1195,36 @@ fn show_filter_of(value: i32) -> ShowFilter {
     }
 }
 
+/// The filter fields the menu ticks, with `other_bits` kept from the
+/// saved value.
+fn filter_fields(d: &LogDialog, other_bits: u32) -> FilterFields {
+    FilterFields {
+        subject: d.get_filter_subject(),
+        messages: d.get_filter_messages(),
+        authors: d.get_filter_authors(),
+        emails: d.get_filter_emails(),
+        sha1: d.get_filter_sha(),
+        refnames: d.get_filter_refs(),
+        paths: d.get_filter_paths(),
+        notes: d.get_filter_notes(),
+        tag_info: d.get_filter_tag_info(),
+        other_bits,
+    }
+}
+
+/// Ticks the filter menu's fields as `f` has them.
+fn set_filter_fields(d: &LogDialog, f: FilterFields) {
+    d.set_filter_subject(f.subject);
+    d.set_filter_messages(f.messages);
+    d.set_filter_authors(f.authors);
+    d.set_filter_emails(f.emails);
+    d.set_filter_sha(f.sha1);
+    d.set_filter_refs(f.refnames);
+    d.set_filter_paths(f.paths);
+    d.set_filter_notes(f.notes);
+    d.set_filter_tag_info(f.tag_info);
+}
+
 /// The View ▸ Labels toggles the controls show.
 fn labels_of(d: &LogDialog) -> LabelFilter {
     LabelFilter {
@@ -1223,8 +1290,26 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     dlg.set_show_local_branches(settings.bool(&labels_key("ShowLocalBranches"), true));
     dlg.set_show_remote_branches(settings.bool(&labels_key("ShowRemoteBranches"), true));
     dlg.set_show_other_refs(settings.bool(&labels_key("ShowOtherRefs"), true));
-    dlg.set_filter_regex(settings.bool("UseRegexFilter", false));
+    // The regex choice starts from `UseRegexFilter`; `/findtext` turns it
+    // off, then `/findregex` on (LogCommand::Execute). Neither is saved.
+    dlg.set_filter_regex(
+        (settings.bool("UseRegexFilter", false) && !inv.has("findtext")) || inv.has("findregex"),
+    );
     dlg.set_filter_case(settings.bool("FilterCaseSensitively", false));
+    // `/findtype:N` sets the fields for this Log only (0: every field);
+    // otherwise they come from `SelectedLogFilters`.
+    let fields = FilterFields::from_bits(
+        match inv
+            .get("findtype")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            Some(0) => FilterFields::ALL_BITS,
+            Some(n) => n,
+            None => settings.dword("SelectedLogFilters", FilterFields::ALL_BITS),
+        },
+    );
+    set_filter_fields(&dlg, fields);
+    let filter_other_bits = Rc::new(std::cell::Cell::new(fields.other_bits));
     dlg.set_jump_types(ModelRc::new(VecModel::from(
         JUMP_TYPES
             .iter()
@@ -1810,23 +1895,13 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             let Some(d) = weak.upgrade() else { return };
             let filter = LogFilter {
                 text: d.get_filter_text().to_string(),
-                fields: FilterFields {
-                    subject: d.get_filter_subject(),
-                    messages: d.get_filter_messages(),
-                    authors: d.get_filter_authors(),
-                    emails: d.get_filter_emails(),
-                    sha1: d.get_filter_sha(),
-                    refnames: d.get_filter_refs(),
-                    paths: d.get_filter_paths(),
-                    notes: d.get_filter_notes(),
-                    ..FilterFields::default()
-                },
+                fields: filter_fields(&d, 0),
                 case_sensitive: d.get_filter_case(),
                 regex: d.get_filter_regex(),
             };
             let matcher = filter.matcher();
             d.set_filter_error(matcher.is_err());
-            let keep_extra = filter.fields.paths || filter.fields.notes;
+            let keep_extra = filter.fields.paths || filter.fields.notes || filter.fields.tag_info;
             let (load, entries) = {
                 let mut st = state.borrow_mut();
                 st.after = after;
@@ -2019,12 +2094,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         }
         let request_filter = request_filter.clone();
         let mut settings = settings.clone();
-        // The options as last saved: written when they change, as upstream's
-        // `OnClickedInfoIcon` does, never while typing.
-        let saved = std::cell::Cell::new((
-            settings.bool("UseRegexFilter", false),
-            settings.bool("FilterCaseSensitively", false),
-        ));
+        // The options as last saved, or as the command line set them:
+        // written when they change, as upstream's `OnClickedInfoIcon` does,
+        // never while typing.
+        let saved = std::cell::Cell::new((dlg.get_filter_regex(), dlg.get_filter_case()));
         let weak = dlg.as_weak();
         dlg.on_filter_edited(move || {
             let Some(d) = weak.upgrade() else { return };
@@ -2046,6 +2119,47 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     move || request_filter(After::SelectFirst),
                 );
             }
+        });
+    }
+    {
+        // The filter menu's fields: every choice writes `SelectedLogFilters`
+        // at once, keeping the bits no field shows, then filters as
+        // `filter-edited` does.
+        let settings = Rc::new(RefCell::new(settings.clone()));
+        let save_fields: Rc<SaveFields> = {
+            let other = filter_other_bits.clone();
+            Rc::new(move |d, fields| {
+                set_filter_fields(d, fields);
+                other.set(fields.other_bits);
+                let mut s = settings.borrow_mut();
+                s.set("SelectedLogFilters", fields.bits());
+                let _ = s.save();
+                drop(s);
+                d.invoke_filter_edited();
+            })
+        };
+        {
+            let weak = dlg.as_weak();
+            let other = filter_other_bits.clone();
+            let save_fields = save_fields.clone();
+            dlg.on_filter_field_clicked(move || {
+                let Some(d) = weak.upgrade() else { return };
+                save_fields(&d, filter_fields(&d, other.get()));
+            });
+        }
+        {
+            let weak = dlg.as_weak();
+            let other = filter_other_bits.clone();
+            let save_fields = save_fields.clone();
+            dlg.on_filter_toggle_fields(move || {
+                let Some(d) = weak.upgrade() else { return };
+                save_fields(&d, filter_fields(&d, other.get()).toggled());
+            });
+        }
+        let weak = dlg.as_weak();
+        dlg.on_filter_all_fields(move || {
+            let Some(d) = weak.upgrade() else { return };
+            save_fields(&d, FilterFields::from_bits(FilterFields::ALL_BITS));
         });
     }
     {
@@ -3509,7 +3623,10 @@ mod tests {
             &entries,
             &m,
             10,
-            &mut fake_loader(&["c", "b", "a"], &asked),
+            ExtraLoaders {
+                chunk: &mut fake_loader(&["c", "b", "a"], &asked),
+                tags: &mut HashMap::new,
+            },
             &|| false,
         );
         assert_eq!(visible, Some(vec![0, 2]));
@@ -3520,7 +3637,10 @@ mod tests {
             &entries,
             &matcher("subject a", false, false),
             10,
-            &mut fake_loader(&[], &asked),
+            ExtraLoaders {
+                chunk: &mut fake_loader(&[], &asked),
+                tags: &mut HashMap::new,
+            },
             &|| false,
         );
         assert_eq!(visible, Some(vec![0, 3]));
@@ -3532,10 +3652,78 @@ mod tests {
             &entries,
             &m,
             10,
-            &mut fake_loader(&["c", "b", "a"], &asked),
+            ExtraLoaders {
+                chunk: &mut fake_loader(&["c", "b", "a"], &asked),
+                tags: &mut HashMap::new,
+            },
             &|| true,
         );
         assert_eq!(visible, None);
         assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn filter_run_reads_tag_text_once_per_load() {
+        let entries = entries3();
+        let asked = RefCell::new(Vec::new());
+        let tag_runs = std::cell::Cell::new(0);
+        let mut tags = || {
+            tag_runs.set(tag_runs.get() + 1);
+            HashMap::from([(
+                "b".to_owned(),
+                "tag v1\ntagger T <t@x>\n\nrelease".to_owned(),
+            )])
+        };
+        let tag_matcher = |text: &str, tag_info: bool| {
+            LogFilter {
+                text: text.into(),
+                fields: FilterFields {
+                    tag_info,
+                    ..FilterFields::from_bits(0)
+                },
+                ..Default::default()
+            }
+            .matcher()
+            .unwrap()
+            .unwrap()
+        };
+        let mut cache = None;
+        let mut run = |load: u64,
+                       m: &history::LogMatcher,
+                       tags: &mut dyn FnMut() -> HashMap<String, String>| {
+            run_filter(
+                &mut cache,
+                load,
+                &entries,
+                m,
+                10,
+                ExtraLoaders {
+                    chunk: &mut fake_loader(&[], &asked),
+                    tags,
+                },
+                &|| false,
+            )
+        };
+        assert_eq!(
+            run(1, &tag_matcher("release", true), &mut tags),
+            Some(vec![0, 2])
+        );
+        assert_eq!(
+            run(1, &tag_matcher("v1", true), &mut tags),
+            Some(vec![0, 2])
+        );
+        assert_eq!(tag_runs.get(), 1, "read once for the load");
+        // Unticked, the tag text matches nothing.
+        assert_eq!(
+            run(1, &tag_matcher("release", false), &mut tags),
+            Some(vec![0])
+        );
+        // A new load reads it again; paths and notes are never asked for.
+        assert_eq!(
+            run(2, &tag_matcher("release", true), &mut tags),
+            Some(vec![0, 2])
+        );
+        assert_eq!(tag_runs.get(), 2);
+        assert!(asked.borrow().is_empty());
     }
 }

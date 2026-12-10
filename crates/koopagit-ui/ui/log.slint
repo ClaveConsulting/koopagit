@@ -75,6 +75,7 @@ export component LogDialog inherits KoopaWindow {
     in-out property <bool> filter-emails;
     in-out property <bool> filter-sha: true;
     in-out property <bool> filter-refs: true;
+    in-out property <bool> filter-tag-info;
     in-out property <bool> filter-notes;
     in-out property <bool> filter-regex;
     in-out property <bool> filter-case;
@@ -149,6 +150,12 @@ export component LogDialog inherits KoopaWindow {
     callback filter-changed();
     // The text or a filter option changed: filter after a pause.
     callback filter-edited();
+    // A filter field was ticked or unticked: saves the fields, then as
+    // `filter-edited`.
+    callback filter-field-clicked();
+    // The filter menu's "Toggle filters" and "All".
+    callback filter-toggle-fields();
+    callback filter-all-fields();
     callback labels-changed();
     // Left click with modifiers: (row, toggle (Ctrl/Cmd), range (Shift)).
     callback row-pressed(int, bool, bool);
@@ -634,14 +641,29 @@ export component LogDialog inherits KoopaWindow {
         close-policy: close-on-click-outside;
         PopupPanel {
             VerticalBox {
-                CheckBox { text: "Subject"; checked <=> root.filter-subject; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Messages"; checked <=> root.filter-messages; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Paths"; checked <=> root.filter-paths; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Authors"; checked <=> root.filter-authors; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Emails"; checked <=> root.filter-emails; toggled => { root.filter-edited(); } }
-                CheckBox { text: "SHA-1"; checked <=> root.filter-sha; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Refname"; checked <=> root.filter-refs; toggled => { root.filter-edited(); } }
-                CheckBox { text: "Notes"; checked <=> root.filter-notes; toggled => { root.filter-edited(); } }
+                CheckBox { text: "Subject"; checked <=> root.filter-subject; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Messages"; checked <=> root.filter-messages; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Paths"; checked <=> root.filter-paths; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Authors"; checked <=> root.filter-authors; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Emails"; checked <=> root.filter-emails; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "SHA-1"; checked <=> root.filter-sha; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Refname"; checked <=> root.filter-refs; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Tag Info"; checked <=> root.filter-tag-info; toggled => { root.filter-field-clicked(); } }
+                CheckBox { text: "Notes"; checked <=> root.filter-notes; toggled => { root.filter-field-clicked(); } }
+                Rectangle { height: 1px; background: Theme.border; }
+                // Plain rows that act on click; the menu stays open.
+                Rectangle {
+                    height: Theme.row-height;
+                    background: toggle-touch.has-hover ? Theme.hover : transparent;
+                    Text { x: 4px; text: "Toggle filters"; vertical-alignment: center; height: parent.height; }
+                    toggle-touch := TouchArea { clicked => { root.filter-toggle-fields(); } }
+                }
+                Rectangle {
+                    height: Theme.row-height;
+                    background: all-touch.has-hover ? Theme.hover : transparent;
+                    Text { x: 4px; text: "All"; vertical-alignment: center; height: parent.height; }
+                    all-touch := TouchArea { clicked => { root.filter-all-fields(); } }
+                }
                 Rectangle { height: 1px; background: Theme.border; }
                 CheckBox { text: "Use regular expression"; checked <=> root.filter-regex; toggled => { root.filter-edited(); } }
                 CheckBox { text: "Case-sensitive"; checked <=> root.filter-case; toggled => { root.filter-edited(); } }
