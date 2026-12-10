@@ -1645,16 +1645,20 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
                     let _ = crate::clipboard::copy(&sha);
                 }
                 vmenu::BlameAction::CopyLog => {
-                    let text = koopagit_core::git_cli::Git::new(&workdir)
-                        .run([
-                            "log",
-                            "-1",
-                            "--format=Revision: %H%nAuthor: %an <%ae>%nDate: %ad%nMessage:%n%B",
-                            &sha,
-                        ])
-                        .unwrap_or_default()
-                        .replace('\n', "\r\n");
-                    let _ = crate::clipboard::copy(text.trim_end());
+                    // The §2.4 "Full data" format, as the Log copies it.
+                    let entry = koopagit_core::Repo::discover(&workdir)
+                        .ok()
+                        .and_then(|r| r.log_entries(std::slice::from_ref(&sha)).ok())
+                        .and_then(|e| e.into_iter().next());
+                    if let Some(e) = entry {
+                        let commit = crate::logactions::full_copy_commit(&workdir, &e);
+                        let text = crate::log_menu::copy_text(
+                            crate::log_menu::LogAction::CopyFull,
+                            &[commit],
+                            false,
+                        );
+                        let _ = crate::clipboard::copy(&text);
+                    }
                 }
             }
         });

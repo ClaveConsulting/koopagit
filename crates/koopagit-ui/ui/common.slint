@@ -1,5 +1,5 @@
 // Shared widgets: the GitStatusListCtrl-like file list.
-import { CheckBox, ListView, Palette } from "std-widgets.slint";
+import { CheckBox, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { MenuBlock, DynMenuArea } from "dynmenu.slint";
 import { SpaceActivate } from "keys.slint";
 import { Theme } from "theme.slint";
@@ -465,5 +465,54 @@ export component FileList inherits Rectangle {
         vertical-alignment: center;
         wrap: word-wrap;
         color: Theme.faint;
+    }
+}
+
+// A multi-line message editor that, unlike `TextEdit`, tells whether text is
+// selected (the message boxes grey Cut / Copy without a selection). Built like
+// Slint's `TextEditBase`: a bordered box with a scroll view around a word-wrapping
+// `TextInput` that keeps the caret in view.
+export component MessageEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <bool> enabled <=> input.enabled;
+    in property <bool> read-only <=> input.read-only;
+    out property <bool> has-focus: input.has-focus;
+    out property <bool> has-selection: input.anchor-position-byte-offset != input.cursor-position-byte-offset;
+    callback edited();
+    public function cut() { input.cut(); }
+    public function copy() { input.copy(); }
+    public function paste() { input.paste(); }
+    public function select-all() { input.select-all(); }
+    forward-focus: input;
+    min-height: 60px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.focus-ring : Theme.border;
+    border-radius: Theme.panel-radius;
+    background: input.enabled ? Theme.surface : Theme.window-bg;
+    clip: true;
+    view := ScrollView {
+        property <length> pad: Theme.modern ? 8px : 4px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, input.preferred-height + 2 * self.pad);
+        input := TextInput {
+            x: parent.pad;
+            y: parent.pad;
+            width: parent.visible-width - 2 * parent.pad;
+            single-line: false;
+            wrap: word-wrap;
+            color: self.enabled ? Palette.foreground : Theme.muted;
+            selection-background-color: Palette.selection-background;
+            selection-foreground-color: Palette.selection-foreground;
+            property <length> line-h: self.font-metrics.ascent - self.font-metrics.descent;
+            edited => { root.edited(); }
+            // Keep the caret in view (TextEditBase).
+            cursor-position-changed(cpos) => {
+                if (cpos.y + view.content-y < 0px) {
+                    view.content-y = min(0px, -cpos.y);
+                } else if (cpos.y + self.line-h + 2 * view.pad + view.content-y > view.visible-height) {
+                    view.content-y = min(0px, view.visible-height - cpos.y - self.line-h - 2 * view.pad);
+                }
+            }
+        }
     }
 }

@@ -8,6 +8,7 @@
 //! row is the oldest commit, which "Squash (with commit below)" can't target.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -16,14 +17,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use koopagit_core::Repo;
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
+use koopagit_core::log::{LogEntry, Signature};
 use koopagit_core::rebase::{
     self as engine, Plan, Progress, RebaseAction, Sequencer, Step, StepState, Stop,
 };
 use koopagit_core::settings::Settings;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::menus::ActionId;
-use crate::menus::rebase::{self as menu, RebaseMenuAction as M, RebaseMenuInput, cycle_action};
+use crate::log_menu::{self, LogAction, LogMask};
+use crate::logactions::LogActions;
+use crate::menus::rebase::cycle_action;
 use crate::refs::{check_user_data, string_model};
 use crate::rowsel::ListSel;
 use crate::worker::{Emit, LatestWorker};
@@ -84,6 +87,60 @@ pub fn set_all(steps: &mut [Step], code: i32, selected: &[usize], cherry_pick: b
         .filter(|r| !only_unselected || !selected.contains(r))
         .collect();
     set_rows(steps, &rows, action, cherry_pick);
+}
+
+/// The plan step (oldest first) of display row `row` (newest first) in a list of `n`.
+pub fn plan_index(row: usize, n: usize) -> usize {
+    n - 1 - row
+}
+
+/// Copies the actions of the pending display rows into the held sequencer's
+/// plan, so the next Continue or Skip replays them with the new actions.
+fn apply_to_plan(display: &[Step], plan: &mut [Step]) {
+    let n = display.len();
+    if plan.len() != n {
+        return;
+    }
+    for (row, step) in display.iter().enumerate() {
+        let p = &mut plan[plan_index(row, n)];
+        if p.id == step.id && p.state == StepState::Pending {
+            p.action = step.action;
+        }
+    }
+}
+
+/// A log entry made from a step, for a commit the dialog could not read.
+fn step_entry(s: &Step) -> LogEntry {
+    let sig = Signature {
+        name: s.author.clone(),
+        email: String::new(),
+        time: 0,
+        offset: 0,
+    };
+    LogEntry {
+        id: s.id.clone(),
+        parents: s.parents.clone(),
+        author: sig.clone(),
+        committer: sig,
+        subject: s.subject.clone(),
+        message: s.subject.clone(),
+        refs: Vec::new(),
+    }
+}
+
+/// The log entries of `steps`, keyed by id (one read for the whole list).
+fn read_entries(repo: &Repo, steps: &[Step]) -> HashMap<String, LogEntry> {
+    let ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+    repo.log_entries(&ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.id.clone(), e))
+        .collect()
+}
+
+/// The text "Search log messages..." matches in a Rebase row.
+fn find_text(s: &Step) -> String {
+    format!("{} {} {}", s.id, s.subject, s.author)
 }
 
 /// Moves the selected rows by one (or to the top/bottom with `to_end`),
@@ -159,6 +216,8 @@ struct Listed {
     key: ListKey,
     /// Display order: newest first.
     steps: Vec<Step>,
+    /// The steps' log entries, for the menu.
+    entries: HashMap<String, LogEntry>,
     condition: Condition,
 }
 
@@ -168,6 +227,7 @@ fn list_for(repo: Option<&Repo>, key: ListKey) -> Listed {
         return Listed {
             key,
             steps: Vec::new(),
+            entries: HashMap::new(),
             condition: Condition::Normal,
         };
     };
@@ -175,9 +235,11 @@ fn list_for(repo: Option<&Repo>, key: ListKey) -> Listed {
         .unwrap_or_default();
     steps.reverse();
     let condition = condition(repo, &key.branch, &key.upstream, key.force);
+    let entries = read_entries(repo, &steps);
     Listed {
         key,
         steps,
+        entries,
         condition,
     }
 }
@@ -392,6 +454,75 @@ fn abort_late(driven: &Driven, asked: bool) -> bool {
         )
 }
 
+/// The invocation of the dialog "Restart Rebase" opens: TortoiseGit empties
+/// `/upstream:` after the first pass; `/force` stays as given.
+fn restart_invocation(inv: &Invocation) -> Invocation {
+    inv.clone().without("upstream")
+}
+
+/// IDS_CHERRYPICKFAILEDSKIP.
+const FAILED_SKIP: &str = "Cherry-pick failed (please see log in the cherry pick/rebase dialog for details)! Skip this commit?";
+/// IDS_CHERRYPICK_EMPTY.
+const EMPTY_PICK: &str = "The current commit will be empty (e.g., due to conflict resolution). Skip the commit or keep the message only commit?";
+const SAME_FOR_THE_REST: &str = "Do the same for the rest";
+const CHOOSE_PARENT_STATUS: &str = "Choose a parent with Continue, or Skip or Abort.";
+
+/// What the dialog does after a step failed without conflicts (`DoRebase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedReply {
+    /// "Cherry-pick failed ...! Skip this commit?": Skip / Retry / Cancel + check box.
+    AskSkip,
+    /// "The current commit will be empty ...": Commit / Skip / Cancel.
+    AskEmpty,
+    /// "Do the same for the rest" was chosen with Skip earlier: skip without asking.
+    AutoSkip,
+    /// A failed Squash or Edit step: the status line and buttons.
+    Show,
+}
+
+fn failed_reply(output: &str, action: RebaseAction, auto_skip: bool) -> FailedReply {
+    if output.contains("commit --allow-empty") {
+        FailedReply::AskEmpty
+    } else if action == RebaseAction::Pick {
+        if auto_skip {
+            FailedReply::AutoSkip
+        } else {
+            FailedReply::AskSkip
+        }
+    } else {
+        FailedReply::Show
+    }
+}
+
+/// Adds "Skipped <short hash> (do the same for the rest)." to the sequencer's
+/// log, which the output tab is rebuilt from on every update. Returns the line.
+fn note_auto_skip(seq: &mut Sequencer, id: &str) -> String {
+    let line = format!(
+        "Skipped {} (do the same for the rest).",
+        &id[..id.len().min(8)]
+    );
+    seq.log.push(line.clone());
+    line
+}
+
+/// IDS_CHERRYPICK_MERGECOMMIT for the merge commit `id`.
+fn parent_question(id: &str, subject: &str) -> String {
+    format!("\"{id}\" - \"{subject}\"\nis a merge commit.\nWhich parent do you want to pick?")
+}
+
+/// A parent button's title: the subject cut to 20 characters, then the short hash.
+fn parent_title(subject: Option<&str>, id: &str) -> String {
+    let short = &id[..id.len().min(8)];
+    match subject {
+        Some(subject) if subject.chars().count() > 20 => {
+            let cut: String = subject.chars().take(20).collect();
+            format!("{cut}... ({short})")
+        }
+        Some(subject) => format!("{subject} ({short})"),
+        None => format!("({short})"),
+    }
+}
+
 fn abort_sequence(repo: &Repo, seq: &mut Sequencer) -> Driven {
     match seq.abort(repo) {
         Ok(()) => Driven::Aborted,
@@ -595,6 +726,13 @@ enum Pending {
     ConfirmAbort,
     /// Aborting failed: Retry / Close anyway.
     AbortFailed,
+    /// "... is a merge commit. Which parent do you want to pick?" for step `index`:
+    /// Parent 1 / Parent 2 / Cancel.
+    ChooseParent(usize),
+    /// "Cherry-pick failed ...! Skip this commit?": Skip / Retry / Cancel.
+    FailedSkip,
+    /// "The current commit will be empty ...": Commit / Skip / Cancel.
+    FailedEmpty,
 }
 
 struct State {
@@ -608,6 +746,8 @@ struct State {
     /// The last commit list that matched the controls (rebase mode); `None`
     /// while a newer one is loading.
     listed: Option<Listed>,
+    /// Log entries of the steps, for the menu.
+    entries: HashMap<String, LogEntry>,
     seq: Option<Sequencer>,
     stage: Stage,
     stashed: Stashed,
@@ -620,6 +760,10 @@ struct State {
     abort_flag: Arc<AtomicBool>,
     /// An abort is under way: the flag is set, or an Abort job runs.
     aborting: bool,
+    /// "Do the same for the rest" was checked with Skip: later failed picks are skipped.
+    auto_skip_failed: bool,
+    /// "Restart Rebase" was clicked: `run` opens a new dialog.
+    restart: bool,
     settings: Settings,
     /// `/afterfetch`: opened by `RebaseAfterFetch`, with its post buttons.
     after_fetch: Option<Invocation>,
@@ -631,6 +775,17 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     if !check_user_data(ctx) {
         return Ok(1);
     }
+    loop {
+        let (code, restart) = run_once(ctx)?;
+        if !restart {
+            return Ok(code);
+        }
+        ctx.invocation = restart_invocation(&ctx.invocation);
+    }
+}
+
+/// One Rebase dialog. Returns the exit code, and whether "Restart Rebase" was clicked.
+fn run_once(ctx: &mut Context) -> DialogResult<(i32, bool)> {
     let repo = &ctx.repo;
     let inv = ctx.invocation.clone();
     let cherry_pick = inv.has("cherrypick");
@@ -691,6 +846,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     );
 
     let mut initial_steps = Vec::new();
+    let mut entries = HashMap::new();
     if cherry_pick {
         let revs: Vec<String> = inv
             .get("revs")
@@ -701,6 +857,7 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
             .collect();
         initial_steps = engine::cherry_pick_steps(repo, &revs)?;
         initial_steps.reverse();
+        entries = read_entries(repo, &initial_steps);
     }
 
     let state = Rc::new(RefCell::new(State {
@@ -710,11 +867,14 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         upstreams,
         steps: initial_steps,
         listed: None,
+        entries,
         seq: None,
         stage: Stage::Choose,
         stashed: Stashed::No,
         pending: Pending::None,
         hook_overridden: false,
+        auto_skip_failed: false,
+        restart: false,
         job: 0,
         abort_flag: Arc::new(AtomicBool::new(false)),
         aborting: false,
@@ -733,7 +893,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
         model: model.clone(),
         weak: dlg.as_weak(),
         list_worker: std::cell::OnceCell::new(),
+        log_actions: std::cell::OnceCell::new(),
     });
+    let _ = ui.log_actions.set(log_actions(&ui));
     if !cherry_pick {
         let weak_ui = Rc::downgrade(&ui);
         let workdir = repo.workdir().to_owned();
@@ -858,8 +1020,9 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     UI.with(|u| *u.borrow_mut() = Rc::downgrade(&ui));
     crate::window::run(&dlg, crate::window::names::REBASE)?;
     UI.with(|u| *u.borrow_mut() = std::rc::Weak::new());
-    let finished = state.borrow().stage == Stage::Finished;
-    Ok(if finished { 0 } else { 1 })
+    let st = state.borrow();
+    let finished = st.stage == Stage::Finished;
+    Ok((if finished { 0 } else { 1 }, st.restart))
 }
 
 struct Ui {
@@ -869,6 +1032,40 @@ struct Ui {
     weak: slint::Weak<RebaseDialog>,
     /// Computes the commit list (rebase mode).
     list_worker: std::cell::OnceCell<LatestWorker<ListKey>>,
+    /// Runs the shared log-list actions of the menu.
+    log_actions: std::cell::OnceCell<LogActions>,
+}
+
+/// The dialog's `LogActions`: the work tree, the list reload in the Choose
+/// stage, the notice bar for text, and the Find box.
+fn log_actions(ui: &Rc<Ui>) -> LogActions {
+    let workdir = ui.state.borrow().workdir.clone();
+    let reload_ui = Rc::downgrade(ui);
+    let text_ui = Rc::downgrade(ui);
+    let find_ui = Rc::downgrade(ui);
+    LogActions {
+        workdir: workdir.clone(),
+        file: None,
+        log_path: workdir,
+        date: None,
+        reload: Rc::new(move || {
+            if let Some(ui) = reload_ui.upgrade() {
+                ui.refresh_list();
+            }
+        }),
+        find: Rc::new(move || {
+            if let Some(ui) = find_ui.upgrade() {
+                ui.open_find();
+            }
+        }),
+        show_text: Rc::new(move |text: String| {
+            if let Some(ui) = text_ui.upgrade() {
+                ui.notice(Pending::None, &text, &["OK"], false);
+            }
+        }),
+        reflog: false,
+        copy_generation: Rc::default(),
+    }
 }
 
 impl Ui {
@@ -887,6 +1084,91 @@ impl Ui {
             let labels: Vec<SharedString> = buttons.iter().map(|b| (*b).into()).collect();
             d.set_notice_buttons(ModelRc::new(VecModel::from(labels)));
             d.set_notice_error(error);
+            d.set_notice_check_text(SharedString::new());
+            d.set_notice_checked(false);
+        }
+    }
+
+    /// The merge-parent question for step `index` (cherry-pick mode).
+    fn ask_parent(&self, index: usize, parents: &[String]) {
+        let (workdir, id, subject) = {
+            let st = self.state.borrow();
+            let step = st.seq.as_ref().and_then(|q| q.plan.steps.get(index));
+            (
+                st.workdir.clone(),
+                step.map(|s| s.id.clone()).unwrap_or_default(),
+                step.map(|s| s.subject.clone()).unwrap_or_default(),
+            )
+        };
+        // Only parents 1 and 2 are offered, as in TortoiseGit.
+        let parents: Vec<String> = parents.iter().take(2).cloned().collect();
+        let read = Repo::discover(&workdir)
+            .and_then(|r| r.log_entries(&parents))
+            .unwrap_or_default();
+        let titles: Vec<String> = parents
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let subject = read.iter().find(|e| &e.id == p).map(|e| e.subject.as_str());
+                format!("Parent {}: {}", i + 1, parent_title(subject, p))
+            })
+            .collect();
+        let mut buttons: Vec<&str> = titles.iter().map(String::as_str).collect();
+        buttons.push("Cancel");
+        if let Some(d) = self.dlg() {
+            d.set_status_text(CHOOSE_PARENT_STATUS.into());
+        }
+        self.notice(
+            Pending::ChooseParent(index),
+            &parent_question(&id, &subject),
+            &buttons,
+            false,
+        );
+    }
+
+    /// A step failed without conflicts: ask, skip at once, or only show it.
+    fn failed_step(&self, index: usize, output: &str) {
+        let (action, auto_skip, id) = {
+            let st = self.state.borrow();
+            let step = st.seq.as_ref().and_then(|q| q.plan.steps.get(index));
+            (
+                step.map(|s| s.action).unwrap_or(RebaseAction::Pick),
+                st.auto_skip_failed,
+                step.map(|s| s.id.clone()).unwrap_or_default(),
+            )
+        };
+        match failed_reply(output, action, auto_skip) {
+            FailedReply::AskEmpty => self.notice(
+                Pending::FailedEmpty,
+                EMPTY_PICK,
+                &["Commit", "Skip", "Cancel"],
+                false,
+            ),
+            FailedReply::AskSkip => {
+                self.notice(
+                    Pending::FailedSkip,
+                    FAILED_SKIP,
+                    &["Skip", "Retry", "Cancel"],
+                    true,
+                );
+                if let Some(d) = self.dlg() {
+                    d.set_notice_check_text(SAME_FOR_THE_REST.into());
+                }
+            }
+            FailedReply::AutoSkip => {
+                let line = self
+                    .state
+                    .borrow_mut()
+                    .seq
+                    .as_mut()
+                    .map(|seq| note_auto_skip(seq, &id))
+                    .unwrap_or_default();
+                if let Some(d) = self.dlg() {
+                    d.set_output_text(format!("{}\n{line}", d.get_output_text()).into());
+                }
+                self.run_job(Job::Skip);
+            }
+            FailedReply::Show => {}
         }
     }
 
@@ -1020,6 +1302,7 @@ impl Ui {
         {
             let mut st = self.state.borrow_mut();
             st.steps = listed.steps.clone();
+            st.entries = listed.entries.clone();
             st.listed = Some(listed);
         }
         self.sel.reset(n, false);
@@ -1075,6 +1358,9 @@ impl Ui {
     }
 
     fn set_action(&self, code: i32) {
+        if !matches!(self.state.borrow().stage, Stage::Choose | Stage::Stopped) {
+            return;
+        }
         let selected = self.sel.sel.borrow().to_vec();
         let cp = self.state.borrow().cherry_pick;
         let mut st = self.state.borrow_mut();
@@ -1091,6 +1377,11 @@ impl Ui {
             }
         } else {
             set_rows(&mut st.steps, &selected, action_from(code), cp);
+        }
+        // At a stop the held sequencer takes the change before Continue or Skip.
+        let State { steps, seq, .. } = &mut *st;
+        if let Some(seq) = seq.as_mut() {
+            apply_to_plan(steps, &mut seq.plan.steps);
         }
         drop(st);
         self.paint();
@@ -1114,80 +1405,100 @@ impl Ui {
         self.paint();
     }
 
-    fn menu(&self, row: usize) -> Vec<crate::menus::Entry> {
-        let rows = self.sel.effective(row);
+    /// The selected rows' log entries, top to bottom.
+    fn rows_as_entries(&self) -> Vec<LogEntry> {
         let st = self.state.borrow();
-        let focused = st.steps.get(row);
-        menu::build(&RebaseMenuInput {
-            selected: rows,
-            row_count: st.steps.len(),
-            editable: st.stage == Stage::Choose,
-            focused_started: focused.is_some_and(|s| s.state != StepState::Pending),
-            focused_parents: focused.map_or(1, |s| s.parents.len()),
-            cherry_pick: st.cherry_pick,
-        })
+        st.steps
+            .iter()
+            .map(|s| {
+                st.entries
+                    .get(&s.id)
+                    .cloned()
+                    .unwrap_or_else(|| step_entry(s))
+            })
+            .collect()
+    }
+
+    /// The §2 log-list menu with the rebase mask (`CGitLogList` in `CRebaseDlg`).
+    fn menu(&self, row: usize) -> Vec<crate::menus::Entry> {
+        let rows = self.rows_as_entries();
+        let refs: Vec<&LogEntry> = rows.iter().collect();
+        let (stage, cherry_pick, started, workdir) = {
+            let st = self.state.borrow();
+            (
+                st.stage,
+                st.cherry_pick,
+                st.steps
+                    .get(row)
+                    .is_some_and(|s| s.state != StepState::Pending),
+                st.workdir.clone(),
+            )
+        };
+        let repo = Repo::discover(&workdir).ok();
+        let rs = repo.as_ref().map(|r| r.state()).unwrap_or_default();
+        let editable = matches!(stage, Stage::Choose | Stage::Stopped);
+        let mut inp = crate::log::menu_input_for(
+            &refs,
+            &self.sel.sel.borrow(),
+            rs.head.as_deref(),
+            &rs,
+            LogMask::rebase(editable),
+        );
+        inp.cherry_pick_mode = cherry_pick;
+        inp.rebase_row_started = started;
+        // A parent that is not a row: read its subject for the "Parent N" labels.
+        if let ([e], Some(repo)) = (inp.selected.as_mut_slice(), repo.as_ref())
+            && e.parents() > 1
+            && let Ok(parents) = repo.parent_summaries(&e.id)
+        {
+            e.parent_labels = parents
+                .iter()
+                .enumerate()
+                .map(|(k, (p, subject))| log_menu::parent_label(k + 1, subject, p))
+                .collect();
+        }
+        log_menu::build(&inp)
     }
 
     fn menu_action(&self, row: usize, id: i32) {
-        let Some(action) = M::from_id(id) else { return };
-        self.sel.right(row);
-        let rows = self.sel.effective(row);
-        let ids: Vec<String> = {
-            let st = self.state.borrow();
-            rows.iter()
-                .filter_map(|&r| st.steps.get(r).map(|s| s.id.clone()))
-                .collect()
-        };
-        let Some(id) = ids.first().cloned() else {
+        let Some((action, k)) = log_menu::decode(id) else {
             return;
         };
-        let workdir = self.state.borrow().workdir.clone();
-        let copy = |format: &str| {
-            let out = Git::new(&workdir)
-                .run(
-                    ["log", "--no-walk=unsorted", format]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .chain(ids.iter().cloned()),
-                )
-                .unwrap_or_default()
-                .replace('\n', "\r\n");
-            let _ = crate::clipboard::copy(out.trim_end());
-        };
+        self.sel.right(row);
         match action {
-            M::Pick => self.set_action(0),
-            M::Squash => self.set_action(1),
-            M::Edit => self.set_action(2),
-            M::Skip => self.set_action(3),
-            M::ShowLog => spawn_launcher(
-                &self
-                    .launch("log")
-                    .with("endrev", id.clone())
-                    .with("rev", id),
-            ),
-            M::UnifiedDiff => spawn_launcher(
-                &self
-                    .launch("showcompare")
-                    .with("revision1", format!("{id}^"))
-                    .with("revision2", id)
-                    .with_switch("unified"),
-            ),
-            M::CompareWithPrevious => spawn_launcher(
-                &self
-                    .launch("showcompare")
-                    .with("revision1", format!("{id}^"))
-                    .with("revision2", id),
-            ),
-            M::CreateBranch => spawn_launcher(&self.launch("branch").with("rev", id)),
-            M::CreateTag => spawn_launcher(&self.launch("tag").with("rev", id)),
-            M::Export => spawn_launcher(&self.launch("export").with("rev", id)),
-            M::CopyFull => {
-                copy("--format=Revision: %H%nAuthor: %an <%ae>%nDate: %ad%nMessage:%n%B")
+            LogAction::RebasePick => self.set_action(0),
+            LogAction::RebaseSquash => self.set_action(1),
+            LogAction::RebaseEdit => self.set_action(2),
+            LogAction::RebaseSkip => self.set_action(3),
+            _ => {
+                let rows = self.sel.effective(row);
+                let all = self.rows_as_entries();
+                let sel: Vec<LogEntry> = rows.iter().filter_map(|&r| all.get(r).cloned()).collect();
+                if let Some(a) = self.log_actions.get() {
+                    a.run(action, k, &sel);
+                }
             }
-            M::CopySha => copy("--format=%H"),
-            M::CopySubjects => copy("--format=* %s%n"),
-            M::CopyMessages => copy("--format=* %B%n"),
         }
+    }
+
+    /// "Search log messages...": the Find box over hash, subject and author.
+    fn open_find(&self) {
+        let ui = UI.with(|u| u.borrow().clone());
+        crate::findbox::open(move |text| {
+            let Some(ui) = ui.upgrade() else { return false };
+            let rows: Vec<String> = ui.state.borrow().steps.iter().map(find_text).collect();
+            let focused = ui.sel.sel.borrow().current();
+            let Some(r) = crate::findbox::find_next(&rows, focused, text) else {
+                return false;
+            };
+            ui.sel.sel.borrow_mut().select_only(r);
+            ui.sel.cache.invalidate();
+            ui.paint();
+            if let Some(d) = ui.dlg() {
+                d.invoke_scroll_to_row(r as i32);
+            }
+            true
+        });
     }
 
     fn go(&self) {
@@ -1228,6 +1539,7 @@ impl Ui {
         self.notice(Pending::None, "", &[], false);
         if let Some(d) = self.dlg() {
             d.set_editable(false);
+            d.set_actions_editable(false);
             d.set_message_editable(false);
             d.set_continue_enabled(false);
             d.set_skip_visible(false);
@@ -1392,6 +1704,7 @@ impl Ui {
         if let Some(d) = self.dlg() {
             d.set_abort_enabled(true);
             d.set_continue_enabled(stage != Stage::Aborted);
+            d.set_actions_editable(matches!(stage, Stage::Choose | Stage::Stopped));
         }
     }
 
@@ -1558,7 +1871,9 @@ impl Ui {
                             )
                             .into(),
                         );
+                        self.failed_step(index, &output);
                     }
+                    Stop::ChooseParent { index, parents } => self.ask_parent(index, &parents),
                 }
             }
         }
@@ -1581,6 +1896,7 @@ impl Ui {
             st.stashed
         };
         d.set_editable(false);
+        d.set_actions_editable(false);
         d.set_progress(1.0);
         d.set_continue_text("Done".into());
         d.set_continue_enabled(true);
@@ -1608,13 +1924,16 @@ impl Ui {
     /// failed stash pop shows its error instead.
     fn finished_notice(&self) {
         let Some(d) = self.dlg() else { return };
-        let after_fetch = self.state.borrow().after_fetch.is_some();
+        let (after_fetch, cherry_pick) = {
+            let st = self.state.borrow();
+            (st.after_fetch.is_some(), st.cherry_pick)
+        };
         self.notice(
             Pending::Finished,
             &d.get_status_text(),
-            finished_buttons(after_fetch),
+            finished_buttons(after_fetch, cherry_pick),
             false,
-        )
+        );
     }
 
     /// Pops the held stash. On failure the error is shown, and the stash stays
@@ -1739,6 +2058,7 @@ impl Ui {
 
     fn notice_clicked(&self, i: i32) {
         let pending = self.state.borrow().pending;
+        let checked = self.dlg().is_some_and(|d| d.get_notice_checked());
         self.notice(Pending::None, "", &[], false);
         match (pending, i) {
             (Pending::StashBeforeStart, 0) => self.start(true),
@@ -1775,7 +2095,11 @@ impl Ui {
             }
             (Pending::Finished, 0) => spawn_launcher(&self.launch("log")),
             (Pending::Finished, 1) => spawn_launcher(&self.launch("push")),
-            (Pending::Finished, 2) => self.send_mail(),
+            (Pending::Finished, 2) if self.state.borrow().after_fetch.is_some() => self.send_mail(),
+            (Pending::Finished, 2) => {
+                self.state.borrow_mut().restart = true;
+                self.hide();
+            }
             (Pending::Finished, 3) => {
                 let again = self.state.borrow().after_fetch.clone();
                 if let Some(inv) = again {
@@ -1789,6 +2113,30 @@ impl Ui {
             (Pending::AbortFailed, 0) => self.run_job(Job::Abort),
             // Close anyway: the stash stays in the stash list, the repository as it is.
             (Pending::AbortFailed, 1) => self.hide(),
+            (Pending::ChooseParent(index), 0 | 1) => {
+                if let Some(seq) = self.state.borrow_mut().seq.as_mut() {
+                    seq.set_mainline(index, i as u32 + 1);
+                }
+                self.run_job(Job::Continue(None));
+            }
+            // Cancel: stay stopped at this step; Continue asks again.
+            (Pending::ChooseParent(_), _) => {
+                if let Some(d) = self.dlg() {
+                    d.set_status_text(CHOOSE_PARENT_STATUS.into());
+                }
+            }
+            (Pending::FailedSkip, 0) => {
+                if checked {
+                    self.state.borrow_mut().auto_skip_failed = true;
+                }
+                self.run_job(Job::Skip);
+            }
+            (Pending::FailedSkip, 1) => {
+                self.state.borrow_mut().auto_skip_failed = false;
+                self.run_job(Job::Continue(None));
+            }
+            (Pending::FailedEmpty, 0) => self.run_job(Job::Continue(None)),
+            (Pending::FailedEmpty, 1) => self.run_job(Job::Skip),
             _ => {}
         }
     }
@@ -1796,12 +2144,15 @@ impl Ui {
 
 /// The finished notice's buttons: `RebaseAfterFetch`'s post buttons
 /// (IDS_MENULOG, IDS_MENUPUSH, IDS_MENUDESSENDMAIL, IDS_MENUREBASE) after a
-/// fetch, else "Show Log" and "Push".
-fn finished_buttons(after_fetch: bool) -> &'static [&'static str] {
+/// fetch; else "Show Log", "Push" and, outside cherry-pick mode, "Restart
+/// Rebase" (`RebaseCommand`, IDS_PROC_RESTARTREBASE).
+fn finished_buttons(after_fetch: bool, cherry_pick: bool) -> &'static [&'static str] {
     if after_fetch {
         &["Show log", "Push...", "Send Mail...", "Rebase..."]
-    } else {
+    } else if cherry_pick {
         &["Show Log", "Push"]
+    } else {
+        &["Show Log", "Push", "Restart Rebase"]
     }
 }
 
@@ -1913,6 +2264,95 @@ mod tests {
         s[0].state = StepState::Done;
         set_rows(&mut s, &[0, 1], RebaseAction::Edit, false);
         assert_eq!(actions(&s), [1, 2, 0]);
+    }
+
+    #[test]
+    fn pending_row_changes_reach_the_sequencer() {
+        // The plan is oldest first; the list shows the newest first.
+        let mut plan = vec![step("a", 1), step("b", 1), step("c", 1)];
+        plan[0].state = StepState::Done;
+        plan[1].state = StepState::Current;
+        let mut display: Vec<Step> = plan.iter().rev().cloned().collect();
+        assert_eq!(plan_index(0, 3), 2);
+        assert_eq!(plan_index(2, 3), 0);
+        set_rows(&mut display, &[0, 1, 2], RebaseAction::Skip, false);
+        apply_to_plan(&display, &mut plan);
+        assert_eq!(plan[2].action, RebaseAction::Skip, "row 0 is plan step 2");
+        assert_eq!(plan[1].action, RebaseAction::Pick, "the current step stays");
+        assert_eq!(plan[0].action, RebaseAction::Pick, "a done step stays");
+    }
+
+    #[test]
+    fn failed_reply_rules() {
+        let empty = "The previous cherry-pick is now empty.\n    git commit --allow-empty\n";
+        // The empty-commit question comes first, whatever the action and the flag.
+        assert_eq!(
+            failed_reply(empty, RebaseAction::Pick, true),
+            FailedReply::AskEmpty
+        );
+        assert_eq!(
+            failed_reply(empty, RebaseAction::Squash, false),
+            FailedReply::AskEmpty
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Pick, false),
+            FailedReply::AskSkip
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Pick, true),
+            FailedReply::AutoSkip
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Squash, true),
+            FailedReply::Show
+        );
+        assert_eq!(
+            failed_reply("error: x", RebaseAction::Edit, false),
+            FailedReply::Show
+        );
+    }
+
+    #[test]
+    fn parent_question_texts() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parent_question(id, "merge side"),
+            format!(
+                "\"{id}\" - \"merge side\"\nis a merge commit.\nWhich parent do you want to pick?"
+            )
+        );
+        assert_eq!(parent_title(Some("short"), id), "short (01234567)");
+        assert_eq!(
+            parent_title(Some("exactly twenty chars"), id),
+            "exactly twenty chars (01234567)"
+        );
+        assert_eq!(
+            parent_title(Some("a subject longer than twenty"), id),
+            "a subject longer tha... (01234567)"
+        );
+        assert_eq!(parent_title(None, id), "(01234567)");
+    }
+
+    #[test]
+    fn finished_buttons_rules() {
+        assert_eq!(
+            finished_buttons(false, false),
+            ["Show Log", "Push", "Restart Rebase"]
+        );
+        assert_eq!(finished_buttons(false, true), ["Show Log", "Push"]);
+    }
+
+    #[test]
+    fn restart_drops_the_upstream_and_keeps_force() {
+        let inv = Invocation::new("rebase")
+            .with("upstream", "origin/main")
+            .with_switch("force")
+            .with_paths(["/r"]);
+        let next = restart_invocation(&inv);
+        assert_eq!(next.get("upstream"), None);
+        assert!(next.has("force"));
+        assert_eq!(next.command, "rebase");
+        assert!(next.has("path"));
     }
 
     #[test]
@@ -2128,6 +2568,17 @@ mod tests {
     }
 
     #[test]
+    fn auto_skip_note_stays_in_the_log() {
+        let (_dir, repo) = topic_repo(false);
+        let mut seq = Sequencer::start(&repo, topic_plan(&repo)).unwrap();
+        let id = "0123456789abcdef";
+        let line = note_auto_skip(&mut seq, id);
+        assert_eq!(line, "Skipped 01234567 (do the same for the rest).");
+        assert_eq!(seq.log.last(), Some(&line));
+        seq.abort(&repo).unwrap();
+    }
+
+    #[test]
     fn close_step_rules() {
         use CloseStep::*;
         assert_eq!(close_step(Stage::Choose, false, false), Close);
@@ -2220,6 +2671,7 @@ mod tests {
         Listed {
             key,
             steps: (0..n).map(|i| step(&format!("c{i}"), 1)).collect(),
+            entries: HashMap::new(),
             condition,
         }
     }
@@ -2319,10 +2771,9 @@ mod tests {
     #[test]
     fn after_fetch_post_buttons() {
         assert_eq!(
-            finished_buttons(true),
+            finished_buttons(true, false),
             ["Show log", "Push...", "Send Mail...", "Rebase..."]
         );
-        assert_eq!(finished_buttons(false), ["Show Log", "Push"]);
         assert_eq!(
             format_patch_args(Path::new("/w"), "remotes/origin/main", "topic"),
             [

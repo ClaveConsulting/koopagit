@@ -96,6 +96,14 @@ export component RefLogDialog inherits KoopaWindow {
     callback clear-stash();
     callback notice-clicked(int);
     callback ok();
+    // Scrolls the list so `row` is visible (the Find box).
+    public function scroll-to-row(row: int) {
+        if (row * Theme.row-height < -reflog-view.content-y) {
+            reflog-view.content-y = -row * Theme.row-height;
+        } else if ((row + 1) * Theme.row-height > -reflog-view.content-y + reflog-view.visible-height) {
+            reflog-view.content-y = reflog-view.visible-height - (row + 1) * Theme.row-height;
+        }
+    }
 
     title: root.dialog-title;
     preferred-width: 860px;
@@ -151,7 +159,7 @@ export component RefLogDialog inherits KoopaWindow {
                             HeaderCell { text: "Date"; width: 120px; }
                         }
                     }
-                    ListView {
+                    reflog-view := ListView {
                         for row[i] in root.rows: Rectangle {
                             height: Theme.row-height;
                             RowBackground {

@@ -24,6 +24,13 @@ const RECENT_LABEL_CHARS: usize = 60;
 #[derive(Debug, Clone, Default)]
 pub struct MessageMenuInput {
     pub read_only: bool,
+    /// The editor has selected text (Cut / Copy).
+    pub has_selection: bool,
+    /// The clipboard holds non-empty text (Paste).
+    pub can_paste: bool,
+    /// The Commit dialog's "Pick commit hash", "Pick commit message" and
+    /// "Paste filename list". The Merge dialog has none of them.
+    pub commit_entries: bool,
     /// Commit-message history, newest first (`History\commit<repo>` / `logmsgs`).
     pub history: Vec<String>,
 }
@@ -56,15 +63,17 @@ pub fn recent_label(message: &str) -> String {
 pub fn build(i: &MessageMenuInput) -> Vec<Entry> {
     use MessageAction as A;
     let mut m = Menu::new();
-    m.item_enabled(!i.read_only, A::Cut, "Cu&t");
-    m.item(A::Copy, "Cop&y");
-    m.item_enabled(!i.read_only, A::Paste, "&Paste");
+    m.item_enabled(!i.read_only && i.has_selection, A::Cut, "Cu&t");
+    m.item_enabled(i.has_selection, A::Copy, "Cop&y");
+    m.item_enabled(!i.read_only && i.can_paste, A::Paste, "&Paste");
     m.sep();
     m.item(A::SelectAll, "Select &All");
     m.sep();
-    m.item(A::PickCommitHash, "Pick commit &hash");
-    m.item(A::PickCommitMessage, "Pick commit &message");
-    m.item(A::PasteFileList, "Paste &filename list");
+    if i.commit_entries {
+        m.item(A::PickCommitHash, "Pick commit &hash");
+        m.item(A::PickCommitMessage, "Pick commit &message");
+        m.item(A::PasteFileList, "Paste &filename list");
+    }
     if !i.history.is_empty() {
         m.item(A::PasteLastMessage, "Paste &last commit message");
         let recent: Vec<Leaf> = i
@@ -109,7 +118,7 @@ mod tests {
 
     #[test]
     fn menu_with_and_without_history() {
-        let empty = titles(&build(&MessageMenuInput::default()));
+        let empty = titles(&build(&commit_input()));
         assert_eq!(
             empty,
             [
@@ -126,7 +135,7 @@ mod tests {
         );
         let e = build(&MessageMenuInput {
             history: vec!["Fix bug\n\nbody".into(), "a & b".into()],
-            ..Default::default()
+            ..commit_input()
         });
         let t = titles(&e);
         assert_eq!(
@@ -146,9 +155,90 @@ mod tests {
         }
         let ro = build(&MessageMenuInput {
             read_only: true,
-            ..Default::default()
+            ..commit_input()
         });
         assert!(matches!(&ro[0], Entry::Item(l) if !l.enabled));
+        assert!(matches!(&ro[2], Entry::Item(l) if !l.enabled));
+    }
+
+    fn commit_input() -> MessageMenuInput {
+        MessageMenuInput {
+            has_selection: true,
+            can_paste: true,
+            commit_entries: true,
+            ..Default::default()
+        }
+    }
+
+    fn enabled(e: &[Entry]) -> Vec<(String, bool)> {
+        e.iter()
+            .filter_map(|e| match e {
+                Entry::Item(l) => Some((l.title.replace('&', ""), l.enabled)),
+                _ => None,
+            })
+            .take(3)
+            .collect()
+    }
+
+    #[test]
+    fn cut_and_copy_are_greyed_without_a_selection() {
+        let e = build(&MessageMenuInput {
+            has_selection: false,
+            ..commit_input()
+        });
+        assert_eq!(
+            enabled(&e),
+            [
+                ("Cut".to_owned(), false),
+                ("Copy".to_owned(), false),
+                ("Paste".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_is_greyed_without_clipboard_text() {
+        let e = build(&MessageMenuInput {
+            can_paste: false,
+            ..commit_input()
+        });
+        assert_eq!(
+            enabled(&e),
+            [
+                ("Cut".to_owned(), true),
+                ("Copy".to_owned(), true),
+                ("Paste".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_variant_with_and_without_history() {
+        let merge = MessageMenuInput {
+            commit_entries: false,
+            ..commit_input()
+        };
+        assert_eq!(
+            titles(&build(&merge)),
+            ["Cut", "Copy", "Paste", "---", "Select All"]
+        );
+        let t = titles(&build(&MessageMenuInput {
+            history: vec!["Merge branch 'x'".into()],
+            ..merge
+        }));
+        assert_eq!(
+            t,
+            [
+                "Cut",
+                "Copy",
+                "Paste",
+                "---",
+                "Select All",
+                "---",
+                "Paste last commit message",
+                "[Paste recent message]"
+            ]
+        );
     }
 
     #[test]

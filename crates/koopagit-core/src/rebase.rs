@@ -62,6 +62,9 @@ pub enum Stop {
     Conflict { index: usize, output: String },
     /// Applying failed for another reason (e.g. the commit became empty).
     Failed { index: usize, output: String },
+    /// A merge commit in cherry-pick mode: the caller must choose the mainline parent
+    /// with `set_mainline`. Nothing has been applied.
+    ChooseParent { index: usize, parents: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +99,10 @@ pub struct Sequencer {
     owed: Option<Owed>,
     /// The current stop is a [`Stop::Failed`] (the step may have applied nothing).
     failed: bool,
+    /// The current stop is a [`Stop::ChooseParent`]: nothing applied, nothing owed.
+    choosing: bool,
+    /// Step index -> the chosen mainline parent (1-based), for merge commits.
+    mainline: HashMap<usize, u32>,
     /// Old commit id -> replayed commit id (for preserve merges).
     rewritten: HashMap<String, String>,
     /// Whether any commit has been made since the start (squash needs one).
@@ -194,6 +201,8 @@ impl Sequencer {
             next: 0,
             owed: None,
             failed: false,
+            choosing: false,
+            mainline: HashMap::new(),
             rewritten: HashMap::new(),
             committed: false,
             log,
@@ -202,7 +211,12 @@ impl Sequencer {
 
     /// Index of the step being worked on (the stop), if any.
     pub fn current(&self) -> Option<usize> {
-        self.owed.map(|_| self.next)
+        (self.owed.is_some() || self.choosing).then_some(self.next)
+    }
+
+    /// Picks step `index` against parent `parent` (1-based): `git cherry-pick -m <parent>`.
+    pub fn set_mainline(&mut self, index: usize, parent: u32) {
+        self.mainline.insert(index, parent);
     }
 
     /// Index of the next step to apply (equals the stop's index while stopped).
@@ -237,6 +251,7 @@ impl Sequencer {
         between: &mut dyn FnMut(&Sequencer) -> bool,
     ) -> Result<Progress> {
         let Some(owed) = self.owed else {
+            // A parent question applies the step again, now with its parent.
             return self.run(repo, between);
         };
         let unmerged = repo.git().run(["diff", "--name-only", "--diff-filter=U"])?;
@@ -274,6 +289,10 @@ impl Sequencer {
             self.owed = None;
             self.failed = false;
             self.mark_done(self.next);
+        } else if self.choosing {
+            // Nothing was applied: no reset.
+            self.choosing = false;
+            self.mark_done(self.next);
         }
         self.run(repo, between)
     }
@@ -298,6 +317,7 @@ impl Sequencer {
         git.run(["reset", "--hard"])?;
         self.owed = None;
         self.failed = false;
+        self.choosing = false;
         match (&self.plan.branch, &self.orig_branch_tip) {
             (Some(b), Some(tip)) => {
                 git.run(["checkout", "-f", "-B", b, tip, "--"])?;
@@ -343,6 +363,15 @@ impl Sequencer {
             return Ok(None);
         }
         let is_merge = step.parents.len() > 1;
+        self.choosing = false;
+        if is_merge && self.plan.cherry_pick && !self.mainline.contains_key(&index) {
+            // TortoiseGit asks "Which parent do you want to pick?" before the pick.
+            self.choosing = true;
+            return Ok(Some(Stop::ChooseParent {
+                index,
+                parents: step.parents.clone(),
+            }));
+        }
         if self.plan.preserve_merges && !self.plan.cherry_pick {
             // Replay on top of the rewritten first parent (or the new base).
             let in_plan = |id: &str| self.plan.steps.iter().any(|s| s.id == id);
@@ -372,7 +401,8 @@ impl Sequencer {
             }
             args.push(s("--allow-empty"));
             if is_merge {
-                args.extend([s("-m"), s("1")]);
+                let parent = self.mainline.get(&index).copied().unwrap_or(1);
+                args.extend([s("-m"), parent.to_string()]);
             }
             if no_commit {
                 args.push(s("--no-commit"));
@@ -898,6 +928,101 @@ mod tests {
             msg.contains(&format!("(cherry picked from commit {t3})")),
             "{msg}"
         );
+    }
+
+    /// main: a-b; `merge` on topic joins `side` (s.txt) into topic (t1..t3).
+    /// HEAD is main. Returns the merge commit's id.
+    fn merge_to_pick(dir: &std::path::Path, repo: &Repo) -> String {
+        let git = repo.git();
+        git.run(["checkout", "-qb", "side", "topic~1"]).unwrap();
+        std::fs::write(dir.join("s.txt"), "s\n").unwrap();
+        git.run(["add", "s.txt"]).unwrap();
+        git.run(["commit", "-qm", "s"]).unwrap();
+        git.run(["checkout", "-q", "topic"]).unwrap();
+        git.run(["merge", "-q", "--no-ff", "side", "-m", "merge side"])
+            .unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        repo.rev_parse("topic").unwrap()
+    }
+
+    fn cherry_pick_plan(repo: &Repo, revs: &[String]) -> Plan {
+        Plan {
+            steps: cherry_pick_steps(repo, revs).unwrap(),
+            cherry_pick: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cherry_pick_merge_asks_for_the_parent() {
+        let (dir, repo) = setup();
+        let merge = merge_to_pick(dir.path(), &repo);
+        let head = repo.rev_parse("HEAD").unwrap();
+        let mut seq =
+            Sequencer::start(&repo, cherry_pick_plan(&repo, std::slice::from_ref(&merge))).unwrap();
+        let stop = seq.run(&repo, &mut |_| true).unwrap();
+        let Progress::Stopped(Stop::ChooseParent { index, parents }) = stop else {
+            panic!("{stop:?}");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(parents.len(), 2);
+        assert_eq!(seq.current(), Some(0));
+        assert_eq!(seq.plan.steps[0].state, StepState::Current);
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), head);
+        assert!(!repo.git_dir().join("CHERRY_PICK_HEAD").exists());
+        // Continue without a chosen parent asks again.
+        let again = seq.continue_with(&repo, None, &mut |_| true).unwrap();
+        assert!(matches!(
+            again,
+            Progress::Stopped(Stop::ChooseParent { .. })
+        ));
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), head);
+    }
+
+    #[test]
+    fn mainline_two_picks_against_the_second_parent() {
+        let (dir, repo) = setup();
+        let merge = merge_to_pick(dir.path(), &repo);
+        let mut seq =
+            Sequencer::start(&repo, cherry_pick_plan(&repo, std::slice::from_ref(&merge))).unwrap();
+        let stop = seq.run(&repo, &mut |_| true).unwrap();
+        assert!(matches!(stop, Progress::Stopped(Stop::ChooseParent { .. })));
+        seq.set_mainline(0, 2);
+        assert_eq!(
+            seq.continue_with(&repo, None, &mut |_| true).unwrap(),
+            Progress::Finished
+        );
+        seq.finish(&repo).unwrap();
+        let git = repo.git();
+        let picked = git.run(["diff", "HEAD~1", "HEAD"]).unwrap();
+        let wanted = git.run(["diff", &format!("{merge}^2"), &merge]).unwrap();
+        let body = |d: &str| {
+            d.lines()
+                .filter(|l| !l.starts_with("index "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(body(&picked), body(&wanted));
+        assert!(!picked.is_empty());
+        assert!(seq.log.iter().any(|l| l.contains("-m 2")), "{:?}", seq.log);
+    }
+
+    #[test]
+    fn skip_at_parent_question_marks_done() {
+        let (dir, repo) = setup();
+        let merge = merge_to_pick(dir.path(), &repo);
+        let head = repo.rev_parse("HEAD").unwrap();
+        let mut seq = Sequencer::start(&repo, cherry_pick_plan(&repo, &[merge])).unwrap();
+        let stop = seq.run(&repo, &mut |_| true).unwrap();
+        assert!(matches!(stop, Progress::Stopped(Stop::ChooseParent { .. })));
+        assert_eq!(
+            seq.skip_current(&repo, &mut |_| true).unwrap(),
+            Progress::Finished
+        );
+        assert_eq!(seq.plan.steps[0].state, StepState::Done);
+        assert!(!seq.log.iter().any(|l| l.contains("reset --hard")));
+        seq.finish(&repo).unwrap();
+        assert_eq!(repo.rev_parse("HEAD").unwrap(), head);
     }
 
     #[test]

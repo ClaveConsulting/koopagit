@@ -319,19 +319,8 @@ impl LogActions {
 
     /// Runs git commands in a non-blocking progress window, then reloads.
     pub fn git_job(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
-        let job = ProgressJob {
-            end: EndRules::default(),
-            prepare: None,
-            title: crate::window_title(&self.workdir, title),
-            git: self.git(),
-            commands,
-            post_actions: post,
-            close_on_end: crate::progress::default_close_on_end(),
-        };
-        let reload = self.reload.clone();
-        match crate::progress::start(job, move |_| reload()) {
-            Ok(p) => keep_alive(p),
-            Err(e) => eprintln!("koopagit: {e}"),
+        if let Err(e) = git_job(&self.workdir, title, commands, post, self.reload.clone()) {
+            eprintln!("koopagit: {e}");
         }
     }
 
@@ -402,10 +391,8 @@ impl LogActions {
                 }
             }
             LogAction::StashSave => spawn_launcher(&self.launch("stashsave")),
-            LogAction::StashPop => spawn_launcher(&self.launch("stashpop")),
-            LogAction::StashList => {
-                spawn_launcher(&self.launch("reflog").with("ref", "refs/stash"))
-            }
+            LogAction::StashPop => spawn_launcher(&stash_pop_invocation(&self.workdir)),
+            LogAction::StashList => spawn_launcher(&stash_list_invocation(&self.workdir)),
             LogAction::ReflogStashApply => {
                 if let Some(r) = reflog_selector(e) {
                     self.git_job(
@@ -416,53 +403,31 @@ impl LogActions {
                 }
             }
             LogAction::BisectGood | LogAction::BisectBad => {
-                let verb = if action == LogAction::BisectGood {
-                    "good"
-                } else {
-                    "bad"
-                };
-                let mut cmd = vec!["bisect".to_owned(), verb.to_owned()];
-                if !is_wc(e) {
-                    cmd.push(e.id.clone());
-                }
-                self.git_job(&format!("Bisect {verb}"), vec![cmd], vec![]);
+                let good = action == LogAction::BisectGood;
+                let (title, cmd) = bisect_mark(good, (!is_wc(e)).then_some(e.id.as_str()));
+                self.git_job(title, vec![cmd], vec![]);
             }
             LogAction::BisectSkip => {
-                let prefix = ["bisect".to_owned(), "skip".to_owned()];
                 let ids: Vec<String> = sel
                     .iter()
                     .filter(|e| !is_wc(e))
                     .map(|e| e.id.clone())
                     .collect();
-                // Without commits `git bisect skip` skips HEAD, as before.
-                let cmds = if ids.is_empty() {
-                    vec![prefix.to_vec()]
-                } else {
-                    chunk_args(&prefix, &ids)
-                };
-                self.git_job("Bisect skip", cmds, vec![]);
+                self.git_job("Bisect skip", bisect_skip_commands(&ids), vec![]);
             }
             LogAction::BisectReset => self.git_job(
                 "Bisect reset",
                 vec![vec!["bisect".into(), "reset".into()]],
                 vec![],
             ),
-            LogAction::BisectStart if sel.len() == 2 => {
-                // Good = the older (last) selected, bad = the newer (first).
-                let (bad, good) = (sel[0].id.clone(), sel[1].id.clone());
-                self.git_job(
-                    "Bisect start",
-                    vec![vec![
-                        "bisect".into(),
-                        "start".into(),
-                        bad,
-                        good,
-                        "--".into(),
-                    ]],
-                    vec![],
-                );
+            LogAction::BisectStart if sel.len() == 2 => self.git_job(
+                "Bisect start",
+                vec![bisect_start_command(&sel[0].id, &sel[1].id)],
+                vec![],
+            ),
+            LogAction::Pull | LogAction::PullHead => {
+                spawn_launcher(&pull_invocation(&self.workdir))
             }
-            LogAction::Pull | LogAction::PullHead => spawn_launcher(&self.launch("pull")),
             LogAction::Fetch => spawn_launcher(&self.launch("fetch")),
             LogAction::SubmoduleUpdate => spawn_launcher(
                 &self
@@ -675,31 +640,7 @@ impl LogActions {
 
     /// One commit's clipboard fields; `extra` holds what `git` fetched.
     fn copy_commit(&self, e: &LogEntry, extra: Option<&CopyExtra>) -> CopyCommit {
-        let body = e
-            .message
-            .split_once('\n')
-            .map(|(_, b)| b.trim_start_matches('\n').to_owned())
-            .unwrap_or_default();
-        let extra = extra.cloned().unwrap_or_default();
-        let paths = if is_wc(e) { Vec::new() } else { extra.paths };
-        let (notes, tag_info) = (extra.notes, extra.tag_info);
-        let date = match &self.date {
-            Some(f) => f.format_local(e.author.time),
-            None => crate::format::short_datetime(e.author.time, e.author.offset),
-        };
-        CopyCommit {
-            id: e.id.clone(),
-            author_name: e.author.name.clone(),
-            author_email: e.author.email.clone(),
-            date,
-            subject: e.subject.clone(),
-            body,
-            notes,
-            tag_info,
-            paths,
-            refs: full_refs(e),
-            reflog_action: String::new(),
-        }
+        copy_commit(e, extra, self.date.as_ref())
     }
 
     /// Unified diff of a merge against all parents (`-m`), the combined diff
@@ -1167,6 +1108,132 @@ fn git_error_text(e: &koopagit_core::Error) -> String {
     }
 }
 
+/// One commit's clipboard fields (§2.4); `extra` holds what `git` fetched,
+/// `date` the Log's date format (`None`: the short local date and time).
+fn copy_commit(
+    e: &LogEntry,
+    extra: Option<&CopyExtra>,
+    date: Option<&crate::format::DateFormat>,
+) -> CopyCommit {
+    let body = e
+        .message
+        .split_once('\n')
+        .map(|(_, b)| b.trim_start_matches('\n').to_owned())
+        .unwrap_or_default();
+    let extra = extra.cloned().unwrap_or_default();
+    let paths = if is_wc(e) { Vec::new() } else { extra.paths };
+    let (notes, tag_info) = (extra.notes, extra.tag_info);
+    let date = match date {
+        Some(f) => f.format_local(e.author.time),
+        None => crate::format::short_datetime(e.author.time, e.author.offset),
+    };
+    CopyCommit {
+        id: e.id.clone(),
+        author_name: e.author.name.clone(),
+        author_email: e.author.email.clone(),
+        date,
+        subject: e.subject.clone(),
+        body,
+        notes,
+        tag_info,
+        paths,
+        refs: full_refs(e),
+        reflog_action: String::new(),
+    }
+}
+
+/// One commit in the §2.4 "Full data" clipboard form, with its changed
+/// paths, notes and tag text, read now (Blame's "Copy log to clipboard").
+pub fn full_copy_commit(workdir: &Path, e: &LogEntry) -> CopyCommit {
+    let needs = CopyNeeds::of(LogAction::CopyFull, false);
+    let tagged: Vec<String> = if e
+        .refs
+        .iter()
+        .any(|r| r.kind == koopagit_core::log::RefKind::Tag)
+    {
+        vec![e.id.clone()]
+    } else {
+        Vec::new()
+    };
+    let extra = if is_wc(e) {
+        HashMap::new()
+    } else {
+        fetch_copy_extra(workdir, std::slice::from_ref(&e.id), &tagged, needs)
+    };
+    copy_commit(e, extra.get(&e.id), None)
+}
+
+/// Runs git commands in `workdir` in a non-blocking progress window, then calls
+/// `reload`. Used by the Log's and the RefLog's actions.
+pub fn git_job(
+    workdir: &Path,
+    title: &str,
+    commands: Vec<Vec<String>>,
+    post: Vec<PostAction>,
+    reload: Rc<dyn Fn()>,
+) -> Result<(), String> {
+    let job = ProgressJob {
+        end: EndRules::default(),
+        prepare: None,
+        title: crate::window_title(workdir, title),
+        git: Git::new(workdir),
+        commands,
+        post_actions: post,
+        close_on_end: crate::progress::default_close_on_end(),
+    };
+    let p = crate::progress::start(job, move |_| reload()).map_err(|e| e.to_string())?;
+    keep_alive(p);
+    Ok(())
+}
+
+/// "Bisect good" / "Bisect bad": the window title and `git bisect good|bad [<id>]`.
+pub fn bisect_mark(good: bool, id: Option<&str>) -> (&'static str, Vec<String>) {
+    let (title, verb) = if good {
+        ("Bisect good", "good")
+    } else {
+        ("Bisect bad", "bad")
+    };
+    let mut cmd = vec!["bisect".to_owned(), verb.to_owned()];
+    cmd.extend(id.map(str::to_owned));
+    (title, cmd)
+}
+
+/// "Bisect skip": `git bisect skip <id...>`, split into chunks of a safe length.
+/// Without ids, `git bisect skip` skips HEAD.
+pub fn bisect_skip_commands(ids: &[String]) -> Vec<Vec<String>> {
+    let prefix = ["bisect".to_owned(), "skip".to_owned()];
+    if ids.is_empty() {
+        vec![prefix.to_vec()]
+    } else {
+        chunk_args(&prefix, ids)
+    }
+}
+
+/// "Bisect start" on two rows: good = the older (last) row, bad = the newer (first).
+pub fn bisect_start_command(first: &str, last: &str) -> Vec<String> {
+    ["bisect", "start", first, last, "--"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// "&Pull...": `/command:pull`.
+pub fn pull_invocation(workdir: &Path) -> Invocation {
+    Invocation::new("pull").with_paths([workdir.to_owned()])
+}
+
+/// "Stash Pop": `/command:stashpop`.
+pub fn stash_pop_invocation(workdir: &Path) -> Invocation {
+    Invocation::new("stashpop").with_paths([workdir.to_owned()])
+}
+
+/// "Stash List": `/command:reflog /ref:refs/stash`.
+pub fn stash_list_invocation(workdir: &Path) -> Invocation {
+    Invocation::new("reflog")
+        .with_paths([workdir.to_owned()])
+        .with("ref", "refs/stash")
+}
+
 /// "Unified diff with" a merge's All Parents / Only Merged Files / extra
 /// changes after the merge (`k` is `ALL_PARENTS`, `ONLY_MERGED` or
 /// `EXTRA_AFTER_MERGE`).
@@ -1270,6 +1337,32 @@ pub fn confirm_default(
 mod tests {
     use super::*;
     use koopagit_core::log::{RefKind, RefLabel, Signature};
+
+    #[test]
+    fn bisect_commands() {
+        assert_eq!(
+            bisect_mark(true, Some("aa")),
+            (
+                "Bisect good",
+                vec!["bisect".into(), "good".into(), "aa".into()]
+            )
+        );
+        assert_eq!(bisect_mark(false, None).1, ["bisect", "bad"]);
+        assert_eq!(bisect_skip_commands(&[]), [vec!["bisect", "skip"]]);
+        assert_eq!(
+            bisect_skip_commands(&["a".into(), "b".into()]),
+            [vec!["bisect", "skip", "a", "b"]]
+        );
+        assert_eq!(
+            bisect_start_command("new", "old"),
+            ["bisect", "start", "new", "old", "--"]
+        );
+        let list = stash_list_invocation(Path::new("/r"));
+        assert_eq!(
+            (list.command.as_str(), list.get("ref")),
+            ("reflog", Some("refs/stash"))
+        );
+    }
 
     fn entry(refs: Vec<RefLabel>) -> LogEntry {
         let sig = Signature {

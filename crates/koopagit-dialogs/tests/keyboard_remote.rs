@@ -86,11 +86,17 @@ fn rebase_list_keys_set_actions_and_move_rows() {
     ctrl(dlg.window(), "a");
     press(dlg.window(), K::DownArrow);
     assert_eq!(*steps.borrow(), [(0, false), (1, false)]);
-    // Once rebasing has started the actions are fixed.
+    // At a stop the action keys still work, but rows no longer move.
     dlg.set_editable(false);
     press(dlg.window(), "p");
     press(dlg.window(), "u");
-    assert_eq!(actions.borrow().len(), 5);
+    assert_eq!(actions.borrow().len(), 6);
+    assert_eq!(moves.borrow().len(), 4);
+    // While the replay runs the actions are fixed.
+    dlg.set_actions_editable(false);
+    press(dlg.window(), "p");
+    press(dlg.window(), "u");
+    assert_eq!(actions.borrow().len(), 6);
     assert_eq!(moves.borrow().len(), 4);
 }
 

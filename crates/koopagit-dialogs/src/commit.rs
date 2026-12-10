@@ -800,26 +800,46 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     dlg.set_patch_visible(patch_stored.get());
     // Message editor context menu (worker C).
     {
+        use crate::commit_message_menu::{CommitExtras, MessageMenu};
         let key = history_key(repo.workdir());
-        let state = state.clone();
+        let template = state.borrow().template.clone();
+        let rows_state = state.clone();
+        // The Bug-ID field is shown only when `bugtraq.message` is set.
+        let bugtraq = repo.bugtraq();
+        let bug_id = bugtraq.enabled().then(|| {
+            let weak = dlg.as_weak();
+            let set: Rc<dyn Fn(&str)> = Rc::new(move |ids: &str| {
+                if let Some(d) = weak.upgrade() {
+                    d.set_bug_id(ids.into());
+                }
+            });
+            (bugtraq, set)
+        });
         crate::commit_message_menu::wire(
             &dlg,
-            repo.workdir().to_owned(),
-            ctx.settings.history(&key, "logmsgs"),
-            Rc::new(move || {
-                state
-                    .borrow()
-                    .items
-                    .iter()
-                    .filter(|i| i.checked)
-                    .map(|i| {
-                        (
-                            i.entry.action().name().to_owned(),
-                            filelist::path_text(&i.entry),
-                        )
-                    })
-                    .collect()
-            }),
+            MessageMenu {
+                history: ctx.settings.history(&key, "logmsgs"),
+                template,
+                clear_template_first: false,
+                commit: Some(CommitExtras {
+                    workdir: repo.workdir().to_owned(),
+                    checked_rows: Rc::new(move || {
+                        rows_state
+                            .borrow()
+                            .items
+                            .iter()
+                            .filter(|i| i.checked)
+                            .map(|i| {
+                                (
+                                    i.entry.action().name().to_owned(),
+                                    filelist::path_text(&i.entry),
+                                )
+                            })
+                            .collect()
+                    }),
+                    bug_id,
+                }),
+            },
         );
     }
 

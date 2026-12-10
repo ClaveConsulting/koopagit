@@ -32,6 +32,14 @@ menu_actions! {
         CopySha = 25,
         CopyMessages = 26,
         ShowBranches = 27,
+        StashPop = 28,
+        StashList = 29,
+        BisectGood = 30,
+        BisectBad = 31,
+        BisectSkip = 32,
+        BisectStart = 33,
+        Pull = 34,
+        FindEntry = 35,
     }
 }
 
@@ -55,6 +63,13 @@ pub struct ReflogMenuInput {
     /// `Parent %d: ...` labels of the single selected commit; a merge gets
     /// "Parent N" submenus like the Log (`menus::log::parent_label`).
     pub parent_labels: Vec<String>,
+    /// A bisect is in progress (`BISECT_START`).
+    pub bisect_active: bool,
+    /// `refs/stash` exists.
+    pub stash_exists: bool,
+    /// The first selected row's commit is the one `refs/stash` points to, or
+    /// that stash's index commit (TortoiseGit's `isStash`).
+    pub is_stash_top: bool,
 }
 
 /// Encodes a parent / sub-entry index (`ID | (k << 16)`, as in the Log).
@@ -125,6 +140,17 @@ pub fn build(i: &ReflogMenuInput) -> Vec<Entry> {
             m.item(A::CompareWithPrevious, "&Compare with previous revision");
         }
         m.sep();
+        if i.is_stash_top && i.stash_exists {
+            m.item(A::StashPop, "Stash Pop");
+            m.item(A::StashList, "Stash List");
+            m.sep();
+        }
+        if i.bisect_active {
+            m.item(A::BisectGood, "Bisect good");
+            m.item(A::BisectBad, "Bisect bad");
+            m.item(A::BisectSkip, "Bisect skip");
+            m.sep();
+        }
         // The reflog makes "Show log..." the default (first) item.
         m.item(A::ShowLog, "Show log...");
         m.item(A::BrowseRepository, "&Browse repository");
@@ -196,6 +222,10 @@ pub fn build(i: &ReflogMenuInput) -> Vec<Entry> {
             A::Revert,
             "&Revert changes by these commits",
         );
+        if i.bisect_active {
+            m.item(A::BisectSkip, "Bisect skip");
+            m.sep();
+        }
     }
     m.item_if(
         !(one && i.is_head) && i.has_wc && !i.merge_active,
@@ -211,6 +241,14 @@ pub fn build(i: &ReflogMenuInput) -> Vec<Entry> {
         A::FormatPatch,
         "&Format Patch...",
     );
+    if i.count == 2 && i.has_wc && !i.merge_active && !stash && !i.bisect_active {
+        m.item(A::BisectStart, "Bisect start");
+        m.sep();
+    }
+    if one && i.is_head && !i.merge_active && i.has_wc {
+        m.item(A::Pull, "&Pull...");
+        m.sep();
+    }
     m.sep();
     let copy: Vec<Leaf> = vec![
         leaf(A::CopyFull, "Full data", true),
@@ -218,6 +256,7 @@ pub fn build(i: &ReflogMenuInput) -> Vec<Entry> {
         leaf(A::CopyMessages, "Messages", true),
     ];
     m.sub("Copy to clipboard", copy);
+    m.item(A::FindEntry, "Search &log messages...");
     m.item_if(one, A::ShowBranches, "Show branches this commit is &on");
     m.finish()
 }
@@ -350,11 +389,178 @@ mod tests {
                 "Delete Ref...",
                 "---",
                 "Format Patch...",
+                "Pull...",
                 "---",
                 "[Copy to clipboard]",
+                "Search log messages...",
                 "Show branches this commit is on",
             ]
         );
+    }
+
+    #[test]
+    fn stash_top_row_gets_pop_and_list() {
+        let t = titles(&build(&ReflogMenuInput {
+            is_stash: true,
+            is_stash_top: true,
+            stash_exists: true,
+            ..input()
+        }));
+        let at = t.iter().position(|x| x == "Stash Pop").expect("Stash Pop");
+        assert_eq!(t[at - 1], "---");
+        assert_eq!(t[at - 2], "Compare with previous revision");
+        assert_eq!(t[at + 1], "Stash List");
+        assert_eq!(t[at + 2], "---");
+        assert_eq!(t[at + 3], "Show log...");
+        // Two rows: no Stash Pop.
+        let t = titles(&build(&ReflogMenuInput {
+            count: 2,
+            is_stash_top: true,
+            stash_exists: true,
+            ..input()
+        }));
+        assert!(!t.contains(&"Stash Pop".to_owned()));
+    }
+
+    #[test]
+    fn older_stash_row_has_no_pop() {
+        let t = titles(&build(&ReflogMenuInput {
+            is_stash: true,
+            is_stash_top: false,
+            stash_exists: true,
+            ..input()
+        }));
+        assert!(!t.contains(&"Stash Pop".to_owned()));
+        assert!(!t.contains(&"Stash List".to_owned()));
+        assert!(t.contains(&"Stash Apply".to_owned()));
+    }
+
+    #[test]
+    fn bisect_entries_while_bisecting() {
+        let t = titles(&build(&ReflogMenuInput {
+            bisect_active: true,
+            ..input()
+        }));
+        let at = t.iter().position(|x| x == "Bisect good").expect("good");
+        assert_eq!(t[at - 1], "---");
+        assert_eq!(
+            t[at + 1..at + 5],
+            ["Bisect bad", "Bisect skip", "---", "Show log..."]
+        );
+        // Not bisecting: none.
+        let t = titles(&build(&input()));
+        assert!(!t.iter().any(|x| x.starts_with("Bisect")));
+        // Several rows: only "Bisect skip", after the revert entry.
+        let t = titles(&build(&ReflogMenuInput {
+            count: 3,
+            bisect_active: true,
+            ..input()
+        }));
+        let at = t
+            .iter()
+            .position(|x| x == "Revert changes by these commits")
+            .expect("revert");
+        assert_eq!(t[at + 1..at + 3], ["Bisect skip", "---"]);
+        assert!(!t.contains(&"Bisect good".to_owned()));
+        assert!(!t.contains(&"Bisect start".to_owned()));
+    }
+
+    #[test]
+    fn bisect_start_on_two_rows() {
+        let t = titles(&build(&ReflogMenuInput {
+            count: 2,
+            ..input()
+        }));
+        let at = t
+            .iter()
+            .position(|x| x == "Format Patch...")
+            .expect("patch");
+        assert_eq!(t[at + 1..at + 3], ["Bisect start", "---"]);
+        for no in [
+            ReflogMenuInput {
+                count: 2,
+                bisect_active: true,
+                ..input()
+            },
+            ReflogMenuInput {
+                count: 2,
+                merge_active: true,
+                ..input()
+            },
+            ReflogMenuInput {
+                count: 2,
+                is_stash: true,
+                ..input()
+            },
+            ReflogMenuInput {
+                count: 2,
+                has_wc: false,
+                ..input()
+            },
+            ReflogMenuInput {
+                count: 3,
+                ..input()
+            },
+        ] {
+            assert!(
+                !titles(&build(&no)).contains(&"Bisect start".to_owned()),
+                "{no:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pull_on_head_row() {
+        let head = ReflogMenuInput {
+            is_head: true,
+            ..input()
+        };
+        let t = titles(&build(&head));
+        let at = t.iter().position(|x| x == "Pull...").expect("pull");
+        assert_eq!(t[at + 1], "---");
+        for no in [
+            input(),
+            ReflogMenuInput {
+                merge_active: true,
+                ..head.clone()
+            },
+            ReflogMenuInput {
+                has_wc: false,
+                ..head.clone()
+            },
+            ReflogMenuInput {
+                count: 2,
+                ..head.clone()
+            },
+        ] {
+            assert!(
+                !titles(&build(&no)).contains(&"Pull...".to_owned()),
+                "{no:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_is_always_there() {
+        for i in [
+            input(),
+            ReflogMenuInput {
+                count: 3,
+                contiguous: false,
+                ..input()
+            },
+            ReflogMenuInput {
+                is_stash: true,
+                ..input()
+            },
+        ] {
+            let t = titles(&build(&i));
+            let at = t
+                .iter()
+                .position(|x| x == "Search log messages...")
+                .expect("search");
+            assert_eq!(t[at - 1], "[Copy to clipboard]");
+        }
     }
 
     #[test]

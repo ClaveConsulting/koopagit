@@ -2,7 +2,7 @@
 //! "Stash List" opens it with `/ref:refs/stash`.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use koopagit_core::Repo;
@@ -14,11 +14,12 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::confirm::{Confirm, OUT_OF_DATE};
 use crate::log_menu::{ALL_PARENTS, EXTRA_AFTER_MERGE, ONLY_MERGED, parent_label};
+use crate::logactions;
 use crate::menus::ActionId;
 use crate::menus::reflog::{self as menu, ClipRow, ReflogAction as A, ReflogMenuInput};
-use crate::progress::{EndRules, PostAction, ProgressJob};
+use crate::progress::PostAction;
 use crate::rowsel::ListSel;
-use crate::{Context, DialogResult, RefLogDialog, ReflogRow, keep_alive, spawn_launcher};
+use crate::{Context, DialogResult, RefLogDialog, ReflogRow, spawn_launcher};
 
 pub const STASH_REF: &str = "refs/stash";
 
@@ -208,13 +209,15 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     };
     reload();
 
-    let actions = Rc::new(Actions {
+    let actions = Rc::new_cyclic(|me| Actions {
         workdir: workdir.clone(),
         has_wc: true,
         state: state.clone(),
         sel: sel.clone(),
         weak: dlg.as_weak(),
         reload: reload.clone(),
+        paint: paint.clone(),
+        me: me.clone(),
     });
     {
         let reload = reload.clone();
@@ -301,6 +304,10 @@ struct Actions {
     sel: Rc<ListSel>,
     weak: slint::Weak<RefLogDialog>,
     reload: Rc<dyn Fn()>,
+    /// Repaints the selection.
+    paint: Rc<dyn Fn()>,
+    /// This `Actions`, for the Find box.
+    me: std::rc::Weak<Actions>,
 }
 
 impl Actions {
@@ -338,6 +345,10 @@ impl Actions {
 
     fn menu(&self, row: usize) -> Vec<crate::menus::Entry> {
         let rows = self.sel.effective(row);
+        // Read when the menu opens: a bisect or a stash may have changed since the load.
+        let repo = Repo::discover(&self.workdir).ok();
+        let rs = repo.as_ref().map(|r| r.state());
+        let tops = stash_tops(&self.workdir);
         let st = self.state.borrow();
         let first = rows.first().and_then(|&r| st.entries.get(r));
         let last = rows.last().and_then(|&r| st.entries.get(r));
@@ -355,30 +366,44 @@ impl Actions {
             contiguous: ListSel::contiguous(&rows),
             first_short: short(first),
             last_short: short(last),
-            parent_labels: match (rows.len(), first) {
-                (1, Some(e)) => Repo::discover(&self.workdir)
-                    .map(|repo| parent_labels(&repo, &e.id))
-                    .unwrap_or_default(),
+            parent_labels: match (rows.len(), first, &repo) {
+                (1, Some(e), Some(repo)) => parent_labels(repo, &e.id),
                 _ => Vec::new(),
             },
+            bisect_active: rs.as_ref().is_some_and(|s| s.bisect_active),
+            stash_exists: !tops.is_empty(),
+            is_stash_top: first.is_some_and(|e| tops.contains(&e.id)),
         })
     }
 
     fn git_job(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
-        let job = ProgressJob {
-            end: EndRules::default(),
-            prepare: None,
-            title: crate::window_title(&self.workdir, title),
-            git: Git::new(&self.workdir),
-            commands,
-            post_actions: post,
-            close_on_end: crate::progress::default_close_on_end(),
-        };
-        let reload = self.reload.clone();
-        match crate::progress::start(job, move |_| reload()) {
-            Ok(p) => keep_alive(p),
-            Err(e) => self.notice(&e.to_string(), &[], true),
+        if let Err(e) =
+            logactions::git_job(&self.workdir, title, commands, post, self.reload.clone())
+        {
+            self.notice(&e, &[], true);
         }
+    }
+
+    /// "Search log messages...": the Find box over selector, action, message and hash.
+    fn open_find(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        crate::findbox::open(move |text| {
+            let Some(a) = weak.upgrade() else {
+                return false;
+            };
+            let rows: Vec<String> = a.state.borrow().entries.iter().map(find_text).collect();
+            let focused = a.sel.sel.borrow().current();
+            let Some(r) = crate::findbox::find_next(&rows, focused, text) else {
+                return false;
+            };
+            a.sel.sel.borrow_mut().select_only(r);
+            a.sel.cache.invalidate();
+            (a.paint)();
+            if let Some(d) = a.weak.upgrade() {
+                d.invoke_scroll_to_row(r as i32);
+            }
+            true
+        });
     }
 
     fn copy(&self, text: &str) {
@@ -568,6 +593,32 @@ impl Actions {
                 self.copy(&text);
             }
             A::ShowBranches => spawn_launcher(&self.launch("commitisonrefs").with("rev", id)),
+            A::StashPop => spawn_launcher(&logactions::stash_pop_invocation(&self.workdir)),
+            A::StashList => spawn_launcher(&logactions::stash_list_invocation(&self.workdir)),
+            A::BisectGood | A::BisectBad => {
+                let (title, cmd) = logactions::bisect_mark(action == A::BisectGood, Some(&id));
+                self.git_job(title, vec![cmd], Vec::new());
+            }
+            A::BisectSkip => {
+                let ids: Vec<String> = sel.iter().map(|e| e.id.clone()).collect();
+                self.git_job(
+                    "Bisect skip",
+                    logactions::bisect_skip_commands(&ids),
+                    Vec::new(),
+                );
+            }
+            A::BisectStart if sel.len() == 2 => self.git_job(
+                "Bisect start",
+                vec![logactions::bisect_start_command(&id, &last.id)],
+                Vec::new(),
+            ),
+            A::BisectStart => {}
+            A::Pull => spawn_launcher(&logactions::pull_invocation(&self.workdir)),
+            A::FindEntry => {
+                if let Some(me) = self.me.upgrade() {
+                    me.open_find();
+                }
+            }
         }
     }
 
@@ -679,6 +730,36 @@ impl Actions {
 }
 
 /// Parent `k` (1-based; 0 = the first) of `id` as a revision.
+/// The text the Find box searches in a row: selector, action, message and hash.
+fn find_text(e: &ReflogEntry) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        short_selector(&e.selector),
+        e.action,
+        e.message,
+        e.id
+    )
+}
+
+/// The commit `refs/stash` points to and its index commit (`^2`); empty
+/// without a stash.
+fn stash_tops(workdir: &Path) -> Vec<String> {
+    let git = Git::new(workdir);
+    let read = |rev: &str| {
+        git.output(["rev-parse", "--verify", "--quiet", rev])
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| o.stdout.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let Some(top) = read("refs/stash^{commit}") else {
+        return Vec::new();
+    };
+    let mut tops = vec![top];
+    tops.extend(read("refs/stash^2"));
+    tops
+}
+
 fn parent_rev(id: &str, k: u32) -> String {
     format!("{id}^{}", k.max(1))
 }
@@ -697,6 +778,32 @@ fn parent_labels(repo: &Repo, id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stash_tops_are_the_stash_and_its_index_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        git.run(["add", "a.txt"]).unwrap();
+        git.run(["commit", "-qm", "a"]).unwrap();
+        assert!(stash_tops(dir.path()).is_empty());
+        std::fs::write(dir.path().join("a.txt"), "b\n").unwrap();
+        git.run(["stash", "-q"]).unwrap();
+        let top = git.run(["rev-parse", "refs/stash"]).unwrap();
+        let index = git.run(["rev-parse", "refs/stash^2"]).unwrap();
+        assert_eq!(
+            stash_tops(dir.path()),
+            [top.trim().to_owned(), index.trim().to_owned()]
+        );
+    }
 
     #[test]
     fn merge_parents() {
