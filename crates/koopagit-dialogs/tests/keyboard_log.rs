@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::*;
@@ -142,14 +142,25 @@ fn log_access_keys() {
     enable_access_keys!(dlg);
     let (refreshed, on_refresh) = counter();
     let (stats, on_stats) = counter();
+    let all = Rc::new(Cell::new(-1));
     dlg.on_refresh(on_refresh);
     dlg.on_statistics(on_stats);
+    {
+        let all = all.clone();
+        dlg.on_all_branches_toggled(move |s| all.set(s));
+    }
     dlg.show().unwrap();
     alt(dlg.window(), "w");
     assert!(dlg.get_whole_project());
+    assert_eq!(refreshed.get(), 1);
     alt(dlg.window(), "a");
-    assert!(dlg.get_all_branches());
-    assert_eq!(refreshed.get(), 2);
+    assert_eq!(dlg.get_all_branches_state(), 1);
+    assert_eq!(all.get(), 1);
+    // While following renames the box is disabled, and Alt+A does nothing.
+    dlg.set_follow_renames(true);
+    alt(dlg.window(), "a");
+    assert_eq!(dlg.get_all_branches_state(), 1);
+    dlg.set_follow_renames(false);
     alt(dlg.window(), "t");
     assert_eq!(stats.get(), 1);
     // "Show &Whole Project" is disabled when the log is for the whole project anyway.

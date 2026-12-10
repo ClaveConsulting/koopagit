@@ -14,9 +14,9 @@ use koopagit_core::diff;
 use koopagit_core::diffload::{FileDiff, file_diff, line_stats};
 use koopagit_core::extras::ChangedFile;
 use koopagit_core::git_cli::Git;
-use koopagit_core::history::{self, FilterFields, GraphRow, LogFilter, LogLimit};
+use koopagit_core::history::{self, FilterFields, GraphRow, LogFilter, LogLimit, ShowFilter};
 use koopagit_core::launcher::Invocation;
-use koopagit_core::log::{LogEntry, LogOptions, RefKind, Signature};
+use koopagit_core::log::{LogEntry, LogOptions, LogOrder, RefKind, Signature};
 use koopagit_core::settings::{keys, workdir_key};
 use koopagit_core::state::RepoState;
 use koopagit_core::status::{StatusEntry, StatusOptions};
@@ -1102,13 +1102,70 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
 /// The Log for `workdir`, ready to show, for tests that drive it without `run`.
 #[doc(hidden)]
 pub fn open_for_test(workdir: PathBuf) -> DialogResult<LogDialog> {
+    open_for_test_with(
+        workdir,
+        Vec::new(),
+        Invocation::new("log"),
+        koopagit_core::settings::Settings::default(),
+    )
+}
+
+/// [`open_for_test`] for `paths`, with the command line `invocation` and
+/// `settings` (saved to their file, if they have one).
+#[doc(hidden)]
+pub fn open_for_test_with(
+    workdir: PathBuf,
+    paths: Vec<PathBuf>,
+    invocation: Invocation,
+    settings: koopagit_core::settings::Settings,
+) -> DialogResult<LogDialog> {
     let mut ctx = Context {
         repo: Repo::discover(&workdir)?,
-        settings: koopagit_core::settings::Settings::default(),
-        invocation: Invocation::new("log"),
-        paths: Vec::new(),
+        settings,
+        invocation,
+        paths,
     };
     Ok(build(&mut ctx)?.0)
+}
+
+/// The "All Branches" box for ref mode `mode`: 1 checked (all branches), 2
+/// the middle state (local branches, basic refs), 0 unchecked.
+fn all_branches_state(mode: &RefMode) -> i32 {
+    match mode {
+        RefMode::All => 1,
+        RefMode::LocalBranches | RefMode::BasicRefs => 2,
+        _ => 0,
+    }
+}
+
+/// `LogDialog\AllBranch\<repo>`: 0 none, 1 all branches, 2 local branches,
+/// 3 basic refs.
+fn all_branch_setting(mode: &RefMode) -> u32 {
+    match mode {
+        RefMode::All => 1,
+        RefMode::LocalBranches => 2,
+        RefMode::BasicRefs => 3,
+        _ => 0,
+    }
+}
+
+/// The Walk Behavior list filter the controls choose.
+fn show_filter_of(value: i32) -> ShowFilter {
+    match value {
+        1 => ShowFilter::Compressed,
+        2 => ShowFilter::Labeled,
+        _ => ShowFilter::All,
+    }
+}
+
+/// The View ▸ Labels toggles the controls show.
+fn labels_of(d: &LogDialog) -> LabelFilter {
+    LabelFilter {
+        tags: d.get_show_tags(),
+        local: d.get_show_local_branches(),
+        remote: d.get_show_remote_branches(),
+        other: d.get_show_other_refs(),
+    }
 }
 
 fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
@@ -1142,7 +1199,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         (false, 3) => RefMode::BasicRefs,
         _ => RefMode::Head,
     };
-    dlg.set_all_branches(mode == RefMode::All);
+    dlg.set_all_branches_state(all_branches_state(&mode));
+    // `LogOrderBy`: 1 topo (the default), 2 date, 3 author date, else none.
+    let order = LogOrder::from_setting(settings.dword("LogOrderBy", 1));
 
     let now = crate::format::now();
     let limit = match inv.get("limit") {
@@ -1198,6 +1257,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         ([_], [p]) if p.is_file() => Some(p.clone()),
         _ => None,
     };
+    dlg.set_follow_enabled(file_log.is_some());
     let setup = Setup {
         workdir: workdir.clone(),
         rel: rel.clone(),
@@ -1664,12 +1724,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let show_selection = show_selection.clone();
         Rc::new(move |load, visible, filtering, error| {
             let Some(d) = weak.upgrade() else { return };
-            let labels = LabelFilter {
-                tags: d.get_show_tags(),
-                local: d.get_show_local_branches(),
-                remote: d.get_show_remote_branches(),
-                other: d.get_show_other_refs(),
-            };
+            let labels = labels_of(&d);
             let mut st = state.borrow_mut();
             if let Some(p) = st.pending.take_if(|p| p.load == load) {
                 st.entries = p.entries;
@@ -1684,13 +1739,15 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 return;
             }
             // Without filter text every entry is visible, so the loaded
-            // graph fits; a filtered list draws no graph.
+            // graph fits; a filtered list draws no graph. "Follow renames"
+            // hides the Graph column, as upstream's `Refresh` does.
+            let follow = d.get_follow_renames();
             let graph: &[GraphRow] = if filtering { &[] } else { &st.graph };
-            d.set_graph_width(graph_width(graph));
+            d.set_graph_width(if follow { 0.0 } else { graph_width(graph) });
             rows_model
                 .row_height
                 .set(d.global::<crate::Theme>().get_row_height());
-            st.draw_graph = !filtering;
+            st.draw_graph = !filtering && !follow;
             st.labels = labels;
             st.visible = visible;
             st.sel = Selection::default();
@@ -1865,15 +1922,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         let setup = setup.clone();
         Rc::new(move || {
             let Some(d) = weak.upgrade() else { return };
-            let mode = {
-                let mut st = state.borrow_mut();
-                if d.get_all_branches() {
-                    st.mode = RefMode::All;
-                } else if st.mode == RefMode::All {
-                    st.mode = RefMode::Head;
-                }
-                st.mode.clone()
-            };
+            let mode = state.borrow().mode.clone();
             let (since, until) =
                 logtools::date_range(d.get_date_from().as_str(), d.get_date_to().as_str());
             let range = match &mode {
@@ -1881,10 +1930,16 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 RefMode::Head => setup.range.clone(),
                 _ => None,
             };
+            // `--follow` needs the file's path: not with "Show Whole Project".
+            let follow =
+                d.get_follow_renames() && setup.file_log.is_some() && !d.get_whole_project();
             let options = LogOptions {
                 all_branches: mode == RefMode::All,
                 first_parent: d.get_first_parent(),
                 no_merges: d.get_no_merges(),
+                follow,
+                full_history: d.get_full_history(),
+                order,
                 paths: if d.get_whole_project() {
                     Vec::new()
                 } else {
@@ -1898,7 +1953,6 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 since,
                 until,
                 revs: mode.revs(),
-                ..Default::default()
             };
             let with_wc = setup.include_wc
                 && matches!(mode, RefMode::Head | RefMode::All)
@@ -1910,6 +1964,8 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 workdir: setup.workdir.clone(),
                 options,
                 with_wc,
+                show_filter: show_filter_of(d.get_show_filter()),
+                labels: labels_of(&d),
             });
         })
     };
@@ -1993,19 +2049,21 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
         });
     }
     {
-        // Labels only change which ref chips a row shows.
+        // Labels change which ref chips a row shows; with Compressed Graph
+        // or labeled commits only they also choose the rows
+        // (`HandleShowLabels`), so the history reloads.
         let rows_model = rows_model.clone();
         let show_selection = show_selection.clone();
         let state = state.clone();
+        let reload = reload.clone();
         let weak = dlg.as_weak();
         dlg.on_labels_changed(move || {
             let Some(d) = weak.upgrade() else { return };
-            state.borrow_mut().labels = LabelFilter {
-                tags: d.get_show_tags(),
-                local: d.get_show_local_branches(),
-                remote: d.get_show_remote_branches(),
-                other: d.get_show_other_refs(),
-            };
+            state.borrow_mut().labels = labels_of(&d);
+            if show_filter_of(d.get_show_filter()) != ShowFilter::All {
+                reload();
+                return;
+            }
             rows_model.reset();
             show_selection();
         });
@@ -2204,7 +2262,10 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
     {
         let ref_history = ref_history.clone();
         let workdir = workdir.clone();
+        let weak = dlg.as_weak();
         dlg.on_ref_menu(move || {
+            // `--follow` does not work with all branches (LogDlg.cpp:1386).
+            let all_ok = !weak.upgrade().is_some_and(|d| d.get_follow_renames());
             ref_menu_cache.get(0, || {
                 let fetch_head = Git::new(&workdir)
                     .output(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
@@ -2223,9 +2284,9 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                     true,
                 );
                 m.raw(3, "FETCH_HEAD", fetch_head);
-                m.raw(4, "All", true);
-                m.raw(5, "All basic refs", true);
-                m.raw(6, "All local branches", true);
+                m.raw(4, "All", all_ok);
+                m.raw(5, "All basic refs", all_ok);
+                m.raw(6, "All local branches", all_ok);
                 m.sep();
                 for (k, h) in ref_history.borrow().iter().enumerate() {
                     let label = if h.chars().count() > 150 {
@@ -2260,11 +2321,73 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                 .ok()
                 .and_then(|r| r.current_branch().ok().flatten());
             d.set_ref_label(mode.label(branch.as_deref()).into());
-            d.set_all_branches(mode == RefMode::All);
+            d.set_all_branches_state(all_branches_state(&mode));
             state.borrow_mut().mode = mode;
             reload();
         })
     };
+    // Leaves the all-branch modes for HEAD (or the command line's range),
+    // showing it in the ref label as the Log started.
+    let show_head: Rc<dyn Fn(&LogDialog)> = {
+        let state = state.clone();
+        let workdir = workdir.clone();
+        let range = range.clone().filter(|_| explicit_range);
+        Rc::new(move |d| {
+            let label = match &range {
+                Some(r) => r.clone(),
+                None => {
+                    let branch = Repo::discover_including_bare(&workdir)
+                        .ok()
+                        .and_then(|r| r.current_branch().ok().flatten());
+                    RefMode::Head.label(branch.as_deref())
+                }
+            };
+            d.set_ref_label(label.into());
+            d.set_all_branches_state(0);
+            state.borrow_mut().mode = RefMode::Head;
+        })
+    };
+    // OnBnClickedFollowRenames: following leaves every all-branch mode.
+    {
+        let state = state.clone();
+        let reload = reload.clone();
+        let show_head = show_head.clone();
+        let weak = dlg.as_weak();
+        dlg.on_follow_renames_toggled(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let all = matches!(
+                state.borrow().mode,
+                RefMode::All | RefMode::LocalBranches | RefMode::BasicRefs
+            );
+            if d.get_follow_renames() && all {
+                show_head(&d);
+            }
+            reload();
+        });
+    }
+    // OnBnClickedAllBranch: the box's new state picks the mode, which is
+    // saved at once so Logs opened afterwards start the same way.
+    {
+        let state = state.clone();
+        let reload = reload.clone();
+        let weak = dlg.as_weak();
+        let settings = RefCell::new(settings.clone());
+        let all_key = all_key.clone();
+        dlg.on_all_branches_toggled(move |checked| {
+            let Some(d) = weak.upgrade() else { return };
+            if checked == 1 {
+                d.set_ref_label(RefMode::All.label(None).into());
+                state.borrow_mut().mode = RefMode::All;
+            } else {
+                show_head(&d);
+            }
+            let mut s = settings.borrow_mut();
+            s.set(&all_key, all_branch_setting(&state.borrow().mode));
+            let _ = s.save();
+            drop(s);
+            reload();
+        });
+    }
     // OnBnClickedBrowseRef (LogDlg.cpp:3271): pick a ref, starting at the
     // shown range, and show its log.
     let browse_refs: Rc<dyn Fn()> = {
@@ -2558,15 +2681,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
             settings.set_bool(&whole_key, dlg.get_whole_project());
         }
         let mode = state.borrow().mode.clone();
-        settings.set(
-            &all_key,
-            match mode {
-                RefMode::All => 1u32,
-                RefMode::LocalBranches => 2,
-                RefMode::BasicRefs => 3,
-                _ => 0,
-            },
-        );
+        settings.set(&all_key, all_branch_setting(&mode));
         settings.set_bool(&labels_key("ShowTags"), dlg.get_show_tags());
         settings.set_bool(
             &labels_key("ShowLocalBranches"),
@@ -2741,6 +2856,10 @@ struct HistoryReq {
     workdir: PathBuf,
     options: LogOptions,
     with_wc: bool,
+    /// Compressed Graph or labeled commits only.
+    show_filter: ShowFilter,
+    /// The ref labels shown (View ▸ Labels), which the show filter keeps.
+    labels: LabelFilter,
 }
 
 /// A finished history load.
@@ -2754,8 +2873,8 @@ enum HistoryMsg {
     Failed(String),
 }
 
-/// Reads history for `req` on the worker thread, with the working-tree row
-/// and the graph over every entry.
+/// Reads history for `req` on the worker thread, with the working-tree row,
+/// the Walk Behavior list filter, and the graph over the kept entries.
 fn load_history(
     req: HistoryReq,
     cancelled: &dyn Fn() -> bool,
@@ -2770,10 +2889,16 @@ fn load_history(
     {
         entries.insert(0, wc_entry(h, &name, &email));
     }
+    let labels = req.labels;
+    let (entries, graph_parents) =
+        history::show_filter(entries, req.show_filter, head.as_deref(), &|k| {
+            labels.shows(k)
+        });
     let graph = history::graph(
         entries
             .iter()
-            .map(|e| (e.id.as_str(), e.parents.as_slice())),
+            .zip(&graph_parents)
+            .map(|(e, p)| (e.id.as_str(), p.as_slice())),
     );
     Ok(HistoryMsg::Loaded {
         entries,

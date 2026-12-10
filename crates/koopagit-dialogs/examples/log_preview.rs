@@ -131,7 +131,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ])));
     d.set_current_row(3);
     d.set_ref_label("<All Branches>".into());
-    d.set_all_branches(true);
+    d.set_all_branches_state(1);
     d.set_date_from("2026-01-01".into());
     d.set_date_to("2026-12-31".into());
     d.set_jump_types(ModelRc::new(VecModel::from(vec![SharedString::from(

@@ -107,6 +107,7 @@ platform forces a change.
 | Ctrl+Up/Down in the Log | Ctrl+Up/Down move the focus in the lists. | In the commit list and the file list they jump to the previous/next change in the diff column. | Stepping through changes without leaving the list. |
 | Delete remote tags | Lists the remote's tags with `ls-remote` before the dialog can be used. | Lists them on a background thread. The status line shows "Loading..." until they arrive, and F5 lists them again the same way. | A slow or unreachable remote would freeze the window, which Slint cannot repaint while it waits. |
 | Repository Browser revert | One `git checkout <rev> -- <path>` per selected item. | One `git checkout` for all selected items, with the paths on standard input. When a path does not exist in the revision, no item is reverted. | One process instead of hundreds, and no command-line length limit on Windows. |
+| Compressed Graph roll-up | The commit menu offers "Toggle roll-up" while Compressed Graph is on, to show or hide the commits between two kept ones. | No such entry: hidden commits stay hidden until the option is turned off. | Roll-up is not implemented in KoopaGit (as the RefLog row records). |
 
 ## Reflog, refs, rebase and viewer menus
 
@@ -152,7 +153,7 @@ platform forces a change.
 |---|---|---|---|
 | Ref label under the cursor | Several log-menu entries (Switch to, Push, Delete, Create branch, Copy tag/branch names) target the ref label the mouse is on. | Entries use all of the commit's refs (submenus where upstream has them); the hovered label is not detected. | Slint reports no hit position for labels inside a row when the menu opens. |
 | Combine to one commit | Any `HEAD~a`..`HEAD~b` range; opens the Commit dialog in amend mode, then cherry-picks the newer commits back. | Only ranges that end at HEAD; commits directly with the concatenated messages (oldest first) after a confirmation; amend afterwards to edit the message. `SquashDate` is ignored. | Reduced first implementation. |
-| Collapse / Expand revisions | Toggles roll-up of merge-point-filtered rows. | Not offered (the merge-point filter does not exist yet). | Not implemented. |
+| Collapse / Expand revisions | Toggles roll-up of merge-point-filtered rows. | Not offered: rows that Compressed Graph hides stay hidden until it is turned off. | Not implemented. |
 | Show branches this commit is on | Modeless "Commit is on refs" dialog inside the Log process. | The same dialog via `/command:commitisonrefs /rev:<sha>` in its own process. | KoopaGit opens dialogs from the Log as separate launcher commands (the RefLog does the same). |
 | Bisect start | Opens the Bisect start dialog with good/bad prefilled. | Runs `git bisect start <newer> <older>` directly. | No bisect dialog yet. |
 | Edit Notes | Notes dialog. | Multi-line notes window; empty text removes the note (`git notes remove`). | Same behaviour, different window. |
