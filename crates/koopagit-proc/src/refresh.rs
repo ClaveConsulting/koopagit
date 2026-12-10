@@ -56,9 +56,32 @@ pub fn refresh_root(
         return None;
     }
     match (workdir, command) {
-        (Some(workdir), _) => Some(workdir.to_path_buf()),
+        (Some(workdir), _) => Some(shell_path(workdir)),
         (None, "repocreate") => Some(first_path.map_or_else(|| cwd.to_path_buf(), |p| cwd.join(p))),
         (None, _) => None,
+    }
+}
+
+/// `path` as the file managers name it. The working tree is canonical, which on
+/// Windows starts with `\\?\`: Explorer does not take that form, and the command's
+/// paths, which lack it, would not count as inside the root.
+fn shell_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        match path.to_str() {
+            Some(s) => PathBuf::from(without_verbatim(s)),
+            None => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// `s` without a `\\?\` prefix; `\\?\UNC\` becomes `\\` (as `git_cli::path_arg`).
+fn without_verbatim(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s).to_owned()
     }
 }
 
@@ -178,6 +201,28 @@ mod tests {
         assert_eq!(
             refresh_root("importpatch", None, Some(&p("/x.patch")), &p("/cwd")),
             None
+        );
+    }
+
+    #[test]
+    fn verbatim_prefix_is_dropped() {
+        assert_eq!(without_verbatim(r"\\?\C:\repo"), r"C:\repo");
+        assert_eq!(
+            without_verbatim(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(without_verbatim(r"C:\repo"), r"C:\repo");
+        assert_eq!(without_verbatim("/r/repo"), "/r/repo");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_windows_working_tree_holds_the_command_paths() {
+        let root = refresh_root("commit", Some(&p(r"\\?\C:\repo")), None, &p(r"C:\")).unwrap();
+        assert_eq!(root, p(r"C:\repo"));
+        assert_eq!(
+            explorer_items(&root, &[p(r"C:\repo\a.txt")]),
+            vec![p(r"C:\repo"), p(r"C:\repo\a.txt")]
         );
     }
 
