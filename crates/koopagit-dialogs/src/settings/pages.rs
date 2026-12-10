@@ -828,6 +828,7 @@ fn diff_viewer() -> Vec<Opt> {
         group("Font"),
         text("Font:", r"TortoiseGitMerge\LogFontName", "Cascadia Code"),
         number("Font size:", r"TortoiseGitMerge\LogFontSize", "13"),
+        number("Tab size:", r"TortoiseGitMerge\TabSize", "4"),
     ]);
     v
 }
@@ -1374,6 +1375,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn diff_viewer_page_has_the_tab_size() {
+        let opts = diff_viewer();
+        let at = opts
+            .iter()
+            .position(|o| o.store == Store::Reg(r"TortoiseGitMerge\TabSize", "4"))
+            .expect("TortoiseGitMerge\\TabSize on the Diff Viewer page");
+        assert_eq!(opts[at].label, "Tab size:");
+        assert_eq!(opts[at].kind, Kind::Number);
+        assert_eq!(opts[at - 1].label, "Font size:");
     }
 
     #[test]

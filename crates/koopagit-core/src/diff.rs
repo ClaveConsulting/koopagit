@@ -16,12 +16,25 @@ pub enum Whitespace {
     IgnoreAll,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffOptions {
     pub whitespace: Whitespace,
     pub ignore_case: bool,
     /// Treat `\r\n` and `\n` line endings as equal.
     pub ignore_eol: bool,
+    /// Columns per tab stop of the display lines.
+    pub tab_size: usize,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        DiffOptions {
+            whitespace: Whitespace::default(),
+            ignore_case: false,
+            ignore_eol: false,
+            tab_size: DEFAULT_TAB_SIZE,
+        }
+    }
 }
 
 /// One step of an edit script: indices into the left (`a`) and right (`b`) lines.
@@ -127,18 +140,26 @@ pub fn diff_lines(a: &[&str], b: &[&str], o: &DiffOptions) -> Vec<Edit> {
     edits
 }
 
-/// Width of a tab stop in the viewers' display columns.
-pub const TAB_WIDTH: usize = 4;
+/// Width of a tab stop in the viewers' display columns when no setting
+/// says otherwise.
+pub const DEFAULT_TAB_SIZE: usize = 4;
 
-/// A line as the viewers show it: no `\r`, tabs expanded to 4-column stops.
-pub fn display_line(line: &str) -> String {
+/// The columns a tab at display column `col` takes with `tab`-column stops
+/// (a `tab` of 0 counts as 1).
+pub fn tab_cols(col: usize, tab: usize) -> usize {
+    let tab = tab.max(1);
+    tab - col % tab
+}
+
+/// A line as the viewers show it: no `\r`, tabs expanded to `tab`-column stops.
+pub fn display_line(line: &str, tab: usize) -> String {
     let mut out = String::with_capacity(line.len());
     let mut col = 0;
     for c in line.chars() {
         match c {
             '\r' => {}
             '\t' => {
-                let n = TAB_WIDTH - col % TAB_WIDTH;
+                let n = tab_cols(col, tab);
                 out.extend(std::iter::repeat_n(' ', n));
                 col += n;
             }
@@ -158,30 +179,22 @@ pub fn raw_line(line: &str) -> String {
     line.chars().filter(|&c| c != '\r').collect()
 }
 
-/// The display column where char `ch` of `raw` starts. `ch` is clamped to the
-/// char count; the end gives the line's display width.
-pub fn display_col(raw: &str, ch: usize) -> usize {
+/// The display column where char `ch` of `raw` starts, with `tab`-column
+/// stops. `ch` is clamped to the char count; the end gives the line's
+/// display width.
+pub fn display_col(raw: &str, ch: usize, tab: usize) -> usize {
     raw.chars().take(ch).fold(0, |col, c| {
-        col + if c == '\t' {
-            TAB_WIDTH - col % TAB_WIDTH
-        } else {
-            1
-        }
+        col + if c == '\t' { tab_cols(col, tab) } else { 1 }
     })
 }
 
 /// The char boundary of `raw` whose display column is nearest to `col`; a tie
 /// goes to the earlier boundary. Past the end it gives the char count.
-pub fn char_at_col(raw: &str, col: usize) -> usize {
+pub fn char_at_col(raw: &str, col: usize, tab: usize) -> usize {
     let mut at = 0;
     let mut ch = 0;
     for c in raw.chars() {
-        let next = at
-            + if c == '\t' {
-                TAB_WIDTH - at % TAB_WIDTH
-            } else {
-                1
-            };
+        let next = at + if c == '\t' { tab_cols(at, tab) } else { 1 };
         if next > col {
             return if col - at <= next - col { ch } else { ch + 1 };
         }
@@ -597,18 +610,23 @@ mod tests {
         // '\t' cols 0..4, 'æ' 4, 'b' 5, '\t' 6..8, 'c' 8, end 9
         let raw = "\tæb\tc";
         assert_eq!(
-            (0..=6).map(|ch| display_col(raw, ch)).collect::<Vec<_>>(),
+            (0..=6)
+                .map(|ch| display_col(raw, ch, 4))
+                .collect::<Vec<_>>(),
             [0, 4, 5, 6, 8, 9, 9]
         );
-        assert_eq!(char_at_col(raw, 0), 0);
-        assert_eq!(char_at_col(raw, 1), 0);
-        assert_eq!(char_at_col(raw, 3), 1);
-        assert_eq!(char_at_col(raw, 5), 2);
-        assert_eq!(char_at_col(raw, 50), 5);
-        assert_eq!(display_line(&raw_line("a\tb\r")), display_line("a\tb\r"));
+        assert_eq!(char_at_col(raw, 0, 4), 0);
+        assert_eq!(char_at_col(raw, 1, 4), 0);
+        assert_eq!(char_at_col(raw, 3, 4), 1);
+        assert_eq!(char_at_col(raw, 5, 4), 2);
+        assert_eq!(char_at_col(raw, 50, 4), 5);
+        assert_eq!(
+            display_line(&raw_line("a\tb\r"), 4),
+            display_line("a\tb\r", 4)
+        );
         // A stray mid-line `\r` goes too, as the pane does not show it.
         assert_eq!(raw_line("a\rb\r"), "ab");
-        assert_eq!(display_line("a\rb"), "ab");
+        assert_eq!(display_line("a\rb", 4), "ab");
     }
 
     fn apply(a: &[&str], b: &[&str], edits: &[Edit]) -> Vec<String> {
@@ -695,6 +713,7 @@ mod tests {
             whitespace: Whitespace::IgnoreChanges,
             ignore_case: true,
             ignore_eol: true,
+            tab_size: DEFAULT_TAB_SIZE,
         };
         assert!(
             diff_lines(&a, &b, &loose)
@@ -735,9 +754,36 @@ mod tests {
     }
 
     #[test]
+    fn tab_sizes_two_and_eight() {
+        // tab 2: '\t' 0..2, 'a' 2, '\t' 3..4, 'b' 4, end 5
+        let raw = "\ta\tb";
+        assert_eq!(display_line(raw, 2), "  a b");
+        assert_eq!(
+            (0..=4)
+                .map(|ch| display_col(raw, ch, 2))
+                .collect::<Vec<_>>(),
+            [0, 2, 3, 4, 5]
+        );
+        assert_eq!(char_at_col(raw, 1, 2), 0);
+        assert_eq!(char_at_col(raw, 3, 2), 2);
+        // tab 8: '\t' 0..8, 'a' 8, '\t' 9..16, 'b' 16, end 17
+        assert_eq!(display_line(raw, 8), "        a       b");
+        assert_eq!(
+            (0..=4)
+                .map(|ch| display_col(raw, ch, 8))
+                .collect::<Vec<_>>(),
+            [0, 8, 9, 16, 17]
+        );
+        assert_eq!(char_at_col(raw, 4, 8), 0);
+        assert_eq!(char_at_col(raw, 5, 8), 1);
+        assert_eq!(char_at_col(raw, 13, 8), 3);
+        assert_eq!(char_at_col(raw, 12, 8), 2);
+    }
+
+    #[test]
     fn display_line_expands_tabs_and_drops_cr() {
-        assert_eq!(display_line("\tfoo\r"), "    foo");
-        assert_eq!(display_line("ab\tc"), "ab  c");
+        assert_eq!(display_line("\tfoo\r", 4), "    foo");
+        assert_eq!(display_line("ab\tc", 4), "ab  c");
     }
 
     #[test]

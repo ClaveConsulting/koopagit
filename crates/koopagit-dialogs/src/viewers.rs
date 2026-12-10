@@ -68,14 +68,16 @@ fn read_file(p: &Path) -> TextFile {
     TextFile::load(&std::fs::read(p).unwrap_or_default())
 }
 
-/// Expands tabs to 4 columns for display.
-fn display(line: &str) -> String {
-    koopagit_core::diff::display_line(line)
+/// Expands tabs to `tab` columns for display.
+fn display(line: &str, tab: usize) -> String {
+    koopagit_core::diff::display_line(line, tab)
 }
 
-/// The diff options chosen in the viewer's toolbar.
+/// The diff options chosen in the viewer's toolbar, with the pane's tab size
+/// (`TortoiseGitMerge\TabSize`).
 fn diff_options(d: &DiffViewer) -> DiffOptions {
     DiffOptions {
+        tab_size: crate::diffpane::pane_tab_size(d),
         whitespace: match d.get_whitespace() {
             1 => Whitespace::IgnoreChanges,
             2 => Whitespace::IgnoreAll,
@@ -159,8 +161,8 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
         let a: Vec<&str> = left.iter().map(String::as_str).collect();
         let b: Vec<&str> = right.iter().map(String::as_str).collect();
         let rows = diff::align(&diff::diff_lines(&a, &b, opts), &a, &b);
-        let dl: Vec<String> = a.iter().map(|l| display(l)).collect();
-        let dr: Vec<String> = b.iter().map(|l| display(l)).collect();
+        let dl: Vec<String> = a.iter().map(|l| display(l, opts.tab_size)).collect();
+        let dr: Vec<String> = b.iter().map(|l| display(l, opts.tab_size)).collect();
         (rows, dl, dr)
     };
     // `diff::raw_line`, in place.
@@ -174,7 +176,8 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
     let raw_right = raw(right);
     FileDiff {
         segments: diff::row_segments(&rows, &dl, &dr),
-        long_lines: LongLines::build(&raw_left, &raw_right, &dl, &dr),
+        long_lines: LongLines::build(&raw_left, &raw_right, &dl, &dr, opts.tab_size),
+        tab_size: opts.tab_size,
         raw_left,
         raw_right,
         left: dl,
@@ -987,8 +990,8 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
     for s in segments {
         match s {
             Segment::Common(lines) => rows.extend(lines.iter().map(|l| ConflictRow {
-                ltext: display(&l.text).into(),
-                rtext: display(&l.text).into(),
+                ltext: display(&l.text, diff::DEFAULT_TAB_SIZE).into(),
+                rtext: display(&l.text, diff::DEFAULT_TAB_SIZE).into(),
                 kind: 0,
                 block: -1,
                 resolved: false,
@@ -1032,7 +1035,11 @@ fn block_rows(k: usize, c: &Conflict, choice: Choice) -> Vec<ConflictRow> {
         .into(),
     }];
     for i in 0..c.ours.len().max(c.theirs.len()) {
-        let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
+        let t = |v: &Vec<Line>| {
+            v.get(i)
+                .map(|l| display(&l.text, diff::DEFAULT_TAB_SIZE))
+                .unwrap_or_default()
+        };
         rows.push(ConflictRow {
             ltext: t(&c.theirs).into(),
             rtext: t(&c.ours).into(),
@@ -1703,18 +1710,21 @@ pub fn udiff_kind(line: &str) -> i32 {
 /// Shows a unified diff (TortoiseGitUDiff).
 pub fn run_udiff(title: &str, text: &str) -> DialogResult {
     let dlg = UDiffViewer::new()?;
-    set_style(
+    let settings = Settings::load_default();
+    set_style_from(
         &dlg,
+        &settings,
         "UDiffFontName",
         "UDiffFontSize",
         "Cascadia Code",
         13.0,
     );
+    let tab = crate::diffpane::tab_setting(&settings, "UDiffTabSize");
     dlg.set_dialog_title(format!("{title} - KoopaGitUDiff").into());
     let lines: Vec<UDiffLine> = text
         .lines()
         .map(|l| UDiffLine {
-            text: display(l).into(),
+            text: display(l, tab).into(),
             kind: udiff_kind(l),
         })
         .collect();
@@ -1747,7 +1757,8 @@ pub fn run_udiff(title: &str, text: &str) -> DialogResult {
 // ---------------------------------------------------------------------------
 // Blame
 
-pub fn blame_rows(blame: &Blame) -> Vec<BlameRow> {
+/// The rows of a blame, tabs expanded to `tab` columns.
+pub fn blame_rows(blame: &Blame, tab: usize) -> Vec<BlameRow> {
     let mut rows = Vec::with_capacity(blame.lines.len());
     let mut shade = false;
     let mut prev: Option<&str> = None;
@@ -1766,7 +1777,7 @@ pub fn blame_rows(blame: &Blame) -> Vec<BlameRow> {
                 .map(|c| crate::format::short_datetime(c.author_time, c.author_offset))
                 .unwrap_or_default()
                 .into(),
-            text: display(&l.content).into(),
+            text: display(&l.content, tab).into(),
             shade,
             first_of_group: first,
         });
@@ -1777,16 +1788,19 @@ pub fn blame_rows(blame: &Blame) -> Vec<BlameRow> {
 /// TortoiseGitBlame for a repository-relative path. Double-click opens the log
 /// at the line's commit.
 pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>) -> DialogResult {
+    let settings = Settings::load_default();
     let blame = repo.blame(
         rel,
         &BlameOptions {
             rev: rev.map(str::to_owned),
-            ..BlameOptions::from_settings(&Settings::load_default())
+            ..BlameOptions::from_settings(&settings)
         },
     )?;
+    let tab = crate::diffpane::tab_setting(&settings, "BlameTabSize");
     let dlg = BlameViewer::new()?;
-    set_style(
+    set_style_from(
         &dlg,
+        &settings,
         "BlameFontName",
         "BlameFontSize",
         "Cascadia Code",
@@ -1801,7 +1815,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
         )
         .into(),
     );
-    dlg.set_rows(ModelRc::new(VecModel::from(blame_rows(&blame))));
+    dlg.set_rows(ModelRc::new(VecModel::from(blame_rows(&blame, tab))));
     dlg.set_status_text(format!("{} line(s)", blame.lines.len()).into());
     let blame = Rc::new(blame);
     {
@@ -2462,7 +2476,7 @@ mod tests {
             a = sha('a'),
             b = sha('b')
         );
-        let rows = blame_rows(&koopagit_core::blame::parse_porcelain(&out));
+        let rows = blame_rows(&koopagit_core::blame::parse_porcelain(&out), 4);
         assert_eq!(
             rows.iter().map(|r| r.first_of_group).collect::<Vec<_>>(),
             [true, false, true]

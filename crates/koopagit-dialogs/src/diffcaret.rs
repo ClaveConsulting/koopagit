@@ -334,7 +334,9 @@ pub fn pos_at(v: &SideView, i: i32, col: i32) -> Pos {
 /// at the end of a line. On a padding row or empty line nothing is selected.
 pub fn select_word(v: &SideView, c: &mut Caret, at: Pos) {
     c.goal = None;
-    let line = v.line_at(v.list_row(at.row)).unwrap_or(Line::plain(""));
+    let line = v
+        .line_at(v.list_row(at.row))
+        .unwrap_or(Line::plain("", v.diff.tab_size));
     let len = line.len();
     if len == 0 {
         *c = Caret::at(Pos { row: at.row, ch: 0 });
@@ -441,7 +443,11 @@ pub fn selection_text(v: &SideView, c: &Caret) -> Option<String> {
     if (la, ca) == (lb, cb) {
         return None;
     }
-    let line = |i: usize| v.diff.raw_line_at(v.side, i).unwrap_or(Line::plain(""));
+    let line = |i: usize| {
+        v.diff
+            .raw_line_at(v.side, i)
+            .unwrap_or(Line::plain("", v.diff.tab_size))
+    };
     // Sliced by byte offset: no walk over the chars before the selection.
     let from = |i: usize, n: usize| {
         let l = line(i);
@@ -1038,8 +1044,8 @@ mod tests {
         };
         // Unit 5000: 'a' at 45,002 (column 60,002), tab at 45,004
         // (columns 60,004 to 60,008), 'æ' at 45,005 (column 60,008).
-        assert_eq!(display_col(&long, 45_002), 60_002);
-        assert_eq!(display_col(&long, 45_005), 60_008);
+        assert_eq!(display_col(&long, 45_002, 4), 60_002);
+        assert_eq!(display_col(&long, 45_005, 4), 60_008);
         for (from, m, to) in [
             (45_002, Move::Right, 45_003),
             (45_002, Move::Left, 45_001),
@@ -1060,7 +1066,7 @@ mod tests {
         // Up and Down between the long line and the short ones.
         let mut c = Caret::at(at(0, 2));
         move_caret(&l, &mut c, Move::Down, false);
-        assert_eq!(c.pos, at(1, char_at_col(&long, 4)));
+        assert_eq!(c.pos, at(1, char_at_col(&long, 4, 4)));
         assert_eq!(c.pos, at(1, 4));
         let mut c = Caret::at(at(1, 45_005));
         move_caret(&l, &mut c, Move::Down, false);
@@ -1071,7 +1077,7 @@ mod tests {
         assert_eq!(c.pos, at(0, 3));
         // The pointer and the drawn caret.
         assert_eq!(pos_at(&l, 1, 60_008), at(1, 45_005));
-        assert_eq!(pos_at(&l, 1, 60_005), at(1, char_at_col(&long, 60_005)));
+        assert_eq!(pos_at(&l, 1, 60_005), at(1, char_at_col(&long, 60_005, 4)));
         assert_eq!(pos_at(&l, 1, 60_005), at(1, 45_004));
         assert_eq!(pos_at(&l, 1, 60_007), at(1, 45_005));
         assert_eq!(pos_at(&l, 1, 999_999), at(1, 100_000));
@@ -1083,7 +1089,7 @@ mod tests {
                 goal: None,
             },
         );
-        let end = display_col(&long, 100_000) as i32;
+        let end = display_col(&long, 100_000, 4) as i32;
         assert_eq!(end, 2 + 12 * 11_110 + 8);
         assert_eq!((dr.row, dr.col), (1, 60_008));
         assert_eq!((dr.sel_start, dr.sel_end), ((1, 60_008), (1, end)));

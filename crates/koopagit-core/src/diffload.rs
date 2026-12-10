@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 pub use crate::compare::Content;
 use crate::compare::MAX_DIFF_LINES;
 use crate::diff::{
-    AlignedRow, DiffOptions, RowKind, Segments, align, diff_lines, difference_blocks, display_line,
-    raw_line, row_segments, split_lines,
+    AlignedRow, DEFAULT_TAB_SIZE, DiffOptions, RowKind, Segments, align, diff_lines,
+    difference_blocks, display_line, raw_line, row_segments, split_lines,
 };
 use crate::linecols::{LONG_LINE_COLS, Line, LineCols};
 
@@ -16,7 +16,7 @@ pub const TOO_LARGE_TEXT: &str = "This file is too large for the built-in diff (
 pub const SUBMODULE_TEXT: &str = "Submodule entry. Press Enter to open it.";
 
 /// One file's side-by-side diff, ready for the pane.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FileDiff {
     /// Display lines (`display_line` applied).
     pub left: Vec<String>,
@@ -35,6 +35,26 @@ pub struct FileDiff {
     /// The index of every long line, for bounded-cost caret moves and
     /// drawing.
     pub long_lines: LongLines,
+    /// The tab size the display lines were expanded with; the caret and the
+    /// selection count raw columns with it.
+    pub tab_size: usize,
+}
+
+impl Default for FileDiff {
+    fn default() -> Self {
+        FileDiff {
+            left: Vec::new(),
+            right: Vec::new(),
+            raw_left: Vec::new(),
+            raw_right: Vec::new(),
+            rows: Vec::new(),
+            segments: Vec::new(),
+            blocks: Vec::new(),
+            placeholder: None,
+            long_lines: LongLines::default(),
+            tab_size: DEFAULT_TAB_SIZE,
+        }
+    }
 }
 
 /// One indexed line of a side: its line number and the index of its raw
@@ -56,12 +76,13 @@ pub struct LongLines {
 
 impl LongLines {
     /// Indexes the long lines of both sides (`raw_*` and display `*` lines,
-    /// one per line).
+    /// one per line), with `tab`-column stops.
     pub fn build(
         raw_left: &[String],
         raw_right: &[String],
         left: &[String],
         right: &[String],
+        tab: usize,
     ) -> Self {
         let side = |raw: &[String], shown: &[String]| -> Vec<LongLine> {
             raw.iter()
@@ -70,8 +91,8 @@ impl LongLines {
                 .filter(|(_, (r, d))| r.len() > LONG_LINE_COLS || d.len() > LONG_LINE_COLS)
                 .map(|(line, (r, d))| LongLine {
                     line,
-                    raw: LineCols::new(r),
-                    display: LineCols::new(d),
+                    raw: LineCols::new(r, tab),
+                    display: LineCols::new(d, tab),
                 })
                 .collect()
         };
@@ -101,6 +122,7 @@ impl FileDiff {
         Some(Line {
             text: lines.get(idx)?,
             cols: self.long_lines.get(side, idx).map(|l| &l.raw),
+            tab: self.tab_size,
         })
     }
 
@@ -110,6 +132,7 @@ impl FileDiff {
         Some(Line {
             text: lines.get(idx)?,
             cols: self.long_lines.get(side, idx).map(|l| &l.display),
+            tab: self.tab_size,
         })
     }
 }
@@ -147,13 +170,15 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
         ..*opts
     };
     let rows = align(&diff_lines(&a, &b, &opts), &a, &b);
-    let left: Vec<String> = a.iter().map(|l| display_line(l)).collect();
-    let right: Vec<String> = b.iter().map(|l| display_line(l)).collect();
+    let tab = opts.tab_size;
+    let left: Vec<String> = a.iter().map(|l| display_line(l, tab)).collect();
+    let right: Vec<String> = b.iter().map(|l| display_line(l, tab)).collect();
     let raw_left: Vec<String> = a.iter().map(|l| raw_line(l)).collect();
     let raw_right: Vec<String> = b.iter().map(|l| raw_line(l)).collect();
     FileDiff {
         segments: row_segments(&rows, &left, &right),
-        long_lines: LongLines::build(&raw_left, &raw_right, &left, &right),
+        long_lines: LongLines::build(&raw_left, &raw_right, &left, &right, tab),
+        tab_size: tab,
         raw_left,
         raw_right,
         left,
@@ -323,6 +348,24 @@ pub fn locate(view: &[ViewRow], row: usize) -> Option<Result<usize, usize>> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn tab_size_eight_expands_tabs_to_eight_columns() {
+        let o = DiffOptions {
+            tab_size: 8,
+            ..DiffOptions::default()
+        };
+        let d = file_diff(
+            &Content::Text("\ta\n".into()),
+            &Content::Text("x\tb\n".into()),
+            &o,
+        );
+        assert_eq!(d.tab_size, 8);
+        assert_eq!(d.left, ["        a"]);
+        assert_eq!(d.right, ["x       b"]);
+        assert_eq!(d.raw_line_at(1, 0).unwrap().display_col(2), 8);
+        assert_eq!(FileDiff::default().tab_size, 4);
+    }
 
     #[test]
     fn raw_lines_keep_tabs_and_drop_cr() {

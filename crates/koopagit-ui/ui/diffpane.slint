@@ -147,6 +147,9 @@ export global DiffPane {
     // and `LogFontSize`) and the row height it gives.
     in property <string> font-family: "Cascadia Code";
     in property <length> font-size: 13px;
+    // Columns per tab stop (`TortoiseGitMerge\TabSize`); Rust reads it back
+    // into the diff options.
+    in-out property <int> tab-size: 4;
     out property <length> row-height: Math.round(font-size * 1.45 / 1px) * 1px;
     // Width of one character of the pane font; measured by DiffPaneView.
     in-out property <length> char-width: 7px;
