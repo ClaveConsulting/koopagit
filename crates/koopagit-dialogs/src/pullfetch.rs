@@ -361,6 +361,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
                 when: When::FailureWith("CONFLICT"),
                 invocation: launch("resolve"),
                 git: Vec::new(),
+                more: Vec::new(),
             },
             PostAction {
                 prepare: None,
@@ -368,6 +369,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
                 when: When::FailureWith("CONFLICT"),
                 invocation: launch("commit"),
                 git: Vec::new(),
+                more: Vec::new(),
             },
             PostAction::on_failure("Pull...", launch("pull")),
             PostAction::on_failure("Stash Save...", launch("stashsave")),

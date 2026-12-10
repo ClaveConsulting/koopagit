@@ -46,6 +46,28 @@ struct ListSpec {
     help_topic: &'static str,
 }
 
+/// The note under a file-list dialog's list, read on each load (Revert's
+/// unversioned note).
+type ListNote = Option<Rc<dyn Fn() -> String>>;
+
+/// `RevertDlg`'s note: with `UnversionedAsModified` on, an unversioned file
+/// under the selected `filters` (none: the whole tree) is pointed out.
+fn unversioned_note(
+    as_modified: bool,
+    entries: &[StatusEntry],
+    filters: &[String],
+) -> &'static str {
+    let found = as_modified
+        && entries
+            .iter()
+            .any(|e| e.action() == Action::Unversioned && under(&e.path, filters));
+    if found {
+        "Note: the folder contains unversioned items"
+    } else {
+        ""
+    }
+}
+
 /// Add (`IDD_ADD`).
 const ADD_LIST: ListSpec = ListSpec {
     title: "Add",
@@ -81,12 +103,16 @@ fn pick_files(
     ctx: &Context,
     spec: &ListSpec,
     load: Rc<dyn Fn(bool) -> Vec<Item>>,
+    note: ListNote,
 ) -> DialogResult<Option<Vec<StatusEntry>>> {
     let dlg = FileListDialog::new()?;
     dlg.set_dialog_title(ctx.window_title(spec.title).into());
     dlg.set_help_topic(spec.help_topic.into());
     dlg.set_empty_text(spec.empty.into());
     dlg.set_extra_check_text(spec.extra_check.into());
+    if let Some(note) = &note {
+        dlg.set_note_text(note().into());
+    }
     let items: Rc<RefCell<Vec<Item>>> = Rc::default();
     let numstat: Rc<RefCell<HashMap<String, (u32, u32)>>> = Rc::default();
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -251,8 +277,12 @@ fn pick_files(
         let items = items.clone();
         let sync = sync.clone();
         let weak = dlg.as_weak();
+        let note = note.clone();
         dlg.on_refresh(move || {
             let Some(d) = weak.upgrade() else { return };
+            if let Some(note) = &note {
+                d.set_note_text(note().into());
+            }
             let old: HashMap<String, bool> = items
                 .borrow()
                 .iter()
@@ -322,6 +352,7 @@ fn to_items(
             meta: Default::default(),
             checked: check(&entry),
             is_dir: ctx.repo.workdir().join(&entry.path).is_dir(),
+            parent_no: 0,
             entry,
         })
         .collect()
@@ -366,12 +397,13 @@ pub fn add(ctx: &mut Context) -> DialogResult<i32> {
                     meta: Default::default(),
                     checked: entry.action() == Action::Unversioned,
                     is_dir: repo.workdir().join(&entry.path).is_dir(),
+                    parent_no: 0,
                     entry,
                 })
                 .collect()
         });
         let spec = ADD_LIST;
-        let Some(entries) = pick_files(ctx, &spec, load)? else {
+        let Some(entries) = pick_files(ctx, &spec, load, None)? else {
             return Ok(1);
         };
         entries.into_iter().map(|e| e.path).collect()
@@ -466,18 +498,44 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
                     meta: Default::default(),
                     checked: false,
                     is_dir: repo.workdir().join(&entry.path).is_dir(),
+                    parent_no: 0,
                     entry,
                 })
                 .collect()
         })
     };
     let spec = REVERT_LIST;
-    let Some(entries) = pick_files(ctx, &spec, load)? else {
+    let note: ListNote = Some(Rc::new({
+        let workdir = ctx.repo.workdir().to_owned();
+        let filters = filters.clone();
+        let as_modified = ctx.settings.bool(
+            koopagit_core::settings::keys::UNVERSIONED_AS_MODIFIED,
+            false,
+        );
+        move || {
+            if !as_modified {
+                return String::new();
+            }
+            let entries = Repo::discover(&workdir)
+                .and_then(|r| r.status(StatusOptions::with_unversioned(), &[]))
+                .unwrap_or_default();
+            unversioned_note(as_modified, &entries, &filters).to_owned()
+        }
+    }));
+    let Some(entries) = pick_files(ctx, &spec, load, note)? else {
         return Ok(1);
     };
     if entries.is_empty() {
         return Ok(1);
     }
+    // The plan comes first: when it fails, nothing is trashed or run.
+    let plan = match fileops::revert("HEAD", &revert_targets(ctx.repo.workdir(), entries.clone())) {
+        Ok(plan) => plan,
+        Err(e) => {
+            msgbox::error("KoopaGit", &e);
+            return Ok(1);
+        }
+    };
     // `RevertWithRecycleBin`: move the files to the trash before git restores
     // them, except added files (and renamed ones unless
     // `RevertRenamedFilesWithRecycleBin`).
@@ -505,8 +563,51 @@ pub fn revert(ctx: &mut Context) -> DialogResult<i32> {
             );
         }
     }
-    let ok = run_job(ctx, "Revert", fileops::revert(&entries), vec![])?;
+    let post: Vec<PostAction> = handle_submodules(ctx.repo.workdir(), "HEAD", &plan.submodules)
+        .into_iter()
+        .collect();
+    let ok = run_job(ctx, "Revert", plan.commands, post)?;
     Ok(if ok { 0 } else { 1 })
+}
+
+/// The rows to revert with what the working tree holds now: whether the
+/// path, and the old path of a rename, is a folder.
+pub(crate) fn revert_targets(
+    workdir: &Path,
+    entries: Vec<StatusEntry>,
+) -> Vec<fileops::RevertTarget> {
+    entries
+        .into_iter()
+        .map(|entry| fileops::RevertTarget {
+            is_dir: workdir.join(&entry.path).is_dir(),
+            old_is_dir: entry
+                .old_path
+                .as_ref()
+                .is_some_and(|o| workdir.join(o).is_dir()),
+            entry,
+        })
+        .collect()
+}
+
+/// `RevertProgressCommand`'s "Handle submodules" button: one Submodule Diff
+/// from `rev` to the working tree per reverted submodule. `None` when the
+/// revert touched none.
+pub(crate) fn handle_submodules(
+    workdir: &Path,
+    rev: &str,
+    submodules: &[String],
+) -> Option<PostAction> {
+    let mut invocations = submodules.iter().map(|rel| {
+        Invocation::new("diff")
+            .with_switch("submodule")
+            .with("startrev", rev)
+            .with("endrev", crate::subdiff::ZERO_REV)
+            .with_paths([workdir.join(rel)])
+    });
+    let first = invocations.next()?;
+    let mut action = PostAction::on_success("Handle submodules", first);
+    action.more = invocations.collect();
+    Some(action)
 }
 
 // ---------------------------------------------------------------- Resolve
@@ -546,13 +647,14 @@ pub fn resolve(ctx: &mut Context) -> DialogResult<i32> {
                         meta: Default::default(),
                         checked: true,
                         is_dir: repo.workdir().join(&entry.path).is_dir(),
+                        parent_no: 0,
                         entry,
                     })
                     .collect()
             })
         };
         let spec = RESOLVE_LIST;
-        let Some(entries) = pick_files(ctx, &spec, load)? else {
+        let Some(entries) = pick_files(ctx, &spec, load, None)? else {
             return Ok(1);
         };
         entries.into_iter().map(|e| e.path).collect()
@@ -1138,6 +1240,61 @@ pub fn inaccessible(inv: &Invocation) -> DialogResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revert_notes_unversioned_items_under_the_selection() {
+        let e = |p: &str, a: Option<Action>| StatusEntry {
+            path: p.into(),
+            old_path: None,
+            staged: None,
+            unstaged: a,
+        };
+        let entries = [
+            e("src/a.rs", Some(Action::Modified)),
+            e("src/new.rs", Some(Action::Unversioned)),
+        ];
+        let note = "Note: the folder contains unversioned items";
+        assert_eq!(unversioned_note(true, &entries, &[]), note);
+        assert_eq!(unversioned_note(true, &entries, &["src".into()]), note);
+        assert_eq!(unversioned_note(true, &entries, &["docs".into()]), "");
+        assert_eq!(unversioned_note(false, &entries, &[]), "");
+        assert_eq!(unversioned_note(true, &entries[..1], &[]), "");
+    }
+
+    fn args(inv: &Invocation) -> Vec<String> {
+        inv.to_args()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn handle_submodules_opens_one_submodule_diff_each() {
+        assert!(handle_submodules(Path::new("/r"), "HEAD", &[]).is_none());
+        let zero = "0".repeat(40);
+        let a = handle_submodules(
+            Path::new("/r"),
+            "HEAD~1",
+            &["lib/a".to_owned(), "b".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(a.label, "Handle submodules");
+        assert!(matches!(a.when, When::Success));
+        // Path::join uses the platform's separator ("\\" on Windows).
+        let path = |rel: &str| format!("/path:{}", Path::new("/r").join(rel).display());
+        assert_eq!(
+            args(&a.invocation),
+            [
+                "/command:diff".to_owned(),
+                format!("/endrev:{zero}"),
+                path("lib/a"),
+                "/startrev:HEAD~1".to_owned(),
+                "/submodule".to_owned(),
+            ]
+        );
+        assert_eq!(a.more.len(), 1);
+        assert!(args(&a.more[0]).contains(&path("b")));
+    }
 
     #[test]
     fn file_lists_send_their_help_topic() {

@@ -1270,7 +1270,18 @@ impl ChangedFilesMenu {
                 );
             }
             A::LogSubmodule => {
-                spawn_launcher(&Invocation::new("log").with_paths([self.full(&first.path)]));
+                // At the commit `rev2` records; the working tree passes none.
+                let mut inv = Invocation::new("log").with_paths([self.full(&first.path)]);
+                if !rev2.is_empty()
+                    && !crate::diffcmd::is_zero_rev(&rev2)
+                    && Settings::load_default().dword("LogSubmoduleShowRevision", 1) != 0
+                {
+                    match self.repo.submodule_commit(&rev2, &first.path) {
+                        Ok(hash) => inv = inv.with("endrev", hash.clone()).with("rev", hash),
+                        Err(e) => tell(&e.to_string()),
+                    }
+                }
+                spawn_launcher(&inv);
             }
             A::SaveAs => {
                 let Some(out) =

@@ -35,6 +35,17 @@ impl Repo {
         let out = self.git().run(["lfs", "locks", "--json"])?;
         parse_lfs_locks(&out)
     }
+
+    /// The locked paths, for LFS Lock / LFS Unlock with the column hidden
+    /// (`FillLFSLocks`). A background read on each refresh: it never asks for
+    /// credentials (no askpass, and git's own prompt is off).
+    pub fn lfs_locked_paths(&self) -> Result<std::collections::HashSet<String>> {
+        let out = self
+            .git()
+            .with_askpass(None)
+            .run(["lfs", "locks", "--json"])?;
+        Ok(parse_lfs_locks(&out)?.into_keys().collect())
+    }
 }
 
 /// The message for a failed `git lfs locks`: upstream's text, a new line and

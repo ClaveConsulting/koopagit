@@ -460,6 +460,7 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
                 entry,
                 checked,
                 is_dir,
+                parent_no: 0,
             }
         })
         .collect();
@@ -1544,6 +1545,7 @@ mod tests {
             },
             checked: false,
             is_dir: false,
+            parent_no: 0,
         }
     }
 

@@ -67,6 +67,7 @@ fn load(repo: &Repo, req: &WorkingTreeRequest) -> (Vec<Item>, HashMap<String, (u
             meta: Default::default(),
             checked: false,
             is_dir: repo.workdir().join(&entry.path).is_dir(),
+            parent_no: 0,
             entry,
         })
         .collect();
@@ -81,6 +82,7 @@ fn load(repo: &Repo, req: &WorkingTreeRequest) -> (Vec<Item>, HashMap<String, (u
                     meta: Default::default(),
                     checked: false,
                     is_dir: false,
+                    parent_no: 0,
                     entry,
                 });
             }

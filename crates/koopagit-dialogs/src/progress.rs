@@ -36,6 +36,9 @@ pub struct PostAction {
     /// Builds the follow-up window's git commands on its worker thread when the
     /// button is clicked (e.g. "Add as Symlink" hashes its files then).
     pub prepare: Option<Prepare>,
+    /// Further commands the button launches after `invocation` (Revert's
+    /// "Handle submodules" opens one Submodule Diff per submodule).
+    pub more: Vec<Invocation>,
 }
 
 /// Builds git command lines from a file list; an `Err` is shown as the output.
@@ -57,6 +60,7 @@ impl PostAction {
             invocation,
             git: Vec::new(),
             prepare: None,
+            more: Vec::new(),
         }
     }
 
@@ -67,6 +71,7 @@ impl PostAction {
             invocation,
             git: Vec::new(),
             prepare: None,
+            more: Vec::new(),
         }
     }
 
@@ -78,6 +83,7 @@ impl PostAction {
             invocation: Invocation::new("about"),
             git: commands,
             prepare: None,
+            more: Vec::new(),
         }
     }
 
@@ -89,6 +95,7 @@ impl PostAction {
             invocation: Invocation::new("about"),
             git: Vec::new(),
             prepare: Some(prepare),
+            more: Vec::new(),
         }
     }
 }
@@ -389,6 +396,7 @@ fn start_inner(
                 if let Some(a) = actions.get(i as usize) {
                     if a.git.is_empty() && a.prepare.is_none() {
                         spawn_launcher(&a.invocation);
+                        a.more.iter().for_each(spawn_launcher);
                     } else {
                         let follow_up = ProgressJob {
                             title: a.label.replace('&', ""),

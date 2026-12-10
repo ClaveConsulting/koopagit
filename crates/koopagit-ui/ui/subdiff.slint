@@ -1,0 +1,190 @@
+// CSubmoduleDiffDlg (IDD_DIFFSUBMODULE, "Submodule Diff").
+import { Button, GroupBox, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { DialogKeys } from "keys.slint";
+import { KeyMenu } from "remote_widgets.slint";
+import { KoopaWindow } from "window.slint";
+import { Theme } from "theme.slint";
+
+// A read-only edit control whose colours `OnCtlColor` may set.
+component Field inherits Rectangle {
+    in property <string> text;
+    in property <bool> coloured;
+    in property <color> fill;
+    in property <color> fg;
+    horizontal-stretch: 1;
+    min-width: 120px;
+    min-height: 24px;
+    preferred-height: 24px;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    border-radius: Theme.control-radius;
+    background: root.coloured ? root.fill : Palette.control-background;
+    clip: true;
+    TextInput {
+        x: 5px;
+        width: parent.width - 10px;
+        text: root.text;
+        read-only: true;
+        single-line: true;
+        vertical-alignment: center;
+        color: root.coloured ? root.fg : Palette.control-foreground;
+    }
+}
+
+export component SubmoduleDiffDialog inherits KoopaWindow {
+    in property <string> dialog-title: "Submodule Diff - KoopaGit";
+    // `Submodule "<path>"`.
+    in property <string> path-line;
+    in property <string> from-hash;
+    in property <string> from-subject;
+    // The side could not be read: red subject with white text.
+    in property <bool> from-bad;
+    in property <bool> from-log-enabled;
+    in property <string> to-group: "To";
+    in property <string> type-text;
+    in property <bool> type-coloured;
+    in property <color> type-colour;
+    in property <string> to-hash;
+    // The working tree side has local changes: yellow hash with red text.
+    in property <bool> to-dirty;
+    in property <string> to-subject;
+    in property <bool> to-bad;
+    in property <bool> to-log-enabled;
+    in property <bool> update-visible;
+    in property <bool> diff-enabled;
+    // The "Show diff" button has upstream's two-entry drop-down.
+    in property <bool> diff-menu;
+    out property <[string]> diff-entries: ["Show diff", "Compare with working tree"];
+    in-out property <int> diff-choice: 0;
+    // Shift is held (`/alternative`, spec-keyboard "Shift while launching a diff").
+    out property <bool> shift-held;
+    callback from-log();
+    callback to-log();
+    callback update();
+    // The current entry of "Show diff" (0 the "to" hash, 1 the working tree)
+    // and whether Shift was held.
+    callback show-diff(int, bool);
+    callback refresh();
+    callback close-dialog();
+
+    title: root.dialog-title;
+    preferred-width: 560px;
+    min-width: 440px;
+
+    forward-focus: inner;
+    // The dialog has no OK button: Enter does nothing, Escape closes, and F5
+    // reads the two commits again (SubmoduleDiffDlg.cpp:207-216).
+    // Upstream's IDD_DIFFSUBMODULE has no Help button, so F1 is the only way in.
+    in-out property <string> help-topic: "HIDD_DIFFSUBMODULE";
+    keys := DialogKeys {
+        help-topic: root.help-topic;
+        ok-enabled: false;
+        cancel => { root.close-dialog(); }
+      inner := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            root.shift-held = e.text == Key.Shift || e.modifiers.shift;
+            reject
+        }
+        capture-key-released(e) => {
+            if (e.text == Key.Shift) { root.shift-held = false; }
+            reject
+        }
+        key-pressed(e) => {
+            if (e.text == Key.F5 && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) {
+                root.refresh();
+                return accept;
+            }
+            reject
+        }
+        VerticalBox {
+            Field { text: root.path-line; }
+            GroupBox {
+                title: "From";
+                GridLayout {
+                    spacing: 6px;
+                    Row {
+                        Text { text: "Revision:"; vertical-alignment: center; }
+                        Field { text: root.from-hash; }
+                        Button { text: "Show log"; enabled: root.from-log-enabled; clicked => { root.from-log(); } }
+                    }
+                    Row {
+                        Text { text: "Subject:"; vertical-alignment: center; }
+                        Field {
+                            colspan: 2;
+                            text: root.from-subject;
+                            coloured: root.from-bad;
+                            fill: #FF0000;
+                            fg: #FFFFFF;
+                        }
+                    }
+                }
+            }
+            GroupBox {
+                title: root.to-group;
+                GridLayout {
+                    spacing: 6px;
+                    Row {
+                        Text { text: "Type:"; vertical-alignment: center; }
+                        Field {
+                            text: root.type-text;
+                            coloured: root.type-coloured;
+                            fill: root.type-colour;
+                            fg: #000000;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if root.update-visible: Button { text: "Update"; clicked => { root.update(); } }
+                            HorizontalLayout {
+                                spacing: 1px;
+                                diff-btn := Button {
+                                    text: root.diff-entries[root.diff-choice];
+                                    enabled: root.diff-enabled;
+                                    clicked => { root.show-diff(root.diff-choice, root.shift-held); }
+                                }
+                                if root.diff-menu: diff-arrow := Button {
+                                    text: "▾";
+                                    width: 28px;
+                                    enabled: root.diff-enabled;
+                                    clicked => { diff-menu.show(); }
+                                }
+                            }
+                        }
+                    }
+                    Row {
+                        Text { text: "Revision:"; vertical-alignment: center; }
+                        Field {
+                            text: root.to-hash;
+                            coloured: root.to-dirty;
+                            fill: #FFFF00;
+                            fg: #FF0000;
+                        }
+                        Button { text: "Show log"; enabled: root.to-log-enabled; clicked => { root.to-log(); } }
+                    }
+                    Row {
+                        Text { text: "Subject:"; vertical-alignment: center; }
+                        Field {
+                            colspan: 2;
+                            text: root.to-subject;
+                            coloured: root.to-bad;
+                            fill: #FF0000;
+                            fg: #FFFFFF;
+                        }
+                    }
+                }
+            }
+        }
+      }
+    }
+
+    // Picking a drop-down entry makes it current and runs it (CMFCMenuButton).
+    diff-menu := KeyMenu {
+        x: diff-btn.absolute-position.x;
+        y: diff-btn.absolute-position.y + diff-btn.height;
+        item-width: 240px;
+        entries: root.diff-entries;
+        keys: ["", ""];
+        picked(i) => { root.diff-choice = i; root.show-diff(i, root.shift-held); }
+    }
+}

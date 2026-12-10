@@ -47,6 +47,297 @@ pub fn max_diff_text(count: usize) -> String {
     )
 }
 
+/// Which side of a [`CompareStep::Null`] diff is the empty file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullSide {
+    Left,
+    Right,
+}
+
+/// What Compare does for one row (`CGitStatusListCtrl::StartDiff`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompareStep {
+    /// Spawn the launcher (`/command:diff …`).
+    Launch(Invocation),
+    /// `rev:path` against an empty file on `side`.
+    Null {
+        rev: String,
+        path: String,
+        side: NullSide,
+    },
+    /// A merge-combined row: the merge tool on four versions.
+    ThreeWay { commit: String, path: String },
+}
+
+/// The list's state that [`compare_step`] needs, resolved by the caller.
+#[derive(Debug, Clone, Default)]
+pub struct CompareEnv {
+    pub workdir: PathBuf,
+    /// The revision shown; `None` = working tree.
+    pub current_version: Option<String>,
+    pub amend: bool,
+    /// The repository has a commit (`HEAD` resolves).
+    pub has_commits: bool,
+    /// `<current_version>~1` resolves.
+    pub has_parent: bool,
+}
+
+/// The revision that still holds a deleted row that is not a folder: the
+/// base of a working tree list, else the row's parent. The dispatcher asks
+/// git whether the row is a gitlink there, since a deleted submodule has no
+/// folder left to say so. `None` for other rows.
+pub fn deleted_side_rev(row: &RowInfo, env: &CompareEnv) -> Option<String> {
+    if row.is_dir || row.flags & st::DEL == 0 {
+        return None;
+    }
+    match &env.current_version {
+        None if !env.has_commits => None,
+        None => Some(if env.amend { "HEAD~1" } else { "HEAD" }.to_owned()),
+        Some(cv) => Some(fm::parent_rev(cv, row.parent_no)),
+    }
+}
+
+/// Decides what Compare runs for `row`. Runs no git.
+pub fn compare_step(row: &RowInfo, env: &CompareEnv) -> CompareStep {
+    let full = env.workdir.join(&row.path);
+    let mut inv = Invocation::new("diff").with_paths([full]);
+    if row.is_dir {
+        inv = inv.with_switch("submodule");
+    }
+    let Some(cv) = &env.current_version else {
+        let base = if env.amend { "HEAD~1" } else { "HEAD" };
+        if !row.is_dir && env.has_commits && row.flags & st::DEL != 0 {
+            return CompareStep::Null {
+                rev: base.to_owned(),
+                path: row.path.clone(),
+                side: NullSide::Right,
+            };
+        }
+        if env.amend && env.has_commits {
+            inv = inv.with("startrev", "HEAD~1");
+        }
+        return CompareStep::Launch(inv);
+    };
+    let parent = fm::parent_rev(cv, row.parent_no);
+    if !row.is_dir {
+        if row.parent_no & fm::MERGE_MASK != 0 {
+            return CompareStep::ThreeWay {
+                commit: cv.clone(),
+                path: row.path.clone(),
+            };
+        }
+        let null = |rev: &str, side| CompareStep::Null {
+            rev: rev.to_owned(),
+            path: row.path.clone(),
+            side,
+        };
+        if row.flags & st::DEL != 0 {
+            return null(&parent, NullSide::Right);
+        }
+        if row.flags & st::ADD != 0 || !env.has_parent {
+            return null(cv, NullSide::Left);
+        }
+    }
+    CompareStep::Launch(inv.with("startrev", parent).with("endrev", cv.clone()))
+}
+
+/// The git command whose output "Show changes as unified diff" appends for
+/// `row` (`CGitStatusListCtrl`'s `IDGITLC_GNUDIFF1` loop).
+pub fn unified_command(row: &RowInfo, env: &CompareEnv) -> Vec<String> {
+    let s = |v: &str| v.to_owned();
+    let mut args = match &env.current_version {
+        None => vec![
+            s("diff"),
+            s("--no-color"),
+            s("--end-of-options"),
+            s(if env.amend { "HEAD~1" } else { "HEAD" }),
+        ],
+        Some(cv) if row.parent_no & fm::MERGE_MASK != 0 => vec![
+            s("diff-tree"),
+            s("-p"),
+            s("-m"),
+            s("--no-color"),
+            s("--no-commit-id"),
+            s("-r"),
+            s("--end-of-options"),
+            cv.clone(),
+        ],
+        Some(cv) if row.flags & st::ADD != 0 && !env.has_parent => vec![
+            s("diff-tree"),
+            s("-p"),
+            s("--root"),
+            s("--no-color"),
+            s("--no-commit-id"),
+            s("-r"),
+            s("--end-of-options"),
+            cv.clone(),
+        ],
+        Some(cv) => vec![
+            s("diff"),
+            s("--no-color"),
+            s("--end-of-options"),
+            fm::parent_rev(cv, row.parent_no),
+            cv.clone(),
+        ],
+    };
+    args.extend([s("--"), row.path.clone()]);
+    args
+}
+
+/// Runs `commands` in order and joins their output. The first failure stops
+/// the loop; the text so far comes back with git's error.
+fn collect_unified(git: &Git, commands: &[Vec<String>]) -> (String, Option<String>) {
+    let mut text = String::new();
+    for c in commands {
+        match git.run(c) {
+            Ok(out) => text.push_str(&out),
+            Err(e) => return (text, Some(e.to_string())),
+        }
+    }
+    (text, None)
+}
+
+/// Whether "Show log of submodule" reads the commit `current_version`
+/// records for the row: in a commit list, for a row that is not deleted,
+/// with `LogSubmoduleShowRevision` (`setting`) on.
+pub fn wants_submodule_rev(
+    action: A,
+    row: &RowInfo,
+    current_version: Option<&str>,
+    setting: u32,
+) -> bool {
+    action == A::LogSubmodule
+        && current_version.is_some()
+        && row.flags & st::DEL == 0
+        && setting != 0
+}
+
+/// The command line of "Show log", "Show log before rename/copy" and "Show
+/// log of submodule" for `row` (`GitStatusListCtrl.cpp`). `submodule_rev` is
+/// the commit the shown revision records for a submodule. `None` when the
+/// action is not a log entry or a rename has no old path.
+pub fn log_invocation(
+    action: A,
+    row: &RowInfo,
+    env: &FileListEnv,
+    submodule_rev: Option<&str>,
+) -> Option<Invocation> {
+    let full = |rel: &str| env.workdir.join(rel);
+    let with_range = |inv: Invocation| match &env.displayed_range {
+        Some(r) => inv.with("range", r.clone()),
+        None => inv,
+    };
+    let folder = |inv: Invocation| {
+        if row.is_dir {
+            inv.with_switch("submodule")
+        } else {
+            inv
+        }
+    };
+    match action {
+        A::Log => {
+            let inv = folder(Invocation::new("log").with_paths([full(&row.path)]));
+            Some(match (&env.displayed_range, &env.current_version) {
+                (Some(_), _) => with_range(inv),
+                (None, Some(cv)) => inv.with("endrev", cv.clone()).with("rev", cv.clone()),
+                (None, None) => inv,
+            })
+        }
+        A::LogOldName => {
+            let old = row.old_path.as_deref()?;
+            Some(with_range(folder(
+                Invocation::new("log").with_paths([full(old)]),
+            )))
+        }
+        A::LogSubmodule => {
+            let inv = Invocation::new("log").with_paths([full(&row.path)]);
+            Some(match submodule_rev {
+                Some(h) => inv.with("endrev", h).with("rev", h),
+                None => inv,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Runs a [`CompareStep`] that does not start the launcher: extracts the
+/// files and opens the diff or merge tool.
+fn run_compare_step(step: CompareStep, workdir: &Path, alternative: bool) -> crate::DialogResult {
+    use crate::diffcmd::{MergeFiles, MergeNames, rev_title, start_diff, start_merge};
+    let settings = Settings::load_default();
+    match step {
+        CompareStep::Launch(inv) => {
+            let inv = if alternative {
+                inv.with_switch("alternative")
+            } else {
+                inv
+            };
+            spawn_launcher(&inv);
+        }
+        CompareStep::Null { rev, path, side } => {
+            let repo = Repo::discover(workdir)?;
+            let real = repo.extract_blob(&rev, &path)?;
+            let empty = koopagit_core::tempfiles::new_file("empty", "")?.0;
+            let (real_title, empty_title) =
+                (rev_title(&repo, &path, &rev), format!("{path}: (empty)"));
+            let ((left, left_title), (right, right_title)) = match side {
+                NullSide::Left => ((empty, empty_title), (real, real_title)),
+                NullSide::Right => ((real, real_title), (empty, empty_title)),
+            };
+            start_diff(
+                &settings,
+                &left,
+                &right,
+                &left_title,
+                &right_title,
+                alternative,
+                None,
+            );
+        }
+        CompareStep::ThreeWay { commit, path } => {
+            let repo = Repo::discover(workdir)?;
+            let merged = repo.extract_blob(&commit, &path)?;
+            let mine = repo.extract_blob(&format!("{commit}^1"), &path)?;
+            let theirs = repo.extract_blob(&format!("{commit}^2"), &path)?;
+            let merge_base = repo
+                .git()
+                .run([
+                    "merge-base",
+                    "--end-of-options",
+                    &format!("{commit}^1"),
+                    &format!("{commit}^2"),
+                ])
+                .ok()
+                .map(|o| o.trim().to_owned())
+                .filter(|b| !b.is_empty());
+            let base = match merge_base {
+                Some(b) => repo.extract_blob(&b, &path)?,
+                None => koopagit_core::tempfiles::new_file("empty", "")?.0,
+            };
+            let merged_name = rev_title(&repo, &path, &commit);
+            start_merge(
+                &settings,
+                MergeFiles {
+                    base: &base,
+                    theirs: &theirs,
+                    mine: &mine,
+                    merged: &merged,
+                },
+                MergeNames {
+                    base: "BASE",
+                    theirs: "REMOTE",
+                    mine: "LOCAL",
+                    merged: &merged_name,
+                },
+                alternative,
+                &[],
+                repo.workdir(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Copies a "Restore after commit" backup back over `dest`, touches it so the
 /// change is noticed (`CopyFile` + `CPathUtils::Touch`) and removes the backup.
 pub fn restore_backup(backup: &Path, dest: &Path) -> std::io::Result<()> {
@@ -158,6 +449,8 @@ pub struct FileListEnv {
     pub revisions: Option<(String, String)>,
     /// Window title used for progress dialogs started from the menu.
     pub title: String,
+    /// The range the Log shows (`m_sDisplayedBranch`); `None` elsewhere.
+    pub displayed_range: Option<String>,
 }
 
 impl FileListEnv {
@@ -171,6 +464,7 @@ impl FileListEnv {
             current_version: None,
             revisions: None,
             title: title.to_owned(),
+            displayed_range: None,
         }
     }
 }
@@ -364,6 +658,10 @@ pub struct FileListMenu {
     /// Called when the current row changes.
     on_current: RefCell<Option<CurrentHook>>,
     last_current: Cell<Option<usize>>,
+    /// Paths locked on the LFS server, once `git lfs locks` answered.
+    lfs_locks: RefCell<Option<std::collections::HashSet<String>>>,
+    /// Counts lock loads, so only the latest one is kept.
+    lfs_load: Cell<u64>,
     me: RefCell<Weak<FileListMenu>>,
     /// The visible columns and widths (`ColumnManager`).
     layout: RefCell<ColumnLayout>,
@@ -389,6 +687,8 @@ impl FileListMenu {
             on_toggle: RefCell::new(None),
             on_current: RefCell::new(None),
             last_current: Cell::new(None),
+            lfs_locks: RefCell::new(None),
+            lfs_load: Cell::new(0),
             me: RefCell::new(Weak::new()),
             layout: RefCell::new(ColumnLayout::new(ColumnConfig::FILE_DIFF, false)),
             sort_key: Cell::new(None),
@@ -607,6 +907,45 @@ impl FileListMenu {
         self.selection.borrow_mut().clamp(len);
         self.apply_selection();
         self.cache.invalidate();
+        self.load_lfs_locks();
+    }
+
+    /// Reads the LFS locks in the background for a working tree list whose
+    /// menu can show LFS Lock or Unlock (`FillLFSLocks`), when the LFS Lock
+    /// Owner column is hidden (the column's own load covers it otherwise).
+    /// A failure leaves the state unknown, so both entries show; no message
+    /// is shown.
+    fn load_lfs_locks(&self) {
+        let (workdir, wanted) = {
+            let env = self.env.borrow();
+            (
+                env.workdir.clone(),
+                env.current_version.is_none()
+                    && env.mask.has(PopMask::LFS_LOCK | PopMask::LFS_UNLOCK)
+                    && !self.wants_lfs(),
+            )
+        };
+        if !wanted || !Repo::discover(&workdir).is_ok_and(|r| r.state().uses_lfs) {
+            return;
+        }
+        let load = self.lfs_load.get() + 1;
+        self.lfs_load.set(load);
+        let me = self.me.borrow().clone();
+        crate::worker::background(
+            move || {
+                Repo::discover(&workdir)
+                    .and_then(|r| r.lfs_locked_paths())
+                    .ok()
+            },
+            move |locks| {
+                if let Some(m) = me.upgrade()
+                    && m.lfs_load.get() == load
+                {
+                    *m.lfs_locks.borrow_mut() = locks;
+                    m.cache.invalidate();
+                }
+            },
+        );
     }
 
     /// Changes the shown revision (Log changed-files pane); clears the selection.
@@ -615,6 +954,11 @@ impl FileListMenu {
         *self.selection.borrow_mut() = Selection::default();
         self.cache.invalidate();
         self.notify_current();
+    }
+
+    /// The range the Log loaded its history with, for the log entries' `/range:`.
+    pub fn set_displayed_range(&self, range: Option<String>) {
+        self.env.borrow_mut().displayed_range = range;
     }
 
     /// SyncDlg's two revisions for "Compare revisions".
@@ -901,18 +1245,34 @@ impl FileListMenu {
             flags,
             is_dir: item.is_dir,
             has_backup: self.backups.borrow().contains_key(&item.entry.path),
-            lfs_locked: self
-                .wants_lfs()
-                .then(|| item.meta.lfs_owner.as_ref().is_some_and(|o| !o.is_empty())),
+            // The LFS Lock Owner column when shown, else the background load.
+            lfs_locked: if self.wants_lfs() {
+                Some(item.meta.lfs_owner.as_ref().is_some_and(|o| !o.is_empty()))
+            } else {
+                self.lfs_locks
+                    .borrow()
+                    .as_ref()
+                    .map(|locks| locks.contains(&item.entry.path))
+            },
+            parent_no: item.parent_no,
         }
     }
 
-    fn list_info(&self, repo: Option<&Repo>) -> ListInfo {
+    /// The list's state; the parent title is that of the focused row's parent.
+    fn list_info(&self, repo: Option<&Repo>, parent_no: u32) -> ListInfo {
         let env = self.env.borrow();
         let state = repo.map(Repo::state).unwrap_or_default();
         let parent_title = env.current_version.as_ref().and_then(|cv| {
+            let parent = fm::parent_rev(cv, parent_no);
             let out = Git::new(&env.workdir)
-                .run(["log", "-1", "--format=%s%x00%h", &format!("{cv}^"), "--"])
+                .run([
+                    "log",
+                    "-1",
+                    "--format=%s%x00%h",
+                    "--end-of-options",
+                    &parent,
+                    "--",
+                ])
                 .ok()?;
             let (subject, short) = out.trim_end().split_once('\0')?;
             Some((subject.to_owned(), short.to_owned()))
@@ -958,7 +1318,8 @@ impl FileListMenu {
             return Vec::new();
         };
         let mask = self.env.borrow().mask;
-        fm::build(&sel, &focused, mask, &self.list_info(repo.as_ref()))
+        let info = self.list_info(repo.as_ref(), focused.parent_no);
+        fm::build(&sel, &focused, mask, &info)
     }
 
     // ------------------------------------------------------------ actions
@@ -1039,6 +1400,13 @@ impl FileListMenu {
         let env = self.env.borrow().clone();
         let base = if env.amend { "HEAD~1" } else { "HEAD" };
         let first = &items[0];
+        // The parent entries follow the row the menu was opened on.
+        let focus_parent = self
+            .selection
+            .borrow()
+            .current()
+            .and_then(|c| (self.host.items)().get(c).map(|i| i.parent_no))
+            .unwrap_or(first.parent_no);
         let first_full = fulls[0].clone();
         match action {
             A::EditConflict => {
@@ -1075,40 +1443,95 @@ impl FileListMenu {
             }
             A::Commit => spawn_launcher(&Invocation::new("commit").with_paths(fulls)),
             A::Compare => {
-                let fulls = fulls.clone();
-                self.check_multiple_diffs(fulls.len(), move |_| {
-                    for full in &fulls {
-                        let inv = Invocation::new("diff").with_paths([full.clone()]);
-                        let inv = match &env.current_version {
-                            None if env.amend => inv.with("startrev", "HEAD~1"),
-                            None => inv,
-                            Some(cv) => inv
-                                .with("startrev", format!("{cv}~1"))
-                                .with("endrev", cv.clone()),
-                        };
-                        spawn_launcher(&inv);
+                let repo = Repo::discover_including_bare(&env.workdir).ok();
+                let resolves = |rev: &str| {
+                    repo.as_ref().is_some_and(|r| {
+                        r.git()
+                            .output(["rev-parse", "--verify", "-q", "--end-of-options", rev])
+                            .is_ok_and(|o| o.success())
+                    })
+                };
+                let cenv = CompareEnv {
+                    workdir: env.workdir.clone(),
+                    current_version: env.current_version.clone(),
+                    amend: env.amend,
+                    has_commits: resolves("HEAD"),
+                    has_parent: env
+                        .current_version
+                        .as_ref()
+                        .is_some_and(|cv| resolves(&format!("{cv}~1"))),
+                };
+                // A deleted submodule has no folder: ask git whether the row
+                // was a gitlink, so it opens the Submodule Diff window.
+                let rows: Vec<RowInfo> = items
+                    .iter()
+                    .map(|i| {
+                        let mut row = self.row_info(repo.as_ref(), i);
+                        if let (Some(r), Some(rev)) = (&repo, deleted_side_rev(&row, &cenv)) {
+                            row.is_dir =
+                                koopagit_core::subdiff::is_gitlink(r, &row.path, Some(&rev));
+                        }
+                        row
+                    })
+                    .collect();
+                let alternative = self.shift.get();
+                self.check_multiple_diffs(rows.len(), move |_| {
+                    for row in &rows {
+                        let step = compare_step(row, &cenv);
+                        if let Err(e) = run_compare_step(step, &cenv.workdir, alternative) {
+                            tell(&e.to_string());
+                            break;
+                        }
                     }
                 });
             }
             A::GnuDiff1 => {
-                for full in &fulls {
-                    let inv = Invocation::new("diff")
-                        .with_paths([full.clone()])
-                        .with_switch("unified");
-                    let inv = match &env.current_version {
-                        None if env.amend => inv.with("startrev", "HEAD~1"),
-                        None => inv,
-                        Some(cv) => inv
-                            .with("startrev", format!("{cv}~1"))
-                            .with("endrev", cv.clone()),
-                    };
-                    spawn_launcher(&inv);
-                }
+                // One text from one git command per row, in one window.
+                let repo = Repo::discover_including_bare(&env.workdir).ok();
+                let has_parent = env.current_version.as_ref().is_some_and(|cv| {
+                    repo.as_ref().is_some_and(|r| {
+                        r.git()
+                            .output([
+                                "rev-parse",
+                                "--verify",
+                                "-q",
+                                "--end-of-options",
+                                &format!("{cv}~1"),
+                            ])
+                            .is_ok_and(|o| o.success())
+                    })
+                });
+                let cenv = CompareEnv {
+                    workdir: env.workdir.clone(),
+                    current_version: env.current_version.clone(),
+                    amend: env.amend,
+                    has_commits: true,
+                    has_parent,
+                };
+                let commands: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|i| unified_command(&self.row_info(repo.as_ref(), i), &cenv))
+                    .collect();
+                let title = env
+                    .current_version
+                    .clone()
+                    .unwrap_or_else(|| base.to_owned());
+                let workdir = env.workdir.clone();
+                crate::worker::background(
+                    move || collect_unified(&Git::new(&workdir), &commands),
+                    move |(text, error): (String, Option<String>)| {
+                        let stem: String = title.chars().take(8).collect();
+                        crate::diffcmd::show_patch(&stem, &text, Some(&title));
+                        if let Some(e) = error {
+                            tell(&e);
+                        }
+                    },
+                );
             }
             A::CompareWc | A::CompareParentWc => {
                 if let Some(cv) = &env.current_version {
                     let rev = if action == A::CompareParentWc {
-                        format!("{cv}^")
+                        fm::parent_rev(cv, focus_parent)
                     } else {
                         cv.clone()
                     };
@@ -1170,6 +1593,16 @@ impl FileListMenu {
                         )
                 });
                 let go = move |m: &FileListMenu| {
+                    // Amending reverts to the amended commit's parent.
+                    let workdir = m.env.borrow().workdir.clone();
+                    let targets = crate::fileops::revert_targets(&workdir, entries.clone());
+                    let plan = match fileops::revert(base, &targets) {
+                        Ok(plan) => plan,
+                        Err(e) => {
+                            crate::msgbox::error("KoopaGit", &e);
+                            return;
+                        }
+                    };
                     if Settings::load_default().bool("RevertWithRecycleBin", true) {
                         let backup: Vec<PathBuf> = entries
                             .iter()
@@ -1180,25 +1613,10 @@ impl FileListMenu {
                         // Keep the files: trash copies, the checkout restores them.
                         trash_copies(&backup);
                     }
-                    // Amending reverts to the amended commit's parent.
-                    let cmds = if base == "HEAD" {
-                        fileops::revert(&entries)
-                    } else {
-                        let (added, other): (Vec<_>, Vec<_>) = entries
-                            .iter()
-                            .partition(|e| e.action() == StatusAction::Added);
-                        let added: Vec<String> = added.iter().map(|e| e.path.clone()).collect();
-                        let other: Vec<String> = other.iter().map(|e| e.path.clone()).collect();
-                        let mut c = Vec::new();
-                        if !added.is_empty() {
-                            c.extend(listops::unstage_if_present(&added));
-                        }
-                        if !other.is_empty() {
-                            c.extend(listops::checkout_from(base, &other));
-                        }
-                        c
-                    };
-                    m.progress("Revert", cmds, vec![]);
+                    let post = crate::fileops::handle_submodules(&workdir, base, &plan.submodules)
+                        .into_iter()
+                        .collect();
+                    m.progress("Revert", plan.commands, post);
                 };
                 if modified {
                     self.confirm(
@@ -1291,7 +1709,7 @@ impl FileListMenu {
                     return Ok(());
                 };
                 let rev = if action == A::RevertToParent {
-                    format!("{cv}~1")
+                    fm::parent_rev(&cv, focus_parent)
                 } else {
                     cv
                 };
@@ -1329,23 +1747,27 @@ impl FileListMenu {
                 );
             }
             A::Log | A::LogSubmodule | A::LogOldName => {
-                let path = match action {
-                    A::LogOldName => match &first.entry.old_path {
-                        Some(old) => self.full(old),
-                        None => return Ok(()),
-                    },
-                    _ => first_full,
-                };
-                let mut inv = Invocation::new("log").with_paths([path]);
-                if action == A::Log {
-                    if first.is_dir {
-                        inv = inv.with_switch("submodule");
-                    }
-                    if let Some(cv) = &env.current_version {
-                        inv = inv.with("endrev", cv.clone()).with("rev", cv.clone());
+                let repo = Repo::discover_including_bare(&env.workdir).ok();
+                let row = self.row_info(repo.as_ref(), first);
+                let mut submodule_rev = None;
+                if let Some(cv) = &env.current_version
+                    && let Some(r) = &repo
+                    && wants_submodule_rev(
+                        action,
+                        &row,
+                        Some(cv),
+                        Settings::load_default().dword("LogSubmoduleShowRevision", 1),
+                    )
+                {
+                    match r.submodule_commit(cv, &first.entry.path) {
+                        Ok(hash) => submodule_rev = Some(hash),
+                        // As upstream: show git's error, then open the log anyway.
+                        Err(e) => tell(&e.to_string()),
                     }
                 }
-                spawn_launcher(&inv);
+                if let Some(inv) = log_invocation(action, &row, &env, submodule_rev.as_deref()) {
+                    spawn_launcher(&inv);
+                }
             }
             A::Blame => {
                 let mut inv = Invocation::new("blame").with_paths([first_full]);
@@ -1808,6 +2230,7 @@ mod tests {
             },
             checked: false,
             is_dir: false,
+            parent_no: 0,
         }
     }
 
@@ -2096,6 +2519,351 @@ mod tests {
         assert_eq!(got, expect);
         assert_eq!(calls.borrow().len(), 1);
         assert_eq!(calls.borrow()[0], (selected, expect[current]));
+    }
+
+    fn crow(path: &str, flags: u32) -> RowInfo {
+        RowInfo {
+            path: path.into(),
+            flags,
+            ..Default::default()
+        }
+    }
+
+    fn cenv(cv: Option<&str>) -> CompareEnv {
+        CompareEnv {
+            workdir: PathBuf::from("/w"),
+            current_version: cv.map(str::to_owned),
+            amend: false,
+            has_commits: true,
+            has_parent: true,
+        }
+    }
+
+    /// The launch's arguments after `/command:diff`, sorted.
+    fn launch_args(step: CompareStep) -> Vec<String> {
+        match step {
+            CompareStep::Launch(inv) => {
+                let mut a: Vec<String> = inv
+                    .to_args()
+                    .into_iter()
+                    .skip(1)
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                a.sort();
+                a
+            }
+            other => panic!("expected a launch, got {other:?}"),
+        }
+    }
+
+    fn sorted<const N: usize>(v: [String; N]) -> Vec<String> {
+        let mut v = v.to_vec();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn deleted_rows_are_looked_up_at_the_revision_that_has_them() {
+        let gone = crow("sub", st::DEL);
+        assert_eq!(
+            deleted_side_rev(&gone, &cenv(None)).as_deref(),
+            Some("HEAD")
+        );
+        let amend = CompareEnv {
+            amend: true,
+            ..cenv(None)
+        };
+        assert_eq!(deleted_side_rev(&gone, &amend).as_deref(), Some("HEAD~1"));
+        let mut second = crow("sub", st::DEL);
+        second.parent_no = 1;
+        assert_eq!(
+            deleted_side_rev(&second, &cenv(Some("abc"))).as_deref(),
+            Some("abc^2")
+        );
+        // Rows that are not deleted, folders, and a repository without commits.
+        assert_eq!(
+            deleted_side_rev(&crow("a", st::MODIFIED), &cenv(None)),
+            None
+        );
+        let mut dir = crow("sub", st::DEL);
+        dir.is_dir = true;
+        assert_eq!(deleted_side_rev(&dir, &cenv(None)), None);
+        let none = CompareEnv {
+            has_commits: false,
+            ..cenv(None)
+        };
+        assert_eq!(deleted_side_rev(&gone, &none), None);
+    }
+
+    #[test]
+    fn submodule_log_reads_the_recorded_commit_only_when_upstream_does() {
+        let sub = crow("sub", st::MODIFIED);
+        let gone = crow("sub", st::DEL);
+        assert!(wants_submodule_rev(A::LogSubmodule, &sub, Some("abc"), 1));
+        // The setting off, a deleted row, the working tree, another entry.
+        assert!(!wants_submodule_rev(A::LogSubmodule, &sub, Some("abc"), 0));
+        assert!(!wants_submodule_rev(A::LogSubmodule, &gone, Some("abc"), 1));
+        assert!(!wants_submodule_rev(A::LogSubmodule, &sub, None, 1));
+        assert!(!wants_submodule_rev(A::Log, &sub, Some("abc"), 1));
+    }
+
+    #[test]
+    fn compare_step_in_the_working_tree() {
+        let path = |p: &str| format!("/path:{}", Path::new("/w").join(p).display());
+        let wt = cenv(None);
+        let amend = CompareEnv {
+            amend: true,
+            ..cenv(None)
+        };
+        // A submodule.
+        let mut sub = crow("sub", st::MODIFIED);
+        sub.is_dir = true;
+        assert_eq!(
+            launch_args(compare_step(&sub, &wt)),
+            sorted([path("sub"), "/submodule".into()])
+        );
+        assert_eq!(
+            launch_args(compare_step(&sub, &amend)),
+            sorted([path("sub"), "/submodule".into(), "/startrev:HEAD~1".into()])
+        );
+        // No commits yet: today's empty-left diff.
+        let none = CompareEnv {
+            has_commits: false,
+            ..cenv(None)
+        };
+        let gone = crow("gone.txt", st::MISS | st::DEL);
+        assert_eq!(
+            launch_args(compare_step(&gone, &none)),
+            sorted([path("gone.txt")])
+        );
+        // Deleted or missing: base against an empty file.
+        assert_eq!(
+            compare_step(&gone, &wt),
+            CompareStep::Null {
+                rev: "HEAD".into(),
+                path: "gone.txt".into(),
+                side: NullSide::Right
+            }
+        );
+        assert_eq!(
+            compare_step(&gone, &amend),
+            CompareStep::Null {
+                rev: "HEAD~1".into(),
+                path: "gone.txt".into(),
+                side: NullSide::Right
+            }
+        );
+        // Added and other rows launch as today.
+        let added = crow("n.txt", st::ADD);
+        assert_eq!(
+            launch_args(compare_step(&added, &wt)),
+            sorted([path("n.txt")])
+        );
+        let modified = crow("m.txt", st::MODIFIED);
+        assert_eq!(
+            launch_args(compare_step(&modified, &wt)),
+            sorted([path("m.txt")])
+        );
+        assert_eq!(
+            launch_args(compare_step(&modified, &amend)),
+            sorted([path("m.txt"), "/startrev:HEAD~1".into()])
+        );
+    }
+
+    #[test]
+    fn compare_step_in_a_commit_list() {
+        let path = |p: &str| format!("/path:{}", Path::new("/w").join(p).display());
+        let c = cenv(Some("abc"));
+        let mut sub = crow("sub", st::MODIFIED);
+        sub.is_dir = true;
+        assert_eq!(
+            launch_args(compare_step(&sub, &c)),
+            sorted([
+                path("sub"),
+                "/submodule".into(),
+                "/startrev:abc^1".into(),
+                "/endrev:abc".into()
+            ])
+        );
+        let merged = RowInfo {
+            parent_no: fm::MERGE_MASK,
+            ..crow("m.txt", st::MODIFIED)
+        };
+        assert_eq!(
+            compare_step(&merged, &c),
+            CompareStep::ThreeWay {
+                commit: "abc".into(),
+                path: "m.txt".into()
+            }
+        );
+        let deleted = crow("d.txt", st::DEL);
+        assert_eq!(
+            compare_step(&deleted, &c),
+            CompareStep::Null {
+                rev: "abc^1".into(),
+                path: "d.txt".into(),
+                side: NullSide::Right
+            }
+        );
+        let added = crow("n.txt", st::ADD);
+        assert_eq!(
+            compare_step(&added, &c),
+            CompareStep::Null {
+                rev: "abc".into(),
+                path: "n.txt".into(),
+                side: NullSide::Left
+            }
+        );
+        let modified = crow("m.txt", st::MODIFIED);
+        let root = CompareEnv {
+            has_parent: false,
+            ..cenv(Some("abc"))
+        };
+        assert_eq!(
+            compare_step(&modified, &root),
+            CompareStep::Null {
+                rev: "abc".into(),
+                path: "m.txt".into(),
+                side: NullSide::Left
+            }
+        );
+        assert_eq!(
+            launch_args(compare_step(&modified, &c)),
+            sorted([
+                path("m.txt"),
+                "/startrev:abc^1".into(),
+                "/endrev:abc".into()
+            ])
+        );
+        // Parent index 1 diffs the second parent against the commit.
+        let second = RowInfo {
+            parent_no: 1,
+            ..modified.clone()
+        };
+        assert_eq!(
+            launch_args(compare_step(&second, &c)),
+            sorted([
+                path("m.txt"),
+                "/startrev:abc^2".into(),
+                "/endrev:abc".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn unified_commands_per_row() {
+        let line = |row: &RowInfo, env: &CompareEnv| unified_command(row, env).join(" ");
+        let modified = crow("a b.txt", st::MODIFIED);
+        assert_eq!(
+            line(&modified, &cenv(None)),
+            "diff --no-color --end-of-options HEAD -- a b.txt"
+        );
+        let amend = CompareEnv {
+            amend: true,
+            ..cenv(None)
+        };
+        assert_eq!(
+            line(&modified, &amend),
+            "diff --no-color --end-of-options HEAD~1 -- a b.txt"
+        );
+        let c = cenv(Some("abc"));
+        assert_eq!(
+            line(&modified, &c),
+            "diff --no-color --end-of-options abc^1 abc -- a b.txt"
+        );
+        let second = RowInfo {
+            parent_no: 1,
+            ..modified.clone()
+        };
+        assert_eq!(
+            line(&second, &c),
+            "diff --no-color --end-of-options abc^2 abc -- a b.txt"
+        );
+        let merged = RowInfo {
+            parent_no: fm::MERGE_MASK,
+            ..modified.clone()
+        };
+        assert_eq!(
+            line(&merged, &c),
+            "diff-tree -p -m --no-color --no-commit-id -r --end-of-options abc -- a b.txt"
+        );
+        let root = CompareEnv {
+            has_parent: false,
+            ..cenv(Some("abc"))
+        };
+        let added = crow("n.txt", st::ADD);
+        assert_eq!(
+            line(&added, &root),
+            "diff-tree -p --root --no-color --no-commit-id -r --end-of-options abc -- n.txt"
+        );
+    }
+
+    #[test]
+    fn unified_text_stops_at_the_first_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q"]).unwrap();
+        let ok = vec!["--version".to_owned()];
+        let bad = vec!["no-such-command".to_owned()];
+        let (text, err) = collect_unified(&git, &[ok.clone(), ok.clone()]);
+        assert_eq!(text.matches("git version").count(), 2);
+        assert!(err.is_none());
+        let (text, err) = collect_unified(&git, &[ok.clone(), bad, ok]);
+        assert_eq!(text.matches("git version").count(), 1);
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn log_invocations() {
+        let args = |inv: Option<Invocation>| {
+            let mut a: Vec<String> = inv
+                .unwrap()
+                .to_args()
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            a.sort();
+            a.join(" ")
+        };
+        let p = |rel: &str| format!("/path:{}", Path::new("/w").join(rel).display());
+        let mut env = FileListEnv::working_tree(0, Path::new("/w"), PopMask::LOG_DLG, "Log");
+        env.current_version = Some("abc".into());
+        let file = crow("a.txt", st::MODIFIED);
+        let mut sub = crow("sub", st::MODIFIED);
+        sub.is_dir = true;
+        // Show log without a range: the current version.
+        assert_eq!(
+            args(log_invocation(A::Log, &file, &env, None)),
+            format!("/command:log /endrev:abc {} /rev:abc", p("a.txt"))
+        );
+        assert_eq!(
+            args(log_invocation(A::Log, &sub, &env, None)),
+            format!("/command:log /endrev:abc {} /rev:abc /submodule", p("sub"))
+        );
+        // With a displayed range: the range and no revisions.
+        env.displayed_range = Some("main..dev".into());
+        assert_eq!(
+            args(log_invocation(A::Log, &file, &env, None)),
+            format!("/command:log {} /range:main..dev", p("a.txt"))
+        );
+        // Before rename/copy: the old path and the range.
+        let mut renamed = crow("new.txt", st::REPLACED);
+        renamed.old_path = Some("old.txt".into());
+        assert_eq!(
+            args(log_invocation(A::LogOldName, &renamed, &env, None)),
+            format!("/command:log {} /range:main..dev", p("old.txt"))
+        );
+        assert!(log_invocation(A::LogOldName, &file, &env, None).is_none());
+        // Show log of submodule: no /submodule, no range, the recorded hash.
+        assert_eq!(
+            args(log_invocation(A::LogSubmodule, &sub, &env, Some("f00d"))),
+            format!("/command:log /endrev:f00d {} /rev:f00d", p("sub"))
+        );
+        // Without a hash (setting off, deleted row, lookup failed): no revisions.
+        assert_eq!(
+            args(log_invocation(A::LogSubmodule, &sub, &env, None)),
+            format!("/command:log {}", p("sub"))
+        );
     }
 
     #[test]

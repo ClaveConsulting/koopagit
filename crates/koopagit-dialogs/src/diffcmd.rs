@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use koopagit_core::Repo;
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
+use koopagit_core::subdiff;
 use koopagit_core::tools::{self, Tool};
 
 use crate::viewers::{self, ConflictArgs};
@@ -79,6 +80,91 @@ pub fn start_diff(
     }
 }
 
+/// The four files of a merge view.
+pub struct MergeFiles<'a> {
+    pub base: &'a Path,
+    pub theirs: &'a Path,
+    pub mine: &'a Path,
+    pub merged: &'a Path,
+}
+
+/// The pane names of a merge view.
+pub struct MergeNames<'a> {
+    pub base: &'a str,
+    pub theirs: &'a str,
+    pub mine: &'a str,
+    pub merged: &'a str,
+}
+
+/// `StartExtMerge`: the configured merge tool, or KoopaGitMerge with
+/// `/base /theirs /mine /merged`, the names and the given `switches`
+/// (e.g. `saverequired`). `wtroot` fills an external tool's `%wtroot`.
+pub fn start_merge(
+    settings: &Settings,
+    files: MergeFiles<'_>,
+    names: MergeNames<'_>,
+    alternative: bool,
+    switches: &[&str],
+    wtroot: &Path,
+) {
+    match tools::pick_merge_tool(settings, files.merged, alternative) {
+        Tool::Internal => {
+            let mut args = vec![
+                sibling_exe("koopagit-merge").to_string_lossy().into_owned(),
+                format!("/base:{}", files.base.display()),
+                format!("/theirs:{}", files.theirs.display()),
+                format!("/mine:{}", files.mine.display()),
+                format!("/merged:{}", files.merged.display()),
+                format!("/basename:{}", names.base),
+                format!("/theirsname:{}", names.theirs),
+                format!("/minename:{}", names.mine),
+                format!("/mergedname:{}", names.merged),
+            ];
+            args.extend(switches.iter().map(|s| format!("/{s}")));
+            spawn(&args);
+        }
+        Tool::External(cmd) => {
+            let s = |p: &Path| p.to_string_lossy().into_owned();
+            spawn(&tools::expand_command(
+                &cmd,
+                &[
+                    ("base", &s(files.base)),
+                    ("theirs", &s(files.theirs)),
+                    ("mine", &s(files.mine)),
+                    ("merged", &s(files.merged)),
+                    ("bname", names.base),
+                    ("tname", names.theirs),
+                    ("yname", names.mine),
+                    ("mname", names.merged),
+                    ("wtroot", &s(wtroot)),
+                ],
+                &["base", "theirs", "mine", "merged"],
+            ));
+        }
+    }
+}
+
+/// Writes `text` to a temp `.diff` file and opens it in its own
+/// `koopagit-merge /diff:<file> [/title:<title>]` process.
+pub(crate) fn show_patch(stem: &str, text: &str, title: Option<&str>) {
+    use std::io::Write;
+    let Ok((file, mut f)) = koopagit_core::tempfiles::new_file(stem, ".diff") else {
+        return;
+    };
+    if f.write_all(text.as_bytes()).is_err() {
+        return;
+    }
+    drop(f);
+    let mut cmd = std::process::Command::new(sibling_exe("koopagit-merge"));
+    cmd.arg(format!("/diff:{}", file.to_string_lossy()));
+    if let Some(t) = title {
+        cmd.arg(format!("/title:{t}"));
+    }
+    if let Err(e) = koopagit_core::process::spawn_detached(&mut cmd) {
+        eprintln!("koopagit: {e}");
+    }
+}
+
 /// `<path>: <shorthash>` title of a revision.
 pub(crate) fn rev_title(repo: &Repo, rel: &str, rev: &str) -> String {
     format!(
@@ -102,8 +188,60 @@ pub(crate) fn unified_text(repo: &Repo, revs: &[&str], rel: Option<&str>) -> Dia
     Ok(repo.git().run(args)?)
 }
 
+/// `IDS_PROC_DIFFERROR_FILENOTINWORKINGTREE` when the working tree side
+/// `path` does not exist; `None` when it does.
+pub(crate) fn missing_wt_question(path: &Path) -> Option<String> {
+    (!path.exists()).then(|| {
+        format!(
+            "The file \"{}\" does not exist in your working tree.\nDo you want to select another file to diff?",
+            path.display()
+        )
+    })
+}
+
+/// The working tree side of a diff and its title: `path` when it exists,
+/// else the file the person picks after TortoiseGit's question (its full
+/// path is the title). `None` ends the command.
+fn wt_side(path: &Path, rel: &str) -> Option<(PathBuf, String)> {
+    let Some(question) = missing_wt_question(path) else {
+        return Some((path.to_owned(), wt_title(rel)));
+    };
+    if msgbox::ask("KoopaGit", &question, &["Yes", "No"]) != Some(0) {
+        return None;
+    }
+    let chosen = crate::pick::open_file("Select file", path.parent(), &[])?;
+    let title = chosen.display().to_string();
+    Some((chosen, title))
+}
+
 pub(crate) fn is_zero_rev(r: &str) -> bool {
     !r.is_empty() && r.bytes().all(|b| b == b'0')
+}
+
+/// Where `/command:diff` without `/path2` sends its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRoute {
+    /// A folder: Check for modifications (spec-dialogs §2.3).
+    RepoStatus,
+    /// The Submodule Diff window.
+    Submodule,
+    /// A file diff.
+    File,
+}
+
+/// `DiffCommand`: a folder opens Check for modifications unless `/submodule`
+/// is given; `/submodule`, or a path that is a gitlink (`gitlink` asks, and
+/// only when needed), opens the Submodule Diff window.
+pub fn diff_route(is_dir: bool, submodule: bool, gitlink: impl FnOnce() -> bool) -> DiffRoute {
+    if submodule {
+        DiffRoute::Submodule
+    } else if is_dir {
+        DiffRoute::RepoStatus
+    } else if gitlink() {
+        DiffRoute::Submodule
+    } else {
+        DiffRoute::File
+    }
 }
 
 /// `/command:diff`. `ctx` is `None` outside a repository (two plain files).
@@ -171,12 +309,26 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
         msgbox::error("KoopaGit", "No working directory found.");
         return Ok(1);
     };
-    if koopagit_core::repo::is_tree_dir(&path) && !inv.has("submodule") {
+    let repo = &ctx.repo;
+    let route = diff_route(
+        koopagit_core::repo::is_tree_dir(&path),
+        inv.has("submodule"),
+        || {
+            repo.relative_path(&path).is_ok_and(|rel| {
+                subdiff::is_gitlink(repo, &rel, None)
+                    || start.is_some_and(|s| subdiff::is_gitlink(repo, &rel, Some(s)))
+            })
+        },
+    );
+    if route == DiffRoute::RepoStatus {
         spawn_launcher(&Invocation::new("repostatus").with_paths([path]));
         return Ok(0);
     }
-    let repo = &ctx.repo;
     let rel = repo.relative_path(&path)?;
+    // A unified diff of a submodule stays text (its "Subproject commit" lines).
+    if route == DiffRoute::Submodule && !unified {
+        return crate::subdiff::run(ctx, &rel, start, end);
+    }
     if let (Some(s), Some(e)) = (start, end) {
         if unified {
             let text = unified_text(repo, &[s, e], Some(&rel))?;
@@ -203,13 +355,16 @@ pub fn diff(ctx: Option<&Context>, inv: &Invocation) -> DialogResult<i32> {
             let text = unified_text(repo, &[s], Some(&rel))?;
             viewers::run_udiff(&wt_title(&rel), &text)?;
         } else {
+            let Some((right, right_title)) = wt_side(&path, &rel) else {
+                return Ok(0);
+            };
             let left = repo.extract_blob(s, &rel)?;
             start_diff(
                 &settings,
                 &left,
-                &path,
+                &right,
                 &rev_title(repo, &rel, s),
-                &wt_title(&rel),
+                &right_title,
                 alternative,
                 line,
             );
@@ -235,13 +390,9 @@ fn diff_with_head(
     line: Option<i64>,
 ) -> DialogResult {
     let repo = &ctx.repo;
-    if !path.exists() {
-        msgbox::error(
-            "KoopaGit",
-            &format!("The file \"{rel}\" does not exist in your working tree."),
-        );
+    let Some((right, right_title)) = wt_side(path, rel) else {
         return Ok(());
-    }
+    };
     let has_head = repo.head_id()?.is_some();
     let in_head = has_head
         && repo
@@ -266,9 +417,9 @@ fn diff_with_head(
     start_diff(
         &ctx.settings,
         &left,
-        path,
+        &right,
         &left_title,
-        &wt_title(rel),
+        &right_title,
         alternative,
         line,
     );
@@ -377,41 +528,25 @@ pub fn conflicteditor(ctx: &Context, inv: &Invocation) -> DialogResult<i32> {
         return Ok(1);
     }
     let (base, mine, theirs) = repo.extract_stages(&rel)?;
-    let (bname, yname, tname) = ("Base", "Mine", "Theirs");
     let mname = format!("Merged: {rel}");
-    match tools::pick_merge_tool(&ctx.settings, &path, inv.has("alternative")) {
-        Tool::Internal => spawn(&[
-            sibling_exe("koopagit-merge").to_string_lossy().into_owned(),
-            format!("/base:{}", base.display()),
-            format!("/theirs:{}", theirs.display()),
-            format!("/mine:{}", mine.display()),
-            format!("/merged:{}", path.display()),
-            format!("/basename:{bname}"),
-            format!("/theirsname:{tname}"),
-            format!("/minename:{yname}"),
-            format!("/mergedname:{mname}"),
-            "/saverequired".to_owned(),
-            "/deletebasetheirsmineonclose".to_owned(),
-        ]),
-        Tool::External(cmd) => {
-            let s = |p: &Path| p.to_string_lossy().into_owned();
-            spawn(&tools::expand_command(
-                &cmd,
-                &[
-                    ("base", &s(&base)),
-                    ("theirs", &s(&theirs)),
-                    ("mine", &s(&mine)),
-                    ("merged", &s(&path)),
-                    ("bname", bname),
-                    ("tname", tname),
-                    ("yname", yname),
-                    ("mname", &mname),
-                    ("wtroot", &s(repo.workdir())),
-                ],
-                &["base", "theirs", "mine", "merged"],
-            ));
-        }
-    }
+    start_merge(
+        &ctx.settings,
+        MergeFiles {
+            base: &base,
+            theirs: &theirs,
+            mine: &mine,
+            merged: &path,
+        },
+        MergeNames {
+            base: "Base",
+            theirs: "Theirs",
+            mine: "Mine",
+            merged: &mname,
+        },
+        inv.has("alternative"),
+        &["saverequired", "deletebasetheirsmineonclose"],
+        repo.workdir(),
+    );
     Ok(0)
 }
 
@@ -467,9 +602,14 @@ pub fn merge_app(inv: &Invocation) -> DialogResult<i32> {
         }
     };
     if let Some(patch) = patch {
+        let title = inv
+            .get("title")
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| patch.display().to_string());
         let res = std::fs::read_to_string(&patch)
             .map_err(Into::into)
-            .and_then(|text| viewers::run_udiff(&patch.display().to_string(), &text));
+            .and_then(|text| viewers::run_udiff(&title, &text));
         remove(&cleanup);
         res?;
         return Ok(0);
@@ -556,6 +696,35 @@ mod tests {
             delete_on_close(root.path(), &[&none, &none, &none], &patch, true),
             [patch.clone().unwrap()]
         );
+    }
+
+    #[test]
+    fn missing_working_tree_file_asks_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here.txt");
+        std::fs::write(&here, "x").unwrap();
+        assert_eq!(missing_wt_question(&here), None);
+        let gone = dir.path().join("gone.txt");
+        assert_eq!(
+            missing_wt_question(&gone).unwrap(),
+            format!(
+                "The file \"{}\" does not exist in your working tree.\nDo you want to select another file to diff?",
+                gone.display()
+            )
+        );
+    }
+
+    #[test]
+    fn folders_and_submodules_route_as_upstream() {
+        let never = || panic!("no gitlink lookup needed");
+        // A folder without /submodule: Check for modifications.
+        assert_eq!(diff_route(true, false, never), DiffRoute::RepoStatus);
+        // /submodule: the Submodule Diff window, folder or not.
+        assert_eq!(diff_route(true, true, never), DiffRoute::Submodule);
+        assert_eq!(diff_route(false, true, never), DiffRoute::Submodule);
+        // A gitlink path without /submodule (a deleted submodule).
+        assert_eq!(diff_route(false, false, || true), DiffRoute::Submodule);
+        assert_eq!(diff_route(false, false, || false), DiffRoute::File);
     }
 
     #[test]
