@@ -763,8 +763,8 @@ impl LogActions {
             return;
         }
         let run = Rc::new(RefCell::new(RevertRun {
-            parent: revert_parent(commits.len(), k),
-            single: commits.len() == 1,
+            parent: revert_parent(sel.len(), k),
+            single: sel.len() == 1,
             queue: commits,
             collected: String::new(),
             reverted: false,
