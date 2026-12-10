@@ -305,6 +305,51 @@ fn blame_highlights_the_current_lines_commit() {
 }
 
 #[test]
+fn left_and_right_scroll_udiff_and_blame_sideways() {
+    init();
+    let udiff = UDiffViewer::new().unwrap();
+    let line = UDiffLine {
+        text: "x".repeat(500).into(),
+        kind: 0,
+    };
+    udiff.set_lines(ModelRc::new(VecModel::from(vec![line])));
+    udiff.set_max_cols(500);
+    sized(udiff.window());
+    udiff.show().unwrap();
+    let w = udiff.window();
+    assert!(udiff.get_max_offset() > 0.0);
+    press(w, K::RightArrow);
+    press(w, K::RightArrow);
+    let two = udiff.get_h_offset();
+    assert!(two > 0.0);
+    press(w, K::LeftArrow);
+    assert!((udiff.get_h_offset() - two / 2.0).abs() < 0.01);
+    press(w, K::LeftArrow);
+    press(w, K::LeftArrow);
+    assert_eq!(udiff.get_h_offset(), 0.0);
+    // A shorter longest line clamps the offset.
+    udiff.set_h_offset(udiff.get_max_offset());
+    udiff.set_max_cols(10);
+    assert_eq!(udiff.get_max_offset(), 0.0);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(udiff.get_h_offset(), 0.0);
+
+    let blame = BlameViewer::new().unwrap();
+    blame.set_rows(ModelRc::new(VecModel::from(vec![BlameRow::default()])));
+    blame.set_max_cols(500);
+    sized(blame.window());
+    blame.show().unwrap();
+    let w = blame.window();
+    press(w, K::RightArrow);
+    assert!(blame.get_h_offset() > 0.0);
+    press(w, K::LeftArrow);
+    assert_eq!(blame.get_h_offset(), 0.0);
+    // Up and Down still move the current line.
+    press(w, K::DownArrow);
+    assert_eq!(blame.get_current(), 0);
+}
+
+#[test]
 fn viewer_style_takes_the_configured_font() {
     use koopagit_core::settings::Settings;
     init();

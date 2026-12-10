@@ -1707,6 +1707,17 @@ pub fn udiff_kind(line: &str) -> i32 {
     }
 }
 
+/// The char count of the longest of `lines`, for a viewer's sideways
+/// scrolling (`max-cols`).
+pub fn max_cols<'a>(lines: impl IntoIterator<Item = &'a str>) -> i32 {
+    lines
+        .into_iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(i32::MAX as usize) as i32
+}
+
 /// Shows a unified diff (TortoiseGitUDiff).
 pub fn run_udiff(title: &str, text: &str) -> DialogResult {
     let dlg = UDiffViewer::new()?;
@@ -1741,6 +1752,7 @@ pub fn run_udiff(title: &str, text: &str) -> DialogResult {
         }
         .into(),
     );
+    dlg.set_max_cols(max_cols(lines.iter().map(|l| l.text.as_str())));
     dlg.set_lines(ModelRc::new(VecModel::from(lines)));
     {
         let weak = dlg.as_weak();
@@ -2214,6 +2226,12 @@ mod tests {
             cannot_save(&f, false).as_deref(),
             Some("KoopaGitMerge cannot save this file: it contains NUL bytes.")
         );
+    }
+
+    #[test]
+    fn max_cols_is_the_longest_line() {
+        assert_eq!(max_cols([]), 0);
+        assert_eq!(max_cols(["ab", "æøå€x", ""]), 5);
     }
 
     #[test]

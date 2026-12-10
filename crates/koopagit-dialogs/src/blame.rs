@@ -314,7 +314,11 @@ impl State {
 
 /// Shows the rows and column toggles of `st` in `d`.
 fn show(d: &BlameViewer, st: &State) {
-    d.set_rows(ModelRc::new(VecModel::from(st.rows())));
+    let rows = st.rows();
+    d.set_max_cols(crate::viewers::max_cols(
+        rows.iter().map(|r| r.text.as_str()),
+    ));
+    d.set_rows(ModelRc::new(VecModel::from(rows)));
     d.set_filename_cols(filename_cols(&st.blame) as i32);
     show_view(d, &st.view);
 }

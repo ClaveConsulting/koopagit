@@ -288,6 +288,21 @@ export component UDiffViewer inherits KoopaWindow {
     in property <[UDiffLine]> lines;
     in property <string> status-text;
     callback close-viewer();
+    // Sideways scrolling, as the diff pane's: `max-cols` is the longest
+    // display line's char count (set by Rust), `h-offset` how far the text is
+    // scrolled.
+    in property <int> max-cols;
+    in-out property <length> h-offset;
+    out property <length> content-width: ViewerStyle.col(root.max-cols + 1);
+    out property <length> max-offset: max(0px, root.content-width - root.text-width);
+    changed max-offset => { root.h-offset = min(root.h-offset, root.max-offset); }
+
+    // Left and Right scroll by 4 columns.
+    function scroll-cols(n: int) {
+        root.h-offset = max(0px, min(root.max-offset, root.h-offset + ViewerStyle.col(n)));
+    }
+    // The text area: the list less its 6px margins.
+    property <length> text-width: list.visible-width - 12px;
     title: root.dialog-title;
     preferred-width: 900px;
     preferred-height: 640px;
@@ -300,6 +315,8 @@ export component UDiffViewer inherits KoopaWindow {
     keys := FocusScope {
         key-pressed(e) => {
             if (ViewerKeys.chord(e) == Key.Escape || ViewerKeys.chord(e) == "Ctrl+w") { root.close-viewer(); return accept; }
+            if (ViewerKeys.chord(e) == Key.LeftArrow) { root.scroll-cols(-4); return accept; }
+            if (ViewerKeys.chord(e) == Key.RightArrow) { root.scroll-cols(4); return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
                 list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height, ViewerStyle.row-height);
                 return accept;
@@ -319,19 +336,55 @@ export component UDiffViewer inherits KoopaWindow {
             Rectangle {
                 vertical-stretch: 1;
                 background: Theme.diff-bg;
+                TouchArea {
+                scroll-event(e) => {
+                    // Shift+wheel and the horizontal wheel scroll sideways; a
+                    // plain wheel is left to the list.
+                    if (e.modifiers.shift || e.delta-x != 0px) {
+                        let d = e.delta-x != 0px ? e.delta-x : e.delta-y;
+                        root.h-offset = max(0px, min(root.max-offset, root.h-offset - d));
+                        return accept;
+                    }
+                    return reject;
+                }
                 list := ListView {
                 for line in root.lines: Rectangle {
                     height: ViewerStyle.row-height;
+                    clip: true;
                     background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : line.kind == 5 ? Theme.diff-header : transparent;
                     MonoText {
-                        x: 6px;
-                        width: parent.width - 12px;
+                        x: 6px - root.h-offset;
+                        width: max(parent.width - 12px, root.content-width);
                         text: line.text;
                         font-weight: line.kind == 4 || line.kind == 5 ? 700 : 400;
                         color: line.kind == 3 ? Theme.diff-hunk-fg : line.kind == 6 ? Theme.diff-comment-fg : Palette.foreground;
                     }
                 }
             }
+            }
+            }
+            // Sideways scroll bar, as the diff pane's.
+            Rectangle {
+                height: root.max-offset > 0px ? 8px : 0px;
+                visible: root.max-offset > 0px;
+                background: ViewerStyle.gutter.with-alpha(0.15);
+                Rectangle {
+                    property <length> thumb: max(16px, parent.width * root.text-width / max(1px, root.content-width));
+                    width: thumb;
+                    x: (parent.width - thumb) * root.h-offset / max(1px, root.max-offset);
+                    border-radius: 4px;
+                    background: ViewerStyle.gutter.with-alpha(0.6);
+                }
+                TouchArea {
+                    property <length> grab;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) { self.grab = root.h-offset; }
+                    }
+                    moved => {
+                        let track = max(1px, parent.width - max(16px, parent.width * root.text-width / max(1px, root.content-width)));
+                        root.h-offset = max(0px, min(root.max-offset, self.grab + (self.mouse-x - self.pressed-x) * root.max-offset / track));
+                    }
+                }
             }
             Text { text: root.status-text; }
         }
@@ -377,6 +430,27 @@ export component BlameViewer inherits KoopaWindow {
     // the text changes (commit bodies arrived, a new blame).
     in-out property <int> tips-version;
     pure callback line-tip(int, int) -> string;
+    // Sideways scrolling, as the diff pane's: `max-cols` is the longest
+    // display line's char count (set by Rust), `h-offset` how far the text is
+    // scrolled.
+    in property <int> max-cols;
+    in-out property <length> h-offset;
+    out property <length> content-width: ViewerStyle.col(root.max-cols + 1);
+    out property <length> max-offset: max(0px, root.content-width - root.text-width);
+    changed max-offset => { root.h-offset = min(root.h-offset, root.max-offset); }
+
+    // Left and Right scroll by 4 columns.
+    function scroll-cols(n: int) {
+        root.h-offset = max(0px, min(root.max-offset, root.h-offset + ViewerStyle.col(n)));
+    }
+    // The text area: the list less the blame columns, the line number and
+    // the separator, with their spacing.
+    property <length> text-width: list.visible-width - 4px - ViewerStyle.col(9)
+        - (root.show-author ? 6px + ViewerStyle.col(18) : 0px)
+        - (root.show-date ? 6px + ViewerStyle.col(17) : 0px)
+        - (root.show-filename ? 6px + ViewerStyle.col(root.filename-cols) : 0px)
+        - (root.show-orig-line ? 6px + ViewerStyle.col(5) : 0px)
+        - 6px - ViewerStyle.col(5) - 6px - 1px - 6px;
     // The View menu's blame options: "Detect moved or copied lines" as one
     // flag per level (exactly one is set), "Ignore whitespace" and "Only
     // consider first parents on blame".
@@ -458,6 +532,8 @@ export component BlameViewer inherits KoopaWindow {
         key-pressed(e) => {
             if (ViewerKeys.chord(e) == Key.Escape || ViewerKeys.chord(e) == "Ctrl+q") { root.close-viewer(); return accept; }
             if (ViewerKeys.chord(e) == "Ctrl+c" || ViewerKeys.chord(e) == "Ctrl+" + Key.Insert) { root.copy(); return accept; }
+            if (ViewerKeys.chord(e) == Key.LeftArrow) { root.scroll-cols(-4); return accept; }
+            if (ViewerKeys.chord(e) == Key.RightArrow) { root.scroll-cols(4); return accept; }
             if (ViewerKeys.chord(e) == Key.UpArrow) { root.go-to(root.current - 1); return accept; }
             if (ViewerKeys.chord(e) == Key.DownArrow) { root.go-to(root.current + 1); return accept; }
             if (ViewerKeys.chord(e) == Key.PageUp) { root.go-to(root.current - root.page()); return accept; }
@@ -471,6 +547,17 @@ export component BlameViewer inherits KoopaWindow {
             Rectangle {
                 vertical-stretch: 1;
                 background: Theme.diff-bg;
+                TouchArea {
+                scroll-event(e) => {
+                    // Shift+wheel and the horizontal wheel scroll sideways; a
+                    // plain wheel is left to the list.
+                    if (e.modifiers.shift || e.delta-x != 0px) {
+                        let d = e.delta-x != 0px ? e.delta-x : e.delta-y;
+                        root.h-offset = max(0px, min(root.max-offset, root.h-offset - d));
+                        return accept;
+                    }
+                    return reject;
+                }
                 list := ListView {
                 for row[i] in root.rows: Rectangle {
                     property <bool> highlighted: root.current-commit >= 0 && row.commit-index == root.current-commit;
@@ -527,7 +614,17 @@ export component BlameViewer inherits KoopaWindow {
                                 spacing: 6px;
                                 MonoText { text: row.line-no; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
                                 Rectangle { width: 1px; background: Theme.diff-sep; }
-                                MonoText { text: row.text; horizontal-stretch: 1; min-width: 0px; }
+                                // Only the text moves sideways.
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    clip: true;
+                                    MonoText {
+                                        x: -root.h-offset;
+                                        width: max(parent.width, root.content-width);
+                                        text: row.text;
+                                    }
+                                }
                             }
                         }
                     }
@@ -537,6 +634,30 @@ export component BlameViewer inherits KoopaWindow {
                     }
                 }
             }
+            }
+            }
+            // Sideways scroll bar, as the diff pane's.
+            Rectangle {
+                height: root.max-offset > 0px ? 8px : 0px;
+                visible: root.max-offset > 0px;
+                background: ViewerStyle.gutter.with-alpha(0.15);
+                Rectangle {
+                    property <length> thumb: max(16px, parent.width * root.text-width / max(1px, root.content-width));
+                    width: thumb;
+                    x: (parent.width - thumb) * root.h-offset / max(1px, root.max-offset);
+                    border-radius: 4px;
+                    background: ViewerStyle.gutter.with-alpha(0.6);
+                }
+                TouchArea {
+                    property <length> grab;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) { self.grab = root.h-offset; }
+                    }
+                    moved => {
+                        let track = max(1px, parent.width - max(16px, parent.width * root.text-width / max(1px, root.content-width)));
+                        root.h-offset = max(0px, min(root.max-offset, self.grab + (self.mouse-x - self.pressed-x) * root.max-offset / track));
+                    }
+                }
             }
             Text { text: root.status-text; wrap: word-wrap; }
         }
