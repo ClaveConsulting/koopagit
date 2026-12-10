@@ -9,6 +9,8 @@ export global Theme {
     // 0 Classic, 1 Light, 2 Dark. Set from Rust before a window is shown.
     in-out property <int> style: 0;
     out property <bool> modern: style != 0;
+    // Ctrl+Alt+D in a dialog (`DialogKeys`); Rust switches `style` and saves it.
+    callback toggle-dark();
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
     // Window and panels

@@ -112,6 +112,24 @@ fn branch_name_edit_has_focus_and_enter_is_ok() {
 }
 
 #[test]
+fn ctrl_alt_d_toggles_the_dark_theme() {
+    init();
+    let dlg = BranchTagDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let (toggled, on_toggle) = counter();
+    dlg.global::<Theme>().on_toggle_dark(on_toggle);
+    dlg.show().unwrap();
+    let w = dlg.window();
+    chord(w, [K::Control, K::Alt], "d");
+    assert_eq!(toggled.get(), 1);
+    // Alt+D alone is an access key, and Shift makes it another chord.
+    alt(w, "d");
+    chord(w, [K::Control, K::Alt, K::Shift], "d");
+    ctrl(w, "d");
+    assert_eq!(toggled.get(), 1);
+}
+
+#[test]
 fn branch_access_keys() {
     init();
     let dlg = BranchTagDialog::new().unwrap();
