@@ -312,15 +312,11 @@ impl Repo {
             });
         }
         // Overlays: a submodule with uncommitted changes counts as modified only
-        // with `TGitCacheRecurseSubmodules`; otherwise only its checked-out commit.
-        if let Some(dirty) = dirty_submodules {
-            platform = platform.index_worktree_submodules(if dirty {
-                gix::status::Submodule::AsConfigured { check_dirty: true }
-            } else {
-                gix::status::Submodule::Given {
-                    ignore: gix::submodule::config::Ignore::Dirty,
-                    check_dirty: false,
-                }
+        // with `TGitCacheRecurseSubmodules`; otherwise only its checked-out commit
+        // (filtered below, so `submodule.<name>.ignore` still applies).
+        if dirty_submodules == Some(true) {
+            platform = platform.index_worktree_submodules(gix::status::Submodule::AsConfigured {
+                check_dirty: true,
             });
         }
         if let Some(index) = index {
@@ -379,6 +375,12 @@ impl Repo {
                             match status {
                                 EntryStatus::Conflict { .. } => Some(Action::Unmerged),
                                 EntryStatus::Change(Change::Removed) => Some(Action::Missing),
+                                EntryStatus::Change(Change::SubmoduleModification(sm))
+                                    if dirty_submodules == Some(false)
+                                        && sm.checked_out_head_id == sm.index_id =>
+                                {
+                                    None
+                                }
                                 EntryStatus::Change(_) => Some(Action::Modified),
                                 EntryStatus::IntentToAdd => Some(Action::Added),
                                 EntryStatus::NeedsUpdate(_) => None,
@@ -1386,6 +1388,27 @@ mod tests {
         let state = |recurse| repo.path_states_with(&d, false, recurse).unwrap()[0].status;
         assert_eq!(state(false), WcStatus::Normal);
         assert_eq!(state(true), WcStatus::Modified);
+
+        // A moved commit marks the parent with the option off too.
+        run(&top.join("d/sm"), &["commit", "-qam", "s2"]);
+        assert_eq!(state(false), WcStatus::Modified);
+
+        // ... unless `submodule.<name>.ignore` says otherwise.
+        run(
+            &top,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.d/sm.ignore",
+                "all",
+            ],
+        );
+        run(&top, &["commit", "-qm", "ignore", "--", ".gitmodules"]);
+        let repo = Repo::discover(&top).unwrap();
+        let state = |recurse| repo.path_states_with(&d, false, recurse).unwrap()[0].status;
+        assert_eq!(state(false), WcStatus::Normal);
+        assert_eq!(state(true), WcStatus::Normal);
     }
 
     #[cfg(unix)]

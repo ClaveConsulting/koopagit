@@ -56,6 +56,16 @@ struct GitPage {
     filled: bool,
 }
 
+/// How the Remote page's notices show: upstream's balloon icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    Info,
+    Warning,
+}
+
+/// The Settings page (index) and level a Bugtraq Regex Tester was opened from.
+type TesterTarget = (usize, ConfigScope);
+
 #[derive(Debug, Clone, Default)]
 struct RemoteEdit {
     list: Vec<String>,
@@ -129,8 +139,9 @@ struct State {
     ssh_dirty: bool,
     /// The Email page's "From": `<user.name> <<user.email>>`, or empty.
     sender: String,
-    /// "Test" was clicked: open the Bugtraq Regex Tester with this value.
-    open_tester: Option<String>,
+    /// "Test" was clicked: open the Bugtraq Regex Tester with this value; its
+    /// OK writes back into the page and level Test was clicked on.
+    open_tester: Option<(TesterTarget, String)>,
 }
 
 fn new_hook() -> Hook {
@@ -273,14 +284,14 @@ impl State {
 
     /// The Remote page's notice without buttons: the collision warning, else
     /// the empty-list hint.
-    fn remote_notice(&self) -> Option<&'static str> {
+    fn remote_notice(&self) -> Option<(&'static str, Notice)> {
         if self.page().special != Special::Remote {
             return None;
         }
         if self.remote.collides {
-            Some(REMOTE_COLLIDES)
+            Some((REMOTE_COLLIDES, Notice::Warning))
         } else if self.remote.hint {
-            Some(REMOTE_HINT)
+            Some((REMOTE_HINT, Notice::Info))
         } else {
             None
         }
@@ -987,9 +998,17 @@ impl State {
             .unwrap_or_default()
     }
 
-    /// The tester's OK: the expressions go back into the field, marked changed.
-    fn set_logregex(&mut self, part: &str, id: &str) {
-        self.set_git("bugtraq.logregex", Some(join_logregex(part, id)));
+    /// The tester's OK: the expressions go back into the field it was opened
+    /// from, marked changed. Once that page shows another level, the field is
+    /// gone and OK writes nothing.
+    fn set_logregex(&mut self, (page, scope): TesterTarget, part: &str, id: &str) {
+        if let Some(g) = self.git.get_mut(&page)
+            && g.scope == scope
+        {
+            g.values
+                .insert("bugtraq.logregex", Some(join_logregex(part, id)));
+            g.dirty.insert("bugtraq.logregex");
+        }
     }
 
     fn set_git(&mut self, key: &'static str, value: Option<String>) {
@@ -1381,7 +1400,9 @@ impl State {
                 open(Some(path))
             }
             Action::BugtraqTest => {
-                self.open_tester = Some(self.logregex());
+                if let Some(g) = self.git_page() {
+                    self.open_tester = Some(((self.current, g.scope), self.logregex()));
+                }
                 Ok(())
             }
             Action::RemoteSave => self.save_remote(),
@@ -1802,8 +1823,11 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
             // A question first, then an error (shown by `report` and kept
             // until the next action), then the Remote page's notices.
             if !(text.is_empty() && d.get_notice_error()) {
+                let mut warning = false;
                 let text = if text.is_empty() {
-                    st.remote_notice().unwrap_or_default().to_owned()
+                    let notice = st.remote_notice();
+                    warning = notice.is_some_and(|(_, k)| k == Notice::Warning);
+                    notice.map(|(t, _)| t).unwrap_or_default().to_owned()
                 } else {
                     text
                 };
@@ -1811,6 +1835,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
                 let b: Vec<SharedString> = buttons.iter().map(|s| (*s).into()).collect();
                 d.set_notice_buttons(ModelRc::new(VecModel::from(b)));
                 d.set_notice_error(error);
+                d.set_notice_warning(warning);
             }
         })
     };
@@ -1819,6 +1844,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         Rc::new(move |r: Result<(), String>| {
             let Some(d) = weak.upgrade() else { return };
             d.set_notice_error(false);
+            d.set_notice_warning(false);
             d.set_notice_text(SharedString::new());
             if let Err(e) = r {
                 d.set_notice_text(e.into());
@@ -1919,12 +1945,12 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(100),
             move || {
-                let Some(value) = state.borrow_mut().open_tester.take() else {
+                let Some((target, value)) = state.borrow_mut().open_tester.take() else {
                     return;
                 };
                 let (st, refresh) = (state.clone(), refresh.clone());
                 match open_tester(&value, move |part, id| {
-                    st.borrow_mut().set_logregex(&part, &id);
+                    st.borrow_mut().set_logregex(target, &part, &id);
                     refresh(true);
                 }) {
                     Ok(w) => *tester.borrow_mut() = Some(w),
@@ -2390,7 +2416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut st = state(&dir, true);
         goto(&mut st, "gitremote");
-        assert_eq!(st.remote_notice(), Some(REMOTE_HINT));
+        assert_eq!(st.remote_notice(), Some((REMOTE_HINT, Notice::Info)));
         let name = row_index(&st, "Remote:");
         st.edit_text(name, "o");
         assert_eq!(st.remote_notice(), None, "the first edit hides the hint");
@@ -2411,7 +2437,7 @@ mod tests {
         goto(&mut st, "gitremote");
         assert_eq!(st.remote_notice(), None, "no hint with remotes");
         st.edit_text(name, "taken");
-        assert_eq!(st.remote_notice(), Some(REMOTE_COLLIDES));
+        assert_eq!(st.remote_notice(), Some((REMOTE_COLLIDES, Notice::Warning)));
         st.edit_text(name, "taken2");
         assert_eq!(st.remote_notice(), None);
         st.select_remote(Some(0));
@@ -2554,8 +2580,16 @@ mod tests {
         st.edit_inherit(re, false);
         assert!(st.rows()[test].enabled);
         st.button(Action::BugtraqTest).unwrap();
-        assert_eq!(st.open_tester.as_deref(), Some(""));
-        st.set_logregex("part", "#(\\d+)");
+        let (target, value) = st.open_tester.take().unwrap();
+        assert_eq!((target, value.as_str()), ((page, ConfigScope::Local), ""));
+        // OK lands on the page and level Test was clicked on, not on the one shown.
+        goto(&mut st, "gitconfig");
+        st.set_logregex(target, "part", "#(\\d+)");
+        assert!(
+            st.git_page()
+                .is_none_or(|g| !g.dirty.contains("bugtraq.logregex"))
+        );
+        st.show_page(page);
         st.apply().unwrap();
         assert_eq!(
             st.cfg
@@ -2563,6 +2597,10 @@ mod tests {
                 .as_deref(),
             Some("part\n#(\\d+)")
         );
+        // The level changed since Test: OK no longer has a field to write into.
+        st.set_scope(page, ConfigScope::Global);
+        st.set_logregex(target, "other", "x");
+        assert!(!st.git[&page].dirty.contains("bugtraq.logregex"));
     }
 
     #[test]

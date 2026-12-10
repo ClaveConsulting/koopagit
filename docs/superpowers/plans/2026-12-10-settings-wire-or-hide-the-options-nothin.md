@@ -18,8 +18,14 @@ Colors, Git and Issue Tracker Config pages behave as TortoiseGit's.
 - Reader test: git's own keys (`core.autocrlf`, `core.safecrlf`, `core.quotepath`) and the
   proxy and SSH keys, which Settings Apply turns into `http.proxy` and `core.sshCommand`, have
   no reader by name. A third table, `READ_ELSEWHERE`, names who uses them.
-- Reader test: `tgit.logwidthmarker`, `RevGraphUseLocalForCur` and `DiffViewer` have no reader
-  and are outside this item's list; they go into the "another item's" table.
+- Reader test: `RevGraphUseLocalForCur` (Colors 1) and `DiffViewer` (the unified-diff viewer)
+  have no reader; they go into the "another item's" table under the areas spec 3.9 names.
+  `tgit.logwidthmarker` fits no named area, so its row is marked unavailable (after review).
+- Spec 1.5 says that with `TGitCacheRecurseSubmodules` off the run "stays as today", and that
+  only a moved commit marks a submodule modified. Before this item, a submodule with uncommitted
+  changes also showed modified. The build follows the stated rule, which is upstream's: the
+  option is off by default upstream too, and off keeps a submodule's own changes out of the
+  parent. `submodule.<name>.ignore` still applies.
 
 ## Global constraints
 

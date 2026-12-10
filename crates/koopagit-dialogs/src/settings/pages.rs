@@ -723,7 +723,8 @@ fn dialogs3() -> Vec<Opt> {
             Kind::Number,
             Store::Git("tgit.logwidthmarker"),
         )
-        .inherit(),
+        .inherit()
+        .unavailable(),
         git_combo(
             "Warn on missing Signed-Off-By on commit",
             "tgit.warnnosignedoffby",

@@ -58,10 +58,6 @@ const OTHER_ITEMS: &[(&str, &str)] = &[
     ),
     ("ShowGitexeTimings", "ShowGitexeTimings"),
     ("UseMailmap", "UseMailmap"),
-    (
-        "tgit.logwidthmarker",
-        "Dialogs 3 commit border line (not in this item's list)",
-    ),
     (r"Colors\Conflict", "Colors 1 colours"),
     (r"Colors\Added", "Colors 1 colours"),
     (r"Colors\Deleted", "Colors 1 colours"),
