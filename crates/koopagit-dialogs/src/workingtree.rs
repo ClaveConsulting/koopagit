@@ -15,7 +15,9 @@ use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefre
 use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
 use crate::worker::{Emit, LatestWorker};
-use crate::{Context, DialogResult, FileListBridge, WorkingTreeDialog, spawn_launcher};
+use crate::{
+    Context, DialogResult, FileListBridge, WorkingTreeDialog, spawn_launcher, spawn_launcher_then,
+};
 
 /// One status load, read from the dialog when it is made.
 #[derive(Debug, Clone)]
@@ -294,10 +296,18 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
     {
         let target = target.clone();
-        let refresh = refresh.clone();
+        let weak = dlg.as_weak();
         dlg.on_commit(move || {
-            spawn_launcher(&Invocation::new("commit").with_paths(target.clone()));
-            refresh();
+            // Refresh when the Commit dialog closes, not when it opens.
+            let weak = weak.clone();
+            spawn_launcher_then(
+                &Invocation::new("commit").with_paths(target.clone()),
+                move || {
+                    if let Some(d) = weak.upgrade() {
+                        d.invoke_refresh();
+                    }
+                },
+            );
         });
     }
     {

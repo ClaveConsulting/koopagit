@@ -569,15 +569,12 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
         let weak = dlg.as_weak();
         let workdir = workdir.clone();
         dlg.on_add(move || {
-            let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
             let inv = Invocation::new("newworktree").with_paths([workdir.clone()]);
-            let Ok(mut child) = std::process::Command::new(exe).args(inv.to_args()).spawn() else {
-                return;
-            };
             let weak = weak.clone();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-                let _ = weak.upgrade_in_event_loop(|d| d.invoke_refresh());
+            crate::spawn_launcher_then(&inv, move || {
+                if let Some(d) = weak.upgrade() {
+                    d.invoke_refresh();
+                }
             });
         });
     }

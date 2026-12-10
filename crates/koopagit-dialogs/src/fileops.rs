@@ -1121,11 +1121,7 @@ pub fn cleanup(ctx: &mut Context) -> DialogResult<i32> {
 
 /// Recycle-bin clean (`CleanupCommand.cpp:68-100, 229-275`): ask git what it
 /// would remove, then move those paths to the trash.
-fn clean_to_trash(
-    ctx: &Context,
-    entries: &[CleanOptions],
-    submodules: bool,
-) -> DialogResult<i32> {
+fn clean_to_trash(ctx: &Context, entries: &[CleanOptions], submodules: bool) -> DialogResult<i32> {
     let git = ctx.repo.git();
     let mut out = String::new();
     for opts in entries {
