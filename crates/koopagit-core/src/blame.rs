@@ -287,10 +287,57 @@ impl BlameOptions {
     }
 }
 
+/// The arguments of [`Repo::commit_bodies`]; the commit ids go on stdin.
+pub const BODIES_ARGS: [&str; 4] = [
+    "log",
+    "--no-walk=unsorted",
+    "--stdin",
+    "--format=%H%x00%b%x1e",
+];
+
+/// Parses the output of [`BODIES_ARGS`]: each commit's body (the message
+/// after the subject line and the blank line after it), trailing line breaks
+/// dropped.
+pub fn parse_bodies(out: &str) -> HashMap<String, String> {
+    out.split('\x1e')
+        .filter_map(|rec| {
+            let (id, body) = rec.trim_start_matches(['\n', '\r']).split_once('\0')?;
+            Some((
+                id.to_owned(),
+                body.trim_end_matches(['\n', '\r']).to_owned(),
+            ))
+        })
+        .collect()
+}
+
 impl Repo {
     /// Runs `git blame --porcelain` on a repository-relative path.
     pub fn blame(&self, rel_path: &str, o: &BlameOptions) -> Result<Blame> {
         Ok(parse_porcelain(&self.git().run(o.args(rel_path)?)?))
+    }
+
+    /// The message bodies of `ids`, from one `git log` run. The all-zero id
+    /// is not sent.
+    pub fn commit_bodies(&self, ids: &[String]) -> Result<HashMap<String, String>> {
+        let input: String = ids
+            .iter()
+            .filter(|id| !is_uncommitted(id))
+            .map(|id| format!("{id}\n"))
+            .collect();
+        if input.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let out = self
+            .git()
+            .output_with_input(BODIES_ARGS, input.as_bytes())?;
+        if !out.success() {
+            return Err(Error::GitFailed {
+                args: BODIES_ARGS.join(" "),
+                code: out.code,
+                stderr: out.stderr,
+            });
+        }
+        Ok(parse_bodies(&out.stdout))
     }
 }
 
@@ -521,6 +568,31 @@ mod tests {
             let b = repo.blame("a.txt", &o).unwrap();
             assert_eq!(b.lines.len(), 2);
         }
+    }
+
+    #[test]
+    fn commit_bodies_of_the_blamed_commits() {
+        let (dir, repo) = fixture();
+        std::fs::write(dir.path().join("a.txt"), "a\nb\n").unwrap();
+        repo.git()
+            .run(["commit", "-qam", "second\n\nline one\nline two\n"])
+            .unwrap();
+        let b = repo.blame("a.txt", &BlameOptions::default()).unwrap();
+        let mut ids: Vec<String> = b.commits.keys().cloned().collect();
+        ids.push("0".repeat(40));
+        let bodies = repo.commit_bodies(&ids).unwrap();
+        assert_eq!(bodies.len(), 2);
+        let second = b.lines[1].commit.clone();
+        assert_eq!(bodies[&second], "line one\nline two");
+        assert_eq!(bodies[&b.lines[0].commit], "");
+        assert!(repo.commit_bodies(&["0".repeat(40)]).unwrap().is_empty());
+        assert_eq!(
+            parse_bodies("x\0a\n\nb\n\x1e\ny\0\x1e\n"),
+            HashMap::from([
+                ("x".to_owned(), "a\n\nb".to_owned()),
+                ("y".to_owned(), String::new())
+            ])
+        );
     }
 
     #[test]

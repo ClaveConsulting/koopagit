@@ -205,6 +205,92 @@ pub fn blame_rows(
     rows
 }
 
+/// Body lines the tooltip shows before it cuts with `...`; a line counts once
+/// per `TIP_LINE_CHARS` characters.
+pub const TIP_BODY_LINES: usize = 15;
+pub const TIP_LINE_CHARS: usize = 70;
+/// The most characters of a tooltip before it is cut with `...`.
+pub const TIP_MAX_CHARS: usize = 8000;
+
+/// A body cut after `TIP_BODY_LINES` lines, as upstream counts them.
+fn cut_body(body: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut count = 0;
+    for line in body.lines() {
+        let n = line.chars().count().div_ceil(TIP_LINE_CHARS).max(1);
+        if count + n > TIP_BODY_LINES {
+            out.push("...");
+            break;
+        }
+        count += n;
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// The tooltip over line `i`'s blame columns: revision, the file name when
+/// lines may come from another file (`rel` differs, or the detect level is
+/// "From modified files" or above), author, date and message with the body
+/// from `bodies` when it has the commit.
+pub fn tooltip_text(
+    blame: &Blame,
+    i: usize,
+    rel: &str,
+    detect: DetectMoved,
+    bodies: &HashMap<String, String>,
+) -> String {
+    let Some(l) = blame.lines.get(i) else {
+        return String::new();
+    };
+    let c = blame.commits.get(&l.commit).cloned().unwrap_or_default();
+    let mut t = format!("Revision: {}\n", l.commit);
+    if l.filename != rel || detect.index() >= DetectMoved::FromModifiedFiles.index() {
+        t.push_str(&format!("File name: {}\n", l.filename));
+    }
+    t.push_str(&format!(
+        "Author: {} <{}>\nDate: {}\nMessage:\n{}",
+        c.author,
+        c.author_mail,
+        crate::format::short_datetime(c.author_time, c.author_offset),
+        c.summary
+    ));
+    if let Some(body) = bodies.get(&l.commit).filter(|b| !b.trim().is_empty()) {
+        t.push('\n');
+        t.push_str(&cut_body(body));
+    }
+    if t.chars().count() > TIP_MAX_CHARS {
+        t = t.chars().take(TIP_MAX_CHARS).collect();
+        t.push_str("...");
+    }
+    t
+}
+
+/// Reads the bodies of `state`'s commits on a worker; the tooltips show them
+/// once they arrive. A stale or failed read leaves the tooltips without.
+fn load_bodies(d: &BlameViewer, state: &Rc<RefCell<State>>, workdir: &Path) {
+    let (generation, ids) = {
+        let st = state.borrow();
+        (st.generation, commit_list(&st.blame))
+    };
+    let workdir = workdir.to_owned();
+    let weak = d.as_weak();
+    let state = state.clone();
+    crate::worker::background(
+        move || Repo::discover(&workdir).and_then(|r| r.commit_bodies(&ids)),
+        move |result| {
+            let Some(d) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            if st.generation != generation {
+                return;
+            }
+            if let Ok(bodies) = result {
+                st.bodies = bodies;
+                d.set_tips_version(d.get_tips_version() + 1);
+            }
+        },
+    );
+}
+
 /// What the window's callbacks share; a new blame replaces it.
 struct State {
     blame: Blame,
@@ -216,6 +302,8 @@ struct State {
     settings: Settings,
     /// Counts the blame runs, so a run a later choice made stale is dropped.
     generation: u64,
+    /// The commit bodies for the tooltips, once read.
+    bodies: HashMap<String, String>,
 }
 
 impl State {
@@ -315,11 +403,12 @@ fn reblame(
         )
     };
     d.set_status_text("Blaming...".into());
-    let (workdir, rel) = (workdir.to_owned(), rel.to_owned());
+    let (job_dir, rel) = (workdir.to_owned(), rel.to_owned());
+    let workdir = workdir.to_owned();
     let weak = d.as_weak();
     let state = state.clone();
     crate::worker::background(
-        move || Repo::discover(&workdir).and_then(|r| r.blame(&rel, &opts)),
+        move || Repo::discover(&job_dir).and_then(|r| r.blame(&rel, &opts)),
         move |result| {
             let Some(d) = weak.upgrade() else { return };
             if state.borrow().generation != generation {
@@ -327,11 +416,16 @@ fn reblame(
             }
             match result {
                 Ok(blame) => {
-                    let mut st = state.borrow_mut();
-                    st.blame = blame;
-                    show(&d, &st);
-                    d.set_current(keep_line(d.get_current(), st.blame.lines.len()));
-                    d.set_status_text(format!("{} line(s)", st.blame.lines.len()).into());
+                    {
+                        let mut st = state.borrow_mut();
+                        st.blame = blame;
+                        st.bodies.clear();
+                        show(&d, &st);
+                        d.set_current(keep_line(d.get_current(), st.blame.lines.len()));
+                        d.set_status_text(format!("{} line(s)", st.blame.lines.len()).into());
+                    }
+                    d.set_tips_version(d.get_tips_version() + 1);
+                    load_bodies(&d, &state, &workdir);
                 }
                 Err(e) => d.set_status_text(e.to_string().into()),
             }
@@ -377,12 +471,25 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
         blame,
         settings,
         generation: 0,
+        bodies: HashMap::new(),
     }));
     {
         let st = state.borrow();
         show(&dlg, &st);
         show_options(&dlg, &st.options);
         dlg.set_status_text(format!("{} line(s)", st.blame.lines.len()).into());
+    }
+    load_bodies(&dlg, &state, repo.workdir());
+    {
+        let state = state.clone();
+        let rel = rel.to_owned();
+        dlg.on_line_tip(move |i, _| {
+            let st = state.borrow();
+            usize::try_from(i)
+                .map(|i| tooltip_text(&st.blame, i, &rel, st.options.detect, &st.bodies))
+                .unwrap_or_default()
+                .into()
+        });
     }
     {
         let weak = dlg.as_weak();
@@ -735,6 +842,87 @@ mod tests {
         assert_eq!(keep_line(4, 10), 4);
         assert_eq!(keep_line(40, 10), 9);
         assert_eq!(keep_line(3, 0), -1);
+    }
+
+    #[test]
+    fn tooltip_text_with_and_without_a_body() {
+        let b = sample();
+        let a = sha('a');
+        let none = HashMap::new();
+        let head = format!("Revision: {a}\nAuthor: A <>\nDate: 1970-01-01 00:00\nMessage:\ns");
+        assert_eq!(tooltip_text(&b, 0, "x", DetectMoved::Disabled, &none), head);
+        let bodies = HashMap::from([(a.clone(), "one\n\ntwo".to_owned())]);
+        assert_eq!(
+            tooltip_text(&b, 0, "x", DetectMoved::Disabled, &bodies),
+            format!("{head}\none\n\ntwo")
+        );
+        // A blank body adds nothing; past the end gives nothing.
+        let blank = HashMap::from([(a.clone(), String::new())]);
+        assert_eq!(
+            tooltip_text(&b, 0, "x", DetectMoved::Disabled, &blank),
+            head
+        );
+        assert_eq!(tooltip_text(&b, 9, "x", DetectMoved::Disabled, &none), "");
+    }
+
+    #[test]
+    fn tooltip_file_name_rule() {
+        let b = sample();
+        let has = |i, d| tooltip_text(&b, i, "x", d, &HashMap::new()).contains("\nFile name: ");
+        // Line 2 comes from y, not from the blamed x.
+        assert!(!has(0, DetectMoved::Disabled));
+        assert!(has(1, DetectMoved::Disabled));
+        assert!(!has(0, DetectMoved::WithinFile));
+        assert!(has(0, DetectMoved::FromModifiedFiles));
+        assert!(has(0, DetectMoved::FromExistingFiles));
+        assert!(
+            tooltip_text(&b, 1, "x", DetectMoved::Disabled, &HashMap::new())
+                .contains("\nFile name: y\nAuthor: ")
+        );
+    }
+
+    #[test]
+    fn tooltip_cuts_long_bodies_and_long_text() {
+        let b = sample();
+        let a = sha('a');
+        let tip = |body: String| {
+            tooltip_text(
+                &b,
+                0,
+                "x",
+                DetectMoved::Disabled,
+                &HashMap::from([(a.clone(), body)]),
+            )
+        };
+        let body_of = |t: String| t.split_once("\ns\n").unwrap().1.to_owned();
+        // 15 short lines stay; a 16th is cut.
+        let lines = |n: usize| {
+            (1..=n)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(body_of(tip(lines(15))), lines(15));
+        assert_eq!(body_of(tip(lines(16))), format!("{}\n...", lines(15)));
+        // A 71-character line counts twice: 7 of them and one short line fill 15.
+        let long = "y".repeat(71);
+        let body = format!("{}\nz\nw", [long.as_str(); 7].join("\n"));
+        assert_eq!(
+            body_of(tip(body)),
+            format!("{}\nz\n...", [long.as_str(); 7].join("\n"))
+        );
+        // One line longer than 15 lines' worth is cut at once.
+        assert_eq!(body_of(tip("q".repeat(9000))), "...");
+    }
+
+    #[test]
+    fn tooltip_whole_text_is_cut_at_8000() {
+        let mut b = sample();
+        let a = sha('a');
+        b.commits.get_mut(&a).unwrap().summary = "s".repeat(9000);
+        let t = tooltip_text(&b, 0, "x", DetectMoved::Disabled, &HashMap::new());
+        assert_eq!(t.chars().count(), TIP_MAX_CHARS + 3);
+        assert!(t.ends_with("s..."));
     }
 
     /// a (time 300) lines 1 and 2 from x and y; b (time 100) line 3;

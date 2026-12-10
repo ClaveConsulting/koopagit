@@ -373,6 +373,10 @@ export component BlameViewer inherits KoopaWindow {
     in-out property <bool> color-age: true;
     // Width of the file name column in characters.
     in property <int> filename-cols: 1;
+    // The tooltip of row `i`'s blame columns; Rust bumps `tips-version` when
+    // the text changes (commit bodies arrived, a new blame).
+    in-out property <int> tips-version;
+    pure callback line-tip(int, int) -> string;
     // The View menu's blame options: "Detect moved or copied lines" as one
     // flag per level (exactly one is set), "Ignore whitespace" and "Only
     // consider first parents on blame".
@@ -490,14 +494,28 @@ export component BlameViewer inherits KoopaWindow {
                     HorizontalLayout {
                         padding-left: 4px;
                         spacing: 6px;
-                        // The blame columns keep the window background.
-                        HorizontalLayout {
+                        // The blame columns keep the window background. Hovering
+                        // them shows the commit's details.
+                        Rectangle {
+                            Tooltip {
+                                Rectangle {
+                                    background: Theme.popup-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.border-strong;
+                                    HorizontalLayout {
+                                        padding: 6px;
+                                        Text { text: root.line-tip(i, root.tips-version); color: Palette.foreground; }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
                             spacing: 6px;
                             MonoText { text: row.first-of-group ? row.commit : ""; width: ViewerStyle.col(9); color: Theme.link; }
                             if root.show-author: MonoText { text: row.first-of-group ? row.author : ""; width: ViewerStyle.col(18); overflow: elide; }
                             if root.show-date: MonoText { text: row.first-of-group ? row.date : ""; width: ViewerStyle.col(17); color: Theme.diff-lno; }
                             if root.show-filename: MonoText { text: row.first-of-group ? row.filename : ""; width: ViewerStyle.col(root.filename-cols); overflow: elide; }
                             if root.show-orig-line: MonoText { text: row.orig-line; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
+                            }
                         }
                         // The text column: line number, separator and text, on
                         // the age colour (upstream colours the text area).
