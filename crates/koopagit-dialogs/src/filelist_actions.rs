@@ -13,7 +13,7 @@
 //! and sets `list-id` / `menu-enabled: true` on the `FileList` in Slint.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -953,6 +953,13 @@ impl FileListMenu {
                 }
             },
         );
+    }
+
+    /// Paths (repository-relative) known to be LFS-locked; `None` when the list
+    /// has no lock column, so the menu offers both "LFS Lock" and "LFS Unlock".
+    pub fn set_lfs_locks(&self, locked: Option<HashSet<String>>) {
+        *self.lfs_locks.borrow_mut() = locked;
+        self.cache.invalidate();
     }
 
     /// Changes the shown revision (Log changed-files pane); clears the selection.
@@ -2932,5 +2939,59 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "original\n");
         assert!(std::fs::metadata(&dest).unwrap().modified().unwrap() > old);
         assert!(!backup.exists(), "backup is removed after restoring");
+    }
+
+    /// The menu's LFS entries for `row`.
+    fn lfs_titles(menu: &FileListMenu, row: i32) -> Vec<String> {
+        let blocks = menu.menu(row);
+        (0..blocks.row_count())
+            .flat_map(|b| {
+                let items = blocks.row_data(b).unwrap().items;
+                (0..items.row_count())
+                    .map(|i| items.row_data(i).unwrap().title.to_string())
+                    .filter(|t| t.starts_with("LFS "))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stored_lfs_locks_choose_lock_or_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        std::fs::create_dir(dir.path().join(".git/lfs")).unwrap();
+        let items = vec![
+            item("a.bin", StatusAction::Modified),
+            item("b.bin", StatusAction::Modified),
+        ];
+        let model = Rc::new(VecModel::from(
+            items
+                .iter()
+                .map(|i| crate::filelist::to_row(i, &HashMap::new()))
+                .collect::<Vec<_>>(),
+        ));
+        let it2 = items.clone();
+        let menu = FileListMenu::new(
+            FileListEnv::working_tree(0, dir.path(), PopMask::LFS_LOCKS_DLG, "LFS Locks"),
+            FileListHost {
+                items: Box::new(move || it2.clone()),
+                model,
+                refresh: Box::new(|| {}),
+                columns: Rc::new(VecModel::default()),
+                resort: Box::new(|| {}),
+            },
+        );
+        // No stored set: the list has no lock column, so both entries show.
+        assert_eq!(lfs_titles(&menu, 0), ["LFS Lock", "LFS Unlock"]);
+        menu.set_lfs_locks(Some(["a.bin".to_owned()].into_iter().collect()));
+        assert_eq!(lfs_titles(&menu, 0), ["LFS Unlock"]);
+        assert_eq!(lfs_titles(&menu, 1), ["LFS Lock"]);
+        menu.set_lfs_locks(None);
+        assert_eq!(lfs_titles(&menu, 0), ["LFS Lock", "LFS Unlock"]);
     }
 }
