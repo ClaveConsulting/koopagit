@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use koopagit_core::extras;
+use koopagit_core::launcher::Invocation;
 use koopagit_core::misccmds::MailKind;
 use koopagit_core::settings::keys;
 use slint::ComponentHandle;
@@ -214,6 +215,28 @@ pub fn request_pull(ctx: &mut Context) -> DialogResult<i32> {
     let finished: Arc<Mutex<Finished>> = Arc::default();
     let runner = Runner::new();
     let worker: Rc<RefCell<Option<std::thread::JoinHandle<()>>>> = Rc::default();
+    {
+        // `OnBnClickedButtonLocalBranch`: the Log picks the Start commit.
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        dlg.on_pick_start(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let start = d.get_start().trim().to_owned();
+            let inv = Invocation::new("log").with_paths([workdir.clone()]);
+            let inv = if start.is_empty() {
+                inv
+            } else {
+                inv.with("range", start.clone()).with("rev", start)
+            };
+            let weak = weak.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                if !d.get_busy() {
+                    d.set_start(picked.into());
+                }
+            });
+        });
+    }
     {
         let weak = dlg.as_weak();
         let decided = decided.clone();

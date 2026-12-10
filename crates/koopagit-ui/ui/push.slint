@@ -1,6 +1,6 @@
 // CPushDlg (IDD_PUSH): caption "Push".
 import { Button, CheckBox, ComboBox, GroupBox, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
-import { EditCombo } from "remote_widgets.slint";
+import { EditCombo, PickMenuButton } from "remote_widgets.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DialogKeys, HelpButton } from "keys.slint";
 import { Radio } from "choose.slint";
@@ -40,6 +40,10 @@ export component PushDialog inherits KoopaWindow {
     in property <bool> notice-error;
     callback notice-clicked(int);
     callback local-changed();
+    // The menu button next to Local: 0 Reference Browser, 1 Log, 2 RefLog.
+    callback pick-local(int);
+    // The `...` button next to Remote.
+    callback pick-remote-branch();
     // "Arbitrary URL" was chosen: prefill from the clipboard (OnBnClickedRd).
     callback url-chosen();
     callback manage();
@@ -106,6 +110,10 @@ export component PushDialog inherits KoopaWindow {
                             edited => { root.local-changed(); }
                             selected => { root.local-changed(); }
                         }
+                        PickMenuButton {
+                            enabled: !root.all-branches;
+                            picked(i) => { root.pick-local(i); }
+                        }
                     }
                     HorizontalLayout {
                         spacing: 6px;
@@ -115,6 +123,12 @@ export component PushDialog inherits KoopaWindow {
                             text <=> root.remote-branch;
                             items: root.remote-branch-items;
                             enabled: !root.all-branches;
+                        }
+                        Button {
+                            text: "...";
+                            width: 32px;
+                            enabled: !root.all-branches;
+                            clicked => { root.pick-remote-branch(); }
                         }
                     }
                 }

@@ -7,7 +7,7 @@ import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
 import { DialogKeys, SpaceActivate, HelpButton } from "keys.slint";
-import { EditCombo } from "remote_widgets.slint";
+import { EditCombo, PickMenuButton } from "remote_widgets.slint";
 import { Theme } from "theme.slint";
 
 // IDD_SVNDCOMMITTYPE: caption "SVN Commit Type".
@@ -246,6 +246,10 @@ export component CommitIsOnRefsDialog inherits KoopaWindow {
     pure callback menu-for(int) -> [MenuBlock];
     callback menu-chosen(int, int);
     callback commit-entered();
+    // The menu button next to the commit: 0 Reference Browser, 1 Log, 2 RefLog.
+    callback pick-commit(int);
+    // Gives the commit edit the focus (after a pick).
+    public function focus-commit() { commit-edit.focus(); }
     callback filter-changed();
     callback show-log();
     callback ref-activated(int);
@@ -290,6 +294,9 @@ export component CommitIsOnRefsDialog inherits KoopaWindow {
                     text <=> root.commit;
                     placeholder-text: "Commit";
                     accepted => { root.commit-entered(); }
+                }
+                PickMenuButton {
+                    picked(i) => { root.pick-commit(i); }
                 }
                 Button { text: "Show log"; enabled: root.subject != ""; clicked => { root.show-log(); } }
             }

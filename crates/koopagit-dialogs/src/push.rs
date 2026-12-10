@@ -6,9 +6,10 @@ use std::rc::Rc;
 use koopagit_core::commands::{self, PushOptions, RecurseSubmodules};
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use koopagit_core::remote::{ALL_REMOTES, remote_choices};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 use crate::progress::{PostAction, ProgressJob, When};
+use crate::refbrowse::{PICK_HEAD, PICK_REMOTE, PICK_TAG};
 use crate::remote_util::{
     merged, pull_url_from_clipboard, remote_branches_of, save, strings, valid_branch_name, wd_key,
 };
@@ -183,6 +184,78 @@ pub fn run(ctx: &mut Context) -> DialogResult<i32> {
     }
     // Callbacks need 'static data, so validation reads a snapshot of the context.
     let snapshot = Rc::new(Snapshot::new(ctx, recurse_cfg));
+    {
+        // `OnBnClickedButtonBrowseSourceBranch`: Reference Browser, Log or
+        // RefLog picks the Local text.
+        let weak = dlg.as_weak();
+        let workdir = snapshot.workdir.clone();
+        dlg.on_pick_local(move |entry| {
+            let Some(d) = weak.upgrade() else { return };
+            let local = d.get_local().trim().to_owned();
+            let inv = Invocation::new(match entry {
+                0 => "refbrowse",
+                1 => "log",
+                _ => "reflog",
+            })
+            .with_paths([workdir.clone()]);
+            let inv = match entry {
+                0 => inv
+                    .with("rev", if local.is_empty() { "HEAD" } else { &local })
+                    .with("pickkind", (PICK_HEAD | PICK_TAG).to_string()),
+                1 if !local.is_empty() => inv.with("range", local.clone()).with("rev", local),
+                _ => inv,
+            };
+            let from_browser = entry == 0;
+            let weak = weak.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                if d.get_all_branches() || !d.window().is_visible() {
+                    return;
+                }
+                let text = if from_browser {
+                    crate::pick::combo_text(&picked)
+                } else {
+                    picked
+                };
+                d.set_local(text.into());
+                d.invoke_local_changed();
+            });
+        });
+    }
+    {
+        // `OnBnClickedButtonBrowseDestBranch`: pick a remote-tracking branch;
+        // the remote is selected when the list holds it.
+        let weak = dlg.as_weak();
+        let snap = snapshot.clone();
+        dlg.on_pick_remote_branch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let choices = snap.choices.borrow().clone();
+            let remote = match choices.get(d.get_remote_index().max(0) as usize) {
+                Some(c) if c != ALL_REMOTES => c.clone(),
+                _ => snap.remotes.borrow().first().cloned().unwrap_or_default(),
+            };
+            let branch = d.get_remote_branch().trim().to_owned();
+            let inv = Invocation::new("refbrowse")
+                .with_paths([snap.workdir.clone()])
+                .with("rev", format!("{remote}/{branch}"))
+                .with("pickkind", PICK_REMOTE.to_string());
+            let weak = weak.clone();
+            crate::pick::launcher_picker(inv, move |picked| {
+                let Some(d) = weak.upgrade() else { return };
+                if d.get_all_branches() || !d.window().is_visible() {
+                    return;
+                }
+                let Some((remote, branch)) = crate::pick::split_remote_ref(&picked) else {
+                    return;
+                };
+                let held = d.get_remotes().iter().position(|c| c.as_str() == remote);
+                if let Some(i) = held {
+                    d.set_remote_index(i as i32);
+                }
+                d.set_remote_branch(branch.into());
+            });
+        });
+    }
     {
         let weak = dlg.as_weak();
         let state = state.clone();
