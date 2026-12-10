@@ -17,7 +17,7 @@ use slint::ComponentHandle;
 
 use crate::afterfetch::AfterFetch;
 use crate::msgbox::Remembered;
-use crate::progress::{LocalAction, PostAction, ProgressJob, When};
+use crate::progress::{EndRules, LocalAction, PostAction, ProgressJob, When};
 use crate::refbrowse::PICK_REMOTE;
 use crate::remote_util::{
     merged, prune_default_label, pull_url_from_clipboard, remote_branches_of, save, strings,
@@ -595,6 +595,7 @@ fn on_ok(d: &PullFetchDialog, i: &Inputs) -> Option<Decision> {
     });
     Some(Decision {
         job: ProgressJob {
+            end: EndRules::default(),
             prepare: None,
             title: i.title.clone(),
             git: repo.git(),

@@ -37,7 +37,7 @@ pub fn default_close_on_end() -> CloseOnEnd {
 }
 
 /// When a post-command button is offered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum When {
     Success,
     Failure,
@@ -46,19 +46,148 @@ pub enum When {
     FailureWith(&'static str),
     /// On failure when the git output does not contain this text.
     FailureWithout(&'static str),
+    /// On success when the check holds after git ended.
+    SuccessIf(Check),
+    /// On failure when the check holds after git ended.
+    FailureIf(Check),
 }
 
 impl When {
-    /// Whether a button of this kind shows after a run that ended `ok` with `output`.
-    pub fn matches(self, ok: bool, output: &str) -> bool {
+    /// Whether a button of this kind shows after a run that ended `ok` with
+    /// `output`. A [`Check`] that was not asked counts as not holding.
+    pub fn matches(&self, ok: bool, output: &str) -> bool {
+        shows(self, ok, output, &Facts::default())
+    }
+}
+
+/// A question about the repository, asked on the job's thread after the commands
+/// (upstream's `m_PostCmdCallback` reads the repository when git ends).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Check {
+    /// HEAD is on a branch (not detached, not unborn).
+    OnBranch,
+    /// The index has unmerged entries (`git diff --name-only --diff-filter=U` is not empty).
+    Conflicts,
+    /// The ref's id differs from `before` (`None`: the ref did not exist).
+    RefChanged {
+        name: String,
+        before: Option<String>,
+    },
+    /// `<git dir>/BISECT_START` exists.
+    Bisecting,
+}
+
+impl Check {
+    /// Asks the repository `git` runs in.
+    pub fn eval(&self, git: &Git) -> bool {
+        let ok = |args: &[&str]| git.output(args).is_ok_and(|o| o.success());
         match self {
-            When::Always => true,
-            When::Success => ok,
-            When::Failure => !ok,
-            When::FailureWith(needle) => !ok && output.contains(needle),
-            When::FailureWithout(needle) => !ok && !output.contains(needle),
+            Check::OnBranch => {
+                ok(&["symbolic-ref", "-q", "HEAD"]) && ok(&["rev-parse", "--verify", "-q", "HEAD"])
+            }
+            Check::Conflicts => git
+                .output(["diff", "--name-only", "--diff-filter=U"])
+                .is_ok_and(|o| o.success() && !o.stdout.trim().is_empty()),
+            Check::RefChanged { name, before } => ref_id(git, name) != *before,
+            Check::Bisecting => git
+                .output(["rev-parse", "--git-dir"])
+                .ok()
+                .filter(|o| o.success())
+                .is_some_and(|o| {
+                    git.workdir()
+                        .join(o.stdout.trim())
+                        .join("BISECT_START")
+                        .exists()
+                }),
         }
     }
+}
+
+/// The id `name` points to, `None` when the ref does not exist.
+pub fn ref_id(git: &Git, name: &str) -> Option<String> {
+    git.output(["rev-parse", "--verify", "-q", name])
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+/// The answers to the [`Check`]s a job asked when git ended.
+#[derive(Debug, Clone, Default)]
+pub struct Facts(Vec<(Check, bool)>);
+
+impl Facts {
+    /// Facts with fixed answers (tests).
+    pub fn of(answers: impl IntoIterator<Item = (Check, bool)>) -> Self {
+        Facts(answers.into_iter().collect())
+    }
+
+    /// Whether `check` held; a check never asked counts as not holding.
+    pub fn holds(&self, check: &Check) -> bool {
+        self.0.iter().any(|(c, held)| c == check && *held)
+    }
+
+    /// Asks `check` unless it was asked already.
+    fn ask(&mut self, check: &Check, git: &Git) -> bool {
+        if let Some((_, held)) = self.0.iter().find(|(c, _)| c == check) {
+            return *held;
+        }
+        let held = check.eval(git);
+        self.0.push((check.clone(), held));
+        held
+    }
+
+    /// Asks the check of `when` if the button could show with this result.
+    fn ask_for(&mut self, when: &When, ok: bool, git: &Git) {
+        match when {
+            When::SuccessIf(c) if ok => {
+                self.ask(c, git);
+            }
+            When::FailureIf(c) if !ok => {
+                self.ask(c, git);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a button (or end notice) with `when` shows after a job that ended
+/// with `ok`, output `text` and the repository answers `facts`.
+pub fn shows(when: &When, ok: bool, text: &str, facts: &Facts) -> bool {
+    match when {
+        When::Always => true,
+        When::Success => ok,
+        When::Failure => !ok,
+        When::FailureWith(needle) => !ok && text.contains(needle),
+        When::FailureWithout(needle) => !ok && !text.contains(needle),
+        When::SuccessIf(c) => ok && facts.holds(c),
+        When::FailureIf(c) => !ok && facts.holds(c),
+    }
+}
+
+/// The job's result after [`EndRules::fail_if`]: a success whose check held
+/// is a failure (`m_PostExecCallback`).
+pub fn ends_ok(ok: bool, fail_if: bool) -> bool {
+    ok && !fail_if
+}
+
+/// What happens when the job's commands have ended.
+#[derive(Debug, Clone, Default)]
+pub struct EndRules {
+    /// On success, when this check holds, the job ends as a failure and this line is added.
+    pub fail_if: Option<(Check, &'static str)>,
+    /// Shown in a message box when the job ends and the rule's `When` holds.
+    pub notice: Option<EndNotice>,
+}
+
+/// An information box the window shows when the job ends
+/// (`CMessageBox::ShowCheck` in a post-command callback).
+#[derive(Debug, Clone)]
+pub struct EndNotice {
+    pub when: When,
+    pub text: String,
+    /// The settings key that hides the box once the user checked "Do not show again".
+    pub hide_key: &'static str,
 }
 
 /// A post-command button that runs in the progress window's own process.
@@ -73,7 +202,8 @@ pub enum LocalAction {
 /// A post-command button. Clicking it launches another `/command:`, or, when
 /// `git` is non-empty, runs those git command lines in a new progress window
 /// (e.g. Merge's "Remove branch": `git branch -D -- <b>`), or, when `local` is
-/// set, runs that action in this process.
+/// set, runs that action in this process, or starts `job`, or runs this
+/// window's job again (`rerun`).
 #[derive(Debug, Clone)]
 pub struct PostAction {
     pub label: String,
@@ -88,6 +218,10 @@ pub struct PostAction {
     pub more: Vec<Invocation>,
     /// Runs in this process instead of launching `invocation`.
     pub local: Option<LocalAction>,
+    /// A whole job, with its own buttons and end rules, started in a new window.
+    pub job: Option<Box<ProgressJob>>,
+    /// Starts this window's job again in a new window.
+    pub rerun: bool,
 }
 
 /// Builds git command lines from a file list; an `Err` is shown as the output.
@@ -112,6 +246,8 @@ impl PostAction {
             prepare: None,
             more: Vec::new(),
             local: None,
+            job: None,
+            rerun: false,
         }
     }
 
@@ -134,26 +270,33 @@ impl PostAction {
     /// A button that runs git commands in-process instead of launching a command.
     pub fn git(label: &str, when: When, commands: Vec<Vec<String>>) -> Self {
         PostAction {
-            label: label.to_owned(),
-            when,
-            invocation: Invocation::new("about"),
             git: commands,
-            prepare: None,
-            more: Vec::new(),
-            local: None,
+            ..Self::launch(label, when, Invocation::new("about"))
         }
     }
 
     /// A button that opens a progress window whose commands `prepare` builds there.
     pub fn prepared(label: &str, when: When, prepare: Prepare) -> Self {
         PostAction {
-            label: label.to_owned(),
-            when,
-            invocation: Invocation::new("about"),
-            git: Vec::new(),
             prepare: Some(prepare),
-            more: Vec::new(),
-            local: None,
+            ..Self::launch(label, when, Invocation::new("about"))
+        }
+    }
+
+    /// A button that starts `job` in a new progress window, with its own
+    /// buttons and end rules (Switch's "Checkout with merge").
+    pub fn job(label: &str, when: When, job: ProgressJob) -> Self {
+        PostAction {
+            job: Some(Box::new(job)),
+            ..Self::launch(label, when, Invocation::new("about"))
+        }
+    }
+
+    /// A button that runs this window's job again in a new window (Reset's "Retry").
+    pub fn rerun(label: &str, when: When) -> Self {
+        PostAction {
+            rerun: true,
+            ..Self::launch(label, when, Invocation::new("about"))
         }
     }
 }
@@ -186,6 +329,10 @@ fn post_caption(label: &str) -> String {
         "Clean up" => "&Clean up",
         "Revert" => "Re&vert",
         "Resolve" => "Res&olve",
+        "Checkout with merge" => "Checkout with &merge",
+        "Stash Pop" => "Stash &Pop",
+        "Stash Apply" => "Stash &Apply",
+        "SVN DCommit" => "SVN &DCommit",
         _ => base,
     };
     format!("{caption}{dots}")
@@ -202,6 +349,8 @@ pub struct ProgressJob {
     pub close_on_end: CloseOnEnd,
     /// Runs first, on the job's thread, and adds its commands before `commands`.
     pub prepare: Option<Prepare>,
+    /// What happens when the commands have ended.
+    pub end: EndRules,
 }
 
 impl ProgressJob {
@@ -246,8 +395,13 @@ pub fn run(job: ProgressJob) -> Result<bool, slint::PlatformError> {
 /// [`run`], also returning the output window's text after git has exited
 /// (`CProgressDlg::m_LogText`).
 pub fn run_with_output(job: ProgressJob) -> Result<(bool, String), slint::PlatformError> {
-    let ended = run_inner(job, None)?;
+    let ended = run_ended(job)?;
     Ok((ended.ok, ended.output))
+}
+
+/// [`run`], also telling whether a post-command button closed the window.
+pub fn run_ended(job: ProgressJob) -> Result<Ended, slint::PlatformError> {
+    run_inner(job, None)
 }
 
 /// [`run`], also calling `on_done(success, output)` in the window's event loop
@@ -257,7 +411,15 @@ pub fn run_then(
     job: ProgressJob,
     on_done: impl FnOnce(bool, String) + 'static,
 ) -> Result<Ended, slint::PlatformError> {
-    run_inner(job, Some(Box::new(on_done)))
+    let once = std::cell::RefCell::new(Some(on_done));
+    run_inner(
+        job,
+        Some(Rc::new(move |ok, output| {
+            if let Some(f) = once.borrow_mut().take() {
+                f(ok, output);
+            }
+        })),
+    )
 }
 
 fn run_inner(
@@ -334,14 +496,13 @@ fn request_abort(weak: &slint::Weak<ProgressDialog>, runner: &Runner, asking: &R
     });
 }
 
-type DoneCallback = Box<dyn FnOnce(bool, String)>;
+/// Called with the job's result and output when a window has finished, and
+/// again after each rerun of it ("Retry").
+type DoneCallback = Rc<dyn Fn(bool, String)>;
 type DoneCallbacks = std::collections::HashMap<u64, DoneCallback>;
 
 thread_local! {
     static ON_DONE: std::cell::RefCell<DoneCallbacks> = std::cell::RefCell::new(DoneCallbacks::new());
-    /// The "a post button was clicked" flag of each window, until its buttons show.
-    static POST_CLICKED: std::cell::RefCell<std::collections::HashMap<u64, Rc<Cell<bool>>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
     /// The 100 ms output refresh timer of each running window, by window id.
     static TIMERS: std::cell::RefCell<std::collections::HashMap<u64, slint::Timer>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -351,14 +512,30 @@ thread_local! {
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Shows the progress dialog without blocking, for use from inside another
-/// dialog's event loop. `on_done` runs on the UI thread when the job has finished.
+/// dialog's event loop. `on_done` runs on the UI thread when the job has
+/// finished, and again each time a "Retry" button runs it again.
 pub fn start(
     job: ProgressJob,
-    on_done: impl FnOnce(bool) + 'static,
+    on_done: impl Fn(bool) + 'static,
 ) -> Result<ProgressDialog, slint::PlatformError> {
-    let started = start_inner(job, Some(Box::new(move |ok, _| on_done(ok))))?;
+    start_shown(job, Some(Rc::new(move |ok, _| on_done(ok))))
+}
+
+fn start_shown(
+    job: ProgressJob,
+    on_done: Option<DoneCallback>,
+) -> Result<ProgressDialog, slint::PlatformError> {
+    let started = start_inner(job, on_done)?;
     crate::window::show(&started.dlg, crate::window::names::PROGRESS)?;
     Ok(started.dlg)
+}
+
+/// Starts a post-command button's job in a new window that stays open on its own.
+fn start_follow_up(job: ProgressJob, on_done: Option<DoneCallback>) {
+    match start_shown(job, on_done) {
+        Ok(d) => crate::keep_alive(d),
+        Err(e) => eprintln!("koopagit: {e}"),
+    }
 }
 
 fn start_inner(
@@ -375,7 +552,7 @@ fn start_inner(
     ))));
     let runner = Runner::new();
     let success = Arc::new(Mutex::new(false));
-    if let Some(cb) = on_done {
+    if let Some(cb) = on_done.clone() {
         ON_DONE.with(|m| m.borrow_mut().insert(id, cb));
     }
 
@@ -428,17 +605,68 @@ fn start_inner(
         });
     }
 
+    // The buttons the window shows; the job's thread fills it when git ended.
+    let shown: Arc<Mutex<Vec<PostAction>>> = Arc::default();
+    {
+        let weak = dlg.as_weak();
+        let post_git = job.git.clone();
+        // The job as it was given, for "Retry" (`PostAction::rerun`).
+        let again = job.clone();
+        let shown = shown.clone();
+        let post_clicked = post_clicked.clone();
+        dlg.on_post_action(move |i| {
+            let Some(a) = shown.lock().unwrap().get(i as usize).cloned() else {
+                return;
+            };
+            post_clicked.set(true);
+            if a.rerun {
+                start_follow_up(again.clone(), on_done.clone());
+            } else {
+                run_post_action(&a, &post_git);
+            }
+            if let Some(d) = weak.upgrade() {
+                let _ = d.hide();
+            }
+        });
+    }
+
     let weak = dlg.as_weak();
-    let post_git = job.git.clone();
     let thread_output = output.clone();
     let thread_success = success.clone();
     let thread_runner = runner.clone();
     let thread = std::thread::spawn(move || {
-        let (ok, failure) = run_commands(&job, &thread_output, &thread_runner);
-        let ok = ok && !thread_runner.is_aborted();
+        let (ok, mut failure) = run_commands(&job, &thread_output, &thread_runner);
+        let mut ok = ok && !thread_runner.is_aborted();
+        let mut facts = Facts::default();
+        if !thread_runner.is_aborted() {
+            if let Some((check, line)) = &job.end.fail_if
+                && ok
+            {
+                let held = facts.ask(check, &job.git);
+                if held {
+                    thread_output.lock().unwrap().push_line(line);
+                    failure = (*line).to_owned();
+                }
+                ok = ends_ok(ok, held);
+            }
+            for when in job
+                .post_actions
+                .iter()
+                .map(|a| &a.when)
+                .chain(job.end.notice.iter().map(|n| &n.when))
+            {
+                facts.ask_for(when, ok, &job.git);
+            }
+        }
         *thread_success.lock().unwrap() = ok;
         let text = thread_output.lock().unwrap().text();
-        let actions = offered(&job.post_actions, ok, &text);
+        let actions = offered_with(&job.post_actions, ok, &text, &facts);
+        let notice = job
+            .end
+            .notice
+            .clone()
+            .filter(|n| shows(&n.when, ok, &text, &facts));
+        *shown.lock().unwrap() = actions.clone();
         let close = job.close_on_end.closes(ok, !actions.is_empty());
         // The callback is queued apart from the window update, so it runs even when the
         // progress window was closed and dropped before the job ended. When the event loop
@@ -476,19 +704,9 @@ fn start_inner(
             let (labels, keys) = post_models(&actions);
             d.set_post_actions(labels);
             d.set_post_keys(keys);
-            let w = d.as_weak();
-            let clicked = POST_CLICKED.with(|m| m.borrow_mut().remove(&id));
-            d.on_post_action(move |i| {
-                if let Some(a) = actions.get(i as usize) {
-                    if let Some(c) = &clicked {
-                        c.set(true);
-                    }
-                    run_post_action(a, &post_git);
-                    if let Some(d) = w.upgrade() {
-                        let _ = d.hide();
-                    }
-                }
-            });
+            if let Some(n) = notice {
+                show_notice(n);
+            }
             if close {
                 let _ = d.hide();
             }
@@ -496,11 +714,9 @@ fn start_inner(
         // The closure above does not run when the window is already gone; the timer must still stop.
         let _ = slint::invoke_from_event_loop(move || {
             TIMERS.with(|m| m.borrow_mut().remove(&id));
-            POST_CLICKED.with(|m| m.borrow_mut().remove(&id));
         });
     });
 
-    POST_CLICKED.with(|m| m.borrow_mut().insert(id, post_clicked.clone()));
     Ok(Started {
         dlg,
         success,
@@ -509,6 +725,29 @@ fn start_inner(
         output,
         post_clicked,
     })
+}
+
+/// Shows an end notice unless its "Do not show again" setting is on; checking
+/// the box and clicking OK turns the setting on.
+fn show_notice(n: EndNotice) {
+    if Settings::load_default().bool(n.hide_key, false) {
+        return;
+    }
+    let key = n.hide_key;
+    crate::msgbox::ask_async_with_check(
+        "KoopaGit",
+        &n.text,
+        &["OK"],
+        0,
+        Some("Do not show again"),
+        move |answer, checked| {
+            if answer == Some(0) && checked {
+                let mut s = Settings::load_default();
+                s.set_bool(key, true);
+                let _ = s.save();
+            }
+        },
+    );
 }
 
 /// Runs a [`LocalAction`] post button in this process's event loop.
@@ -526,11 +765,15 @@ fn run_local(action: &LocalAction, workdir: &std::path::Path) {
 }
 
 /// A post-command button's click: runs its local action, launches its
-/// command and any further ones, or opens a git command window for its
-/// `git` or `prepare` commands.
+/// command and any further ones, starts its job, or opens a git command
+/// window for its `git` or `prepare` commands.
 pub(crate) fn run_post_action(a: &PostAction, git: &Git) {
     if let Some(local) = &a.local {
         run_local(local, git.workdir());
+        return;
+    }
+    if let Some(job) = &a.job {
+        start_follow_up((**job).clone(), None);
         return;
     }
     if a.git.is_empty() && a.prepare.is_none() {
@@ -545,18 +788,22 @@ pub(crate) fn run_post_action(a: &PostAction, git: &Git) {
         post_actions: Vec::new(),
         close_on_end: default_close_on_end(),
         prepare: a.prepare.clone(),
+        end: EndRules::default(),
     };
-    if let Err(e) = start(follow_up, |_| {}) {
-        eprintln!("koopagit: {e}");
-    }
+    start_follow_up(follow_up, None);
 }
 
 /// The buttons offered at the end of a job: those whose `When` matches the
 /// result. `FailureWith` and `FailureWithout` look in `output`.
 pub(crate) fn offered(actions: &[PostAction], ok: bool, output: &str) -> Vec<PostAction> {
+    offered_with(actions, ok, output, &Facts::default())
+}
+
+/// [`offered`], with the repository answers `facts` for the [`Check`]s.
+fn offered_with(actions: &[PostAction], ok: bool, output: &str, facts: &Facts) -> Vec<PostAction> {
     actions
         .iter()
-        .filter(|a| a.when.matches(ok, output))
+        .filter(|a| shows(&a.when, ok, output, facts))
         .cloned()
         .collect()
 }
@@ -669,6 +916,7 @@ mod tests {
     #[test]
     fn prepare_step_comes_before_the_commands() {
         let mut job = ProgressJob {
+            end: EndRules::default(),
             title: String::new(),
             git: Git::new("."),
             commands: vec![vec!["status".to_owned()]],
@@ -720,5 +968,160 @@ mod tests {
         assert_eq!(post_caption("Retry"), "&Retry");
         assert_eq!(post_caption("&Commit..."), "&Commit...");
         assert_eq!(post_caption("Pulled Diff"), "Pulled Diff");
+        assert_eq!(post_caption("Checkout with merge"), "Checkout with &merge");
+        assert_eq!(post_caption("Stash Pop"), "Stash &Pop");
+        assert_eq!(post_caption("Stash Apply"), "Stash &Apply");
+        assert_eq!(post_caption("SVN DCommit"), "SVN &DCommit");
+        assert_eq!(post_caption("Bisect good"), "Bisect good");
+    }
+
+    fn stash_changed() -> Check {
+        Check::RefChanged {
+            name: "refs/stash".into(),
+            before: None,
+        }
+    }
+
+    #[test]
+    fn which_buttons_show() {
+        let none = Facts::default();
+        for ok in [true, false] {
+            assert!(shows(&When::Always, ok, "", &none));
+            assert_eq!(shows(&When::Success, ok, "", &none), ok);
+            assert_eq!(shows(&When::Failure, ok, "", &none), !ok);
+        }
+        let rejected = When::FailureWith("! [rejected]");
+        assert!(shows(&rejected, false, "x ! [rejected] y", &none));
+        assert!(!shows(&rejected, false, "x", &none));
+        assert!(!shows(&rejected, true, "! [rejected]", &none));
+        for check in [
+            Check::OnBranch,
+            Check::Conflicts,
+            stash_changed(),
+            Check::Bisecting,
+        ] {
+            let held = Facts::of([(check.clone(), true)]);
+            let not_held = Facts::of([(check.clone(), false)]);
+            let on_success = When::SuccessIf(check.clone());
+            let on_failure = When::FailureIf(check.clone());
+            assert!(shows(&on_success, true, "", &held));
+            assert!(!shows(&on_success, true, "", &not_held));
+            assert!(!shows(&on_success, true, "", &none));
+            assert!(!shows(&on_success, false, "", &held));
+            assert!(shows(&on_failure, false, "", &held));
+            assert!(!shows(&on_failure, false, "", &not_held));
+            assert!(!shows(&on_failure, true, "", &held));
+        }
+        // A fact about one ref says nothing about another.
+        let other = Check::RefChanged {
+            name: "refs/stash".into(),
+            before: Some("abc".into()),
+        };
+        assert!(!shows(
+            &When::SuccessIf(other),
+            true,
+            "",
+            &Facts::of([(stash_changed(), true)])
+        ));
+    }
+
+    #[test]
+    fn a_success_whose_check_holds_fails() {
+        assert!(ends_ok(true, false));
+        assert!(!ends_ok(true, true));
+        assert!(!ends_ok(false, false));
+        assert!(!ends_ok(false, true));
+        let rules = EndRules::default();
+        assert!(rules.fail_if.is_none() && rules.notice.is_none());
+    }
+
+    #[test]
+    fn new_kinds_of_buttons() {
+        let job = ProgressJob {
+            title: "t".into(),
+            git: Git::new("."),
+            commands: vec![vec!["status".to_owned()]],
+            post_actions: vec![],
+            close_on_end: CloseOnEnd::Manual,
+            prepare: None,
+            end: EndRules::default(),
+        };
+        let again = PostAction::rerun("Retry", When::Failure);
+        assert!(again.rerun && again.job.is_none() && again.git.is_empty());
+        let follow = PostAction::job("Checkout with merge", When::Failure, job);
+        assert!(!follow.rerun && follow.local.is_none());
+        assert_eq!(follow.job.unwrap().commands, [vec!["status"]]);
+        let pull = PostAction::on_success("Pull", Invocation::new("pull"));
+        assert!(!pull.rerun && pull.job.is_none());
+    }
+
+    /// A repository with one commit on `main`.
+    fn repo() -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        std::fs::write(dir.path().join("f.txt"), "1\n").unwrap();
+        git.run(["add", "f.txt"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        (dir, git)
+    }
+
+    #[test]
+    fn checks_read_the_repository() {
+        let (dir, git) = repo();
+        assert!(Check::OnBranch.eval(&git));
+        assert!(!Check::Conflicts.eval(&git));
+        assert!(!Check::Bisecting.eval(&git));
+
+        // Stashing with nothing to stash leaves `refs/stash` alone.
+        let before = ref_id(&git, "refs/stash");
+        assert_eq!(before, None);
+        let changed = Check::RefChanged {
+            name: "refs/stash".into(),
+            before: before.clone(),
+        };
+        git.run(["stash", "push"]).unwrap();
+        assert!(!changed.eval(&git));
+        std::fs::write(dir.path().join("f.txt"), "2\n").unwrap();
+        git.run(["stash", "push"]).unwrap();
+        assert!(changed.eval(&git));
+        let after = Check::RefChanged {
+            name: "refs/stash".into(),
+            before: ref_id(&git, "refs/stash"),
+        };
+        assert!(!after.eval(&git));
+
+        git.run(["bisect", "start"]).unwrap();
+        assert!(Check::Bisecting.eval(&git));
+        git.run(["bisect", "reset"]).unwrap();
+
+        git.run(["checkout", "-q", "--detach"]).unwrap();
+        assert!(!Check::OnBranch.eval(&git));
+        git.run(["checkout", "-q", "main"]).unwrap();
+
+        // `topic` and `main` both change f.txt.
+        git.run(["checkout", "-qb", "topic"]).unwrap();
+        std::fs::write(dir.path().join("f.txt"), "topic\n").unwrap();
+        git.run(["commit", "-qam", "topic"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("f.txt"), "main\n").unwrap();
+        git.run(["commit", "-qam", "main"]).unwrap();
+        assert!(!git.output(["merge", "topic"]).unwrap().success());
+        assert!(Check::Conflicts.eval(&git));
+    }
+
+    #[test]
+    fn an_unborn_branch_is_not_on_a_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        assert!(!Check::OnBranch.eval(&git));
     }
 }

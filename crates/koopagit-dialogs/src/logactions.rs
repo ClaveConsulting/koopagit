@@ -20,7 +20,7 @@ use slint::ComponentHandle;
 use crate::log_menu::{
     ALL_PARENTS, CopyCommit, DELETE_ALL, EXTRA_AFTER_MERGE, LogAction, ONLY_MERGED, copy_text,
 };
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::{NotesDialog, keep_alive, spawn_launcher};
 
 /// The empty tree, used as "previous revision" of a root commit.
@@ -319,6 +319,7 @@ impl LogActions {
     /// Runs git commands in a non-blocking progress window, then reloads.
     pub fn git_job(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
         let job = ProgressJob {
+            end: EndRules::default(),
             prepare: None,
             title: crate::window_title(&self.workdir, title),
             git: self.git(),

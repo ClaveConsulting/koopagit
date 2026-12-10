@@ -16,7 +16,7 @@ use crate::confirm::{Confirm, OUT_OF_DATE};
 use crate::log_menu::{ALL_PARENTS, EXTRA_AFTER_MERGE, ONLY_MERGED, parent_label};
 use crate::menus::ActionId;
 use crate::menus::reflog::{self as menu, ClipRow, ReflogAction as A, ReflogMenuInput};
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::rowsel::ListSel;
 use crate::{Context, DialogResult, RefLogDialog, ReflogRow, keep_alive, spawn_launcher};
 
@@ -366,6 +366,7 @@ impl Actions {
 
     fn git_job(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
         let job = ProgressJob {
+            end: EndRules::default(),
             prepare: None,
             title: crate::window_title(&self.workdir, title),
             git: Git::new(&self.workdir),

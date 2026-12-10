@@ -10,7 +10,7 @@ use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::menus::refbrowse::strip_ref_name;
-use crate::progress::ProgressJob;
+use crate::progress::{EndRules, ProgressJob};
 use crate::refs::Versions;
 use crate::remote_util::{strings, wd_key};
 use crate::{Context, DialogResult, ExportDialog, FormatPatchDialog, spawn_launcher};
@@ -179,6 +179,7 @@ pub fn export(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     };
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Export"),
         git: Git::new(&job.cwd),
@@ -425,6 +426,7 @@ pub fn format_patch(ctx: &mut Context) -> DialogResult<i32> {
     let _ = ctx.settings.save();
 
     let (ok, output) = crate::progress::run_with_output(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Format Patch"),
         git: ctx.repo.git(),

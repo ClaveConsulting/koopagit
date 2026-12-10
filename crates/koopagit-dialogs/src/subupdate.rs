@@ -12,7 +12,7 @@ use koopagit_core::settings::{Settings, keys};
 use koopagit_core::submodule::{self, UpdateOptions};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::{Context, DialogResult, RefCheckRow, SubmoduleUpdateDialog, msgbox};
 
 /// The state of `Select/deselect all`: 0 no row checked, 1 every row, 2 some.
@@ -79,6 +79,7 @@ fn run_commands(
     post: Vec<PostAction>,
 ) -> DialogResult<i32> {
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: crate::window_title(root, title),
         git: ctx.repo.git(),

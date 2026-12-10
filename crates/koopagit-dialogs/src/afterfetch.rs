@@ -11,7 +11,7 @@ use koopagit_core::afterfetch::{Answer, Checks, Facts, Question, Step, next_step
 use koopagit_core::launcher::{CloseOnEnd, Invocation};
 
 use crate::msgbox::{Remembered, ask_remembered};
-use crate::progress::{PostAction, ProgressJob, When};
+use crate::progress::{EndRules, PostAction, ProgressJob, When};
 use crate::spawn_launcher;
 
 /// What the fetch leaves for the flow.
@@ -72,6 +72,7 @@ pub fn rebase_invocation(
 /// are no errors; a conflict offers "Resolve...", which opens Commit.
 pub fn merge_job(workdir: &Path, upstream: &str) -> ProgressJob {
     ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: "Merge".to_owned(),
         git: koopagit_core::git_cli::Git::new(workdir),

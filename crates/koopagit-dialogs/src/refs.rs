@@ -12,7 +12,7 @@ use koopagit_core::commands::{
 use koopagit_core::launcher::Invocation;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::progress::{PostAction, ProgressJob, When};
+use crate::progress::{EndRules, PostAction, ProgressJob, When};
 use crate::{
     AbortMergeDialog, BranchTagDialog, Context, DialogResult, MergeDialog, StashDialog,
     SwitchDialog, msgbox, spawn_launcher,
@@ -327,6 +327,7 @@ pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool>
         ctx.launch("switch").with("rev", opts.version.clone()),
     ));
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Switch/Checkout"),
         git: ctx.repo.git(),
@@ -750,6 +751,7 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
         post.push(PostAction::on_success("Push", ctx.launch("push")));
     }
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Merge"),
         git: ctx.repo.git(),
@@ -803,6 +805,7 @@ fn merge_abort(ctx: &mut Context) -> DialogResult<i32> {
         _ => ResetType::Merge,
     };
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Reset"),
         git: ctx.repo.git(),
@@ -883,6 +886,7 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     };
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Stash"),
         git: ctx.repo.git(),
@@ -936,6 +940,7 @@ pub(crate) fn run_job(
     post_actions: Vec<PostAction>,
 ) -> DialogResult<bool> {
     Ok(crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title(title),
         git: ctx.repo.git(),

@@ -17,7 +17,7 @@ use crate::confirm::{Confirm, OUT_OF_DATE};
 use crate::menus::refbrowse::{
     self as menu, RefAction as A, RefLeaf, RefMenuInput, decode, strip_ref_name,
 };
-use crate::progress::ProgressJob;
+use crate::progress::{EndRules, ProgressJob};
 use crate::rowsel::ListSel;
 use crate::{
     BrowseRefsDialog, Context, DeleteRemoteTagDialog, DialogResult, RefCheckRow, RefRow,
@@ -659,6 +659,7 @@ impl Actions {
 
     fn job(&self, title: &str, commands: Vec<Vec<String>>) {
         let job = ProgressJob {
+            end: EndRules::default(),
             prepare: None,
             title: crate::window_title(&self.workdir, title),
             git: self.git(),
@@ -1076,6 +1077,7 @@ fn delete_remote_tags(workdir: PathBuf, remote: &str) {
             }
             if !cmds.is_empty() {
                 let job = ProgressJob {
+                    end: EndRules::default(),
                     prepare: None,
                     title: crate::window_title(&workdir, "Delete remote tags"),
                     git: Git::new(&workdir),

@@ -12,7 +12,7 @@ use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::Invocation;
 use slint::ComponentHandle;
 
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::refs::{Versions, string_model};
 use crate::{ResetDialog, keep_alive, spawn_launcher};
 
@@ -149,6 +149,7 @@ fn show_inner(
                 }
             }
             let job = ProgressJob {
+                end: EndRules::default(),
                 prepare: None,
                 title: crate::window_title(&workdir, "Reset"),
                 git,

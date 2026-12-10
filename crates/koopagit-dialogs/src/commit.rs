@@ -16,7 +16,7 @@ use crate::filelist::{self, CheckLink, Item};
 use crate::filelist_actions::{FileListEnv, FileListHost, FileListMenu, LateRefresh, restore_all};
 use crate::filelist_columns::ColumnConfig;
 use crate::filelist_menu::PopMask;
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::worker::{Emit, LatestWorker};
 use crate::{CommitDialog, Context, DialogResult, FileListBridge, msgbox, spawn_launcher};
 
@@ -317,6 +317,7 @@ fn push_after_commit(ctx: &Context, amend: bool) -> DialogResult {
         ..Default::default()
     });
     crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Push"),
         git: ctx.repo.git(),
@@ -1510,6 +1511,7 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
     state.borrow_mut().decision = Some(Decision {
         action,
         job: ProgressJob {
+            end: EndRules::default(),
             prepare: None,
             title: ci.title.clone(),
             git: koopagit_core::git_cli::Git::new(&ci.workdir),

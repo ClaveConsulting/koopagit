@@ -12,7 +12,7 @@ use koopagit_core::afterfetch::{Answer, push_all_branches_store, push_all_branch
 use koopagit_core::settings::Settings;
 
 use crate::msgbox;
-use crate::progress::{PostAction, ProgressJob, When};
+use crate::progress::{EndRules, PostAction, ProgressJob, When};
 use crate::refbrowse::{PICK_HEAD, PICK_REMOTE, PICK_TAG};
 use crate::remote_util::{
     merged, pull_url_from_clipboard, remote_branches_of, save, strings, valid_branch_name, wd_key,
@@ -641,6 +641,7 @@ fn try_ok(d: &PushDialog, state: &Rc<RefCell<State>>, snap: &Rc<Snapshot>) {
         ));
     }
     state.borrow_mut().job = Some(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: snap.title.clone(),
         git: repo.git(),
