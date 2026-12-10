@@ -13,7 +13,7 @@ use koopagit_core::settings::keys;
 use slint::ComponentHandle;
 
 use crate::gitrun::{RunResult, Runner};
-use crate::progress::ProgressJob;
+use crate::progress::{EndRules, ProgressJob};
 use crate::remote_util::{clone_url_from_clipboard, merged, strings, wd_key};
 use crate::{Context, DialogResult, RequestPullDialog, SubmoduleAddDialog, msgbox};
 
@@ -147,6 +147,7 @@ pub fn submodule_add(ctx: &mut Context) -> DialogResult<i32> {
         .push_history(PATH_HISTORY.0, PATH_HISTORY.1, &path, max);
     let _ = ctx.settings.save();
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Submodule Add"),
         git: ctx.repo.git(),

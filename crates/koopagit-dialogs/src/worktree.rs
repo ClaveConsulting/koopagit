@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use crate::filelist_columns::{ListSort, logical_cmp};
 use crate::menus::worktree::{WorktreeAction, WorktreeRow, menu};
 use crate::menus::{ActionId, MenuCache};
-use crate::progress::{PostAction, ProgressJob, When};
+use crate::progress::{EndRules, PostAction, ProgressJob, When};
 use crate::refs::Versions;
 use crate::remote_util::{strings, valid_branch_name};
 use crate::selection::{Mods, Selection};
@@ -171,6 +171,7 @@ pub fn new_worktree(ctx: &mut Context, target: Option<String>) -> DialogResult<i
         ));
     }
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("New Worktree"),
         git: ctx.repo.git(),
@@ -528,6 +529,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
             };
             let reload = reload.clone();
             let job = ProgressJob {
+                end: EndRules::default(),
                 prepare: None,
                 title: "Remove worktree".to_owned(),
                 git: koopagit_core::git_cli::Git::new(&workdir),
@@ -547,6 +549,7 @@ pub fn list(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_prune(move || {
             let reload = reload.clone();
             let job = ProgressJob {
+                end: EndRules::default(),
                 prepare: None,
                 title: "Prune worktrees".to_owned(),
                 git: koopagit_core::git_cli::Git::new(&workdir),

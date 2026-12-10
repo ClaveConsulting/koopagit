@@ -13,7 +13,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::menu_actions;
 use crate::menus::{Entry, Menu, MenuCache};
-use crate::progress::ProgressJob;
+use crate::progress::{EndRules, ProgressJob};
 use crate::refs::run_job;
 use crate::worker::{Emit, LatestWorker};
 use crate::{
@@ -56,6 +56,7 @@ pub fn daemon(ctx: &mut Context) -> DialogResult<i32> {
         None => "git://localhost/".to_owned(),
     };
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: format!("{urls} - Daemon - KoopaGit"),
         git: ctx.repo.git(),

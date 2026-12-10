@@ -1,7 +1,7 @@
 //! Commands that are a single git operation in a progress dialog:
 //! bisect, LFS locks, `cat` and `help`.
 
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::{Context, DialogResult, msgbox};
 
 fn s(v: &str) -> String {
@@ -15,6 +15,7 @@ fn run_job(
     post: Vec<PostAction>,
 ) -> DialogResult<i32> {
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title(title),
         git: ctx.repo.git(),

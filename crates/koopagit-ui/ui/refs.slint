@@ -100,6 +100,9 @@ export component SwitchDialog inherits KoopaWindow {
     in-out property <bool> track-enabled;
     in-out property <bool> override-branch;
     in property <string> notice-text;
+    // Continue / Abort when the name is ambiguous; empty for an error.
+    in property <[string]> notice-buttons;
+    callback notice-clicked(int);
     callback version-changed();
     callback ok();
     callback cancel();
@@ -193,7 +196,11 @@ export component SwitchDialog inherits KoopaWindow {
             }
             NoticeBar {
                 text: root.notice-text;
-                error: true;
+                buttons: root.notice-buttons;
+                error: root.notice-buttons.length == 0;
+                clicked(i) => {
+                    root.notice-clicked(i);
+                }
             }
             OkCancel {
                 help-topic: root.help-topic;
@@ -229,6 +236,9 @@ export component BranchTagDialog inherits KoopaWindow {
     in-out property <bool> push;
     in-out property <string> message;
     in property <string> notice-text;
+    // Continue / Abort when the name is ambiguous; empty for an error.
+    in property <[string]> notice-buttons;
+    callback notice-clicked(int);
     callback version-changed();
     callback name-edited();
     callback ok();
@@ -338,7 +348,11 @@ export component BranchTagDialog inherits KoopaWindow {
             }
             NoticeBar {
                 text: root.notice-text;
-                error: true;
+                buttons: root.notice-buttons;
+                error: root.notice-buttons.length == 0;
+                clicked(i) => {
+                    root.notice-clicked(i);
+                }
             }
             OkCancel {
                 help-topic: root.help-topic;
@@ -615,6 +629,9 @@ export component StashDialog inherits KoopaWindow {
     in-out property <bool> all;
     in property <string> notice-text;
     in property <[string]> notice-buttons;
+    // The include-untracked warning's "Do not show again".
+    in property <string> notice-check-text;
+    in-out property <bool> notice-checked;
     callback notice-clicked(int);
     callback ok();
     callback cancel();
@@ -665,6 +682,8 @@ export component StashDialog inherits KoopaWindow {
             NoticeBar {
                 text: root.notice-text;
                 buttons: root.notice-buttons;
+                check-text: root.notice-check-text;
+                checked <=> root.notice-checked;
                 clicked(i) => {
                     root.notice-clicked(i);
                 }

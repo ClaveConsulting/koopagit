@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::*;
 use koopagit_core::git_cli::Git;
 use koopagit_core::launcher::CloseOnEnd;
-use koopagit_dialogs::progress::{self, ProgressJob};
+use koopagit_dialogs::progress::{self, EndRules, ProgressJob};
 use slint::ComponentHandle;
 use slint::platform::WindowEvent;
 
@@ -60,6 +60,7 @@ fn close_while_running_waits_for_git_then_closes(tmp: &std::path::Path) {
         pid_file.display()
     );
     let job = ProgressJob {
+        end: EndRules::default(),
         title: "test".into(),
         git: Git::with_exe("/bin/sh", tmp),
         commands: vec![vec!["-c".into(), script]],
@@ -93,6 +94,7 @@ fn close_while_running_waits_for_git_then_closes(tmp: &std::path::Path) {
 /// requested now still closes the window and reports failure.
 fn close_after_git_exited_but_before_the_end_is_shown_still_aborts(tmp: &std::path::Path) {
     let job = ProgressJob {
+        end: EndRules::default(),
         title: "test".into(),
         git: Git::with_exe("/bin/sh", tmp),
         commands: vec![vec!["-c".into(), "exit 0".into()]],

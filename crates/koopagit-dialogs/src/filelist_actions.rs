@@ -30,7 +30,7 @@ use crate::filelist::Item;
 use crate::filelist_columns::{self as fc, Column, ColumnConfig, ColumnLayout, SortKey};
 use crate::filelist_menu::{self as fm, FileAction as A, ListInfo, PopMask, RowInfo, st};
 use crate::menus::{ActionId, MenuCache};
-use crate::progress::{PostAction, ProgressJob};
+use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::selection::{Mods, Selection};
 use crate::{FileColumn, FileListBridge, FileRow, MenuBlock, keep_alive, msgbox, spawn_launcher};
 
@@ -1356,6 +1356,7 @@ impl FileListMenu {
     /// Runs git command lines in a progress window, refreshing the list after.
     fn progress(&self, title: &str, commands: Vec<Vec<String>>, post: Vec<PostAction>) {
         let job = ProgressJob {
+            end: EndRules::default(),
             prepare: None,
             title: format!("{} - {title}", self.env.borrow().title),
             git: self.git(),

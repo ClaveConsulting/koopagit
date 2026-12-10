@@ -65,6 +65,9 @@ export component NoticeBar inherits Rectangle {
     in property <string> text;
     in property <[string]> buttons;
     in property <bool> error;
+    // An optional check box before the buttons ("Do not show again"); hidden when empty.
+    in property <string> check-text;
+    in-out property <bool> checked;
     callback clicked(int);
     visible: root.text != "";
     height: root.text == "" ? 0px : layout.preferred-height;
@@ -72,6 +75,7 @@ export component NoticeBar inherits Rectangle {
     border-radius: Theme.modern ? 6px : 4px;
     layout := HorizontalBox {
         Text { text: root.text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+        if root.check-text != "": CheckBox { text: root.check-text; checked <=> root.checked; }
         for b[i] in root.buttons: Button { text: b; clicked => { root.clicked(i); } }
     }
 }

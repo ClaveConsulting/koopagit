@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::menu_actions;
 use crate::menus::{Entry, Menu, MenuCache};
-use crate::progress::ProgressJob;
+use crate::progress::{EndRules, ProgressJob};
 use crate::worker::{Emit, LatestWorker};
 use crate::{
     Context, DialogResult, GraphNode, MessageBox, RevisionGraphDialog, keep_alive, spawn_launcher,
@@ -703,6 +703,7 @@ fn run_git_then_reload(
 ) {
     let workdir = state.borrow().workdir.clone();
     let job = ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: crate::window_title(&workdir, title),
         git: koopagit_core::git_cli::Git::new(&workdir),

@@ -12,7 +12,7 @@ use koopagit_core::remote::{clone_module_name, clone_target_dir};
 use koopagit_core::settings::Settings;
 use slint::ComponentHandle;
 
-use crate::progress::{LocalAction, PostAction, ProgressJob, When};
+use crate::progress::{EndRules, LocalAction, PostAction, ProgressJob, When};
 use crate::remote_util::{clone_url_from_clipboard, save, strings};
 use crate::{CloneDialog, DialogResult};
 
@@ -159,6 +159,7 @@ pub fn run(cwd: &Path, inv: &Invocation, settings: &Settings) -> DialogResult<i3
         .with("url", o.url.clone())
         .with_switch("exactpath");
     let job = ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: crate::window_title(&target, "Clone"),
         git: Git::new(existing_ancestor(&target)),

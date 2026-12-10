@@ -33,7 +33,7 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("about", Needs::Nothing),
     ("add", Needs::WorkingTree),
     ("blame", Needs::WorkingTree),
-    ("branch", Needs::WorkingTree),
+    ("branch", Needs::WorkingTreeOrBare),
     ("cat", Needs::WorkingTree),
     ("cleanup", Needs::WorkingTree),
     ("clone", Needs::Nothing),
@@ -65,7 +65,7 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("settings", Needs::Nothing),
     ("showcompare", Needs::WorkingTree),
     ("switch", Needs::WorkingTree),
-    ("tag", Needs::WorkingTree),
+    ("tag", Needs::WorkingTreeOrBare),
     ("updatecheck", Needs::Nothing),
     ("stashsave", Needs::WorkingTree),
     ("stashapply", Needs::WorkingTree),
@@ -279,6 +279,12 @@ fn main() -> ExitCode {
         settings.dword(keys::DIALOG_TITLES, 0),
         repo.as_ref().map(|r| r.workdir().to_owned()),
     );
+
+    // `PushCommand` / `PullCommand` loop over their paths.
+    if matches!(name, "push" | "pull") && paths.len() > 1 {
+        return run_per_root(name, &invocation, &paths);
+    }
+
     let result = match (needs, repo) {
         (Needs::WorkingTree, None) => {
             msgbox::error("KoopaGit", "No working directory found.");
@@ -385,6 +391,64 @@ fn probe_paths(paths: &[PathBuf], bkpath: Option<PathBuf>, cwd: &Path) -> Vec<Pa
         .into_iter()
         .chain([cwd.to_owned()])
         .collect()
+}
+
+/// Which of `paths` Push and Pull run for: each path that is the root of a
+/// working tree (`root_of` gives the root that contains a path), in order.
+/// The second value tells whether any path was skipped.
+fn roots_to_run(
+    paths: &[PathBuf],
+    root_of: impl Fn(&Path) -> Option<PathBuf>,
+) -> (Vec<PathBuf>, bool) {
+    let mut run = Vec::new();
+    let mut skipped = false;
+    for p in paths {
+        if root_of(p).as_deref() == Some(p.as_path()) {
+            run.push(p.clone());
+        } else {
+            skipped = true;
+        }
+    }
+    (run, skipped)
+}
+
+/// Runs Push or Pull once for each given working-tree root, one after the
+/// other. Succeeds only when every path ran and every run succeeded.
+fn run_per_root(name: &str, invocation: &Invocation, paths: &[PathBuf]) -> ExitCode {
+    let canonical: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    let (roots, skipped) = roots_to_run(&canonical, |p| {
+        Repo::discover(p).ok().map(|r| r.workdir().to_owned())
+    });
+    let mut ok = !skipped;
+    for root in roots {
+        let Ok(repo) = Repo::discover(&root) else {
+            ok = false;
+            continue;
+        };
+        let _ = std::env::set_current_dir(&root);
+        let mut ctx = Context {
+            repo,
+            settings: Settings::load_default(),
+            invocation: invocation.clone(),
+            paths: vec![root],
+        };
+        match dispatch(name, Some(&mut ctx), invocation) {
+            Ok(0) => {}
+            Ok(_) => ok = false,
+            Err(e) => {
+                msgbox::error("KoopaGit", &e.to_string());
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogResult<i32> {
@@ -502,6 +566,44 @@ fn askpass_to_set(current: Option<OsString>, helper: Option<PathBuf>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn needs(name: &str) -> Option<Needs> {
+        COMMANDS.iter().find(|(n, _)| *n == name).map(|(_, n)| *n)
+    }
+
+    #[test]
+    fn push_and_pull_run_for_each_root() {
+        let roots = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let root_of = |p: &Path| roots.iter().find(|r| p.starts_with(r)).cloned();
+        assert_eq!(
+            roots_to_run(&[PathBuf::from("/a"), PathBuf::from("/b")], root_of),
+            (vec![PathBuf::from("/a"), PathBuf::from("/b")], false)
+        );
+        // A sub-folder is not a root; it is skipped and fails the exit code.
+        assert_eq!(
+            roots_to_run(&[PathBuf::from("/a"), PathBuf::from("/b/src")], root_of),
+            (vec![PathBuf::from("/a")], true)
+        );
+        assert_eq!(
+            roots_to_run(&[PathBuf::from("/c")], root_of),
+            (vec![], true)
+        );
+        assert_eq!(
+            roots_to_run(&[PathBuf::from("/b")], root_of),
+            (vec![PathBuf::from("/b")], false)
+        );
+        // The given order is kept.
+        assert_eq!(
+            roots_to_run(&[PathBuf::from("/b"), PathBuf::from("/a")], root_of).0,
+            [PathBuf::from("/b"), PathBuf::from("/a")]
+        );
+    }
+
+    #[test]
+    fn create_branch_and_tag_open_bare_repositories() {
+        assert_eq!(needs("branch"), Some(Needs::WorkingTreeOrBare));
+        assert_eq!(needs("tag"), Some(Needs::WorkingTreeOrBare));
+    }
 
     #[test]
     fn commands_are_looked_up_exactly() {

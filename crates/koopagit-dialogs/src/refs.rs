@@ -3,16 +3,18 @@
 //! `CStashSaveDlg`, `CAppUtils::Stash*`).
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use koopagit_core::Repo;
 use koopagit_core::commands::{
     self, MergeOptions, ResetType, StashUntracked, SwitchOptions, TriState,
 };
-use koopagit_core::launcher::Invocation;
+use koopagit_core::git_cli::Git;
+use koopagit_core::launcher::{CloseOnEnd, Invocation};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::progress::{PostAction, ProgressJob, When};
+use crate::progress::{Check, EndNotice, EndRules, PostAction, ProgressJob, When};
 use crate::{
     AbortMergeDialog, BranchTagDialog, Context, DialogResult, MergeDialog, StashDialog,
     SwitchDialog, msgbox, spawn_launcher,
@@ -226,14 +228,29 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
         dlg.on_version_changed(move || f());
     }
     let chosen: Rc<RefCell<Option<SwitchOptions>>> = Rc::default();
-    {
+    // The options OK would use while the name-clash question is open.
+    let pending: Rc<RefCell<Option<SwitchOptions>>> = Rc::default();
+    let finish = {
         let weak = dlg.as_weak();
         let chosen = chosen.clone();
+        move |opts: SwitchOptions| {
+            *chosen.borrow_mut() = Some(opts);
+            if let Some(d) = weak.upgrade() {
+                let _ = d.hide();
+            }
+        }
+    };
+    let finish = Rc::new(finish);
+    {
+        let weak = dlg.as_weak();
         let versions = versions.clone();
         let workdir = ctx.repo.workdir().to_owned();
+        let pending = pending.clone();
+        let finish = finish.clone();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
             let Ok(repo) = Repo::discover(&workdir) else { return };
+            clear_question(&d.as_weak());
             let version = versions.selected(
                 d.get_mode(),
                 d.get_branch_index(),
@@ -258,7 +275,11 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
                     return;
                 }
             }
-            *chosen.borrow_mut() = Some(SwitchOptions {
+            let tag_exists = new_branch
+                .as_ref()
+                .is_some_and(|b| ref_exists(&repo, &format!("refs/tags/{b}")));
+            let clash = tag_clash(new_branch.as_deref(), tag_exists);
+            let opts = SwitchOptions {
                 version,
                 new_branch,
                 force: d.get_force(),
@@ -269,8 +290,24 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
                     TriState::Default
                 },
                 override_branch: d.get_override_branch(),
-            });
-            let _ = d.hide();
+            };
+            if clash {
+                *pending.borrow_mut() = Some(opts);
+                d.set_notice_text(SAME_TAG_NAME.into());
+                d.set_notice_buttons(string_model(&["Continue".into(), "Abort".into()]));
+                return;
+            }
+            finish(opts);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        dlg.on_notice_clicked(move |i| {
+            clear_question(&weak);
+            let opts = pending.borrow_mut().take();
+            if let (0, Some(opts)) = (i, opts) {
+                finish(opts);
+            }
         });
     }
     {
@@ -301,40 +338,99 @@ pub fn switch(ctx: &mut Context) -> DialogResult<i32> {
     Ok(if perform_switch(ctx, &opts)? { 0 } else { 1 })
 }
 
-/// `CAppUtils::PerformSwitch` with its post-command buttons.
-pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool> {
+/// What [`switch_job`] needs to know besides the options.
+#[derive(Debug, Clone)]
+pub struct SwitchFacts {
+    pub workdir: PathBuf,
+    pub title: String,
+    /// `.gitmodules` exists.
+    pub submodules: bool,
+    pub close_on_end: CloseOnEnd,
+}
+
+/// The checkout of `CAppUtils::PerformSwitch` with its post-command buttons.
+pub fn switch_job(facts: &SwitchFacts, opts: &SwitchOptions) -> ProgressJob {
+    let launch = |c: &str| Invocation::new(c).with_paths([facts.workdir.clone()]);
     let mut post = Vec::new();
-    if has_submodules(ctx) {
+    if facts.submodules {
         post.push(PostAction::on_success(
             "Update submodules",
-            ctx.launch("subupdate")
-                .with("bkpath", ctx.repo.workdir().to_string_lossy().into_owned()),
+            launch("subupdate").with("bkpath", facts.workdir.to_string_lossy().into_owned()),
         ));
     }
-    post.push(PostAction::on_success("Merge", ctx.launch("merge")));
-    post.push(PostAction::on_success("Pull", ctx.launch("pull")));
-    post.push(PostAction::on_success("Commit", ctx.launch("commit")));
-    if opts.merge {
-        post.push(PostAction::on_failure("Resolve", ctx.launch("resolve")));
-    } else {
-        post.push(PostAction::on_failure(
-            "Stash Save",
-            ctx.launch("stashsave"),
-        ));
-    }
-    post.push(PostAction::on_failure(
-        "Retry",
-        ctx.launch("switch").with("rev", opts.version.clone()),
+    post.push(PostAction::on_success("Merge", launch("merge")));
+    post.push(PostAction::launch(
+        "Pull",
+        When::SuccessIf(Check::OnBranch),
+        launch("pull"),
     ));
-    let ok = crate::progress::run(ProgressJob {
+    post.push(PostAction::on_success("Commit", launch("commit")));
+    if opts.merge {
+        post.push(PostAction::launch(
+            "Resolve",
+            When::FailureIf(Check::Conflicts),
+            launch("resolve"),
+        ));
+    } else {
+        post.push(PostAction::on_failure("Stash Save", launch("stashsave")));
+    }
+    post.push(PostAction::rerun("Retry", When::Failure));
+    if !opts.merge {
+        post.push(PostAction::job(
+            "Checkout with merge",
+            When::Failure,
+            switch_job(
+                facts,
+                &SwitchOptions {
+                    merge: true,
+                    ..opts.clone()
+                },
+            ),
+        ));
+    }
+    ProgressJob {
         prepare: None,
-        title: ctx.window_title("Switch/Checkout"),
-        git: ctx.repo.git(),
+        title: facts.title.clone(),
+        git: Git::new(&facts.workdir),
         commands: vec![commands::switch(opts)],
         post_actions: post,
+        close_on_end: facts.close_on_end,
+        end: EndRules {
+            // `PerformSwitch`'s `m_PostExecCallback`.
+            fail_if: opts
+                .merge
+                .then_some((Check::Conflicts, "Has merge conflict")),
+            notice: None,
+        },
+    }
+}
+
+/// `CAppUtils::PerformSwitch`.
+pub fn perform_switch(ctx: &Context, opts: &SwitchOptions) -> DialogResult<bool> {
+    let facts = SwitchFacts {
+        workdir: ctx.repo.workdir().to_owned(),
+        title: ctx.window_title("Switch/Checkout"),
+        submodules: has_submodules(ctx),
         close_on_end: crate::progress::default_close_on_end(),
-    })?;
-    Ok(ok)
+    };
+    Ok(crate::progress::run(switch_job(&facts, opts))?)
+}
+
+/// Withdraws the notice bar's text and question buttons.
+fn clear_question(weak: &slint::Weak<SwitchDialog>) {
+    if let Some(d) = weak.upgrade() {
+        d.set_notice_text("".into());
+        d.set_notice_buttons(string_model(&[]));
+    }
+}
+
+/// `IDS_B_SAMETAGNAMEEXISTS`.
+const SAME_TAG_NAME: &str = "A tag with the same name as your entered branch name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it.";
+
+/// Whether Switch's OK asks Continue / Abort: a new branch is created and a
+/// tag already has its name (`CGitSwitchDlg::OnOK`).
+pub fn tag_clash(new_branch: Option<&str>, tag_exists: bool) -> bool {
+    new_branch.is_some() && tag_exists
 }
 
 // ---------------------------------------------------------------- Branch / Tag
@@ -366,9 +462,11 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
             dlg.set_commit_text(rev.into());
         }
     }
-    // KoopaGit only opens work trees, so "Switch to new branch" is always available.
-    dlg.set_switch_enabled(true);
-    dlg.set_switch_to(ctx.settings.bool("NewBranchSwitchTo", false));
+    let bare = repo.is_bare();
+    let (switch_enabled, switch_to) =
+        switch_to_new_branch(bare, ctx.settings.bool("NewBranchSwitchTo", false));
+    dlg.set_switch_enabled(switch_enabled);
+    dlg.set_switch_to(switch_to);
     dlg.set_push(ctx.settings.bool("PushTag", false));
     let signing_key = repo
         .git()
@@ -432,17 +530,32 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
         message: String,
     }
     let chosen: Rc<RefCell<Option<Choice>>> = Rc::default();
-    {
+    // The choice OK would use while the name-clash question is open.
+    let pending: Rc<RefCell<Option<Choice>>> = Rc::default();
+    let finish = {
         let weak = dlg.as_weak();
         let chosen = chosen.clone();
+        move |c: Choice| {
+            *chosen.borrow_mut() = Some(c);
+            if let Some(d) = weak.upgrade() {
+                let _ = d.hide();
+            }
+        }
+    };
+    let finish = Rc::new(finish);
+    {
+        let weak = dlg.as_weak();
         let versions = versions.clone();
         let workdir = repo.workdir().to_owned();
         let current = current.clone();
+        let pending = pending.clone();
+        let finish = finish.clone();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
-            let Ok(repo) = Repo::discover(&workdir) else {
+            let Ok(repo) = Repo::discover_including_bare(&workdir) else {
                 return;
             };
+            clear_branch_tag_question(&d.as_weak());
             let name = d.get_name().trim().to_owned();
             let message = d.get_message().to_string();
             let sign = is_tag && d.get_sign();
@@ -463,10 +576,10 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
                 d.set_notice_text("Branch/Tag name must not be empty or is invalid.".into());
                 return;
             }
-            let full = if is_tag {
-                format!("refs/tags/{name}")
+            let (full, other) = if is_tag {
+                (format!("refs/tags/{name}"), format!("refs/heads/{name}"))
             } else {
-                format!("refs/heads/{name}")
+                (format!("refs/heads/{name}"), format!("refs/tags/{name}"))
             };
             if ref_exists(&repo, &full) {
                 if !is_tag && name == current {
@@ -481,7 +594,7 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
                     return;
                 }
             }
-            *chosen.borrow_mut() = Some(Choice {
+            let choice = Choice {
                 name,
                 base: versions.selected(
                     d.get_mode(),
@@ -495,12 +608,29 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
                 } else {
                     TriState::Default
                 },
-                switch_to: !is_tag && d.get_switch_to(),
+                switch_to: !is_tag && d.get_switch_enabled() && d.get_switch_to(),
                 sign,
                 push: is_tag && d.get_push(),
                 message,
-            });
-            let _ = d.hide();
+            };
+            // `CCreateBranchTagDlg::OnOK`: the short name would be ambiguous.
+            if ref_exists(&repo, &other) {
+                *pending.borrow_mut() = Some(choice);
+                d.set_notice_text(clash_text(is_tag).into());
+                d.set_notice_buttons(string_model(&["Continue".into(), "Abort".into()]));
+                return;
+            }
+            finish(choice);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        dlg.on_notice_clicked(move |i| {
+            clear_branch_tag_question(&weak);
+            let choice = pending.borrow_mut().take();
+            if let (0, Some(c)) = (i, choice) {
+                finish(c);
+            }
         });
     }
     {
@@ -518,7 +648,7 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
     };
     if is_tag {
         ctx.settings.set_bool("PushTag", c.push);
-    } else {
+    } else if !bare {
         ctx.settings.set_bool("NewBranchSwitchTo", c.switch_to);
     }
     let _ = ctx.settings.save();
@@ -579,6 +709,37 @@ pub fn branch_tag(ctx: &mut Context, is_tag: bool) -> DialogResult<i32> {
         return Ok(if ok { 0 } else { 1 });
     }
     Ok(0)
+}
+
+/// Withdraws the Create Branch/Tag notice bar's text and question buttons.
+fn clear_branch_tag_question(weak: &slint::Weak<BranchTagDialog>) {
+    if let Some(d) = weak.upgrade() {
+        d.set_notice_text("".into());
+        d.set_notice_buttons(string_model(&[]));
+    }
+}
+
+/// The Continue / Abort question when the name exists in the other namespace:
+/// `IDS_T_SAMEBRANCHNAMEEXISTS` for a tag, `IDS_B_SAMETAGNAMEEXISTS` for a branch.
+pub fn clash_text(is_tag: bool) -> &'static str {
+    if is_tag {
+        SAME_BRANCH_NAME
+    } else {
+        SAME_TAG_NAME
+    }
+}
+
+/// `IDS_T_SAMEBRANCHNAMEEXISTS`.
+const SAME_BRANCH_NAME: &str = "A branch with the same name as your entered tag name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it.";
+
+/// "Switch to new branch": `(enabled, checked)`. A bare repository has no
+/// working tree to switch (`GitAdminDir::IsBareRepo`).
+pub fn switch_to_new_branch(bare: bool, setting: bool) -> (bool, bool) {
+    if bare {
+        (false, false)
+    } else {
+        (true, setting)
+    }
 }
 
 // ---------------------------------------------------------------- Merge
@@ -657,10 +818,13 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_log_count(if log > 0 { log } else { 20 });
 
     let chosen: Rc<RefCell<Option<MergeOptions>>> = Rc::default();
+    // The typed message that goes into the commit-message history.
+    let history: Rc<RefCell<Option<String>>> = Rc::default();
     let versions = Rc::new(versions);
     {
         let weak = dlg.as_weak();
         let chosen = chosen.clone();
+        let history = history.clone();
         let versions = versions.clone();
         dlg.on_ok(move || {
             let Some(d) = weak.upgrade() else { return };
@@ -677,11 +841,13 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
             let strategy = STRATEGIES[d.get_strategy_index().clamp(0, 4) as usize];
             let option = STRATEGY_OPTIONS[d.get_option_index().clamp(0, 10) as usize];
             let message = d.get_message().to_string();
-            let message_file =
-                (!d.get_squash() && message.trim() != AUTO_MESSAGE && !message.trim().is_empty())
-                    .then(|| crate::temp_message_file(&message).ok())
-                    .flatten()
-                    .map(|p| p.to_string_lossy().into_owned());
+            let typed = merge_history_message(&message, d.get_squash()).map(str::to_owned);
+            let message_file = typed
+                .is_some()
+                .then(|| crate::temp_message_file(&message).ok())
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned());
+            *history.borrow_mut() = typed;
             *chosen.borrow_mut() = Some(MergeOptions {
                 version,
                 no_ff: d.get_no_ff(),
@@ -714,9 +880,76 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
     let Some(opts) = chosen.take() else {
         return Ok(1);
     };
+    // `CMergeDlg::OnOK` adds the message to the commit-message history.
+    if let Some(message) = history.take() {
+        let max = ctx
+            .settings
+            .dword(koopagit_core::settings::keys::MAX_HISTORY_ITEMS, 25) as usize;
+        ctx.settings.push_history(
+            &crate::commit::history_key(ctx.repo.workdir()),
+            "logmsgs",
+            &message,
+            max,
+        );
+        let _ = ctx.settings.save();
+    }
+    let facts = MergeFacts {
+        workdir: ctx.repo.workdir().to_owned(),
+        title: ctx.window_title("Merge"),
+        git_svn: ctx.repo.state().is_git_svn,
+        // "Remove branch" for a merged local branch (`AppUtils.cpp:3350`).
+        local_branch: versions.branches.contains(&opts.version)
+            && !opts.version.starts_with("remotes/")
+            && opts.version != "FETCH_HEAD",
+        close_on_end: crate::progress::default_close_on_end(),
+    };
+    let ended = crate::progress::run_ended(merge_job(&facts, &opts))?;
+    if let Some(f) = &opts.message_file {
+        let _ = std::fs::remove_file(f);
+    }
+    // `CAppUtils::Merge`: a cancelled progress dialog with conflicts opens Abort Merge.
+    if opens_abort(!ended.post_clicked, Check::Conflicts.eval(&ctx.repo.git())) {
+        merge_abort(ctx)?;
+    }
+    Ok(if ended.ok { 0 } else { 1 })
+}
+
+/// The message a Merge OK adds to the commit-message history: the trimmed
+/// message, unless it is empty, the auto-generated placeholder, or Squash is on.
+pub fn merge_history_message(message: &str, squash: bool) -> Option<&str> {
+    let m = message.trim();
+    (!squash && !m.is_empty() && m != AUTO_MESSAGE).then_some(m)
+}
+
+/// Whether Abort Merge opens after the merge: the window was closed without a
+/// post-command button and the working tree has conflicts.
+pub fn opens_abort(closed: bool, conflicts: bool) -> bool {
+    closed && conflicts
+}
+
+/// `IDS_NEED_TO_RESOLVE_CONFLICTS_HINT`.
+const MERGE_CONFLICTS_HINT: &str = "While merging, i.e. integrating changes of another (remote) branch into your local branch, a conflict in at least one file occurred. This means that you need to resolve this manually (i.e., you need to integrate your changes into a file which was also modified on another branch).\n\nAfter resolving all files, you need to perform a commit in order to complete the merge.\n\nIf you want to abort the merge, do a hard reset on HEAD or select abort merge on the context menu.\n\nSee help for more information.";
+
+/// What [`merge_job`] needs to know besides the options.
+#[derive(Debug, Clone)]
+pub struct MergeFacts {
+    pub workdir: PathBuf,
+    pub title: String,
+    /// `RepoState::is_git_svn`.
+    pub git_svn: bool,
+    /// The merged version is a local branch.
+    pub local_branch: bool,
+    pub close_on_end: CloseOnEnd,
+}
+
+/// The merge of `CAppUtils::DoMerge` with its post-command buttons and the
+/// conflict information box.
+pub fn merge_job(facts: &MergeFacts, opts: &MergeOptions) -> ProgressJob {
+    let launch = |c: &str| Invocation::new(c).with_paths([facts.workdir.clone()]);
+    let conflicts = When::FailureIf(Check::Conflicts);
     let mut post = vec![
-        PostAction::on_failure("Resolve", ctx.launch("resolve")),
-        PostAction::on_failure("Commit", ctx.launch("commit")),
+        PostAction::launch("Resolve", conflicts.clone(), launch("resolve")),
+        PostAction::launch("Commit", conflicts.clone(), launch("commit")),
         // `AppUtils.cpp:3313-3318`: offered when the histories share no merge base.
         PostAction::git(
             "Merge unrelated history",
@@ -726,16 +959,12 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
                 ..opts.clone()
             })],
         ),
-        PostAction::on_failure("Stash Save", ctx.launch("stashsave")),
+        PostAction::on_failure("Stash Save", launch("stashsave")),
     ];
     if opts.no_commit || opts.squash {
-        post.push(PostAction::on_success("Commit", ctx.launch("commit")));
+        post.push(PostAction::on_success("Commit", launch("commit")));
     } else {
-        // "Remove branch" for a merged local branch (`AppUtils.cpp:3350`).
-        let is_local_branch = versions.branches.contains(&opts.version)
-            && !opts.version.starts_with("remotes/")
-            && opts.version != "FETCH_HEAD";
-        if is_local_branch {
+        if facts.local_branch {
             post.push(PostAction::git(
                 "Remove branch",
                 When::Success,
@@ -747,20 +976,27 @@ pub fn merge(ctx: &mut Context) -> DialogResult<i32> {
                 ]],
             ));
         }
-        post.push(PostAction::on_success("Push", ctx.launch("push")));
+        post.push(PostAction::on_success("Push", launch("push")));
     }
-    let ok = crate::progress::run(ProgressJob {
+    if facts.git_svn {
+        post.push(PostAction::on_success("SVN DCommit", launch("svndcommit")));
+    }
+    ProgressJob {
         prepare: None,
-        title: ctx.window_title("Merge"),
-        git: ctx.repo.git(),
-        commands: vec![commands::merge(&opts)],
+        title: facts.title.clone(),
+        git: Git::new(&facts.workdir),
+        commands: vec![commands::merge(opts)],
         post_actions: post,
-        close_on_end: crate::progress::default_close_on_end(),
-    })?;
-    if let Some(f) = &opts.message_file {
-        let _ = std::fs::remove_file(f);
+        close_on_end: facts.close_on_end,
+        end: EndRules {
+            fail_if: None,
+            notice: Some(EndNotice {
+                when: conflicts,
+                text: MERGE_CONFLICTS_HINT.to_owned(),
+                hide_key: "MergeConflictsNeedsCommit",
+            }),
+        },
     }
-    Ok(if ok { 0 } else { 1 })
 }
 
 /// `CAppUtils::MergeAbort` — Abort Merge dialog then `git reset`.
@@ -803,6 +1039,7 @@ fn merge_abort(ctx: &mut Context) -> DialogResult<i32> {
         _ => ResetType::Merge,
     };
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Reset"),
         git: ctx.repo.git(),
@@ -826,6 +1063,8 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
     dlg.set_dialog_title(ctx.window_title("Stash").into());
     dlg.set_message(ctx.invocation.get("msg").unwrap_or_default().into());
     let skip_warning = ctx.settings.bool("NoStashIncludeUntrackedWarning", false);
+    // Continue with "Do not show again" checked; Abort is never remembered.
+    let hide_warning = Rc::new(std::cell::Cell::new(false));
     let chosen: Rc<RefCell<Option<(String, StashUntracked)>>> = Rc::default();
     let finish = {
         let weak = dlg.as_weak();
@@ -852,6 +1091,8 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
             if d.get_include_untracked() && !skip_warning {
                 d.set_notice_text(INCLUDE_UNTRACKED_WARNING.into());
                 d.set_notice_buttons(string_model(&["Continue".into(), "Abort".into()]));
+                d.set_notice_check_text("Do not show again".into());
+                d.set_notice_checked(false);
                 return;
             }
             finish();
@@ -860,11 +1101,15 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
     {
         let weak = dlg.as_weak();
         let finish = finish.clone();
+        let hide_warning = hide_warning.clone();
         dlg.on_notice_clicked(move |i| {
             let Some(d) = weak.upgrade() else { return };
+            let checked = d.get_notice_checked();
             d.set_notice_text("".into());
             d.set_notice_buttons(string_model(&[]));
+            d.set_notice_check_text("".into());
             if i == 0 {
+                hide_warning.set(checked);
                 finish();
             }
         });
@@ -882,18 +1127,61 @@ pub fn stash_save(ctx: &mut Context) -> DialogResult<i32> {
     let Some((message, untracked)) = chosen.take() else {
         return Ok(1);
     };
+    if hide_warning.get() {
+        ctx.settings
+            .set_bool("NoStashIncludeUntrackedWarning", true);
+        let _ = ctx.settings.save();
+    }
+    let git = ctx.repo.git();
+    // `CAppUtils::StashSave` reads `refs/stash` before git runs.
+    let before = crate::progress::ref_id(&git, "refs/stash");
     let ok = crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title("Stash"),
-        git: ctx.repo.git(),
+        git,
         commands: vec![commands::stash_save(&message, untracked)],
-        post_actions: vec![
-            PostAction::on_success("Stash Pop", ctx.launch("stashpop")),
-            PostAction::on_success("Stash Apply", ctx.launch("stashapply")),
-        ],
+        post_actions: stash_save_buttons(ctx.repo.workdir(), before),
         close_on_end: crate::progress::default_close_on_end(),
     })?;
     Ok(if ok { 0 } else { 1 })
+}
+
+/// Stash Save's post-command buttons: Stash Pop and Stash Apply, only when
+/// `refs/stash` changed from `before` (git may have had nothing to stash).
+pub fn stash_save_buttons(workdir: &std::path::Path, before: Option<String>) -> Vec<PostAction> {
+    let launch = |c: &str| Invocation::new(c).with_paths([workdir.to_owned()]);
+    let changed = When::SuccessIf(Check::RefChanged {
+        name: "refs/stash".to_owned(),
+        before,
+    });
+    vec![
+        PostAction::launch("Stash Pop", changed.clone(), launch("stashpop")),
+        PostAction::launch("Stash Apply", changed, launch("stashapply")),
+    ]
+}
+
+/// The button values `CMessageBox::ShowCheck` stores.
+const ID_YES: u32 = 6;
+const ID_NO: u32 = 7;
+
+/// A remembered Stash Pop "see changes?" answer: `Some(true)` for Yes (6),
+/// `Some(false)` for No (7), `None` (ask) for anything else.
+pub fn remembered_answer(value: u32) -> Option<bool> {
+    match value {
+        ID_YES => Some(true),
+        ID_NO => Some(false),
+        _ => None,
+    }
+}
+
+/// The key that remembers Stash Pop's "see changes?" answer.
+pub fn see_changes_key(conflicts: bool) -> &'static str {
+    if conflicts {
+        "StashPopShowConflictChanges"
+    } else {
+        "StashPopShowChanges"
+    }
 }
 
 /// `/command:stashapply` and `/command:stashpop`.
@@ -910,12 +1198,36 @@ pub fn stash_apply_pop(ctx: &mut Context, pop: bool) -> DialogResult<i32> {
     if out.success() || (out.code == Some(1) && conflicts) {
         let message = if conflicts {
             format!(
-                "{what} successful, but there are conflicts.\n\n{text}\nDo you want to see the changes?"
+                "{what} successful, but there are conflicts.\n\n{text}\nDo you want to see changes?"
             )
         } else {
-            format!("{what} successful.\n\n{text}\nDo you want to see the changes?")
+            format!("{what} successful.\n\n{text}\nDo you want to see changes?")
         };
-        if msgbox::ask(&ctx.window_title(what), &message, &["Yes", "No"]) == Some(0) {
+        let title = ctx.window_title(what);
+        let see = if pop {
+            // `StashPop(hwnd, 1)`: `CMessageBox::ShowCheck` remembers the button.
+            let key = see_changes_key(conflicts);
+            match remembered_answer(ctx.settings.dword(key, 0)) {
+                Some(yes) => yes,
+                None => {
+                    let (answer, checked) = msgbox::ask_with_check(
+                        &title,
+                        &message,
+                        &["Yes", "No"],
+                        0,
+                        Some("Do not show again"),
+                    );
+                    if checked && let Some(i) = answer {
+                        ctx.settings.set(key, if i == 0 { ID_YES } else { ID_NO });
+                        let _ = ctx.settings.save();
+                    }
+                    answer == Some(0)
+                }
+            }
+        } else {
+            msgbox::ask(&title, &message, &["Yes", "No"]) == Some(0)
+        };
+        if see {
             spawn_launcher(&ctx.launch("repostatus"));
         }
         Ok(0)
@@ -936,6 +1248,7 @@ pub(crate) fn run_job(
     post_actions: Vec<PostAction>,
 ) -> DialogResult<bool> {
     Ok(crate::progress::run(ProgressJob {
+        end: EndRules::default(),
         prepare: None,
         title: ctx.window_title(title),
         git: ctx.repo.git(),
@@ -970,5 +1283,262 @@ mod tests {
             Some("dev".into())
         );
         assert_eq!(remote_branch_part("main", &["origin".into()]), None);
+    }
+
+    use crate::progress::{Facts, shows};
+
+    /// The labels a job shows after a run that ended with `ok` and `facts`.
+    fn shown(job: &ProgressJob, ok: bool, facts: &Facts) -> Vec<String> {
+        job.post_actions
+            .iter()
+            .filter(|a| shows(&a.when, ok, "", facts))
+            .map(|a| a.label.clone())
+            .collect()
+    }
+
+    fn switch_facts(submodules: bool) -> SwitchFacts {
+        SwitchFacts {
+            workdir: PathBuf::from("/w"),
+            title: "Switch".into(),
+            submodules,
+            close_on_end: CloseOnEnd::Manual,
+        }
+    }
+
+    #[test]
+    fn switch_buttons() {
+        let plain = SwitchOptions {
+            version: "topic".into(),
+            ..Default::default()
+        };
+        let job = switch_job(&switch_facts(true), &plain);
+        let on_branch = Facts::of([(Check::OnBranch, true)]);
+        let detached = Facts::of([(Check::OnBranch, false)]);
+        assert_eq!(
+            shown(&job, true, &on_branch),
+            ["Update submodules", "Merge", "Pull", "Commit"]
+        );
+        assert_eq!(
+            shown(&job, true, &detached),
+            ["Update submodules", "Merge", "Commit"]
+        );
+        assert_eq!(
+            shown(&job, false, &Facts::default()),
+            ["Stash Save", "Retry", "Checkout with merge"]
+        );
+        assert!(job.end.fail_if.is_none());
+        let retry = job
+            .post_actions
+            .iter()
+            .find(|a| a.label == "Retry")
+            .unwrap();
+        assert!(retry.rerun);
+        assert_eq!(
+            shown(&switch_job(&switch_facts(false), &plain), true, &on_branch),
+            ["Merge", "Pull", "Commit"]
+        );
+
+        // "Checkout with merge" runs the same checkout with `--merge`.
+        let follow = job
+            .post_actions
+            .iter()
+            .find(|a| a.label == "Checkout with merge")
+            .and_then(|a| a.job.clone())
+            .unwrap();
+        assert!(follow.commands[0].contains(&"--merge".to_owned()));
+        assert_eq!(
+            follow.end.fail_if,
+            Some((Check::Conflicts, "Has merge conflict"))
+        );
+        assert!(
+            !follow
+                .post_actions
+                .iter()
+                .any(|a| a.label == "Checkout with merge")
+        );
+        let conflicts = Facts::of([(Check::Conflicts, true)]);
+        assert_eq!(shown(&follow, false, &conflicts), ["Resolve", "Retry"]);
+        assert_eq!(shown(&follow, false, &Facts::default()), ["Retry"]);
+
+        let merge = SwitchOptions {
+            merge: true,
+            ..plain
+        };
+        let job = switch_job(&switch_facts(false), &merge);
+        assert_eq!(job.commands, follow.commands);
+        assert_eq!(shown(&job, false, &conflicts), ["Resolve", "Retry"]);
+    }
+
+    #[test]
+    fn create_branch_tag_rules() {
+        assert_eq!(
+            clash_text(false),
+            "A tag with the same name as your entered branch name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it."
+        );
+        assert_eq!(
+            clash_text(true),
+            "A branch with the same name as your entered tag name already exists (so the short ref is ambiguous).\nThis can cause problems so you should avoid it."
+        );
+        assert_eq!(switch_to_new_branch(true, true), (false, false));
+        assert_eq!(switch_to_new_branch(true, false), (false, false));
+        assert_eq!(switch_to_new_branch(false, true), (true, true));
+        assert_eq!(switch_to_new_branch(false, false), (true, false));
+    }
+
+    fn merge_facts(git_svn: bool, local_branch: bool) -> MergeFacts {
+        MergeFacts {
+            workdir: PathBuf::from("/w"),
+            title: "Merge".into(),
+            git_svn,
+            local_branch,
+            close_on_end: CloseOnEnd::Manual,
+        }
+    }
+
+    #[test]
+    fn merge_buttons() {
+        let opts = MergeOptions {
+            version: "topic".into(),
+            ..Default::default()
+        };
+        let conflicts = Facts::of([(Check::Conflicts, true)]);
+        let none = Facts::default();
+        let job = merge_job(&merge_facts(false, true), &opts);
+        assert_eq!(shown(&job, true, &none), ["Remove branch", "Push"]);
+        assert_eq!(
+            shown(&job, false, &conflicts),
+            ["Resolve", "Commit", "Stash Save"]
+        );
+        assert_eq!(shown(&job, false, &none), ["Stash Save"]);
+        let unrelated: Vec<_> = job
+            .post_actions
+            .iter()
+            .filter(|a| {
+                shows(
+                    &a.when,
+                    false,
+                    "fatal: refusing to merge unrelated histories",
+                    &none,
+                )
+            })
+            .map(|a| a.label.as_str())
+            .collect();
+        assert_eq!(unrelated, ["Merge unrelated history", "Stash Save"]);
+
+        let job = merge_job(&merge_facts(true, false), &opts);
+        assert_eq!(shown(&job, true, &none), ["Push", "SVN DCommit"]);
+        assert_eq!(
+            shown(&job, false, &conflicts),
+            ["Resolve", "Commit", "Stash Save"]
+        );
+
+        let no_commit = MergeOptions {
+            no_commit: true,
+            ..opts.clone()
+        };
+        let job = merge_job(&merge_facts(false, true), &no_commit);
+        assert_eq!(shown(&job, true, &none), ["Commit"]);
+        let squash = MergeOptions {
+            squash: true,
+            ..opts
+        };
+        let job = merge_job(&merge_facts(true, true), &squash);
+        assert_eq!(shown(&job, true, &none), ["Commit", "SVN DCommit"]);
+
+        let notice = job.end.notice.unwrap();
+        assert_eq!(notice.hide_key, "MergeConflictsNeedsCommit");
+        assert!(shows(&notice.when, false, "", &conflicts));
+        assert!(!shows(&notice.when, false, "", &none));
+        assert!(!shows(&notice.when, true, "", &conflicts));
+        assert!(notice.text.starts_with("While merging, i.e. integrating"));
+        assert_eq!(notice.text.split("\n\n").count(), 4);
+        assert!(!notice.text.replace("\n\n", "").contains('\n'));
+        assert!(notice.text.ends_with("See help for more information."));
+        assert!(job.end.fail_if.is_none());
+    }
+
+    #[test]
+    fn merge_after_close_and_history() {
+        assert!(opens_abort(true, true));
+        assert!(!opens_abort(true, false));
+        assert!(!opens_abort(false, true));
+        assert!(!opens_abort(false, false));
+        assert_eq!(merge_history_message("  fix it \n", false), Some("fix it"));
+        assert_eq!(merge_history_message("fix it", true), None);
+        assert_eq!(merge_history_message("   ", false), None);
+        assert_eq!(merge_history_message(AUTO_MESSAGE, false), None);
+    }
+
+    #[test]
+    fn stash_rules() {
+        assert_eq!(remembered_answer(6), Some(true));
+        assert_eq!(remembered_answer(7), Some(false));
+        for other in [0, 1, 2, 5, 8, 100] {
+            assert_eq!(remembered_answer(other), None);
+        }
+        assert_eq!(see_changes_key(true), "StashPopShowConflictChanges");
+        assert_eq!(see_changes_key(false), "StashPopShowChanges");
+
+        let buttons = stash_save_buttons(std::path::Path::new("/w"), Some("abc".into()));
+        let changed = Check::RefChanged {
+            name: "refs/stash".into(),
+            before: Some("abc".into()),
+        };
+        let job = ProgressJob {
+            post_actions: buttons,
+            ..switch_job(&switch_facts(false), &SwitchOptions::default())
+        };
+        assert_eq!(
+            shown(&job, true, &Facts::of([(changed.clone(), true)])),
+            ["Stash Pop", "Stash Apply"]
+        );
+        assert!(shown(&job, true, &Facts::of([(changed.clone(), false)])).is_empty());
+        assert!(shown(&job, false, &Facts::of([(changed, true)])).is_empty());
+        assert_eq!(job.post_actions[0].invocation.command, "stashpop");
+        assert_eq!(job.post_actions[1].invocation.command, "stashapply");
+    }
+
+    #[test]
+    fn a_new_branch_named_like_a_tag_asks() {
+        assert!(tag_clash(Some("v1"), true));
+        assert!(!tag_clash(Some("v1"), false));
+        assert!(!tag_clash(None, true));
+    }
+
+    /// `main` has `f` changed in the working tree; `topic` changed `f` too.
+    fn conflicting_checkout() -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for c in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["config", "user.name", "T"],
+            vec!["config", "user.email", "t@e"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            git.run(c).unwrap();
+        }
+        std::fs::write(dir.path().join("f"), "1\n").unwrap();
+        git.run(["add", "f"]).unwrap();
+        git.run(["commit", "-qm", "one"]).unwrap();
+        git.run(["checkout", "-qb", "topic"]).unwrap();
+        std::fs::write(dir.path().join("f"), "topic\n").unwrap();
+        git.run(["commit", "-qam", "topic"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.path().join("f"), "local\n").unwrap();
+        (dir, git)
+    }
+
+    #[test]
+    fn a_merge_checkout_with_conflicts_is_a_failure() {
+        let (_dir, git) = conflicting_checkout();
+        let opts = SwitchOptions {
+            version: "topic".into(),
+            merge: true,
+            ..Default::default()
+        };
+        let out = git.output(commands::switch(&opts)).unwrap();
+        assert!(out.success(), "git exits 0 with conflicts");
+        let (check, _) = switch_job(&switch_facts(false), &opts).end.fail_if.unwrap();
+        assert!(!crate::progress::ends_ok(out.success(), check.eval(&git)));
     }
 }
