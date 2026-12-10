@@ -33,6 +33,7 @@ pub mod rebase;
 pub mod remote;
 pub mod repo;
 pub mod settings;
+pub mod staging;
 pub mod startup;
 pub mod state;
 pub mod status;

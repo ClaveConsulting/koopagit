@@ -34,6 +34,8 @@ impl GitOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capped {
     pub text: String,
+    /// What git wrote, cut at the same place as `text`.
+    pub bytes: Vec<u8>,
     /// Git wrote more than the cap (the text ends after the last full line
     /// before it), or `stop` ended the read.
     pub cut: bool,
@@ -349,6 +351,7 @@ impl Git {
         }
         Ok(Capped {
             text: String::from_utf8_lossy(&buf).into_owned(),
+            bytes: buf,
             cut,
         })
     }
