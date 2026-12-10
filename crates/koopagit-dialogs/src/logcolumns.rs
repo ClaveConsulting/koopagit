@@ -437,7 +437,8 @@ pub fn ref_chips(
     // The remote labels a local branch of this row tracks.
     let mut attached: HashMap<&str, (&str, &str, &str)> = HashMap::new();
     if labels.shows(RefKind::RemoteBranch) {
-        for r in refs.iter().filter(|r| is_local(r.kind)) {
+        // Only a shown local label takes its upstream along.
+        for r in refs.iter().filter(|r| is_local(r.kind) && labels.shows(r.kind)) {
             if let Some((remote, branch)) = upstreams.get(&r.name) {
                 let full = format!("{remote}/{branch}");
                 if let Some(t) = refs
@@ -622,6 +623,21 @@ mod tests {
         assert_eq!(
             names(&ref_chips(&refs, no_remote, true, &ups, Some("origin"))),
             [("main", false), ("v1", false), ("topic", false)].map(|(n, a)| (n.to_owned(), a))
+        );
+        // Local labels hidden: their upstreams are shown on their own.
+        let no_local = LabelFilter {
+            local: false,
+            ..all
+        };
+        assert_eq!(
+            names(&ref_chips(&refs, no_local, true, &ups, Some("origin"))),
+            [
+                ("v1", false),
+                ("↑/main", false),
+                ("↑/feature", false),
+                ("↑/other", false)
+            ]
+            .map(|(n, a)| (n.to_owned(), a))
         );
         // The attached chip is a remote branch.
         let chips = ref_chips(&refs, all, true, &ups, Some("origin"));
