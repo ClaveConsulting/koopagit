@@ -13,9 +13,12 @@ use crate::text::{copy_utf8, copy_utf16};
 use koopagit_core::Repo;
 use koopagit_core::settings::Settings;
 use koopagit_shell::actions;
+use koopagit_shell::actions::MenuQuery;
 use koopagit_shell::expiring::Expiring;
-use koopagit_shell::menu::{Action, ContextMenu, Node, SUBMENU_LABEL, strip_accelerators};
+use koopagit_shell::menu::{Action, ContextMenu, Keys, Node, strip_accelerators};
 use koopagit_shell::overlay::{Overlay, OverlaySet, OverlaySettings, overlay_for_path};
+use koopagit_shell::pathfile;
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
     E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HINSTANCE, S_FALSE, S_OK, WIN32_ERROR,
@@ -24,13 +27,21 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC,
     IClassFactory, IClassFactory_Impl, IDataObject, IPersistFile, STGM_READ, TYMED_HGLOBAL,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW,
+};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMF_VERBSONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
@@ -245,7 +256,8 @@ fn marker() -> usize {
 /// One command of the inserted menu, at offset `idCmdFirst + index`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MenuEntry {
-    action: Action,
+    /// The clicked item, with its Shift and Ctrl actions ([`Node::action_for`]).
+    item: Node,
     /// The label without accelerators (`GCS_VERB*`, string `InvokeCommand`).
     verb: String,
     /// The status-bar text (`GCS_HELPTEXT*`).
@@ -370,17 +382,13 @@ fn insert_nodes(
                     continue;
                 }
             }
-            Node::Item {
-                label,
-                help,
-                action,
-            } => {
+            Node::Item { label, help, .. } => {
                 let id = first_id + entries.len() as u32;
                 if id > last_id {
                     break;
                 }
                 entries.push(MenuEntry {
-                    action: action.clone(),
+                    item: node.clone(),
                     verb: strip_accelerators(label),
                     help: if help.is_empty() {
                         DEFAULT_HELP.to_owned()
@@ -444,6 +452,46 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
     (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
+/// The registered id of TortoiseGit's patch clipboard format.
+fn patch_format() -> u32 {
+    let name = wide("TGIT_UNIFIEDDIFF");
+    unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) }
+}
+
+/// Whether the clipboard holds `format` (0, an unregistered format, never).
+fn clipboard_has(format: u32) -> bool {
+    format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+/// The bytes of the `TGIT_UNIFIEDDIFF` clipboard data, or `None` when the
+/// clipboard cannot be opened or holds no such data.
+fn clipboard_patch() -> Option<Vec<u8>> {
+    let format = patch_format();
+    if format == 0 {
+        return None;
+    }
+    unsafe { OpenClipboard(None) }.ok()?;
+    let bytes = (|| {
+        let handle = unsafe { GetClipboardData(format) }.ok()?;
+        let global = HGLOBAL(handle.0);
+        let ptr = unsafe { GlobalLock(global) };
+        if ptr.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(global) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+        let _ = unsafe { GlobalUnlock(global) };
+        Some(bytes)
+    })();
+    let _ = unsafe { CloseClipboard() };
+    bytes
+}
+
+/// Whether `key` is held down now.
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16) & 0x8000 != 0
+}
+
 /// The verb `InvokeCommand` was called with, or `None` for a command offset.
 ///
 /// # Safety
@@ -492,9 +540,13 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
                 }
             }
             let settings = Settings::load_default();
-            let extended = uflags & CMF_EXTENDEDVERBS != 0;
+            let query = MenuQuery {
+                extended: uflags & CMF_EXTENDEDVERBS != 0,
+                patch_in_clipboard: clipboard_has(patch_format()),
+                paths_in_clipboard: clipboard_has(u32::from(CF_HDROP.0)),
+            };
             let menu: ContextMenu =
-                actions::query_menu(&items, background.as_deref(), extended, &settings);
+                actions::query_menu(&items, background.as_deref(), query, &settings);
             if menu.top.is_empty() && menu.submenu.is_empty() {
                 return S_OK;
             }
@@ -503,7 +555,7 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
             nodes.extend(menu.top.iter().cloned());
             if !menu.submenu.is_empty() {
                 nodes.push(Node::Submenu {
-                    label: SUBMENU_LABEL.to_owned(),
+                    label: menu.submenu_label.clone(),
                     children: menu.submenu.clone(),
                 });
             }
@@ -532,9 +584,26 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
                     Some(verb) => state.entries.iter().find(|e| e.verb == verb),
                     None => state.entries.get(info.lpVerb.0 as usize),
                 };
-                entry.ok_or(E_INVALIDARG)?.action.clone()
+                // Upstream reads the keys at the click (`GetAsyncKeyState`).
+                let keys = Keys {
+                    shift: key_down(VK_SHIFT),
+                    ctrl: key_down(VK_CONTROL),
+                };
+                let entry = entry.ok_or(E_INVALIDARG)?;
+                entry.item.action_for(keys).ok_or(E_INVALIDARG)?.clone()
             };
             let dir = module_dir();
+            if let Action::ApplyClipboardPatch { .. } = action {
+                let patch = clipboard_patch().ok_or(E_FAIL)?;
+                let args = actions::invoke_args(&action);
+                return actions::apply_clipboard_patch(
+                    &patch,
+                    &args[1..],
+                    &pathfile::temp_dir(),
+                    &dir.join("koopagit-merge.exe"),
+                )
+                .map_err(|_| E_FAIL.into());
+            }
             let mut settings = Settings::load_default();
             actions::invoke_with(
                 &actions::invoke_args(&action),
@@ -817,13 +886,10 @@ pub unsafe extern "system" fn DllMain(instance: HINSTANCE, reason: u32, _: *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koopagit_shell::menu::SUBMENU_LABEL;
 
     fn item(label: &str) -> Node {
-        Node::Item {
-            label: label.to_owned(),
-            help: String::new(),
-            action: Action::LaunchMerge(Vec::new()),
-        }
+        Node::item(label, "", Action::LaunchMerge(Vec::new()))
     }
 
     fn sample_nodes() -> Vec<Node> {
@@ -872,11 +938,11 @@ mod tests {
     fn insert_nodes_records_verbs_and_help() {
         let menu = unsafe { CreatePopupMenu() }.unwrap();
         let nodes = vec![
-            Node::Item {
-                label: "Git &Commit -> \"main\"...".to_owned(),
-                help: "Commit your changes".to_owned(),
-                action: Action::LaunchMerge(Vec::new()),
-            },
+            Node::item(
+                "Git &Commit -> \"main\"...",
+                "Commit your changes",
+                Action::LaunchMerge(Vec::new()),
+            ),
             Node::Submenu {
                 label: SUBMENU_LABEL.to_owned(),
                 children: vec![item("Show &log")],

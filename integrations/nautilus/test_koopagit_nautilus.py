@@ -3,11 +3,13 @@
 Run: python3 -m unittest discover -s integrations/nautilus
 """
 
+import json
 import os
 import sys
 import tempfile
 import types
 import unittest
+from typing import ClassVar
 from urllib.parse import quote
 
 # ---- stub gi modules, installed before the script is imported ---------------
@@ -65,8 +67,35 @@ def _idle_add(fn, *args):
     return len(REC.idle)
 
 
+class _ModifierType:
+    SHIFT_MASK = 1
+    CONTROL_MASK = 4
+
+
+class _GdkState:
+    """The keyboard the stub GDK reports: its modifier bits, or no display."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.modifiers = 0
+        self.display = True
+
+
+GDK = _GdkState()
+_keyboard = types.SimpleNamespace(get_modifier_state=lambda: GDK.modifiers)
+_seat = types.SimpleNamespace(get_keyboard=lambda: _keyboard)
+_display = types.SimpleNamespace(get_default_seat=lambda: _seat)
+_Gdk = types.SimpleNamespace(
+    ModifierType=_ModifierType,
+    Display=types.SimpleNamespace(get_default=lambda: _display if GDK.display else None),
+)
+
 _gi = types.ModuleType("gi")
+_gi.require_version = lambda _name, _version: None
 _repo = types.ModuleType("gi.repository")
+_repo.Gdk = _Gdk
 _repo.GObject = types.SimpleNamespace(GObject=type("GObject", (), {}))
 _repo.GLib = types.SimpleNamespace(idle_add=_idle_add)
 _repo.Nautilus = types.SimpleNamespace(
@@ -154,6 +183,7 @@ def run_idle():
 class Base(unittest.TestCase):
     def setUp(self):
         REC.reset()
+        GDK.reset()
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
         self.clock = FakeClock()
@@ -468,6 +498,93 @@ class MenuTest(Base):
         self.assertEqual(len(self.ext.get_background_items(FakeFile("/r"))), 2)
         self.assertEqual(len(self.ext.get_file_items([FakeFile("/r/a")])), 2)
         self.assertEqual(self.ext.get_file_items([uri_file("sftp://h/a")]), [])
+
+
+class KeysTest(Base):
+    NODE: ClassVar[dict] = {
+        "kind": "item",
+        "label": "Diff later",
+        "invoke": ["remember-diff", "/r/a"],
+        "shiftInvoke": ["shift"],
+        "ctrlInvoke": ["forget-diff"],
+    }
+
+    def tearDown(self):
+        kn.Gdk = _Gdk
+        super().tearDown()
+
+    def menu_args(self, files=None):
+        kn._run = helper = HelperStub(lambda _args, _data: b'{"top":[]}')
+        if files is None:
+            self.ext.get_background_items(FakeFile(self.dir))
+        else:
+            self.ext.get_file_items(files)
+        [(args, _data, _timeout)] = helper.calls
+        return args
+
+    def clicked(self, node):
+        """The invoke array a click on `node` runs, with the stub's keys held now."""
+        kn._run = HelperStub(
+            lambda _a, _d: json.dumps({"top": [node], "submenu": {"children": []}}).encode()
+        )
+        [item] = self.ext._menu(["--background", "/r"])
+        real_invoke = kn._invoke
+        calls = []
+        kn._invoke = calls.append
+        try:
+            item.connections[0][1](item)
+        finally:
+            kn._invoke = real_invoke
+        return calls[0]
+
+    def test_shift_sends_extended(self):
+        GDK.modifiers = _ModifierType.SHIFT_MASK
+        self.assertEqual(self.menu_args(), ["menu", "--extended", "--background", self.dir])
+        a = self.touch("a")
+        self.assertEqual(self.menu_args([FakeFile(a)]), ["menu", "--extended", "--stdin"])
+
+    def test_no_key_sends_neither(self):
+        self.assertEqual(self.menu_args(), ["menu", "--background", self.dir])
+        GDK.modifiers = _ModifierType.CONTROL_MASK
+        self.assertEqual(self.menu_args(), ["menu", "--background", self.dir])
+
+    def test_without_gdk_the_menu_is_always_extended(self):
+        kn.Gdk = None
+        self.assertIsNone(kn._keys())
+        self.assertEqual(self.menu_args(), ["menu", "--extended", "--background", self.dir])
+        kn.Gdk = _Gdk
+        GDK.display = False
+        self.assertIsNone(kn._keys())
+        self.assertEqual(self.menu_args(), ["menu", "--extended", "--background", self.dir])
+
+    def test_a_gdk_error_counts_as_no_gdk(self):
+        def boom():
+            raise RuntimeError("no seat")
+
+        kn.Gdk = types.SimpleNamespace(
+            ModifierType=_ModifierType,
+            Display=types.SimpleNamespace(get_default=boom),
+        )
+        self.assertIsNone(kn._keys())
+
+    def test_click_picks_the_array_for_the_keys_held(self):
+        self.assertEqual(self.clicked(self.NODE), ["remember-diff", "/r/a"])
+        GDK.modifiers = _ModifierType.CONTROL_MASK
+        self.assertEqual(self.clicked(self.NODE), ["forget-diff"])
+        GDK.modifiers = _ModifierType.SHIFT_MASK
+        self.assertEqual(self.clicked(self.NODE), ["shift"])
+        # Ctrl wins over Shift.
+        GDK.modifiers = _ModifierType.SHIFT_MASK | _ModifierType.CONTROL_MASK
+        self.assertEqual(self.clicked(self.NODE), ["forget-diff"])
+
+    def test_a_missing_array_falls_back_to_invoke(self):
+        plain = {"kind": "item", "label": "Log", "invoke": ["launch", "/command:log"]}
+        GDK.modifiers = _ModifierType.SHIFT_MASK | _ModifierType.CONTROL_MASK
+        self.assertEqual(self.clicked(plain), ["launch", "/command:log"])
+
+    def test_without_gdk_the_click_uses_invoke(self):
+        GDK.display = False
+        self.assertEqual(self.clicked(self.NODE), ["remember-diff", "/r/a"])
 
 
 class RunTest(unittest.TestCase):

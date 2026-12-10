@@ -843,8 +843,29 @@ pub enum Action {
     LaunchMerge(Vec<OsString>),
     /// "Diff later": remember this path (stored in the `DiffLater` setting).
     RememberDiffPath(PathBuf),
+    /// "Diff later" with Ctrl held: forget the remembered path.
+    ForgetDiff,
+    /// "Diff with <stored>": start the launcher, then forget the remembered path.
+    DiffRemembered(Invocation),
+    /// "Review/apply single patch" with a patch on the clipboard: the extension
+    /// writes the clipboard's patch to a temp file and starts the merge viewer
+    /// with `/diff:<file>`, then `/patchpath:<dir>` and `/wc` as given.
+    ApplyClipboardPatch {
+        patchpath: Option<PathBuf>,
+        wc: bool,
+    },
 }
 
+/// The modifier keys held when an entry is clicked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keys {
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+// A menu holds a few dozen nodes, built once per right-click: boxing the
+// item's three actions would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Item {
@@ -852,7 +873,12 @@ pub enum Node {
         label: String,
         /// Status-bar help text.
         help: String,
+        /// What a click without Shift or Ctrl does.
         action: Action,
+        /// What a click with Shift held does, when it differs.
+        shift_action: Option<Action>,
+        /// What a click with Ctrl held does, when it differs.
+        ctrl_action: Option<Action>,
     },
     Submenu {
         label: String,
@@ -861,13 +887,57 @@ pub enum Node {
     Separator,
 }
 
+impl Node {
+    /// An item whose action does not depend on the keys held.
+    pub fn item(label: impl Into<String>, help: impl Into<String>, action: Action) -> Node {
+        Node::Item {
+            label: label.into(),
+            help: help.into(),
+            action,
+            shift_action: None,
+            ctrl_action: None,
+        }
+    }
+
+    /// The action a click with `keys` held performs (`InvokeCommand`'s
+    /// `GetAsyncKeyState` tests): Ctrl first, then Shift, else the default.
+    /// `None` for a separator or a submenu.
+    pub fn action_for(&self, keys: Keys) -> Option<&Action> {
+        let Node::Item {
+            action,
+            shift_action,
+            ctrl_action,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let ctrl = ctrl_action.as_ref().filter(|_| keys.ctrl);
+        let shift = shift_action.as_ref().filter(|_| keys.shift);
+        Some(ctrl.or(shift).unwrap_or(action))
+    }
+}
+
 /// The menu to insert into the file manager's context menu.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMenu {
     /// Entries placed directly in the file manager's menu (already `Git `-prefixed).
     pub top: Vec<Node>,
-    /// Entries of the "KoopaGit" submenu (named [`SUBMENU_LABEL`]).
+    /// Entries of the "KoopaGit" submenu.
     pub submenu: Vec<Node>,
+    /// The submenu's caption: [`SUBMENU_LABEL`], without its access key when
+    /// `ShellMenuAccelerators` is off.
+    pub submenu_label: String,
+}
+
+impl Default for ContextMenu {
+    fn default() -> Self {
+        ContextMenu {
+            top: Vec::new(),
+            submenu: Vec::new(),
+            submenu_label: SUBMENU_LABEL.to_owned(),
+        }
+    }
 }
 
 pub const SUBMENU_LABEL: &str = "&KoopaGit";
@@ -880,6 +950,8 @@ pub struct MenuSettings {
     pub hidden: u64,
     /// Path remembered by "Diff later".
     pub diff_later: Option<PathBuf>,
+    /// `ShellMenuAccelerators`: access keys on the top-level entries.
+    pub accelerators: bool,
 }
 
 impl Default for MenuSettings {
@@ -889,6 +961,7 @@ impl Default for MenuSettings {
             extended_only: bits::DEFAULT_EXT,
             hidden: 0,
             diff_later: None,
+            accelerators: true,
         }
     }
 }
@@ -914,6 +987,7 @@ impl MenuSettings {
             ),
             hidden: pair("ContextMenuEntriesMaskLow", "ContextMenuEntriesMaskHigh", 0),
             diff_later: (!diff_later.is_empty()).then(|| PathBuf::from(diff_later)),
+            accelerators: s.dword(keys::SHELL_MENU_ACCELERATORS, 1) != 0,
         }
     }
 }
@@ -1000,6 +1074,16 @@ pub fn build(sel: &Selection, ms: &MenuSettings) -> ContextMenu {
         }
         entry_added = true;
     }
+    if !ms.accelerators {
+        // Upstream removes them from the top level and the submenu caption;
+        // labels inside the submenu keep theirs.
+        menu.submenu_label = remove_access_keys(SUBMENU_LABEL);
+        for node in &mut menu.top {
+            if let Node::Item { label, .. } | Node::Submenu { label, .. } = node {
+                *label = remove_access_keys(label);
+            }
+        }
+    }
     menu
 }
 
@@ -1009,10 +1093,14 @@ fn prefix_git(node: Node) -> Node {
             label,
             help,
             action,
+            shift_action,
+            ctrl_action,
         } => Node::Item {
             label: format!("Git {label}"),
             help,
             action,
+            shift_action,
+            ctrl_action,
         },
         Node::Submenu { label, children } => Node::Submenu {
             label: format!("Git {label}"),
@@ -1049,6 +1137,9 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
     let flags = sel.flags;
     let mut label = row.label.to_owned();
     let mut inv = launch(row, sel);
+    let mut shift_action = None;
+    let mut ctrl_action = None;
+    let alternative = |inv: &Invocation| inv.clone().with_switch("alternative");
     let action = match row.special {
         S::Commit => {
             if sel.is_submodule {
@@ -1074,29 +1165,26 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
                     .with("path", sel.items[0].as_os_str())
                     .with("path2", sel.items[1].as_os_str());
             }
-            if flags & EXTENDED != 0 {
-                inv = inv.with_switch("alternative");
-            }
+            // Shift at the click picks the alternative diff tool.
+            shift_action = Some(Action::Launch(alternative(&inv)));
             Action::Launch(inv)
         }
         S::PrevDiff | S::ConflictEditor => {
-            if flags & EXTENDED != 0 {
-                inv = inv.with_switch("alternative");
-            }
+            shift_action = Some(Action::Launch(alternative(&inv)));
             Action::Launch(inv)
         }
         S::DiffLater => {
             let first = sel.first()?.to_owned();
-            match &ms.diff_later {
+            // Ctrl at the click forgets the stored path, as upstream.
+            ctrl_action = Some(Action::ForgetDiff);
+            match ms.diff_later.as_ref().filter(|_| flags & HASDIFFLATER != 0) {
                 Some(stored) => {
                     label = format!("Diff with \"{}\"", compact_path(stored, 39));
-                    let mut inv = Invocation::new("diff")
+                    let inv = Invocation::new("diff")
                         .with("path", first.as_os_str())
                         .with("path2", stored.as_os_str());
-                    if flags & EXTENDED != 0 {
-                        inv = inv.with_switch("alternative");
-                    }
-                    Action::Launch(inv)
+                    shift_action = Some(Action::DiffRemembered(alternative(&inv)));
+                    Action::DiffRemembered(inv)
                 }
                 None => Action::RememberDiffPath(first),
             }
@@ -1119,23 +1207,26 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
         S::Lfs => return lfs_submenu(sel),
         S::ApplyPatch => {
             let first = sel.first()?;
-            let mut args = Vec::new();
+            let patchpath = sel.folder.clone().filter(|_| flags & FOLDERINGIT != 0);
+            let wc = flags & INVERSIONEDFOLDER != 0;
             if flags & PATCHFILE != 0 {
                 let mut diff = OsString::from("/diff:");
                 diff.push(first);
-                args.push(diff);
-                if flags & FOLDERINGIT != 0
-                    && let Some(f) = &sel.folder
-                {
+                let mut args = vec![diff];
+                if let Some(f) = patchpath {
                     args.push(format!("/patchpath:{}", f.to_string_lossy()).into());
                 }
-                if flags & INVERSIONEDFOLDER != 0 {
+                if wc {
                     args.push("/wc".into());
                 }
+                Action::LaunchMerge(args)
+            } else if flags & PATCHINCLIPBOARD != 0 {
+                Action::ApplyClipboardPatch { patchpath, wc }
             } else {
-                args.push(format!("/patchpath:{}", first.to_string_lossy()).into());
+                Action::LaunchMerge(vec![
+                    format!("/patchpath:{}", first.to_string_lossy()).into(),
+                ])
             }
-            Action::LaunchMerge(args)
         }
         S::None => Action::Launch(inv),
     };
@@ -1143,6 +1234,8 @@ fn make_node(row: &Row, sel: &Selection, ms: &MenuSettings) -> Option<Node> {
         label,
         help: row.help.to_owned(),
         action,
+        shift_action,
+        ctrl_action,
     })
 }
 
@@ -1171,19 +1264,15 @@ fn ignore_submenu(row: &Row, sel: &Selection) -> Option<Node> {
     if flags & ONLYONE != 0 {
         let item = &sel.items[0];
         let name = item.file_name()?.to_string_lossy().into_owned();
-        children.push(Node::Item {
-            label: name,
-            help: row.help.to_owned(),
-            action: Action::Launch(base.clone()),
-        });
+        children.push(Node::item(name, row.help, Action::Launch(base.clone())));
         if !koopagit_core::repo::is_tree_dir(item)
             && let Some(ext) = item.extension()
         {
-            children.push(Node::Item {
-                label: format!("*.{}", ext.to_string_lossy()),
-                help: row.help.to_owned(),
-                action: Action::Launch(base.with_switch("onlymask")),
-            });
+            children.push(Node::item(
+                format!("*.{}", ext.to_string_lossy()),
+                row.help,
+                Action::Launch(base.with_switch("onlymask")),
+            ));
         }
     } else {
         let n = sel.items.len();
@@ -1203,16 +1292,12 @@ fn ignore_submenu(row: &Row, sel: &Selection) -> Option<Node> {
                 format!("Ignore {count} items by &extension"),
             )
         };
-        children.push(Node::Item {
-            label: by_name,
-            help: row.help.to_owned(),
-            action: Action::Launch(base.clone()),
-        });
-        children.push(Node::Item {
-            label: by_ext,
-            help: row.help.to_owned(),
-            action: Action::Launch(base.with_switch("onlymask")),
-        });
+        children.push(Node::item(by_name, row.help, Action::Launch(base.clone())));
+        children.push(Node::item(
+            by_ext,
+            row.help,
+            Action::Launch(base.with_switch("onlymask")),
+        ));
     }
     Some(Node::Submenu {
         label: row.label.to_owned(),
@@ -1241,10 +1326,12 @@ fn lfs_submenu(sel: &Selection) -> Option<Node> {
         label: "LFS".to_owned(),
         children: children
             .into_iter()
-            .map(|(label, cmd)| Node::Item {
-                label: label.to_owned(),
-                help: String::new(),
-                action: Action::Launch(Invocation::new(cmd).with_paths(all.clone())),
+            .map(|(label, cmd)| {
+                Node::item(
+                    label,
+                    "",
+                    Action::Launch(Invocation::new(cmd).with_paths(all.clone())),
+                )
             })
             .collect(),
     })
@@ -1280,6 +1367,23 @@ pub fn strip_accelerators(label: &str) -> String {
             }
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// Removes the access keys from a label that stays in a menu with access keys
+/// (`ShellMenuAccelerators=0`): a single `&` is dropped, and `&&` stays `&&`,
+/// so the menu still shows a literal `&`.
+pub fn remove_access_keys(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            out.push(c);
+        } else if chars.peek() == Some(&'&') {
+            out.push_str("&&");
+            chars.next();
         }
     }
     out
@@ -1444,19 +1548,185 @@ mod tests {
         assert!(labels(&m.submenu).contains(&"Sync...".to_owned()));
     }
 
+    /// The item whose label, without access keys, is `label`.
+    fn find<'a>(nodes: &'a [Node], label: &str) -> &'a Node {
+        nodes
+            .iter()
+            .find(|n| matches!(n, Node::Item { label: l, .. } if strip_accelerators(l) == label))
+            .unwrap_or_else(|| panic!("no item {label:?} in {:?}", labels(nodes)))
+    }
+
+    fn launch_args(action: Option<&Action>) -> Vec<OsString> {
+        match action {
+            Some(Action::Launch(inv) | Action::DiffRemembered(inv)) => inv.to_args(),
+            other => panic!("not a launch: {other:?}"),
+        }
+    }
+
+    const SHIFT: Keys = Keys {
+        shift: true,
+        ctrl: false,
+    };
+    const CTRL: Keys = Keys {
+        shift: false,
+        ctrl: true,
+    };
+    const BOTH: Keys = Keys {
+        shift: true,
+        ctrl: true,
+    };
+
     #[test]
-    fn diff_later_round_trip() {
+    fn diff_rows_choose_the_alternative_tool_at_the_click() {
+        for extended in [0, EXTENDED] {
+            let mut s = sel(INGIT | INVERSIONEDFOLDER | ONLYONE | CONFLICTED | extended);
+            s.items = vec![PathBuf::from("/repo/a.txt")];
+            let m = build(&s, &MenuSettings::default());
+            for (label, command) in [
+                ("Diff", "/command:diff"),
+                ("Diff with previous version", "/command:prevdiff"),
+                ("Edit conflicts", "/command:conflicteditor"),
+            ] {
+                let node = find(&m.submenu, label);
+                let plain = launch_args(node.action_for(Keys::default()));
+                assert_eq!(plain, [command, "/path:/repo/a.txt"], "{label}");
+                let alt = launch_args(node.action_for(SHIFT));
+                assert_eq!(alt, [command, "/alternative", "/path:/repo/a.txt"]);
+                // No Ctrl action: Ctrl alone gives the default.
+                assert_eq!(launch_args(node.action_for(CTRL)), plain);
+            }
+        }
+    }
+
+    #[test]
+    fn diff_later_without_a_stored_path() {
         let mut s = sel(INGIT | ONLYONE);
         s.items = vec![PathBuf::from("/repo/a.txt")];
         let m = build(&s, &MenuSettings::default());
-        assert!(m.submenu.iter().any(|n| matches!(n,
-            Node::Item { action: Action::RememberDiffPath(p), .. } if p == Path::new("/repo/a.txt"))));
+        let node = find(&m.submenu, "Diff later");
+        assert_eq!(
+            node.action_for(Keys::default()),
+            Some(&Action::RememberDiffPath(PathBuf::from("/repo/a.txt")))
+        );
+        assert_eq!(node.action_for(CTRL), Some(&Action::ForgetDiff));
+        assert_eq!(node.action_for(SHIFT), node.action_for(Keys::default()));
+        // HASDIFFLATER without a stored path behaves as "nothing stored".
+        let mut s2 = s.clone();
+        s2.flags |= HASDIFFLATER;
+        let m = build(&s2, &MenuSettings::default());
+        assert!(labels(&m.submenu).contains(&"Diff later".to_owned()));
+        // A stored path without HASDIFFLATER is not used either.
+        let ms = MenuSettings {
+            diff_later: Some(PathBuf::from("/x/b.txt")),
+            ..Default::default()
+        };
+        assert!(labels(&build(&s, &ms).submenu).contains(&"Diff later".to_owned()));
+    }
+
+    #[test]
+    fn diff_later_with_a_stored_path() {
+        let mut s = sel(INGIT | ONLYONE | HASDIFFLATER);
+        s.items = vec![PathBuf::from("/repo/a.txt")];
         let ms = MenuSettings {
             diff_later: Some(PathBuf::from("/x/b.txt")),
             ..Default::default()
         };
         let m = build(&s, &ms);
-        assert!(labels(&m.submenu).contains(&"Diff with \"/x/b.txt\"".to_owned()));
+        let node = find(&m.submenu, "Diff with \"/x/b.txt\"");
+        let Some(Action::DiffRemembered(_)) = node.action_for(Keys::default()) else {
+            panic!("{node:?}");
+        };
+        let want = ["/command:diff", "/path:/repo/a.txt", "/path2:/x/b.txt"];
+        assert_eq!(launch_args(node.action_for(Keys::default())), want);
+        assert!(matches!(
+            node.action_for(SHIFT),
+            Some(Action::DiffRemembered(_))
+        ));
+        let alt = launch_args(node.action_for(SHIFT));
+        assert_eq!(
+            alt,
+            [
+                "/command:diff",
+                "/alternative",
+                "/path:/repo/a.txt",
+                "/path2:/x/b.txt"
+            ]
+        );
+        assert_eq!(node.action_for(CTRL), Some(&Action::ForgetDiff));
+        // Ctrl wins over Shift.
+        assert_eq!(node.action_for(BOTH), Some(&Action::ForgetDiff));
+        assert_eq!(Node::Separator.action_for(CTRL), None);
+    }
+
+    fn apply_patch(flags: ItemFlags, item: &str) -> Action {
+        let mut s = sel(flags);
+        s.items = vec![PathBuf::from(item)];
+        s.folder = Some(PathBuf::from("/repo"));
+        let m = build(&s, &MenuSettings::default());
+        let node = find(&m.submenu, "Review/apply single patch...");
+        node.action_for(Keys::default()).unwrap().clone()
+    }
+
+    #[test]
+    fn apply_patch_uses_a_patch_from_the_clipboard() {
+        let flags = EXTENDED | ONLYONE | PATCHINCLIPBOARD | INVERSIONEDFOLDER;
+        assert_eq!(
+            apply_patch(flags, "/repo/a.txt"),
+            Action::ApplyClipboardPatch {
+                patchpath: None,
+                wc: true
+            }
+        );
+        assert_eq!(
+            apply_patch(flags | FOLDERINGIT, "/repo/a.txt"),
+            Action::ApplyClipboardPatch {
+                patchpath: Some(PathBuf::from("/repo")),
+                wc: true
+            }
+        );
+        // A selected patch file wins over the clipboard.
+        assert_eq!(
+            apply_patch(flags | PATCHFILE, "/repo/x.diff"),
+            Action::LaunchMerge(vec!["/diff:/repo/x.diff".into(), "/wc".into()])
+        );
+        // Without either: the selected item is the patch path.
+        assert_eq!(
+            apply_patch(EXTENDED | ONLYONE, "/repo/a.txt"),
+            Action::LaunchMerge(vec!["/patchpath:/repo/a.txt".into()])
+        );
+    }
+
+    #[test]
+    fn accelerators_off_removes_top_level_access_keys() {
+        let flags = INGIT | INVERSIONEDFOLDER | FOLDER | FOLDERINGIT | WCROOT | ONLYONE | NORMAL;
+        let mut s = sel(flags);
+        s.branch = Some("a&b".into());
+        let on = build(&s, &MenuSettings::default());
+        assert_eq!(on.submenu_label, SUBMENU_LABEL);
+        let ms = MenuSettings {
+            accelerators: false,
+            ..Default::default()
+        };
+        let off = build(&s, &ms);
+        assert_eq!(off.submenu_label, "KoopaGit");
+        let top: Vec<&str> = off
+            .top
+            .iter()
+            .map(|n| match n {
+                Node::Item { label, .. } => label.as_str(),
+                _ => "",
+            })
+            .collect();
+        // `&C` loses its marker, the branch's `&&` stays.
+        assert_eq!(top, ["Git Sync...", "Git Commit -> \"a&&b\"..."]);
+        // Submenu labels keep theirs.
+        assert_eq!(off.submenu, on.submenu);
+        assert_eq!(remove_access_keys("&a&&b&"), "a&&b");
+        assert_eq!(ContextMenu::default().submenu_label, SUBMENU_LABEL);
+        let mut st = Settings::default();
+        assert!(MenuSettings::from_settings(&st).accelerators);
+        st.set(keys::SHELL_MENU_ACCELERATORS, 0u32);
+        assert!(!MenuSettings::from_settings(&st).accelerators);
     }
 
     #[test]

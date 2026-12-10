@@ -89,8 +89,15 @@ class FinderSync: FIFinderSync {
     private var statusCache: [String: CacheEntry] = [:]
     /// Grows by one per cache lookup; orders entries for least-recently-used eviction.
     private var lookups: UInt64 = 0
+    /// The invoke arrays of one menu item: the default, and those for Shift and Ctrl held.
+    private struct ItemActions {
+        let invoke: [String]
+        let shift: [String]?
+        let ctrl: [String]?
+    }
+
     /// Invoke arrays of the last menu, indexed by NSMenuItem.tag (Finder drops representedObject).
-    private var menuActions: [[String]] = []
+    private var menuActions: [ItemActions] = []
 
     private var hostApp: URL {
         // KoopaGit.app/Contents/PlugIns/KoopaGitFinderSync.appex
@@ -312,7 +319,11 @@ class FinderSync: FIFinderSync {
             let item = NSMenuItem(title: node["label"] as? String ?? "", action: #selector(menuAction(_:)), keyEquivalent: "")
             item.toolTip = node["help"] as? String
             item.tag = menuActions.count
-            menuActions.append(node["invoke"] as? [String] ?? [])
+            menuActions.append(ItemActions(
+                invoke: node["invoke"] as? [String] ?? [],
+                shift: node["shiftInvoke"] as? [String],
+                ctrl: node["ctrlInvoke"] as? [String]
+            ))
             return item
         default:
             return nil
@@ -321,7 +332,19 @@ class FinderSync: FIFinderSync {
 
     @IBAction func menuAction(_ sender: AnyObject?) {
         guard let item = sender as? NSMenuItem, menuActions.indices.contains(item.tag) else { return }
-        let invoke = menuActions[item.tag]
+        let actions = menuActions[item.tag]
+        // The keys held at the click choose the array, as upstream's InvokeCommand.
+        // Ctrl means Control or Command, as in the dialogs.
+        let flags = NSEvent.modifierFlags
+        let ctrlDown = flags.contains(.control) || flags.contains(.command)
+        let invoke: [String]
+        if ctrlDown, let ctrl = actions.ctrl {
+            invoke = ctrl
+        } else if flags.contains(.shift), let shift = actions.shift {
+            invoke = shift
+        } else {
+            invoke = actions.invoke
+        }
         // Run through the (unsandboxed) host app so dialogs can write to repositories.
         // Launch arguments are dropped for sandboxed callers, so the invoke array
         // travels as a request file (in our container) that the host app opens.

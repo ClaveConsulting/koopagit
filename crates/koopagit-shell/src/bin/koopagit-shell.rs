@@ -6,6 +6,7 @@
 //! koopagit-shell status <paths...>
 //! koopagit-shell status --stdin
 //! koopagit-shell invoke <action> [args...]
+//! koopagit-shell invoke apply-clipboard-patch [args...]   (patch on stdin)
 //! koopagit-shell --help
 //! ```
 //!
@@ -32,7 +33,8 @@ const USAGE: &str = "usage:
   koopagit-shell menu [--extended] [--background <dir>] --stdin
   koopagit-shell status <paths...>    (prints <id>\t<path>\0 records)
   koopagit-shell status --stdin
-  koopagit-shell invoke <launch|merge-viewer|remember-diff|forget-diff> [args...]
+  koopagit-shell invoke <launch|diff-remembered|merge-viewer|remember-diff|forget-diff> [args...]
+  koopagit-shell invoke apply-clipboard-patch [/patchpath:<dir>] [/wc]   (reads the patch from standard input)
   koopagit-shell --help
 
 With --stdin, `status` and `menu` read their paths from standard input, separated by NUL when the input contains one, else by newlines.";
@@ -100,7 +102,11 @@ fn main() -> ExitCode {
                 };
                 paths = names.into_iter().map(PathBuf::from).collect();
             }
-            let menu = actions::query_menu(&paths, background.as_deref(), extended, &settings);
+            let query = actions::MenuQuery {
+                extended,
+                ..Default::default()
+            };
+            let menu = actions::query_menu(&paths, background.as_deref(), query, &settings);
             println!("{}", actions::menu_json(&menu));
             ExitCode::SUCCESS
         }
@@ -126,6 +132,26 @@ fn main() -> ExitCode {
             match out.flush() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
+            }
+        }
+        "invoke" if rest.first().is_some_and(|a| a == "apply-clipboard-patch") => {
+            let mut patch = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut patch) {
+                eprintln!("koopagit-shell: cannot read standard input: {e}");
+                return ExitCode::FAILURE;
+            }
+            let applied = actions::apply_clipboard_patch(
+                &patch,
+                &rest[1..],
+                &koopagit_shell::pathfile::temp_dir(),
+                &actions::sibling_exe("koopagit-merge", "KOOPAGIT_MERGE"),
+            );
+            match applied {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("koopagit-shell: {e}");
+                    ExitCode::FAILURE
+                }
             }
         }
         "invoke" => match actions::invoke(rest, &mut settings) {
