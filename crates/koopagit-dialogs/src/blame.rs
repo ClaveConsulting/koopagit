@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use koopagit_core::Repo;
 use koopagit_core::blame::{
-    Blame, BlameOptions, DetectMoved, KEY_DETECT, KEY_FIRST_PARENT, KEY_IGNORE_WS, is_uncommitted,
+    Blame, BlameLine, BlameOptions, DetectMoved, KEY_DETECT, KEY_FIRST_PARENT, KEY_IGNORE_WS,
+    is_uncommitted,
 };
 use koopagit_core::launcher::Invocation;
 use koopagit_core::settings::Settings;
@@ -291,6 +292,21 @@ fn load_bodies(d: &BlameViewer, state: &Rc<RefCell<State>>, workdir: &Path) {
     );
 }
 
+/// The path of line `l` in its commit, for the line menu: the line's own
+/// file name (lines copied from another file have that file's), else the
+/// commit's, else the blamed path `rel`.
+pub fn line_path(blame: &Blame, l: &BlameLine, rel: &str) -> String {
+    [
+        Some(l.filename.as_str()),
+        blame.commits.get(&l.commit).map(|c| c.filename.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|f| !f.is_empty())
+    .unwrap_or(rel)
+    .to_owned()
+}
+
 /// What the window's callbacks share; a new blame replaces it.
 struct State {
     blame: Blame,
@@ -304,6 +320,8 @@ struct State {
     generation: u64,
     /// The commit bodies for the tooltips, once read.
     bodies: HashMap<String, String>,
+    /// The line menus; a new blame clears them.
+    menus: Rc<crate::menus::MenuCache>,
 }
 
 impl State {
@@ -359,20 +377,34 @@ fn window_view(d: &BlameViewer) -> BlameView {
     }
 }
 
-/// Writes the View menu's toggles to their keys.
-pub fn store_view(s: &mut Settings, v: &BlameView) {
-    s.set_bool(KEY_SHOW_AUTHOR, v.author);
-    s.set_bool(KEY_SHOW_DATE, v.date);
-    s.set_bool(KEY_SHOW_FILENAME, v.filename);
-    s.set_bool(KEY_SHOW_ORIG_LINE, v.orig_line);
-    s.set_bool(KEY_COLOR_AGE, v.color_age);
+/// Writes the key of each View menu toggle that differs between `old` and
+/// `new`; the others keep what the settings hold.
+pub fn store_view(s: &mut Settings, old: &BlameView, new: &BlameView) {
+    for (key, a, b) in [
+        (KEY_SHOW_AUTHOR, old.author, new.author),
+        (KEY_SHOW_DATE, old.date, new.date),
+        (KEY_SHOW_FILENAME, old.filename, new.filename),
+        (KEY_SHOW_ORIG_LINE, old.orig_line, new.orig_line),
+        (KEY_COLOR_AGE, old.color_age, new.color_age),
+    ] {
+        if a != b {
+            s.set_bool(key, b);
+        }
+    }
 }
 
-/// Writes the View menu's blame options to the keys the settings page shows.
-pub fn store_options(s: &mut Settings, o: &BlameOptions) {
-    s.set(KEY_DETECT, o.detect.index());
-    s.set_bool(KEY_IGNORE_WS, o.ignore_whitespace);
-    s.set_bool(KEY_FIRST_PARENT, o.first_parent);
+/// Writes the key of each View menu blame option that differs between `old`
+/// and `new`, to the keys the settings page shows.
+pub fn store_options(s: &mut Settings, old: &BlameOptions, new: &BlameOptions) {
+    if old.detect != new.detect {
+        s.set(KEY_DETECT, new.detect.index());
+    }
+    if old.ignore_whitespace != new.ignore_whitespace {
+        s.set_bool(KEY_IGNORE_WS, new.ignore_whitespace);
+    }
+    if old.first_parent != new.first_parent {
+        s.set_bool(KEY_FIRST_PARENT, new.first_parent);
+    }
 }
 
 /// The current row after a new blame of `len` lines: the same line number,
@@ -424,6 +456,7 @@ fn reblame(
                         let mut st = state.borrow_mut();
                         st.blame = blame;
                         st.bodies.clear();
+                        st.menus.invalidate();
                         show(&d, &st);
                         d.set_current(keep_line(d.get_current(), st.blame.lines.len()));
                         d.set_status_text(format!("{} line(s)", st.blame.lines.len()).into());
@@ -431,7 +464,14 @@ fn reblame(
                     d.set_tips_version(d.get_tips_version() + 1);
                     load_bodies(&d, &state, &workdir);
                 }
-                Err(e) => d.set_status_text(e.to_string().into()),
+                Err(e) => {
+                    d.set_status_text(e.to_string().into());
+                    // The old rows stay; read their bodies again if this
+                    // run dropped the first read.
+                    if state.borrow().bodies.is_empty() {
+                        load_bodies(&d, &state, &workdir);
+                    }
+                }
             }
         },
     );
@@ -476,6 +516,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
         settings,
         generation: 0,
         bodies: HashMap::new(),
+        menus: Rc::new(crate::menus::MenuCache::default()),
     }));
     {
         let st = state.borrow();
@@ -503,8 +544,9 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
             let mut st = state.borrow_mut();
             let view = window_view(&d);
             let regroup = view.filename != st.view.filename || view.orig_line != st.view.orig_line;
+            let old = st.view;
             st.view = view;
-            store_view(&mut st.settings, &view);
+            store_view(&mut st.settings, &old, &view);
             let _ = st.settings.save();
             // The file name and original line columns change the groups;
             // the others only what the window shows.
@@ -522,6 +564,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
             let Some(d) = weak.upgrade() else { return };
             {
                 let mut st = state.borrow_mut();
+                let old = st.options.clone();
                 st.options.detect = detect_level([
                     d.get_detect_0(),
                     d.get_detect_1(),
@@ -531,8 +574,8 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
                 ]);
                 st.options.ignore_whitespace = d.get_ignore_whitespace();
                 st.options.first_parent = d.get_first_parent();
-                let o = st.options.clone();
-                store_options(&mut st.settings, &o);
+                let new = st.options.clone();
+                store_options(&mut st.settings, &old, &new);
                 let _ = st.settings.save();
             }
             reblame(&d, &state, &workdir, &rel, rev.as_deref());
@@ -600,14 +643,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
                 let Some(l) = usize::try_from(i).ok().and_then(|i| st.blame.lines.get(i)) else {
                     return Vec::new();
                 };
-                let file = st
-                    .blame
-                    .commits
-                    .get(&l.commit)
-                    .map(|c| c.filename.clone())
-                    .filter(|f| !f.is_empty())
-                    .unwrap_or_else(|| rel.clone());
-                (l.commit.clone(), file)
+                (l.commit.clone(), line_path(&st.blame, l, &rel))
             };
             if is_uncommitted(&commit) {
                 return Vec::new();
@@ -619,7 +655,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
     };
     {
         let previous = previous.clone();
-        let cache = Rc::new(crate::menus::MenuCache::default());
+        let cache = state.borrow().menus.clone();
         dlg.on_line_menu(move |i| {
             let previous = previous.clone();
             cache.get(i, move || vmenu::blame_line(previous(i).len()))
@@ -628,7 +664,7 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
     {
         let state = state.clone();
         let workdir = repo.workdir().to_owned();
-        let abs = abs.clone();
+        let rel = rel.to_owned();
         dlg.on_line_menu_action(move |i, id| {
             let Some((action, parent)) = vmenu::decode_blame(id) else {
                 return;
@@ -638,13 +674,11 @@ pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>)
                 let Some(l) = usize::try_from(i).ok().and_then(|i| st.blame.lines.get(i)) else {
                     return;
                 };
-                let file = st
-                    .blame
-                    .commits
-                    .get(&l.commit)
-                    .map(|c| workdir.join(&c.filename))
-                    .unwrap_or_else(|| abs.clone());
-                (l.commit.clone(), l.orig_line, file)
+                (
+                    l.commit.clone(),
+                    l.orig_line,
+                    workdir.join(line_path(&st.blame, l, &rel)),
+                )
             };
             let prev = previous(i);
             let target = prev.get(parent.saturating_sub(1));
@@ -812,18 +846,35 @@ mod tests {
             orig_line: false,
             color_age: false,
         };
-        store_view(&mut s, &v);
+        store_view(&mut s, &BlameView::default(), &v);
         assert_eq!(BlameView::from_settings(&s), v);
         assert_eq!(s.get(KEY_SHOW_AUTHOR), Some("0"));
         assert_eq!(s.get(KEY_SHOW_DATE), Some("1"));
+        // Unchanged toggles write nothing.
+        assert_eq!(s.get(KEY_SHOW_ORIG_LINE), None);
         let o = BlameOptions {
             detect: DetectMoved::AtFileCreation,
             ignore_whitespace: true,
             first_parent: true,
             ..BlameOptions::default()
         };
-        store_options(&mut s, &o);
+        store_options(&mut s, &BlameOptions::default(), &o);
         assert_eq!(s.get(KEY_DETECT), Some("3"));
+        // Only the changed option is written: a detect level the settings
+        // page saved meanwhile stays.
+        let mut page = Settings::default();
+        page.set(KEY_DETECT, 2);
+        store_options(
+            &mut page,
+            &BlameOptions::default(),
+            &BlameOptions {
+                ignore_whitespace: true,
+                ..BlameOptions::default()
+            },
+        );
+        assert_eq!(page.get(KEY_DETECT), Some("2"));
+        assert_eq!(page.get(KEY_IGNORE_WS), Some("1"));
+        assert_eq!(page.get(KEY_FIRST_PARENT), None);
         let back = BlameOptions::from_settings(&s);
         assert_eq!(
             (back.detect, back.ignore_whitespace, back.first_parent),
@@ -1011,6 +1062,14 @@ mod tests {
             color(inter_color(c.old_dark, c.new_dark, 33))
         );
         assert_eq!(filename_cols(&b), 1);
+        // The line menu uses each line's own path: line 2 came from y.
+        let paths: Vec<String> = b.lines.iter().map(|l| line_path(&b, l, "r")).collect();
+        assert_eq!(paths, ["x", "y", "x", "x"]);
+        let mut bare = b.lines[0].clone();
+        bare.filename.clear();
+        assert_eq!(line_path(&b, &bare, "r"), "x");
+        bare.commit = sha('c');
+        assert_eq!(line_path(&b, &bare, "r"), "r");
         assert_eq!(filename_cols(&Blame::default()), 1);
     }
 }
