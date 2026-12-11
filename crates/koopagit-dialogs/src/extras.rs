@@ -592,13 +592,9 @@ pub fn dropmove(ctx: &mut Context) -> DialogResult<i32> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let base = target.clone();
-        match crate::fileops::input(
-            crate::fileops::RENAME_HELP,
-            "Move and rename",
-            "New name:",
-            &name,
-            move |v| base.join(v).exists().then(|| "The file exists.".to_owned()),
-        )? {
+        match crate::fileops::input("Move and rename", "New name:", &name, move |v| {
+            base.join(v).exists().then(|| "The file exists.".to_owned())
+        })? {
             Some(n) => new_name = Some(n),
             None => return Ok(1),
         }
@@ -615,7 +611,6 @@ pub fn dropmove(ctx: &mut Context) -> DialogResult<i32> {
         if target.join(&name).exists() {
             let base = target.clone();
             match crate::fileops::input(
-                crate::fileops::RENAME_HELP,
                 &format!("Move: New name for {name}"),
                 "New name:",
                 &name,

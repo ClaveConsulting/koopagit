@@ -8,15 +8,6 @@ export global KeyboardPrefs {
     in-out property <bool> access-keys: Platform.os != OperatingSystemType.macos;
 }
 
-// F1 and the Help button send the dialog's upstream help topic (`HIDD_RESET`);
-// Rust opens the TortoiseGit manual page for it (koopagit-dialogs `help.rs`).
-// Each dialog declares `in-out property <string> help-topic: "HIDD_<dialog>";`
-// and binds it to its DialogKeys and HelpButton; message boxes and the
-// viewers declare none.
-export global HelpBridge {
-    callback open(string);
-}
-
 // IsDialogMessage: Enter that no control consumed presses the default button,
 // Escape cancels, and Alt+letter triggers the control whose caption carries that
 // `&` access key. Wrap a dialog's content in it and point the Window's
@@ -25,10 +16,8 @@ export global HelpBridge {
 // Single-line LineEdits consume Enter themselves: give them `accepted => { root.ok(); }`
 // where Enter should press the default button.
 // Ctrl+Alt+D calls `Theme.toggle-dark()`.
-// F1 (no modifier) sends `help-topic` to HelpBridge, as upstream's ID_HELP does;
-// an empty topic leaves F1 unhandled.
+// F1 is not handled: KoopaGit has no Help button and no manual (docs/divergences.md).
 export component DialogKeys inherits FocusScope {
-    in property <string> help-topic;
     in property <bool> ok-enabled: true;
     in property <bool> cancel-enabled: true;
     callback ok();
@@ -40,11 +29,6 @@ export component DialogKeys inherits FocusScope {
     focus-on-tab-navigation: false;
 
     capture-key-pressed(e) => {
-        if (e.text == Key.F1 && root.help-topic != "" && !e.modifiers.control && !e.modifiers.alt
-                && !e.modifiers.meta && !e.modifiers.shift) {
-            HelpBridge.open(root.help-topic);
-            return accept;
-        }
         // CStandAloneDialogTmpl::PreTranslateMessage: Ctrl+Alt+D toggles the dark theme.
         // Before the access keys, so no `&D` control gets it.
         if (e.modifiers.control && e.modifiers.alt && !e.modifiers.meta && !e.modifiers.shift
@@ -70,14 +54,6 @@ export component DialogKeys inherits FocusScope {
         }
         reject
     }
-}
-
-// Upstream's IDHELP button: caption "Help" with no access key (F1 is the keyboard
-// way), never the default button, last in its row.
-export component HelpButton inherits Button {
-    in property <string> topic;
-    text: "Help";
-    clicked => { HelpBridge.open(root.topic); }
 }
 
 // Makes a mouse-only control (radio, tri-state check, link) a Win32-style tab

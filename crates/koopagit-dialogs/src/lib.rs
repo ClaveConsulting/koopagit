@@ -29,7 +29,6 @@ pub mod format;
 pub mod geometry;
 pub mod gitrun;
 pub mod gravatar;
-pub mod help;
 pub mod lfs;
 pub mod listprogress;
 pub mod msgbox;

@@ -120,9 +120,7 @@ export component RevisionGraphDialog inherits KoopaWindow {
     }
 
     forward-focus: keys;
-    in-out property <string> help-topic: "HIDD_REVISIONGRAPH";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         // OnOK only applies the zoom combo, which KoopaGit has in the View menu.
         ok-enabled: false;
         cancel => { root.exit(); }

@@ -80,9 +80,7 @@ export component ListProgressDialog inherits KoopaWindow {
     // Escape is Cancel while git runs and OK after. Enter does nothing while
     // git runs, and presses OK after.
     // `CGitProgressDlg` is `IDD_SVNPROGRESS`.
-    in-out property <string> help-topic: "HIDD_SVNPROGRESS";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         ok-enabled: !root.running;
         cancel-enabled: true;
         ok => { root.close-dialog(); }
