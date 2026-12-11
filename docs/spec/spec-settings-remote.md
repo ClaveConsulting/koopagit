@@ -100,7 +100,7 @@ Pages whose caption is shown in a repo get " - <project path>" appended to the p
 - **TortoiseGit registry** (per-user, HKCU): everything on General, Context Menu(s), Dialogs 1, Dialogs 2, Colors,
   Alternative editor, Icon Overlays, Icon Set, Overlay Handlers (under `TortoiseOverlays`), Network (proxy is stored
   in registry under `TG\Git\Servers\global\http-proxy-*` — see `SetProxyPage.cpp:33-37`), Diff Viewer, Merge Tool,
-  Saved Data, Blame, UDiff, Advanced. For a cross-platform clone this maps to a per-user TortoiseGit config store.
+  Saved Data, Blame, UDiff, Advanced. KoopaGit maps this to a per-user config store.
 - **git config** (via libgit2, files on disk): Git page (`user.*`, `core.*`, `fetch.prune`), Remote page
   (`remote.<name>.*`, `remote.pushdefault`, always written to **local** `.git/config`), Credential page
   (`credential.*`), Dialogs 3 (`tgit.*` project properties), Issue Tracker Config (`bugtraq.*`).

@@ -10,7 +10,7 @@ No file that describes KoopaGit today presents it as a clone of TortoiseGit; it 
 
 ## Drift
 
-None found. The line numbers in the spec match the tree at the start of the build.
+The line numbers in the spec match the tree. One conflict inside the spec: its changelog entry quotes "a clone of TortoiseGit", which its own check grep matches. The entry says the wizard "no longer calls it a clone" instead.
 
 ## Global constraints
 

@@ -5,7 +5,7 @@ crates/koopagit-core       git/domain library (no GUI/OS deps): gix status/log, 
                            TortoiseGitProc argument grammar, git command lines, settings store
 crates/koopagit-shell      platform-independent shell logic: ITEMIS flags, menu table,
                            overlays, path filters; plus the `koopagit-shell` helper binary
-crates/koopagit-dialogs    Slint dialogs (TortoiseProc's dialogs)
+crates/koopagit-dialogs    Slint dialogs (modelled on TortoiseProc's)
 crates/koopagit-proc       the launcher: `koopagit-proc /command:<name> /path:<p>`,
                            or `koopagit <command> [options] [path...]`
 crates/koopagit-explorer   Windows Explorer COM extension (empty elsewhere)

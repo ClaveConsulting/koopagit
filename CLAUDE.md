@@ -1,15 +1,15 @@
 # KoopaGit
 
-A faithful clone of [TortoiseGit](https://tortoisegit.org/), written in Rust, running on Windows, macOS and Linux.
+A Git client for Windows, macOS and Linux, written in Rust, and a homage to [TortoiseGit](https://tortoisegit.org/): it takes TortoiseGit's dialogs, workflow and shell integration, and is free to differ from it.
 
-## North star: parity with TortoiseGit
+## TortoiseGit is the reference
 
-TortoiseGit is the spec. When deciding how a feature should behave, look, or be named, match TortoiseGit first: same dialogs, same menu entries and ordering, same option names, same defaults, same workflow. Upstream source: https://gitlab.com/tortoisegit/tortoisegit (docs under `doc/`).
+TortoiseGit is the inspiration and the default reference. When deciding how a feature should behave, look, or be named, start from what TortoiseGit does: its dialogs, menu entries and ordering, option names, defaults and workflow. Upstream source: https://gitlab.com/tortoisegit/tortoisegit (docs under `doc/`).
 
-- Diverge only where the platform forces it (e.g. Finder has no overlay-icon API identical to Explorer's). Record every divergence in `docs/divergences.md` with the reason.
-- Additions beyond TortoiseGit's feature set are out of scope unless the user asks.
+- Differ from TortoiseGit where the platform forces it (e.g. Finder has no overlay-icon API identical to Explorer's) or where the user asks for it. Record every difference in `docs/divergences.md` with the reason.
+- Build features TortoiseGit doesn't have only when the user asks for them.
 
-## What TortoiseGit is (the surface to clone)
+## What KoopaGit takes from TortoiseGit
 
 1. **Shell integration**: file-manager context menus and status overlay icons on files/folders.
    - Windows: Explorer shell extension (COM `IContextMenu`, `IShellIconOverlayIdentifier`).

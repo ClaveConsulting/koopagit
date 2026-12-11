@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        KoopaGit aims to match TortoiseGit. Features TortoiseGit doesn't have are out of scope.
+        KoopaGit is inspired by TortoiseGit and follows its behaviour by default.
         Known, deliberate differences are listed in [docs/divergences.md](https://github.com/ClaveConsulting/koopagit/blob/main/docs/divergences.md).
   - type: input
     id: feature

@@ -1,4 +1,4 @@
-//! Windows Explorer shell extension: TortoiseGit's context menu
+//! Windows Explorer shell extension: a context menu modelled on TortoiseGit's
 //! (`IShellExtInit` + `IContextMenu`) and status overlays
 //! (`IShellIconOverlayIdentifier`, one COM class per overlay slot).
 //!

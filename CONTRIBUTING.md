@@ -1,19 +1,22 @@
 # Contributing to KoopaGit
 
-Thanks for helping! KoopaGit is a clone of [TortoiseGit](https://tortoisegit.org/),
-so most contributions involve making some part of it behave more like TortoiseGit.
+Thanks for helping! KoopaGit is a homage to [TortoiseGit](https://tortoisegit.org/):
+it takes TortoiseGit's dialogs, workflow and shell integration, and it is free to
+differ from it. Most contributions make some part of KoopaGit work the way
+TortoiseGit does.
 
 ## Ground rules
 
-- **TortoiseGit is the spec.** Dialogs, menu entries and their order, option
-  names, defaults and workflows should match TortoiseGit. When you're not sure
-  how something should behave, check the
+- **TortoiseGit is the default reference.** Dialogs, menu entries and their
+  order, option names, defaults and workflows start from TortoiseGit's. When
+  you're not sure how something should behave, check the
   [TortoiseGit source](https://gitlab.com/tortoisegit/tortoisegit) (the manual
-  is under `doc/`) and copy what it does.
-- **Diverge only when the platform forces it.** Every deliberate difference is
-  recorded, with the reason, in [docs/divergences.md](docs/divergences.md).
-- **No new features.** Features that TortoiseGit doesn't have are out of scope.
-  Open an issue to discuss before you start on one.
+  is under `doc/`) and do what it does.
+- **Record every difference.** When KoopaGit differs from TortoiseGit, because
+  the platform forces it or on purpose, record the difference and the reason in
+  [docs/divergences.md](docs/divergences.md).
+- **Discuss new features first.** For a feature TortoiseGit doesn't have, open
+  an issue to discuss it before you start.
 - KoopaGit uses its own name ("KoopaGit", "KoopaGitMerge") wherever TortoiseGit
   shows its name. Setting keys keep their upstream names.
 

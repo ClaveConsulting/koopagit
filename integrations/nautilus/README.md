@@ -1,8 +1,9 @@
 # KoopaGit for Nautilus (GNOME Files)
 
-A nautilus-python 4.x extension providing TortoiseGit's context menu and status
-emblems. It is deliberately thin: it shells out to `koopagit-shell` for menus
-and statuses, and `koopagit-shell invoke` starts `koopagit-proc` detached.
+A nautilus-python 4.x extension providing a context menu and status emblems
+modelled on TortoiseGit's. It is deliberately thin: it shells out to
+`koopagit-shell` for menus and statuses, and `koopagit-shell invoke` starts
+`koopagit-proc` detached.
 
 ## Install
 

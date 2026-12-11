@@ -8,7 +8,7 @@ Abbreviations:
 - **SHELLRC** = `TortoiseShell/resourceshell.rc`
 - **LLRC** = `Resources/TortoiseLoglistCommon.rc2`
 - **WC_REF** = `GitRev::GetWorkingCopyRef()` = `GIT_REV_ZERO` (40 zeros) (`Git/GitRev.h:101`)
-- **reg** = `HKCU\Software\TortoiseGit\…` (this is a settings key; a clone stores it in its own config file)
+- **reg** = `HKCU\Software\TortoiseGit\…` (this is a settings key; KoopaGit stores it in its own config file)
 
 Window titles: most dialogs call `CAppUtils::SetWindowTitle(hwnd, path, dialogname)`, which builds
 `<path compacted to (80 - len(dialogname)) chars> - <dialog caption> - TortoiseGit` (`TortoiseProc/AppUtils.cpp:3518-3565`).
@@ -647,7 +647,7 @@ Dialog masks:
 - **Worktree List** (`OnLvnColumnclickWorktreeList`): the clicked column, then the others in the order Path, SHA-1, Branch, Locked, Reason. `Refresh()` clears the sort.
 - The status list's own sorter (`CSorter::operator()`) could not be read. KoopaGit compares text logically without case, numbers and times by value, empty cells lowest, and ties by path.
 
-### 3.5 Upstream quirks a faithful clone should replicate or record
+### 3.5 Upstream quirks KoopaGit replicates or records
 - Unversioned rows show `Unknown` in the Status column (3.2).
 - The Ignore dialog's default file radio comes from `m_IgnoreType` (2.9).
 - `/closeonend` values 3 and 4 are documented but behave like 0 (1.5).

@@ -28,6 +28,8 @@ building from source; see the [README](README.md).
   are no longer listed file by file. The context menu takes a folder's status
   from the index instead of a full recursive status, so a folder with only
   added files gets the same entries as any versioned folder.
+- The First Start Wizard welcomes you to KoopaGit as "a Git client inspired by
+  TortoiseGit" and no longer calls it a clone.
 
 ### Fixed
 
