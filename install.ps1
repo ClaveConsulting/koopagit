@@ -3,20 +3,36 @@
 KoopaGit setup wizard for Windows (macOS and Linux: install.sh).
 
 .DESCRIPTION
-Checks every prerequisite, installs the missing ones (Git, the Visual Studio
-C++ Build Tools, Rust), builds KoopaGit from source, installs it, optionally
-registers the experimental Explorer extension, and verifies the result.
-Choose the recommended setup to accept every default with one key press, or
-customize the install location and each option. Run it again to update.
+Checks every prerequisite, installs the missing ones, installs KoopaGit,
+optionally registers the experimental Explorer extension, and verifies the
+result. Choose the recommended setup to accept every default with one key
+press, or customize the install location and each option. Run it again to
+update.
 
-Building runs as you; only installing into Program Files asks for
-administrator rights (one UAC prompt). The Explorer extension is registered
-for every user from Program Files, and only for you (no admin rights) from the
-"only for you" location.
+KoopaGit is installed in one of two ways:
 
-Outside a checkout it clones the sources into $env:KOOPAGIT_SRC (default:
-%LOCALAPPDATA%\KoopaGit\src), so it also works as
+- Prebuilt. Outside a checkout it downloads the latest release for this
+  machine ($env:KOOPAGIT_VERSION: that release instead), checks its SHA-256
+  checksum against SHA256SUMS and runs the installer inside it, so it also
+  works as
     irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1 | iex
+  The installer inside an extracted release archive installs the programs
+  next to it. A prebuilt install needs only Git for Windows.
+- From source. In a checkout, with -FromSource, or when no release fits this
+  machine (Windows on ARM64, or no release published yet), it installs the
+  Visual Studio C++ Build Tools and Rust when they are missing, and builds
+  KoopaGit. Outside a checkout it clones the sources into $env:KOOPAGIT_SRC
+  (default: %LOCALAPPDATA%\KoopaGit\src).
+
+Both ways write an Add/Remove Programs entry and a KoopaGit Start Menu folder
+(Settings, About KoopaGit), and copy this installer into the install folder,
+which the entry runs to uninstall.
+
+Everything runs as you; only installing into Program Files asks for
+administrator rights (one UAC prompt). The Explorer extension, the
+Add/Remove Programs entry and the Start Menu folder are for every user from
+Program Files, and only for you (no admin rights) from the "only for you"
+location.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -28,6 +44,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 .\install.ps1 -Update
 Update the existing installation with its current settings, without asking
 (what `koopagit update` runs).
+.EXAMPLE
+.\install.ps1 -FromSource
+Build KoopaGit from source instead of downloading it.
 #>
 [CmdletBinding()]
 param(
@@ -41,12 +60,18 @@ param(
     [switch]$Update,
     # Register the (experimental) Explorer extension without asking.
     [switch]$Explorer,
+    # Build KoopaGit from source instead of downloading it.
+    [switch]$FromSource,
+    # Wait for Enter before the window closes.
+    [switch]$PauseAtEnd,
     # Install location.
     [string]$Dest = "$env:ProgramFiles\KoopaGit",
     # Internal: the step run in the elevated process (install | uninstall).
     [string]$ElevatedStep = '',
     # Internal: who the elevated step registers the Explorer extension for (machine | user).
     [string]$RegisterScope = 'machine',
+    # Internal: the folder the elevated install step takes the programs from
+    # (a checkout or an extracted archive).
     [string]$Source = '',
     [string]$Log = ''
 )
@@ -54,7 +79,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $MinRust = [version]'1.92'
-$RepoUrl = 'https://github.com/ClaveConsulting/koopagit.git'
+$ProjectUrl = 'https://github.com/ClaveConsulting/koopagit'
+$RepoUrl = "$ProjectUrl.git"
+$ReleasesUrl = "$ProjectUrl/releases"
+# The release archive for Windows x64 (see scripts/package-release.sh).
+$ArchivePlatform = 'windows-x64'
+$UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\KoopaGit'
+# The Start Menu shortcuts: file, koopagit-proc.exe arguments, description.
+$Shortcuts = @(
+    @('Settings.lnk', '/command:settings', 'KoopaGit settings'),
+    @('About KoopaGit.lnk', '/command:about', 'About KoopaGit')
+)
 $MenuClsid = '{5e1a8f00-6b4c-4d1f-9a2e-7c0d3b1e4a00}'
 $Binaries = 'koopagit-proc.exe', 'koopagit-merge.exe', 'koopagit-askpass.exe', 'koopagit_explorer.dll'
 # Overlay icon names. Mirrors Overlay::icon_name in crates/koopagit-shell/src/overlay.rs.
@@ -63,6 +98,9 @@ $Crates = 'koopagit-proc', 'koopagit-merge', 'koopagit-askpass', 'koopagit-explo
 $ProgramFilesDest = "$env:ProgramFiles\KoopaGit"
 $UserDest = "$env:LOCALAPPDATA\Programs\KoopaGit"
 $DestGiven = $PSBoundParameters.ContainsKey('Dest')
+# This run's arguments, passed on to the installer inside a downloaded archive.
+$PSBoundParametersAtStart = @{}
+foreach ($k in $PSBoundParameters.Keys) { $PSBoundParametersAtStart[$k] = $PSBoundParameters[$k] }
 # -Update never asks: it acts as -Yes everywhere.
 if ($Update) { $Yes = [switch]$true }
 
@@ -333,6 +371,57 @@ function Test-Checkout($dir) {
     $dir -and (Test-Path (Join-Path $dir 'Cargo.toml')) -and (Test-Path (Join-Path $dir 'crates\koopagit-proc'))
 }
 
+# Whether $dir is an extracted release archive: VERSION and the programs.
+function Test-Archive($dir) {
+    [bool]($dir -and (Test-Path -LiteralPath (Join-Path $dir 'VERSION') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $dir 'koopagit-proc.exe') -PathType Leaf))
+}
+
+# Where the programs and the overlay icons are in $root: a checkout's build
+# output and the extension crate's icons, or an archive's own folders.
+function Get-ProgramFolders($root) {
+    if (Test-Checkout $root) {
+        @{ Bin = Join-Path $root 'target\release'; Icons = Join-Path $root 'crates\koopagit-explorer\icons' }
+    } else {
+        @{ Bin = $root; Icons = Join-Path $root 'icons' }
+    }
+}
+
+# The version in the Location header of releases/latest; nothing when the
+# header is not a release tag (GitHub sends /releases when there is none).
+function Get-ReleaseFromLocation([string]$location) {
+    if ($location -match '/releases/tag/v([^/\s]+)$') { return $Matches[1] }
+    return $null
+}
+
+# The SHA-256 (lower case) of $file in the lines of a SHA256SUMS file.
+function Get-ChecksumFor([string[]]$lines, [string]$file) {
+    foreach ($l in $lines) {
+        if ($l -match '^([0-9A-Fa-f]+) [ *](.+)$' -and $Matches[2] -ceq $file) { return $Matches[1].ToLowerInvariant() }
+    }
+    return $null
+}
+
+# The command line arguments of this run, for the installer inside a
+# downloaded archive: set switches and string values, sorted by name.
+function Get-ForwardedArguments([hashtable]$bound) {
+    $out = @()
+    foreach ($k in ($bound.Keys | Sort-Object)) {
+        $v = $bound[$k]
+        if ($v -is [switch] -or $v -is [bool]) { if ($v) { $out += "-$k" } }
+        else { $out += "-$k"; $out += [string]$v }
+    }
+    return $out
+}
+
+# The Add/Remove Programs entry's uninstall command: Windows PowerShell runs
+# the installer copied into $dest.
+function Get-UninstallCommand([string]$dest, [switch]$Quiet) {
+    $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $last = if ($Quiet) { '-Yes' } else { '-PauseAtEnd' }
+    "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$dest\install.ps1`" -Uninstall -Dest `"$dest`" $last"
+}
+
 # Whether this process can write into $dir. A folder created for the test is
 # removed again.
 function Test-Writable($dir) {
@@ -430,32 +519,111 @@ function Get-KoopaGitFiles($dest) {
         if (Test-Path -LiteralPath $p -PathType Leaf) { $p }
         Get-ChildItem -LiteralPath $dest -Filter "$f.old-*" -File | ForEach-Object { $_.FullName }
     }
-    $cmd = Join-Path $dest 'koopagit.cmd'
-    if (Test-Path -LiteralPath $cmd -PathType Leaf) { $cmd }
+    foreach ($f in 'koopagit.cmd', 'install.ps1') {
+        $p = Join-Path $dest $f
+        if (Test-Path -LiteralPath $p -PathType Leaf) { $p }
+    }
     foreach ($n in $OverlayIcons) {
         $p = Join-Path $dest "icons\${n}Icon.ico"
         if (Test-Path -LiteralPath $p -PathType Leaf) { $p }
     }
 }
 
-function Install-Files($srcRoot, $dest, [bool]$register, [string]$scope) {
-    $bin = Join-Path $srcRoot 'target\release'
+function Get-UninstallKeyPath([string]$scope) {
+    $hive = if ($scope -eq 'user') { 'HKEY_CURRENT_USER' } else { 'HKEY_LOCAL_MACHINE' }
+    "Registry::$hive\$UninstallKey"
+}
+
+# The Start Menu folder of KoopaGit's shortcuts for $scope.
+function Get-StartMenuFolder([string]$scope) {
+    $programs = if ($scope -eq 'user') { 'Programs' } else { 'CommonPrograms' }
+    Join-Path ([Environment]::GetFolderPath($programs)) 'KoopaGit'
+}
+
+# The Add/Remove Programs entry and the Start Menu shortcuts, for $scope.
+function Register-Installation([string]$dest, [string]$scope) {
+    $proc = Join-Path $dest 'koopagit-proc.exe'
+    $version = ("$(& $proc --version)".Trim() -split '\s+')[-1]
+    if ($LASTEXITCODE -ne 0 -or -not $version) { Fail "$proc --version failed" }
+    $bytes = 0
+    foreach ($p in @(Get-KoopaGitFiles $dest)) { $bytes += (Get-Item -LiteralPath $p).Length }
+    $key = Get-UninstallKeyPath $scope
+    New-Item -Path $key -Force | Out-Null
+    $strings = [ordered]@{
+        DisplayName = 'KoopaGit'; DisplayVersion = $version; Publisher = 'KoopaGit'
+        DisplayIcon = "$proc,0"; InstallLocation = $dest
+        UninstallString = Get-UninstallCommand $dest
+        QuietUninstallString = Get-UninstallCommand $dest -Quiet
+        URLInfoAbout = $ProjectUrl
+    }
+    foreach ($n in $strings.Keys) { New-ItemProperty -Path $key -Name $n -Value $strings[$n] -PropertyType String -Force | Out-Null }
+    $dwords = [ordered]@{ NoModify = 1; NoRepair = 1; EstimatedSize = [int][Math]::Ceiling($bytes / 1KB) }
+    foreach ($n in $dwords.Keys) { New-ItemProperty -Path $key -Name $n -Value $dwords[$n] -PropertyType DWord -Force | Out-Null }
+    Ok $(if ($scope -eq 'user') { 'Added KoopaGit to Apps (Add/Remove Programs) for you' } else { 'Added KoopaGit to Apps (Add/Remove Programs) for every user' })
+
+    $menu = Get-StartMenuFolder $scope
+    New-Item -ItemType Directory -Force $menu | Out-Null
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        foreach ($s in $Shortcuts) {
+            $lnk = $shell.CreateShortcut((Join-Path $menu $s[0]))
+            $lnk.TargetPath = $proc
+            $lnk.Arguments = $s[1]
+            $lnk.Description = $s[2]
+            $lnk.WorkingDirectory = $dest
+            $lnk.IconLocation = "$proc,0"
+            $lnk.Save()
+        }
+    } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
+    Ok "Added the Start Menu shortcuts in $menu"
+}
+
+# Remove $scope's Add/Remove Programs entry and Start Menu shortcuts: the
+# shortcuts by name, then the folder only when it is empty.
+function Unregister-Installation([string]$scope) {
+    $key = Get-UninstallKeyPath $scope
+    if (Test-Path $key) {
+        Remove-Item -Path $key -Force
+        Ok $(if ($scope -eq 'user') { 'Removed KoopaGit from Apps (Add/Remove Programs) for you' } else { 'Removed KoopaGit from Apps (Add/Remove Programs) for every user' })
+    }
+    $menu = Get-StartMenuFolder $scope
+    if (-not (Test-Path -LiteralPath $menu)) { return }
+    foreach ($s in $Shortcuts) {
+        $p = Join-Path $menu $s[0]
+        if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
+    }
+    if (-not (Get-ChildItem -LiteralPath $menu -Force)) {
+        Remove-Item -LiteralPath $menu
+        Ok "Removed the Start Menu folder $menu"
+    } else { Info "Kept the Start Menu folder $menu`: it holds other files." }
+}
+
+# Copy the programs from $from (a checkout or an extracted archive) and the
+# installer $installer into $dest, write the `koopagit` command, the
+# Add/Remove Programs entry and the Start Menu shortcuts, and register the
+# Explorer extension when asked.
+function Install-Files($from, $installer, $dest, [bool]$register, [string]$scope) {
+    $folders = Get-ProgramFolders $from
     New-Item -ItemType Directory -Force $dest | Out-Null
-    foreach ($f in $Binaries) { Copy-Replacing (Join-Path $bin $f) (Join-Path $dest $f) }
+    foreach ($f in $Binaries) { Copy-Replacing (Join-Path $folders.Bin $f) (Join-Path $dest $f) }
     foreach ($f in $Binaries) {
         Get-ChildItem -LiteralPath $dest -Filter "$f.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
     }
     # Overlay icons, also when the extension is not registered, so registering later finds them.
     $icons = Join-Path $dest 'icons'
     New-Item -ItemType Directory -Force $icons | Out-Null
-    Get-ChildItem (Join-Path $srcRoot 'crates\koopagit-explorer\icons') -Filter '*.ico' |
+    Get-ChildItem $folders.Icons -Filter '*.ico' |
         ForEach-Object { Copy-Replacing $_.FullName (Join-Path $icons $_.Name) }
     foreach ($n in $OverlayIcons) {
         Get-ChildItem -LiteralPath $icons -Filter "${n}Icon.ico.old-*" -File | Remove-Item -Force -ErrorAction SilentlyContinue
     }
     # `koopagit` command, like the macOS and Linux installs.
     Set-Content (Join-Path $dest 'koopagit.cmd') '@"%~dp0koopagit-proc.exe" %*' -Encoding ASCII
+    # The installer itself: the Add/Remove Programs entry runs it to uninstall.
+    $target = Join-Path $dest 'install.ps1'
+    if ([IO.Path]::GetFullPath($installer) -ne [IO.Path]::GetFullPath($target)) { Copy-Replacing $installer $target }
     Ok "Copied the program files to $dest"
+    Register-Installation $dest $scope
 
     if ($register) {
         $dll = Join-Path $dest 'koopagit_explorer.dll'
@@ -490,10 +658,12 @@ function Unregister-Explorer($dest, [string]$scope) {
     return $true
 }
 
-# The uninstall step that may need admin rights: the every-user registration
-# and the files. The current user's registration is removed before it.
-function Uninstall-Files($srcRoot, $dest) {
+# The uninstall step that may need admin rights: the every-user registration,
+# Add/Remove Programs entry and Start Menu shortcuts, and the files. The
+# current user's are removed by the non-elevated process.
+function Uninstall-Files($dest) {
     if (Unregister-Explorer $dest 'machine') { Restart-Explorer }
+    Unregister-Installation 'machine'
     if (-not (Test-Path -LiteralPath $dest)) { return }
     $left = @()
     foreach ($p in @(Get-KoopaGitFiles $dest)) {
@@ -532,21 +702,33 @@ function Uninstall-Files($srcRoot, $dest) {
 # PowerShell (one UAC prompt) whose output is copied back here.
 function Invoke-Elevated([string]$stepName, [bool]$register) {
     if (Test-Admin) {
-        if ($stepName -eq 'install') { Install-Files $script:Src $script:Dest $register $script:Scope }
-        else { Uninstall-Files $script:Src $script:Dest }
+        if ($stepName -eq 'install') { Install-Files $script:From (Get-InstallerPath) $script:Dest $register $script:Scope }
+        else { Uninstall-Files $script:Dest }
         return
     }
     $logFile = Join-Path $env:TEMP "koopagit-$stepName-$PID.log"
     $exe = (Get-Process -Id $PID).Path
-    $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$script:Src\install.ps1`" " +
-        "-ElevatedStep $stepName -Source `"$script:Src`" -Dest `"$script:Dest`" -Log `"$logFile`""
-    if ($register) { $argLine += " -Explorer -RegisterScope $script:Scope" }
+    # The elevated uninstall removes <dest>\install.ps1, so it runs a copy.
+    $ps1 = Get-InstallerPath
+    $copy = $null
+    if ($stepName -eq 'uninstall') {
+        $copy = Join-Path $env:TEMP "koopagit-uninstall-$PID.ps1"
+        Copy-Item -LiteralPath $ps1 $copy -Force
+        $ps1 = $copy
+    }
+    $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$ps1`" -ElevatedStep $stepName -Dest `"$script:Dest`" -Log `"$logFile`""
+    if ($stepName -eq 'install') { $argLine += " -Source `"$script:From`" -RegisterScope $script:Scope" }
+    if ($register) { $argLine += ' -Explorer' }
     Note 'Windows asks for administrator rights (UAC) for this step.'
-    try { $p = Start-Process $exe -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -PassThru }
-    catch { Fail 'administrator rights were refused' }
-    $null = $p.Handle
-    $label = if ($stepName -eq 'install') { "Installing into $script:Dest" } else { "Removing KoopaGit from $script:Dest" }
-    if ($Fancy) { $code = Wait-Task $label $p '' 0 $false } else { $p.WaitForExit(); $code = $p.ExitCode }
+    try {
+        try { $p = Start-Process $exe -ArgumentList $argLine -Verb RunAs -WindowStyle Hidden -PassThru }
+        catch { Fail 'administrator rights were refused' }
+        $null = $p.Handle
+        $label = if ($stepName -eq 'install') { "Installing into $script:Dest" } else { "Removing KoopaGit from $script:Dest" }
+        if ($Fancy) { $code = Wait-Task $label $p '' 0 $false } else { $p.WaitForExit(); $code = $p.ExitCode }
+    } finally {
+        if ($copy) { Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue }
+    }
     if (Test-Path $logFile) {
         Get-Content $logFile | Where-Object { $_ -match '^\s+\S ' } | ForEach-Object { Write-Host $_ }
         Remove-Item $logFile -ErrorAction SilentlyContinue
@@ -558,8 +740,8 @@ if ($ElevatedStep) {
     if ($Log) { Start-Transcript -Path $Log -Force | Out-Null }
     $code = 0
     try {
-        if ($ElevatedStep -eq 'install') { Install-Files $Source $Dest ([bool]$Explorer) $RegisterScope }
-        elseif ($ElevatedStep -eq 'uninstall') { Uninstall-Files $Source $Dest }
+        if ($ElevatedStep -eq 'install') { Install-Files $Source $PSCommandPath $Dest ([bool]$Explorer) $RegisterScope }
+        elseif ($ElevatedStep -eq 'uninstall') { Uninstall-Files $Dest }
     } catch {
         Bad $_.Exception.Message
         $code = 1
@@ -584,6 +766,129 @@ else { $script:Src = $DefaultSrc }
 $os = [Environment]::OSVersion.Version
 $script:PlatformLabel = "Windows $($os.Major).$($os.Minor) build $($os.Build) ($Arch)"
 
+# The installer that is installed into the install folder and run elevated:
+# this file, or (under `irm | iex`) the installed one or the checkout's.
+function Get-InstallerPath {
+    if ($PSCommandPath) { return $PSCommandPath }
+    $installed = if ($script:Dest) { Join-Path $script:Dest 'install.ps1' } else { '' }
+    if ($Uninstall -and $installed -and (Test-Path -LiteralPath $installed -PathType Leaf)) { return $installed }
+    return Join-Path $script:Src 'install.ps1'
+}
+
+# ---------------------------------------------------------------- install method
+
+# $script:Method: archive (this script sits in an extracted release archive),
+# prebuilt (download one) or source. $script:Release is the version of the
+# archive; for a build from source, $script:SourceReason says why, and
+# $script:Fallback is the line printed when it is a fallback.
+$script:Method = 'source'
+$script:Release = ''
+$script:SourceReason = ''
+$script:Fallback = ''
+$script:Prebuilt = $false
+# Where Install-Files takes the programs from: the checkout or this archive.
+$script:From = $script:Src
+
+# The release to install: $env:KOOPAGIT_VERSION, or the latest one, read from
+# the redirect of releases/latest without following it. $null when there is
+# no release.
+function Find-Release {
+    if ($env:KOOPAGIT_VERSION) { return $env:KOOPAGIT_VERSION }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try {
+        $req = [Net.HttpWebRequest]::Create("$ReleasesUrl/latest")
+        $req.Method = 'HEAD'
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'koopagit-installer'
+        $resp = $req.GetResponse()
+        try { return Get-ReleaseFromLocation $resp.Headers['Location'] } finally { $resp.Close() }
+    } catch {
+        Write-Verbose "No release found: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Select-InstallMethod {
+    if (Test-Archive $PSScriptRoot) {
+        $script:Method = 'archive'
+        $script:Release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'VERSION') -TotalCount 1).Trim()
+        $script:From = $PSScriptRoot
+    } elseif ($FromSource) {
+        $script:SourceReason = '-FromSource'
+    } elseif ((Test-Checkout $PSScriptRoot) -or (Test-Checkout (Get-Location).Path)) {
+        $script:SourceReason = 'a source checkout'
+    } elseif ($Arch -ne 'AMD64') {
+        # Explorer is an ARM64 process there and cannot load the x64 extension.
+        $script:Fallback = "No prebuilt KoopaGit for Windows $Arch"
+        $script:SourceReason = "no prebuilt KoopaGit for Windows $Arch"
+    } else {
+        $script:Release = Find-Release
+        if ($script:Release) { $script:Method = 'prebuilt' }
+        else {
+            $script:Fallback = 'No KoopaGit release is published yet'
+            $script:SourceReason = 'no KoopaGit release is published yet'
+        }
+    }
+    $script:Prebuilt = $script:Method -ne 'source'
+    if ($script:Prebuilt) { $script:Steps = @('Check', 'Setup', 'Prepare', 'Install', 'Finish') }
+}
+
+function Get-MethodLine {
+    switch ($script:Method) {
+        'archive' { "Install method: this archive (KoopaGit $script:Release)" }
+        'prebuilt' { "Install method: prebuilt KoopaGit $script:Release ($ArchivePlatform)" }
+        default { "Install method: build from source ($script:SourceReason)" }
+    }
+}
+
+# The installed koopagit-proc.exe's version (the last word of --version), or
+# $null when none is installed.
+function Get-InstalledVersion {
+    $d = if ($DestGiven) { $Dest } else { Get-InstalledDest }
+    if (-not $d) { return $null }
+    $proc = Join-Path $d 'koopagit-proc.exe'
+    if (-not (Test-Path -LiteralPath $proc -PathType Leaf)) { return $null }
+    try { $v = & $proc --version 2>$null } catch { return $null }
+    if ($LASTEXITCODE -ne 0 -or -not $v) { return $null }
+    return ("$v".Trim() -split '\s+')[-1]
+}
+
+# Download the release archive and SHA256SUMS, check the archive, extract it,
+# and run the installer inside it with this run's arguments. Returns that
+# installer's exit code.
+function Install-Downloaded {
+    $dir = Join-Path $env:TEMP "koopagit-download-$PID"
+    $name = "koopagit-$script:Release-$ArchivePlatform"
+    $file = "$name.zip"
+    $base = "$ReleasesUrl/download/v$script:Release"
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    try {
+        Write-Host "Downloading KoopaGit $script:Release for $ArchivePlatform..."
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        foreach ($f in $file, 'SHA256SUMS') {
+            try { Invoke-WebRequest "$base/$f" -OutFile (Join-Path $dir $f) -UseBasicParsing }
+            catch { Fail "cannot download $base/$f. Run the installer with -FromSource to build KoopaGit instead." }
+        }
+        $want = Get-ChecksumFor @(Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS')) $file
+        $have = (Get-FileHash -LiteralPath (Join-Path $dir $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not $want -or $want -ne $have) { Fail "the download of $file does not match its checksum in SHA256SUMS" }
+        Expand-Archive -LiteralPath (Join-Path $dir $file) -DestinationPath $dir -Force
+        $installer = Join-Path $dir "$name\install.ps1"
+        if (-not (Test-Path -LiteralPath $installer)) { Fail "$file holds no $name\install.ps1" }
+        # In this console, so its wizard draws here; not `&`, whose output
+        # would become this function's return value.
+        $exe = (Get-Process -Id $PID).Path
+        $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer) + @(Get-ForwardedArguments $PSBoundParametersAtStart)
+        $p = Start-Process $exe -ArgumentList (Join-Arguments $argv) -NoNewWindow -PassThru
+        $null = $p.Handle # keeps ExitCode available after exit
+        $p.WaitForExit()
+        return $p.ExitCode
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-Checks {
     $script:Missing = @()
     $script:Passed = 0
@@ -605,37 +910,40 @@ function Invoke-Checks {
         else { Warn 'git user.name / user.email not set (needed to commit)'; Need 'identity' }
     }
 
-    $vc = Get-VcTools
-    if ($vc) { Pass 'Visual Studio C++ build tools' }
-    else { Bad 'Visual Studio C++ build tools not installed (needed by Rust)'; Need 'vctools' }
+    # A prebuilt install needs no build tools, Rust or source.
+    if (-not $script:Prebuilt) {
+        $vc = Get-VcTools
+        if ($vc) { Pass 'Visual Studio C++ build tools' }
+        else { Bad 'Visual Studio C++ build tools not installed (needed by Rust)'; Need 'vctools' }
 
-    $rust = Get-RustVersion
-    if (-not $rust) { Bad "Rust not installed (needs $MinRust or newer)"; Need 'rust' }
-    elseif ($rust -lt $MinRust) { Bad "Rust $rust is too old (needs $MinRust or newer)"; Need 'rust_old' }
-    else {
-        $hostTriple = Get-RustHost
-        if ($hostTriple -like '*-msvc') { Pass "Rust $rust ($hostTriple)" }
-        else { Bad "Rust $rust uses the $hostTriple toolchain; KoopaGit needs MSVC"; Need 'rust_msvc' }
+        $rust = Get-RustVersion
+        if (-not $rust) { Bad "Rust not installed (needs $MinRust or newer)"; Need 'rust' }
+        elseif ($rust -lt $MinRust) { Bad "Rust $rust is too old (needs $MinRust or newer)"; Need 'rust_old' }
+        else {
+            $hostTriple = Get-RustHost
+            if ($hostTriple -like '*-msvc') { Pass "Rust $rust ($hostTriple)" }
+            else { Bad "Rust $rust uses the $hostTriple toolchain; KoopaGit needs MSVC"; Need 'rust_msvc' }
+        }
+
+        # The release build (Slint's generated code especially) needs a lot of
+        # memory per rustc process; cap the parallel jobs at one per 3 GiB.
+        $memGiB = [int][math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+        $cpus = [Environment]::ProcessorCount
+        if ($env:CARGO_BUILD_JOBS) { Pass "$memGiB GiB RAM, $cpus CPUs (CARGO_BUILD_JOBS=$env:CARGO_BUILD_JOBS)" }
+        else {
+            $jobs = [math]::Max(1, [math]::Floor($memGiB / 3))
+            if ($jobs -lt $cpus) {
+                $env:CARGO_BUILD_JOBS = "$jobs"
+                Pass "$memGiB GiB RAM, $cpus CPUs: building with $jobs parallel jobs to avoid running out of memory"
+            } else { Pass "$memGiB GiB RAM, $cpus CPUs" }
+            if ($memGiB -lt 4) { Warn 'Less than 4 GiB RAM: the build may still run out of memory' }
+        }
+
+        if (Test-Checkout $script:Src) {
+            $rev = if (Test-Path "$script:Src\.git") { git -C $script:Src log -1 --format='%h %s' } else { 'not a git checkout' }
+            Pass "Source: $(Format-Path $script:Src) ($rev)"
+        } else { Warn "Source: not downloaded yet ($(Format-Path $script:Src))"; Need 'source' }
     }
-
-    # The release build (Slint's generated code especially) needs a lot of
-    # memory per rustc process; cap the parallel jobs at one per 3 GiB.
-    $memGiB = [int][math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-    $cpus = [Environment]::ProcessorCount
-    if ($env:CARGO_BUILD_JOBS) { Pass "$memGiB GiB RAM, $cpus CPUs (CARGO_BUILD_JOBS=$env:CARGO_BUILD_JOBS)" }
-    else {
-        $jobs = [math]::Max(1, [math]::Floor($memGiB / 3))
-        if ($jobs -lt $cpus) {
-            $env:CARGO_BUILD_JOBS = "$jobs"
-            Pass "$memGiB GiB RAM, $cpus CPUs: building with $jobs parallel jobs to avoid running out of memory"
-        } else { Pass "$memGiB GiB RAM, $cpus CPUs" }
-        if ($memGiB -lt 4) { Warn 'Less than 4 GiB RAM: the build may still run out of memory' }
-    }
-
-    if (Test-Checkout $script:Src) {
-        $rev = if (Test-Path "$script:Src\.git") { git -C $script:Src log -1 --format='%h %s' } else { 'not a git checkout' }
-        Pass "Source: $(Format-Path $script:Src) ($rev)"
-    } else { Warn "Source: not downloaded yet ($(Format-Path $script:Src))"; Need 'source' }
 
     $installed = Get-InstalledDest
     if ($installed) {
@@ -685,7 +993,9 @@ function Show-Plan {
     if (-not (Test-Writable $script:Dest)) {
         Write-PlanRow 'Admin' $(if ($script:Register) { 'one UAC prompt, for installing and registering' } else { 'one UAC prompt, for installing' })
     }
-    Write-PlanRow 'Source' $(if (Test-Checkout $script:Src) { Format-Path $script:Src } else { "download to $(Format-Path $script:Src)" })
+    if ($script:Prebuilt) { Write-PlanRow 'Version' "KoopaGit $script:Release (prebuilt)" }
+    elseif (Test-Checkout $script:Src) { Write-PlanRow 'Source' (Format-Path $script:Src) }
+    else { Write-PlanRow 'Source' "download to $(Format-Path $script:Src)" }
 }
 
 function Invoke-Customize {
@@ -783,6 +1093,8 @@ function Invoke-Prepare {
         Invoke-Task 'Updating Rust' rustup @('update', 'stable-msvc')
         Invoke-Native rustup @('default', 'stable-msvc')
     }
+    # A prebuilt install needs neither Rust nor the source.
+    if ($script:Prebuilt) { return }
     $rust = Get-RustVersion
     if (-not $rust -or $rust -lt $MinRust) { Fail "Rust $MinRust or newer is still not available; open a new PowerShell and retry" }
 
@@ -853,35 +1165,42 @@ function Invoke-Install {
     Show-Screen 3 'Preparing'
     Invoke-Prepare
 
-    # 4. Build
-    Show-Screen 4 'Building KoopaGit'
-    Note 'The first build takes a few minutes; later updates are much faster.'
-    Write-Host ''
-    $pkgs = @()
-    foreach ($c in $Crates) { $pkgs += '-p', $c }
-    $totals = @(0, 0)
-    try {
-        $tree = @(cargo tree --locked -e normal,build --prefix none --manifest-path "$script:Src\Cargo.toml" @pkgs 2>$null |
-                ForEach-Object { $_ -replace ' \(\*\)$', '' -replace ' \(proc-macro\)$', '' } | Sort-Object -Unique)
-        $ws = @($tree | Where-Object { $_.Contains("($script:Src\") }).Count
-        $totals = @(($tree.Count - $ws), $ws)
-    } catch { Write-Verbose 'No package count; the progress bar has no total.' }
-    Invoke-Task 'Compiling' cargo (@('build', '--release', '--locked', '--manifest-path', "$script:Src\Cargo.toml") + $pkgs) -Totals $totals -Build
+    # 4. Build (a build from source only)
+    if (-not $script:Prebuilt) {
+        Show-Screen 4 'Building KoopaGit'
+        Note 'The first build takes a few minutes; later updates are much faster.'
+        Write-Host ''
+        $pkgs = @()
+        foreach ($c in $Crates) { $pkgs += '-p', $c }
+        $totals = @(0, 0)
+        try {
+            $tree = @(cargo tree --locked -e normal,build --prefix none --manifest-path "$script:Src\Cargo.toml" @pkgs 2>$null |
+                    ForEach-Object { $_ -replace ' \(\*\)$', '' -replace ' \(proc-macro\)$', '' } | Sort-Object -Unique)
+            $ws = @($tree | Where-Object { $_.Contains("($script:Src\") }).Count
+            $totals = @(($tree.Count - $ws), $ws)
+        } catch { Write-Verbose 'No package count; the progress bar has no total.' }
+        Invoke-Task 'Compiling' cargo (@('build', '--release', '--locked', '--manifest-path', "$script:Src\Cargo.toml") + $pkgs) -Totals $totals -Build
+    }
+    # A prebuilt install has no Build step.
+    $stepInstall = if ($script:Prebuilt) { 4 } else { 5 }
 
     # 5. Install
-    Show-Screen 5 'Installing'
+    Show-Screen $stepInstall 'Installing'
     $script:Scope = Get-RegisterScope $script:Dest
     $needAdmin = -not (Test-Writable $script:Dest)
-    if ($needAdmin) { Invoke-Elevated 'install' $script:Register } else { Install-Files $script:Src $script:Dest $script:Register $script:Scope }
+    if ($needAdmin) { Invoke-Elevated 'install' $script:Register }
+    else { Install-Files $script:From (Get-InstallerPath) $script:Dest $script:Register $script:Scope }
     if ($script:AddPath) { Add-UserPath $script:Dest }
 
     # 6. Finish
-    Show-Screen 6 'Checking the installation'
+    Show-Screen ($stepInstall + 1) 'Checking the installation'
     $failed = $false
     $proc = Join-Path $script:Dest 'koopagit-proc.exe'
     $v = & $proc --version
     if ($LASTEXITCODE -eq 0) { Ok "$v runs" } else { Bad "$proc does not run"; $failed = $true }
     if (Test-Path (Join-Path $script:Dest 'koopagit.cmd')) { Ok "koopagit command: $script:Dest\koopagit.cmd" }
+    if (Test-Path (Get-UninstallKeyPath $script:Scope)) { Ok 'Listed in Apps (Add/Remove Programs)' }
+    else { Bad 'The Add/Remove Programs entry is missing'; $failed = $true }
     if ($script:Register) {
         if (Test-ExplorerRegistered) { Ok 'Explorer extension registered' }
         else { Bad 'Explorer extension is not registered'; $failed = $true }
@@ -905,15 +1224,16 @@ function Invoke-Uninstall {
     Show-Screen 1 'Uninstall KoopaGit'
     $installed = Get-InstalledDest
     $script:Dest = if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest }
-    if (-not @(Get-KoopaGitFiles $script:Dest) -and -not (Test-ExplorerRegistered)) {
+    $entries = @('user', 'machine' | Where-Object { (Test-Path (Get-UninstallKeyPath $_)) -or (Test-Path -LiteralPath (Get-StartMenuFolder $_)) })
+    if (-not @(Get-KoopaGitFiles $script:Dest) -and -not (Test-ExplorerRegistered) -and -not $entries) {
         Info "KoopaGit is not installed in $script:Dest."
         return
     }
     Info "KoopaGit's files in $script:Dest"
     if (Test-ExplorerRegistered) { Info 'The Explorer extension' }
+    if ($entries) { Info 'The Add/Remove Programs entry and the Start Menu shortcuts' }
     Write-Host ''
     if ((Select-Menu 1 @('Remove KoopaGit|', 'Cancel|')) -ne 1) { return }
-    if (-not (Test-Checkout $script:Src)) { Fail 'run the uninstaller from a KoopaGit checkout' }
     $settings = Join-Path $env:APPDATA 'koopagit'
     $dropSettings = $false
     if (Test-Path $settings) {
@@ -925,8 +1245,10 @@ function Invoke-Uninstall {
     # The current user's registration first, from this (non-elevated) process:
     # an elevated process may run as another user.
     if (Unregister-Explorer $script:Dest 'user') { Restart-Explorer }
-    $needAdmin = (Test-MachineRegistered) -or ((Test-Path $script:Dest) -and -not (Test-Writable $script:Dest))
-    if ($needAdmin) { Invoke-Elevated 'uninstall' $false } else { Uninstall-Files $script:Src $script:Dest }
+    Unregister-Installation 'user'
+    $needAdmin = (Test-MachineRegistered) -or ($entries -contains 'machine') -or
+        ((Test-Path $script:Dest) -and -not (Test-Writable $script:Dest))
+    if ($needAdmin) { Invoke-Elevated 'uninstall' $false } else { Uninstall-Files $script:Dest }
     Remove-UserPath $script:Dest
     if ($dropSettings) { Remove-Item -Recurse -Force $settings; Ok "Removed $settings" }
     # The folder `koopagit update` builds in: a full build, made again by the next update.
@@ -943,9 +1265,11 @@ function Invoke-Uninstall {
 
 $exitCode = 0
 try {
+    if (-not $Uninstall) { Select-InstallMethod }
     if ($Check) {
         Write-Host "KoopaGit setup ($script:PlatformLabel): checking" -ForegroundColor White
         Write-Host ''
+        Write-Host (Get-MethodLine)
         Invoke-Checks
         # The git identity and the checkout are optional or fetched later.
         $blocking = $script:Missing | Where-Object { $_ -notin 'identity', 'source', 'winget' }
@@ -953,14 +1277,27 @@ try {
         if ($blocking) {
             Write-Host "Missing: $($blocking -join ' '). Run .\install.ps1 to install them."
             $exitCode = 1
-        } else { Write-Host 'Everything needed to build and install KoopaGit is present.' }
+        } elseif ($script:Prebuilt) { Write-Host 'Everything needed to install KoopaGit is present.' }
+        else { Write-Host 'Everything needed to build and install KoopaGit is present.' }
     } elseif ($Uninstall) { Invoke-Uninstall }
-    else { Invoke-Install }
+    elseif ($Update -and $script:Prebuilt -and (Get-InstalledVersion) -eq $script:Release) {
+        # Checked before any download or copy.
+        Write-Host "KoopaGit is already up to date ($script:Release)."
+    } elseif ($script:Method -eq 'prebuilt') { $exitCode = Install-Downloaded }
+    else {
+        if ($script:Fallback) { Write-Host "$script:Fallback; building from source." }
+        Invoke-Install
+    }
 } catch {
     Write-Host ''
     Write-Host "  error: $($_.Exception.Message)" -ForegroundColor Red
     if (Test-Path $LogFile) { Write-Host "  Full log: $LogFile" }
     $exitCode = 1
+}
+if ($PauseAtEnd) {
+    Write-Host ''
+    Write-Host 'Press Enter to close this window.'
+    [void](Read-Host)
 }
 # Exit only when run as a file; under `irm | iex` exit would close the window.
 if ($PSCommandPath) { exit $exitCode }
