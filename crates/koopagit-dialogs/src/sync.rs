@@ -295,6 +295,7 @@ impl ChangeList {
                 checked: false,
                 is_dir: f.is_submodule,
                 parent_no: 0,
+                staging: None,
             })
             .collect();
         self.menu.sort(&mut list, &stats);

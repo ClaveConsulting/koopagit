@@ -1646,6 +1646,7 @@ fn log_file_items(files: &[StatusEntry]) -> Vec<Item> {
             checked: false,
             is_dir: false,
             parent_no: 0,
+            staging: None,
         })
         .collect()
 }
@@ -2173,6 +2174,7 @@ fn build(ctx: &mut Context) -> DialogResult<(LogDialog, Finish)> {
                             } else {
                                 0
                             },
+                            staging: None,
                         })
                         .collect()
                 }),

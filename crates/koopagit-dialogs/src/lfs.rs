@@ -96,6 +96,7 @@ fn lock_item(lock: &LfsLock) -> Item {
             lfs_owner: Some(lock.owner.clone()),
             ..Default::default()
         },
+        staging: None,
     }
 }
 

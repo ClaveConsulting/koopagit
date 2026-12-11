@@ -1,6 +1,8 @@
 //! Rust side of the shared patch pane (`PatchPane` global in patchpane.slint):
-//! the patch loaded off the UI thread with a size cap, its coloured lines and
-//! the find bar's search. Changed Files and the Commit dialog use it.
+//! the patch loaded off the UI thread with a size cap, its coloured lines,
+//! the find bar's search and, in the Commit dialog's staging modes, the
+//! parsed patch and the selected lines. Changed Files and the Commit dialog
+//! use it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -9,6 +11,7 @@ use std::time::Duration;
 use koopagit_core::git_cli::Git;
 use koopagit_core::listops;
 use koopagit_core::settings::Settings;
+use koopagit_core::staging::Patch;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::worker::{Emit, LatestWorker};
@@ -23,6 +26,9 @@ pub const PATCH_CUT_NOTE: &str = "[The patch is longer than 256 KiB and was cut 
 /// How long the pane waits after a selection change (`FILEDIFF_TIMER`).
 pub const PATCH_DELAY: Duration = Duration::from_millis(100);
 
+/// The last line of a patch cut at [`PATCH_CAP`] in a staging mode.
+pub const STAGING_CUT_NOTE: &str = "[The patch is longer than 256 KiB and was cut here. Use the check box to stage or unstage the whole file.]";
+
 /// One request of the patch pane.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PatchReq {
@@ -30,49 +36,51 @@ pub struct PatchReq {
     pub args: Vec<String>,
     /// The paths the patch covers; empty for no path limit.
     pub paths: Vec<String>,
+    /// The note added when the patch is cut at the cap.
+    pub cut_note: &'static str,
+    /// The staging commands may run on this patch (the Commit dialog's
+    /// staging modes, for a row they apply to).
+    pub stageable: bool,
 }
 
-/// The patch of `req`, at most `cap` bytes, with the cut note, or git's
+/// The patch of `req` as git wrote it, at most `cap` bytes, and whether it
+/// is complete. A cut patch ends with `req.cut_note`; a failed one is git's
 /// error. A long path list runs as one `git` per chunk of `budget`
 /// characters of paths, until the cap.
-pub fn patch_text(
+pub fn patch_bytes(
     git: &Git,
     req: &PatchReq,
     cap: usize,
     budget: usize,
     stop: impl Fn() -> bool,
-) -> String {
+) -> (Vec<u8>, bool) {
     let chunks = if req.paths.is_empty() {
         vec![&req.paths[..]]
     } else {
         listops::path_chunks(&req.paths, budget)
     };
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     for chunk in chunks {
-        // Lossy decoding can make the text longer than the bytes read.
-        let room = cap.saturating_sub(text.len());
+        let room = cap.saturating_sub(bytes.len());
         if room == 0 {
-            text += PATCH_CUT_NOTE;
-            break;
+            bytes.extend_from_slice(req.cut_note.as_bytes());
+            return (bytes, false);
         }
         let mut args = req.args.clone();
         args.push("--".to_owned());
         args.extend(chunk.iter().cloned());
         match git.run_capped(&args, room, &stop) {
             Ok(c) => {
-                text += &c.text;
+                bytes.extend_from_slice(&c.bytes);
                 if c.cut {
-                    text += PATCH_CUT_NOTE;
-                    break;
+                    bytes.extend_from_slice(req.cut_note.as_bytes());
+                    return (bytes, false);
                 }
             }
-            Err(e) => {
-                text = e.to_string();
-                break;
-            }
+            Err(e) => return (e.to_string().into_bytes(), false),
         }
     }
-    text
+    (bytes, true)
 }
 
 /// The next match after `from` (forward) or the previous one before it
@@ -144,6 +152,20 @@ struct Shared<C: slint::StrongHandle> {
     texts: RefCell<Vec<String>>,
     /// The current match: line, column, length.
     current: Cell<Option<(usize, usize, usize)>>,
+    /// The patch shown, parsed from its bytes; `None` when the pane is empty.
+    patch: RefCell<Option<Rc<Patch>>>,
+    /// The paths of the patch shown.
+    paths: RefCell<Vec<String>>,
+    /// The patch shown arrived whole: not cut and not a git error.
+    complete: Cell<bool>,
+    /// The staging commands may run on the patch shown.
+    stageable: Cell<bool>,
+    /// A new patch has been asked for and has not arrived.
+    pending: Cell<bool>,
+    /// A staging command runs.
+    busy: Cell<bool>,
+    /// The scroll position the next patch keeps, kept within its length.
+    keep_scroll: Cell<Option<f32>>,
 }
 
 impl<C> Shared<C>
@@ -157,27 +179,60 @@ where
         g.set_not_found(false);
     }
 
-    /// Shows `text`: one coloured line per line, no match, the top in view.
-    fn set_text(&self, text: &str) {
+    /// Shows `bytes`: one coloured line per line, no match, no selection,
+    /// the top in view (or the kept scroll position).
+    fn show(&self, bytes: &[u8], complete: bool, stageable: bool, paths: Vec<String>) {
         let Some(c) = self.weak.upgrade() else { return };
-        let raw: Vec<&str> = text.lines().collect();
-        let shown: Vec<String> = raw
+        let patch = Patch::parse(bytes);
+        let shown: Vec<String> = patch
+            .lines
             .iter()
-            .map(|l| koopagit_core::diff::display_line(l, koopagit_core::diff::DEFAULT_TAB_SIZE))
+            .map(|l| {
+                koopagit_core::diff::display_line(&l.text, koopagit_core::diff::DEFAULT_TAB_SIZE)
+            })
             .collect();
         self.lines.set_vec(
-            raw.iter()
+            patch
+                .lines
+                .iter()
                 .zip(&shown)
                 .map(|(l, s)| UDiffLine {
                     text: s.as_str().into(),
-                    kind: crate::viewers::udiff_kind(l),
+                    kind: crate::viewers::udiff_kind(&l.text),
                 })
                 .collect::<Vec<_>>(),
         );
+        let count = patch.lines.len();
         *self.texts.borrow_mut() = shown;
+        *self.patch.borrow_mut() = (!bytes.is_empty()).then(|| Rc::new(patch));
+        *self.paths.borrow_mut() = paths;
+        self.complete.set(complete);
+        self.stageable.set(stageable);
+        self.pending.set(false);
         let g = c.global::<PatchPane>();
         self.clear_match(&g);
-        g.set_scroll_y(0.0);
+        g.set_sel_anchor(-1);
+        g.set_sel_end(-1);
+        let y = match self.keep_scroll.take() {
+            Some(y) => {
+                let end = count as f32 * g.get_row_height() - g.get_visible_height();
+                y.max(-end.max(0.0)).min(0.0)
+            }
+            None => 0.0,
+        };
+        g.set_scroll_y(y);
+        self.update_enabled();
+    }
+
+    /// Sets `staging-enabled`: the commands may run on the patch shown.
+    fn update_enabled(&self) {
+        let Some(c) = self.weak.upgrade() else { return };
+        let on = self.stageable.get()
+            && self.complete.get()
+            && !self.pending.get()
+            && !self.busy.get()
+            && self.patch.borrow().is_some();
+        c.global::<PatchPane>().set_staging_enabled(on);
     }
 
     /// Searches from `from` and shows the match.
@@ -253,6 +308,13 @@ where
             lines,
             texts: RefCell::new(Vec::new()),
             current: Cell::new(None),
+            patch: RefCell::new(None),
+            paths: RefCell::new(Vec::new()),
+            complete: Cell::new(false),
+            stageable: Cell::new(false),
+            pending: Cell::new(false),
+            busy: Cell::new(false),
+            keep_scroll: Cell::new(None),
         });
         {
             let shared = shared.clone();
@@ -274,13 +336,16 @@ where
             let apply = shared.clone();
             Rc::new(LatestWorker::spawn(
                 move || git,
-                |git: &mut Git, req: PatchReq, emit: &Emit<String>| {
-                    let text = patch_text(git, &req, PATCH_CAP, listops::PATH_BUDGET, || {
-                        emit.is_stale()
-                    });
-                    emit.send(text);
+                |git: &mut Git, req: PatchReq, emit: &Emit<(PatchReq, Vec<u8>, bool)>| {
+                    let (bytes, complete) =
+                        patch_bytes(git, &req, PATCH_CAP, listops::PATH_BUDGET, || {
+                            emit.is_stale()
+                        });
+                    emit.send((req, bytes, complete));
                 },
-                move |text: String| apply.set_text(&text),
+                move |(req, bytes, complete): (PatchReq, Vec<u8>, bool)| {
+                    apply.show(&bytes, complete, req.stageable, req.paths)
+                },
             ))
         };
         PatchPaneCtl {
@@ -293,16 +358,35 @@ where
     /// Asks for a new patch 100 ms after the last call. `make` runs then:
     /// `None` empties the pane, `Some` loads that request.
     pub fn request(&self, make: impl Fn() -> Option<PatchReq> + 'static) {
+        self.request_with(make, false);
+    }
+
+    /// Like [`PatchPaneCtl::request`], and the new patch keeps the scroll
+    /// position the pane has when the request starts, within its length.
+    pub fn request_keeping_scroll(&self, make: impl Fn() -> Option<PatchReq> + 'static) {
+        self.request_with(make, true);
+    }
+
+    fn request_with(&self, make: impl Fn() -> Option<PatchReq> + 'static, keep: bool) {
         let worker = self.worker.clone();
         let shared = self.shared.clone();
+        shared.pending.set(true);
+        shared.update_enabled();
         self.timer.start(
             slint::TimerMode::SingleShot,
             PATCH_DELAY,
             move || match make() {
-                Some(req) => worker.submit(req),
+                Some(req) => {
+                    let y = shared
+                        .weak
+                        .upgrade()
+                        .map(|c| c.global::<PatchPane>().get_scroll_y());
+                    shared.keep_scroll.set(if keep { y } else { None });
+                    worker.submit(req);
+                }
                 None => {
                     worker.cancel();
-                    shared.set_text("");
+                    shared.show(b"", false, false, Vec::new());
                 }
             },
         );
@@ -312,13 +396,62 @@ where
     pub fn clear(&self) {
         self.timer.stop();
         self.worker.cancel();
-        self.shared.set_text("");
+        self.shared.show(b"", false, false, Vec::new());
     }
 
-    /// Shows `text` at once, for tests.
+    /// Sets the staging mode (0 off, 1 stage, 2 unstage) and clears the
+    /// selection.
+    pub fn set_staging(&self, mode: i32) {
+        let Some(c) = self.shared.weak.upgrade() else {
+            return;
+        };
+        let g = c.global::<PatchPane>();
+        g.set_staging(mode);
+        g.set_sel_anchor(-1);
+        g.set_sel_end(-1);
+    }
+
+    /// A staging command runs (`true`) or has ended: the commands wait.
+    pub fn set_busy(&self, busy: bool) {
+        self.shared.busy.set(busy);
+        self.shared.update_enabled();
+    }
+
+    /// The staging commands: `handler(true)` for the selected hunks,
+    /// `handler(false)` for the selected lines.
+    pub fn on_stage(&self, handler: impl Fn(bool) + 'static) {
+        if let Some(c) = self.shared.weak.upgrade() {
+            c.global::<PatchPane>().on_stage(handler);
+        }
+    }
+
+    /// The patch shown and the selection as `first <= last` line indexes;
+    /// `None` when the patch is cut, failed or pending, or nothing is
+    /// selected.
+    pub fn patch_for_staging(&self) -> Option<(Rc<Patch>, usize, usize)> {
+        let s = &self.shared;
+        if !s.complete.get() || s.pending.get() {
+            return None;
+        }
+        let patch = s.patch.borrow().clone()?;
+        let c = s.weak.upgrade()?;
+        let g = c.global::<PatchPane>();
+        let anchor = usize::try_from(g.get_sel_anchor()).ok()?;
+        let end = usize::try_from(g.get_sel_end()).ok()?;
+        let (first, last) = (anchor.min(end), anchor.max(end));
+        (last < patch.lines.len()).then_some((patch, first, last))
+    }
+
+    /// The paths of the patch shown.
+    pub fn shown_paths(&self) -> Vec<String> {
+        self.shared.paths.borrow().clone()
+    }
+
+    /// Shows `text` at once as a complete patch the staging commands may
+    /// run on, for tests.
     #[doc(hidden)]
     pub fn show_text(&self, text: &str) {
-        self.shared.set_text(text);
+        self.shared.show(text.as_bytes(), true, true, Vec::new());
     }
 
     /// The number of lines shown, for tests.
@@ -393,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_text_in_chunks_stays_within_the_cap() {
+    fn patch_bytes_in_chunks_stay_within_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let git = Git::new(dir.path());
         git.run(["init", "-q", "-b", "main"]).unwrap();
@@ -415,21 +548,37 @@ mod tests {
                 .map(String::from)
                 .to_vec(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
+            cut_note: PATCH_CUT_NOTE,
+            stageable: false,
         };
-        // One path per chunk; the first chunk alone decodes past the cap.
-        let text = patch_text(&git, &req(&names), 1000, 1, || false);
+        // One path per chunk; the second chunk is cut at the cap. The bytes
+        // are git's, not a decoded form.
+        let (bytes, complete) = patch_bytes(&git, &req(&names), 1000, 1, || false);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!complete);
         assert!(text.contains("+++ b/a.txt"), "{text}");
-        assert!(text.len() > 1000 + PATCH_CUT_NOTE.len());
+        assert!(bytes.windows(400).any(|w| w == [0xE9u8; 400]));
+        assert!(bytes.len() <= 1000 + PATCH_CUT_NOTE.len());
         assert!(text.ends_with(PATCH_CUT_NOTE), "{text}");
-        assert!(!text.contains("b.txt"), "{text}");
+        assert!(!text.contains("c.txt"), "{text}");
         // Under the cap, every chunk's patch is joined.
-        let text = patch_text(&git, &req(&names), 1 << 20, 1, || false);
+        let (bytes, complete) = patch_bytes(&git, &req(&names), 1 << 20, 1, || false);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(complete);
         for n in names {
             assert!(text.contains(&format!("+++ b/{n}")), "{text}");
         }
         assert!(!text.contains(PATCH_CUT_NOTE));
         // No paths: one run of `args --`.
-        let text = patch_text(&git, &req(&[]), 1 << 20, 1, || false);
-        assert!(text.contains("+++ b/c.txt"), "{text}");
+        let (bytes, _) = patch_bytes(&git, &req(&[]), 1 << 20, 1, || false);
+        assert!(String::from_utf8_lossy(&bytes).contains("+++ b/c.txt"));
+        // A git error is shown and is not complete.
+        let bad = PatchReq {
+            args: vec!["diff".into(), "no-such-rev".into()],
+            ..req(&[])
+        };
+        let (bytes, complete) = patch_bytes(&git, &bad, 1 << 20, 1, || false);
+        assert!(!complete);
+        assert!(!bytes.is_empty());
     }
 }

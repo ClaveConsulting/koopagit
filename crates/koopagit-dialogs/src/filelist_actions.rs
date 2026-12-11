@@ -1088,8 +1088,10 @@ impl FileListMenu {
             .into_iter()
             .filter(|&row| match model.row_data(row) {
                 Some(mut data) => {
-                    if data.checked != checked {
+                    // A partially staged row shows as checked; Space unchecks it.
+                    if data.checked != checked || data.partial {
                         data.checked = checked;
+                        data.partial = false;
                         model.set_row_data(row, data);
                     }
                     true
@@ -2267,6 +2269,7 @@ mod tests {
             checked: false,
             is_dir: false,
             parent_no: 0,
+            staging: None,
         }
     }
 

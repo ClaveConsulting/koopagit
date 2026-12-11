@@ -18,6 +18,9 @@ pub struct Item {
     /// The parent this row was diffed against (`filelist_menu::PARENT_MASK`),
     /// with `filelist_menu::MERGE_MASK` for a merge-combined row.
     pub parent_no: u32,
+    /// The row's staging state in the Commit dialog's staging mode; `None`
+    /// outside it.
+    pub staging: Option<koopagit_core::staging::Staging>,
 }
 
 /// The cells read from the file system or from `git lfs locks`.
@@ -258,6 +261,7 @@ pub fn to_row_styled(
         .unwrap_or_default();
     FileRow {
         checked: item.checked,
+        partial: item.staging == Some(koopagit_core::staging::Staging::Partial),
         path: path_text(&item.entry).into(),
         extension: extension(&item.entry.path).into(),
         status: a.name().into(),
@@ -365,6 +369,7 @@ mod tests {
             is_dir,
             meta: FileMeta::default(),
             parent_no: 0,
+            staging: None,
         }
     }
 

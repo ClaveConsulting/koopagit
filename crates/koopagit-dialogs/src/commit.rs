@@ -9,6 +9,7 @@ use koopagit_core::Repo;
 use koopagit_core::commit::{self, AuthorDate, CommitOptions, CommitRow};
 use koopagit_core::launcher::CloseOnEnd;
 use koopagit_core::settings::{keys, workdir_key};
+use koopagit_core::staging::{self, Direction, Staging};
 use koopagit_core::status::{Action, StatusEntry, StatusOptions};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -73,6 +74,19 @@ const CONFLICT_HINT_TEXT: &str = "It looks as if there is a conflict hint (a lin
 /// `IDS_PROC_COMMIT_RESTOREFILES`.
 const RESTORE_TEXT: &str = "You marked some files as \"Restore after commit\".\nDo you want to restore them now? You might lose all changes to this file after marking it.";
 
+/// `IDS_TIPSTAGINGMODE`, shown when staging support turns on.
+const STAGING_HINT_TEXT: &str = "While in this mode, the checkbox for each file reflects its staging status:\n- Checked means all the changes for the file are staged\n- Unchecked means all the changes for the file are unstaged\n- A gray square means that only some changes for the file are staged\n\nClicking the checkboxes immediately stages or unstages the whole file.\n\nYou can also click \"Partial Staging\" or \"Partial Unstaging\". A window shows up where you can select hunks or lines in the currently selected file and stage or unstage them.\n\nPlease note that, for performance reasons, the file's group (Modified Files, Not Versioned Files...) and status (Added, Modified, Unknown...) are not updated when clicking its checkbox. If you want to see the updated group and status, you can trigger a full refresh by pressing F5.";
+
+/// Whether the dialog starts in staging mode.
+const STAGING_KEY: &str = "tgit.commitstagingsupport";
+
+/// The pane's placeholder in a staging mode with no file to show.
+const SELECT_FILE_TEXT: &str = "Select a file in the list.";
+
+/// A staging command whose selection holds no change line.
+const INVALID_SELECTION_TEXT: &str =
+    "Invalid selection.\n\nSelect at least one added or removed line.";
+
 /// Pending answer to a question shown in the notice bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -118,6 +132,8 @@ struct State {
     /// HEAD has a parent, as the last list load found out. Until the first
     /// load ends, it has none.
     has_parent: bool,
+    /// F5 or another reload was asked while a staging batch ran.
+    reload_waiting: bool,
 }
 
 pub fn run(ctx: &mut Context) -> DialogResult<i32> {
@@ -394,6 +410,11 @@ struct LoadRequest {
     time_size: bool,
     /// LFS Lock Owner is shown.
     lfs: bool,
+    /// Staging support: the marks come from the index.
+    staging: bool,
+    /// The marks follow the load's rules, not the ones the rows have now
+    /// (the staging check box was toggled).
+    reset_marks: bool,
 }
 
 /// What a load gives back to the UI thread.
@@ -409,6 +430,9 @@ struct Loaded {
     has_parent: bool,
     /// The request's `amend_base`.
     amend_base: bool,
+    /// The rows keep the marks they have now (not a first load, not staging
+    /// mode, not a reset).
+    keep_marks: bool,
 }
 
 /// The base the list, the diffs and the index preparation compare with
@@ -539,9 +563,13 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
                 checked,
                 is_dir,
                 parent_no: 0,
+                staging: None,
             }
         })
         .collect();
+    if req.staging {
+        set_staging(repo, &mut items, diff_base(req.has_head, req.amend_base));
+    }
     let lfs_error = filelist::read_meta(repo, &mut items, req.time_size, req.lfs);
     let numstat = if req.has_head {
         // A git failure leaves the line-count columns empty.
@@ -569,6 +597,144 @@ fn load_items(repo: &Repo, req: &LoadRequest) -> Loaded {
         lfs_error,
         has_parent,
         amend_base: req.amend_base,
+        keep_marks: !(req.first || req.staging || req.reset_marks),
+    }
+}
+
+/// Staging mode: each row's state and mark from the index against `base`.
+/// A failed git call leaves every row not staged.
+fn set_staging(repo: &Repo, items: &mut [Item], base: &str) {
+    let sets = repo.staged_paths(base, &[]).ok();
+    for item in items {
+        let state = sets.as_ref().map_or(Staging::NotStaged, |(s, u)| {
+            staging::staging_state(
+                &item.entry.path,
+                item.entry.action() == Action::Unmerged,
+                s,
+                u,
+            )
+        });
+        item.staging = Some(state);
+        item.checked = state != Staging::NotStaged;
+    }
+}
+
+/// The rows a "Check:" link stages (`stage`) or unstages in staging mode:
+/// the matching rows that are not already in that state.
+fn link_targets(items: &[Item], link: CheckLink, shift: bool) -> (Vec<usize>, bool) {
+    let stage = link != CheckLink::None && !shift;
+    let rows = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| link.matches(i))
+        .filter(|(_, i)| {
+            let state = i.staging.unwrap_or(Staging::NotStaged);
+            if stage {
+                state != Staging::Staged
+            } else {
+                state != Staging::NotStaged
+            }
+        })
+        .map(|(n, _)| n)
+        .collect();
+    (rows, stage)
+}
+
+/// The pane's request in a staging mode: the first selected row's staging
+/// diff, or `None` with no row or an unversioned or ignored one.
+pub(crate) fn staging_patch_req(
+    items: &[Item],
+    selected: &[usize],
+    dir: Direction,
+    base: &str,
+) -> Option<crate::patchpane::PatchReq> {
+    let item = items.get(*selected.iter().min()?)?;
+    let e = &item.entry;
+    if matches!(e.action(), Action::Unversioned | Action::Ignored) {
+        return None;
+    }
+    let mut paths = vec![e.path.clone()];
+    paths.extend(e.old_path.clone());
+    Some(crate::patchpane::PatchReq {
+        args: staging::staging_diff_args(dir, base),
+        paths,
+        cut_note: crate::patchpane::STAGING_CUT_NOTE,
+        stageable: staging_allowed(item, dir),
+    })
+}
+
+/// Whether the pane's staging commands apply to `item` in direction `dir`
+/// (`EnableStaging`): not to an added, deleted, missing, conflicted,
+/// unversioned or ignored row or a submodule, and unstaging not to a renamed
+/// or copied row (its patch holds the rename).
+pub(crate) fn staging_allowed(item: &Item, dir: Direction) -> bool {
+    if item.is_dir {
+        return false;
+    }
+    match item.entry.action() {
+        Action::Added
+        | Action::Deleted
+        | Action::Missing
+        | Action::Unmerged
+        | Action::Unversioned
+        | Action::Ignored => false,
+        Action::Renamed | Action::Copied => dir == Direction::Stage,
+        _ => true,
+    }
+}
+
+/// Each row whose path is in `paths` gets its staging state and mark from
+/// `sets` (staged, unstaged); with no sets, not staged.
+fn restage(
+    items: &mut [Item],
+    paths: &HashSet<&str>,
+    sets: Option<&(HashSet<String>, HashSet<String>)>,
+) {
+    for item in items.iter_mut() {
+        if !paths.contains(item.entry.path.as_str()) {
+            continue;
+        }
+        let state = sets.map_or(Staging::NotStaged, |(s, u)| {
+            staging::staging_state(
+                &item.entry.path,
+                item.entry.action() == Action::Unmerged,
+                s,
+                u,
+            )
+        });
+        item.staging = Some(state);
+        item.checked = state != Staging::NotStaged;
+    }
+}
+
+/// The rows a check box click on row `clicked` acts on in staging mode:
+/// every selected row when the clicked row is selected, else that row.
+fn click_targets(clicked: usize, selected: &[usize]) -> Vec<usize> {
+    if selected.contains(&clicked) {
+        let mut rows = selected.to_vec();
+        rows.sort_unstable();
+        rows
+    } else {
+        vec![clicked]
+    }
+}
+
+/// The pane mode's direction: 1 stages, 2 unstages.
+fn mode_direction(mode: i32) -> Option<Direction> {
+    match mode {
+        1 => Some(Direction::Stage),
+        2 => Some(Direction::Unstage),
+        _ => None,
+    }
+}
+
+/// The notice for a failed stage or unstage (`GitStageEntry`,
+/// `GitUnstageEntry`).
+fn staging_error(stage: bool, error: &str) -> String {
+    if stage {
+        format!("Error staging file\n{error}")
+    } else {
+        format!("Error unstaging file:\n{error}")
     }
 }
 
@@ -699,6 +865,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         asked_submodule: String::new(),
         decision: None,
         has_parent: false,
+        reload_waiting: false,
     }));
 
     let model = Rc::new(VecModel::<crate::FileRow>::default());
@@ -763,32 +930,48 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
             }
         },
     ));
-    let request_patch: Rc<dyn Fn()> = {
-        let patch = patch.clone();
+    // The pane's request now: `None` empties it.
+    let make_patch_req: Rc<dyn Fn() -> Option<crate::patchpane::PatchReq>> = {
         let weak = dlg.as_weak();
         let state = state.clone();
         let list_menu = Rc::downgrade(&list_menu);
         Rc::new(move || {
+            let d = weak.upgrade()?;
+            let list_menu = list_menu.upgrade()?;
+            if !d.get_patch_visible() {
+                return None;
+            }
+            let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
+            if let Some(dir) = mode_direction(d.get_patch_mode()) {
+                let req =
+                    staging_patch_req(&state.borrow().items, &list_menu.selected_rows(), dir, base);
+                d.global::<crate::PatchPane>()
+                    .set_placeholder(if req.is_none() { SELECT_FILE_TEXT } else { "" }.into());
+                return req;
+            }
+            d.global::<crate::PatchPane>().set_placeholder("".into());
+            let paths = commit_patch_paths(&state.borrow().items, &list_menu.selected_rows());
+            if paths.is_empty() {
+                return None;
+            }
+            Some(crate::patchpane::PatchReq {
+                args: commit_patch_args(base),
+                paths,
+                cut_note: crate::patchpane::PATCH_CUT_NOTE,
+                stageable: false,
+            })
+        })
+    };
+    let request_patch: Rc<dyn Fn()> = {
+        let patch = patch.clone();
+        let weak = dlg.as_weak();
+        let make = make_patch_req.clone();
+        Rc::new(move || {
             if weak.upgrade().is_none_or(|d| !d.get_patch_visible()) {
                 return;
             }
-            let (weak, state, list_menu) = (weak.clone(), state.clone(), list_menu.clone());
-            patch.request(move || {
-                let d = weak.upgrade()?;
-                let list_menu = list_menu.upgrade()?;
-                if !d.get_patch_visible() {
-                    return None;
-                }
-                let paths = commit_patch_paths(&state.borrow().items, &list_menu.selected_rows());
-                if paths.is_empty() {
-                    return None;
-                }
-                let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
-                Some(crate::patchpane::PatchReq {
-                    args: commit_patch_args(base),
-                    paths,
-                })
-            });
+            let make = make.clone();
+            patch.request(move || make());
         })
     };
     {
@@ -798,6 +981,15 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     // Upstream remembers the pane's state in git config.
     let patch_stored = Rc::new(std::cell::Cell::new(git_config_bool(repo, SHOW_PATCH_KEY)));
     dlg.set_patch_visible(patch_stored.get());
+    // Staging support starts from the git config; with the pane remembered
+    // open, the pane opens as "Partial Staging".
+    let staging_on = git_config_bool(repo, STAGING_KEY);
+    dlg.set_staging_support(staging_on);
+    if staging_on {
+        dlg.set_patch_mode(1);
+        patch.set_staging(1);
+        show_staging_hint();
+    }
     // Message editor context menu (worker C).
     {
         use crate::commit_message_menu::{CommitExtras, MessageMenu};
@@ -869,9 +1061,10 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                 list_menu.after_rebuild();
             }
             d.set_stats_text(filelist::stats_text(&st.items).into());
+            let busy = d.get_staging_support() && d.get_staging_busy();
             let enabled: Vec<bool> = CheckLink::ALL
                 .iter()
-                .map(|l| !loading && st.items.iter().any(|i| l.matches(i)))
+                .map(|l| !loading && !busy && st.items.iter().any(|i| l.matches(i)))
                 .collect();
             d.set_link_enabled(ModelRc::new(VecModel::from(enabled)));
             let any_checked = st.items.iter().any(|i| i.checked);
@@ -919,6 +1112,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                     None => Loaded {
                         first: req.first,
                         amend_base: req.amend_base,
+                        keep_marks: !(req.first || req.staging || req.reset_marks),
                         ..Loaded::default()
                     },
                 });
@@ -931,7 +1125,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                 filelist::show_lfs_error(loaded.lfs_error);
                 {
                     let mut st = state.borrow_mut();
-                    if !loaded.first {
+                    if loaded.keep_marks {
                         // The marks as they are now: a click during the load is kept.
                         keep_checks(&mut items, &st.items);
                     }
@@ -983,7 +1177,7 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         let rel_paths = selected(ctx);
         let select_files = ctx.settings.bool(keys::SELECT_FILES_FOR_COMMIT, true);
         let skip_missing = ctx.settings.bool(keys::AUTOSELECT_MISSING_FILES, false);
-        Rc::new(move |first: bool| {
+        Rc::new(move |first: bool, reset_marks: bool| {
             let Some(d) = weak.upgrade() else { return };
             let show_unversioned = d.get_show_unversioned();
             let req = LoadRequest {
@@ -1002,13 +1196,15 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                 first,
                 time_size: list_menu.wants_time_size(),
                 lfs: list_menu.wants_lfs(),
+                staging: d.get_staging_support(),
+                reset_marks,
             };
             d.set_loading(true);
             sync(false);
             worker.submit(req);
         })
     };
-    request(true);
+    request(true, false);
     if merge_active {
         notice(
             &dlg,
@@ -1024,12 +1220,191 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         let sync = sync.clone();
         dlg.on_options_changed(move || sync(false));
     }
+    // Staging mode: stages or unstages whole rows on a background thread,
+    // one batch at a time, then reads their state from git.
+    let stage_rows = {
+        let state = state.clone();
+        let sync = sync.clone();
+        let request_patch = request_patch.clone();
+        let patch = patch.clone();
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        Rc::new(move |rows: &[usize], stage: bool| {
+            let Some(d) = weak.upgrade() else { return };
+            if d.get_staging_busy() || d.get_loading() {
+                sync(true);
+                return;
+            }
+            let (commit_rows, paths) = {
+                let mut st = state.borrow_mut();
+                let mut commit_rows = Vec::new();
+                let mut paths = Vec::new();
+                for &r in rows {
+                    let Some(item) = st.items.get_mut(r) else {
+                        continue;
+                    };
+                    item.checked = stage;
+                    item.staging = Some(if stage {
+                        Staging::Staged
+                    } else {
+                        Staging::NotStaged
+                    });
+                    commit_rows.push(CommitRow {
+                        entry: item.entry.clone(),
+                        checked: stage,
+                        is_dir: item.is_dir,
+                    });
+                    paths.push(item.entry.path.clone());
+                    paths.extend(item.entry.old_path.clone());
+                }
+                (commit_rows, paths)
+            };
+            sync(true);
+            if commit_rows.is_empty() {
+                return;
+            }
+            let base = diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last()));
+            let commands = staging::stage_commands(&commit_rows, stage, base, has_head);
+            d.set_staging_busy(true);
+            patch.set_busy(true);
+            sync(false);
+            let workdir = workdir.clone();
+            let base = base.to_owned();
+            let (weak, state, sync, request_patch, patch) = (
+                weak.clone(),
+                state.clone(),
+                sync.clone(),
+                request_patch.clone(),
+                patch.clone(),
+            );
+            crate::worker::background(
+                move || {
+                    let git = koopagit_core::git_cli::Git::new(&workdir);
+                    let ran = git.run_all(commands).map_err(|e| e.to_string());
+                    let sets = Repo::discover(&workdir)
+                        .and_then(|r| r.staged_paths(&base, &paths))
+                        .ok();
+                    (ran, sets)
+                },
+                move |(ran, sets)| {
+                    let Some(d) = weak.upgrade() else { return };
+                    {
+                        let wanted: HashSet<&str> =
+                            commit_rows.iter().map(|r| r.entry.path.as_str()).collect();
+                        restage(&mut state.borrow_mut().items, &wanted, sets.as_ref());
+                    }
+                    if let Err(e) = ran {
+                        notice(
+                            &d,
+                            &state,
+                            Pending::None,
+                            &staging_error(stage, &e),
+                            &[],
+                            true,
+                        );
+                    }
+                    d.set_staging_busy(false);
+                    patch.set_busy(false);
+                    sync(true);
+                    request_patch();
+                    if std::mem::take(&mut state.borrow_mut().reload_waiting) {
+                        d.invoke_refresh();
+                    }
+                },
+            );
+        })
+    };
+    // The pane's "Stage/Unstage selected lines/hunks": the patch built from
+    // the selection goes to `git apply --cached` on a background thread, then
+    // the row's state is read from git and the pane shows the new patch.
+    {
+        let state = state.clone();
+        let sync = sync.clone();
+        let weak = dlg.as_weak();
+        let workdir = repo.workdir().to_owned();
+        let pane = patch.clone();
+        let make = make_patch_req.clone();
+        patch.on_stage(move |hunks| {
+            let Some(d) = weak.upgrade() else { return };
+            if d.get_staging_busy() || d.get_loading() {
+                return;
+            }
+            let Some(dir) = mode_direction(d.get_patch_mode()) else {
+                return;
+            };
+            let Some((p, first, last)) = pane.patch_for_staging() else {
+                return;
+            };
+            let built = if hunks {
+                staging::hunks_patch(&p, first, last)
+            } else {
+                staging::lines_patch(&p, first, last, dir)
+            };
+            let Some(bytes) = built else {
+                notice(&d, &state, Pending::None, INVALID_SELECTION_TEXT, &[], true);
+                return;
+            };
+            let paths = pane.shown_paths();
+            let base =
+                diff_base(has_head, amend_base(d.get_amend(), d.get_amend_diff_last())).to_owned();
+            d.set_staging_busy(true);
+            pane.set_busy(true);
+            sync(false);
+            let workdir = workdir.clone();
+            let (weak, state, sync, pane, make) = (
+                weak.clone(),
+                state.clone(),
+                sync.clone(),
+                pane.clone(),
+                make.clone(),
+            );
+            crate::worker::background(
+                move || {
+                    let git = koopagit_core::git_cli::Git::new(&workdir);
+                    let ran = match git.output_bytes_with_input(staging::apply_args(dir), &bytes) {
+                        Ok(out) if out.status.success() => Ok(()),
+                        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim_end().to_owned()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let sets = Repo::discover(&workdir)
+                        .and_then(|r| r.staged_paths(&base, &paths))
+                        .ok();
+                    (ran, paths, sets)
+                },
+                move |(ran, paths, sets)| {
+                    let Some(d) = weak.upgrade() else { return };
+                    {
+                        let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+                        restage(&mut state.borrow_mut().items, &wanted, sets.as_ref());
+                    }
+                    if let Err(e) = ran {
+                        notice(&d, &state, Pending::None, &e, &[], true);
+                    }
+                    d.set_staging_busy(false);
+                    pane.set_busy(false);
+                    sync(true);
+                    if d.get_patch_visible() {
+                        pane.request_keeping_scroll(move || make());
+                    }
+                    if std::mem::take(&mut state.borrow_mut().reload_waiting) {
+                        d.invoke_refresh();
+                    }
+                },
+            );
+        });
+    }
     // A checkbox click and Space both end here: one sync per batch.
     let toggle_rows = {
         let state = state.clone();
         let sync = sync.clone();
         let request_patch = request_patch.clone();
+        let weak = dlg.as_weak();
+        let stage_rows = stage_rows.clone();
         Rc::new(move |rows: &[usize], checked: bool| {
+            if weak.upgrade().is_some_and(|d| d.get_staging_support()) {
+                stage_rows(rows, checked);
+                return;
+            }
             set_checked(&mut state.borrow_mut().items, rows, checked);
             sync(false);
             request_patch();
@@ -1037,9 +1412,18 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
     };
     {
         let toggle_rows = toggle_rows.clone();
+        let weak = dlg.as_weak();
+        let list_menu = Rc::downgrade(&list_menu);
         dlg.on_row_toggled(move |i, checked| {
-            if let Ok(i) = usize::try_from(i) {
-                toggle_rows(&[i], checked);
+            let Ok(i) = usize::try_from(i) else { return };
+            // Staging mode: a click on a selected row's check box stages or
+            // unstages every selected row, as upstream does.
+            let staging = weak.upgrade().is_some_and(|d| d.get_staging_support());
+            match list_menu.upgrade() {
+                Some(menu) if staging => {
+                    toggle_rows(&click_targets(i, &menu.selected_rows()), checked)
+                }
+                _ => toggle_rows(&[i], checked),
             }
         });
     }
@@ -1052,8 +1436,17 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         let sync = sync.clone();
         let request_patch = request_patch.clone();
         let weak = dlg.as_weak();
+        let stage_rows = stage_rows.clone();
         dlg.on_check_links(move |i, shift| {
-            if weak.upgrade().is_none_or(|d| d.get_loading()) {
+            let Some(d) = weak.upgrade() else { return };
+            if d.get_loading() {
+                return;
+            }
+            if d.get_staging_support() {
+                if let Some(&link) = CheckLink::ALL.get(i as usize) {
+                    let (rows, stage) = link_targets(&state.borrow().items, link, shift);
+                    stage_rows(&rows, stage);
+                }
                 return;
             }
             if let Some(link) = CheckLink::ALL.get(i as usize) {
@@ -1063,13 +1456,16 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
             request_patch();
         });
     }
-    {
+    // Opens the pane in `mode` (0 "View Patch", 1 stage, 2 unstage) or
+    // closes it, and remembers it in `tgit.commitshowpatch`.
+    let set_patch: Rc<dyn Fn(bool, i32)> = {
         let weak = dlg.as_weak();
         let git = repo.git();
         let request_patch = request_patch.clone();
-        dlg.on_toggle_patch(move || {
+        Rc::new(move |show: bool, mode: i32| {
             let Some(d) = weak.upgrade() else { return };
-            let show = !d.get_patch_visible();
+            d.set_patch_mode(mode);
+            patch.set_staging(mode);
             d.set_patch_visible(show);
             if patch_stored.get() != show {
                 patch_stored.set(show);
@@ -1092,6 +1488,56 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
                 patch.clear();
                 d.invoke_focus_list();
             }
+        })
+    };
+    {
+        let weak = dlg.as_weak();
+        let set_patch = set_patch.clone();
+        dlg.on_toggle_patch(move || {
+            let Some(d) = weak.upgrade() else { return };
+            // Esc in the pane closes it in every mode.
+            let mode = if d.get_staging_support() {
+                d.get_patch_mode()
+            } else {
+                0
+            };
+            set_patch(!d.get_patch_visible(), mode);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let set_patch = set_patch.clone();
+        dlg.on_partial_staging(move |mode| {
+            let Some(d) = weak.upgrade() else { return };
+            let open_here = d.get_patch_visible() && d.get_patch_mode() == mode;
+            set_patch(!open_here, mode);
+        });
+    }
+    {
+        let weak = dlg.as_weak();
+        let git = repo.git();
+        let set_patch = set_patch.clone();
+        let state = state.clone();
+        let request = request.clone();
+        dlg.on_staging_toggled(move || {
+            let Some(d) = weak.upgrade() else { return };
+            let on = d.get_staging_support();
+            if d.get_patch_visible() {
+                set_patch(false, d.get_patch_mode());
+            }
+            d.set_patch_mode(if on { 1 } else { 0 });
+            let git = git.clone();
+            crate::worker::background(
+                move || {
+                    let _ = git.run(["config", STAGING_KEY, if on { "true" } else { "false" }]);
+                },
+                |()| {},
+            );
+            if on {
+                show_staging_hint();
+            }
+            state.borrow_mut().reload_waiting = false;
+            request(false, true);
         });
     }
     {
@@ -1110,7 +1556,16 @@ fn build(ctx: &Context, carry: &mut Carry) -> DialogResult<Built> {
         // F5, the check boxes, the amend toggle and the reload after each
         // list action: all on the worker.
         let request = request.clone();
-        dlg.on_refresh(move || request(false));
+        let weak = dlg.as_weak();
+        let state = state.clone();
+        dlg.on_refresh(move || {
+            // A staging batch is running: reload when it ends.
+            if weak.upgrade().is_some_and(|d| d.get_staging_busy()) {
+                state.borrow_mut().reload_waiting = true;
+                return;
+            }
+            request(false, false);
+        });
     }
     {
         let state = state.clone();
@@ -1446,6 +1901,20 @@ struct CommitInputs {
     bugtraq: koopagit_core::bugtraq::BugTraq,
 }
 
+/// `IDS_TIPSTAGINGMODE` with "Do not show again" (`HintStagingMode`).
+fn show_staging_hint() {
+    msgbox::ask_remembered(
+        msgbox::Remembered {
+            key: "HintStagingMode",
+            text: STAGING_HINT_TEXT,
+            buttons: &["OK"],
+            values: &[1],
+            default: 0,
+        },
+        |_| {},
+    );
+}
+
 /// A boolean git config value; false when unset.
 fn git_config_bool(repo: &Repo, key: &str) -> bool {
     repo.git()
@@ -1670,7 +2139,8 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             is_dir: i.is_dir,
         })
         .collect();
-    if !(message_only || rows.iter().any(|r| r.checked) || amend || ci.merge_active) {
+    let staging = d.get_staging_support();
+    if !(message_only || rows.iter().any(|r| r.checked) || staging || amend || ci.merge_active) {
         notice(d, state, Pending::None, "Nothing to commit", &[], true);
         return;
     }
@@ -1729,11 +2199,16 @@ fn try_commit(d: &CommitDialog, state: &Rc<RefCell<State>>, ci: &CommitInputs) {
             return;
         }
     }
-    let plan = commit::plan_index(
-        &rows,
-        ci.has_head,
-        amend_base(amend, d.get_amend_diff_last()),
-    );
+    // Staging support commits the index as it is.
+    let plan = if staging {
+        commit::IndexPlan::default()
+    } else {
+        commit::plan_index(
+            &rows,
+            ci.has_head,
+            amend_base(amend, d.get_amend_diff_last()),
+        )
+    };
     let file = match crate::temp_message_file(&message) {
         Ok(f) => f,
         Err(e) => {
@@ -1827,6 +2302,7 @@ mod tests {
             checked: false,
             is_dir: false,
             parent_no: 0,
+            staging: None,
         }
     }
 
@@ -1920,7 +2396,186 @@ mod tests {
             is_dir: false,
             meta: Default::default(),
             parent_no: 0,
+            staging: None,
         }
+    }
+
+    #[test]
+    fn staging_load_marks_rows_from_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = koopagit_core::git_cli::Git::new(dir.path());
+        git.run(["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
+            git.run(["config", k, v]).unwrap();
+        }
+        let write = |f: &str, t: &str| std::fs::write(dir.path().join(f), t).unwrap();
+        for f in ["a.txt", "b.txt", "c.txt", "m.txt"] {
+            write(f, "one\n");
+        }
+        git.run(["add", "-A"]).unwrap();
+        git.run(["commit", "-qm", "base"]).unwrap();
+        git.run(["checkout", "-qb", "other"]).unwrap();
+        write("m.txt", "theirs\n");
+        git.run(["commit", "-qam", "theirs"]).unwrap();
+        git.run(["checkout", "-q", "main"]).unwrap();
+        write("m.txt", "ours\n");
+        git.run(["commit", "-qam", "ours"]).unwrap();
+        assert!(!git.output(["merge", "other"]).unwrap().success());
+        write("a.txt", "two\n");
+        git.run(["add", "--", "a.txt"]).unwrap();
+        write("b.txt", "two\n");
+        git.run(["add", "--", "b.txt"]).unwrap();
+        write("b.txt", "three\n");
+        write("c.txt", "two\n");
+        write("u.txt", "new\n");
+        let repo = Repo::discover(dir.path()).unwrap();
+        let req = LoadRequest {
+            has_head: true,
+            show_unversioned: true,
+            select_files: true,
+            staging: true,
+            ..LoadRequest::default()
+        };
+        let loaded = load_items(&repo, &req);
+        let rows: Vec<(&str, Option<Staging>, bool)> = loaded
+            .items
+            .iter()
+            .map(|i| (i.entry.path.as_str(), i.staging, i.checked))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a.txt", Some(Staging::Staged), true),
+                ("b.txt", Some(Staging::Partial), true),
+                ("c.txt", Some(Staging::NotStaged), false),
+                ("m.txt", Some(Staging::NotStaged), false),
+                ("u.txt", Some(Staging::NotStaged), false),
+            ]
+        );
+        assert!(!loaded.keep_marks);
+        // Without staging support the pre-check rules apply, as today.
+        let plain = load_items(
+            &repo,
+            &LoadRequest {
+                staging: false,
+                ..req
+            },
+        );
+        assert!(plain.items.iter().all(|i| i.staging.is_none()));
+        assert!(
+            plain
+                .items
+                .iter()
+                .find(|i| i.entry.path == "c.txt")
+                .unwrap()
+                .checked
+        );
+        assert!(plain.keep_marks);
+    }
+
+    #[test]
+    fn link_targets_skip_rows_already_in_that_state() {
+        let mut items = vec![
+            entry("s", None, Action::Modified),
+            entry("p", None, Action::Modified),
+            entry("n", None, Action::Modified),
+            entry("u", None, Action::Unversioned),
+        ];
+        for (i, st) in [
+            Staging::Staged,
+            Staging::Partial,
+            Staging::NotStaged,
+            Staging::NotStaged,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            items[i].staging = Some(st);
+        }
+        assert_eq!(
+            link_targets(&items, CheckLink::All, false),
+            (vec![1, 2, 3], true)
+        );
+        assert_eq!(
+            link_targets(&items, CheckLink::All, true),
+            (vec![0, 1], false)
+        );
+        assert_eq!(
+            link_targets(&items, CheckLink::None, false),
+            (vec![0, 1], false)
+        );
+        assert_eq!(
+            link_targets(&items, CheckLink::Versioned, false),
+            (vec![1, 2], true)
+        );
+    }
+
+    #[test]
+    fn staging_patch_req_takes_the_first_selected_row() {
+        let items = vec![
+            entry("a.rs", None, Action::Modified),
+            entry("new.rs", Some("old.rs"), Action::Renamed),
+            entry("u.txt", None, Action::Unversioned),
+        ];
+        let req = staging_patch_req(&items, &[1, 0], Direction::Stage, "HEAD").unwrap();
+        assert_eq!(req.paths, ["a.rs"]);
+        assert_eq!(
+            req.args,
+            staging::staging_diff_args(Direction::Stage, "HEAD")
+        );
+        let req = staging_patch_req(&items, &[1], Direction::Unstage, "HEAD~1").unwrap();
+        assert_eq!(req.paths, ["new.rs", "old.rs"]);
+        assert!(
+            req.args
+                .ends_with(&["--cached".to_owned(), "HEAD~1".to_owned()])
+        );
+        assert!(staging_patch_req(&items, &[2], Direction::Stage, "HEAD").is_none());
+        assert!(staging_patch_req(&items, &[], Direction::Stage, "HEAD").is_none());
+        // The staging cut note, and the enable rule of the row.
+        let req = staging_patch_req(&items, &[0], Direction::Stage, "HEAD").unwrap();
+        assert_eq!(req.cut_note, crate::patchpane::STAGING_CUT_NOTE);
+        assert!(req.stageable);
+        let req = staging_patch_req(&items, &[1], Direction::Unstage, "HEAD").unwrap();
+        assert!(!req.stageable);
+    }
+
+    #[test]
+    fn a_click_on_a_selected_row_acts_on_the_selection() {
+        assert_eq!(click_targets(2, &[4, 2, 0]), [0, 2, 4]);
+        assert_eq!(click_targets(3, &[4, 2, 0]), [3]);
+        assert_eq!(click_targets(1, &[]), [1]);
+    }
+
+    #[test]
+    fn staging_commands_apply_to_changed_files_only() {
+        use Direction::{Stage, Unstage};
+        let rule = |action: Action, old: Option<&str>| {
+            let item = entry("f", old, action);
+            (
+                staging_allowed(&item, Stage),
+                staging_allowed(&item, Unstage),
+            )
+        };
+        assert_eq!(rule(Action::Modified, None), (true, true));
+        // A rename's working tree changes can be staged; its staged patch
+        // holds the rename and is not unstaged in parts.
+        assert_eq!(rule(Action::Renamed, Some("e")), (true, false));
+        assert_eq!(rule(Action::Copied, Some("e")), (true, false));
+        for action in [
+            Action::Added,
+            Action::Deleted,
+            Action::Missing,
+            Action::Unmerged,
+            Action::Unversioned,
+            Action::Ignored,
+        ] {
+            assert_eq!(rule(action, None), (false, false), "{action:?}");
+        }
+        // A submodule.
+        let mut sub = entry("sub", None, Action::Modified);
+        sub.is_dir = true;
+        assert!(!staging_allowed(&sub, Stage));
+        assert!(!staging_allowed(&sub, Unstage));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // The unified-diff pane shared by KoopaGitUDiff's look, Changed Files' and the
 // Commit dialog's "View Patch>>": coloured lines in a virtualized list and the
-// find bar of upstream's patch view (CPatchViewDlg / CFindBar). Each window
+// find bar of upstream's patch view (CPatchViewDlg / CFindBar). In the Commit
+// dialog's "Partial Staging>>" and "Partial Unstaging>>" modes it also has a
+// strip with the staging commands and a selection of lines. Each window
 // that uses `PatchPaneView` has its own `PatchPane` global, driven from Rust
 // (patchpane.rs).
 import "fonts/CascadiaCode-Regular.ttf";
@@ -42,10 +44,65 @@ export global PatchPane {
     // Counters: a change focuses the find edit (and selects it) or the list.
     in-out property <int> find-request;
     in-out property <int> list-request;
+    // Staging mode: 0 off ("View Patch"), 1 stage (index to working tree),
+    // 2 unstage (HEAD to index). The strip and the selection exist only in
+    // modes 1 and 2.
+    in-out property <int> staging;
+    // The staging commands may run, apart from the selection: set from Rust
+    // (the row, a complete patch, nothing pending or running).
+    in-out property <bool> staging-enabled;
+    // The selected lines, from the anchor to the end; -1 for no selection.
+    in-out property <int> sel-anchor: -1;
+    in-out property <int> sel-end: -1;
+    out property <bool> can-stage: staging != 0 && staging-enabled && sel-anchor >= 0 && sel-end >= 0;
     // true: next, false: previous.
     callback find(bool);
     callback find-edited();
     callback close();
+    // Runs a staging command: true for the selected hunks, false for the selected lines.
+    callback stage(bool);
+    // Moves the selection's end by `delta` lines and scrolls it into view.
+    public function move-selection(delta: int) {
+        if (self.sel-end < 0 || self.lines.length == 0) { return; }
+        self.sel-end = max(0, min(self.lines.length - 1, self.sel-end + delta));
+        if (self.sel-end * self.row-height < -self.scroll-y) {
+            self.scroll-y = -self.sel-end * self.row-height;
+        } else if ((self.sel-end + 1) * self.row-height > -self.scroll-y + self.visible-height) {
+            self.scroll-y = -((self.sel-end + 1) * self.row-height - self.visible-height);
+        }
+    }
+}
+
+// The staging strip (upstream's patch window caption and its "&Staging" or
+// "&Unstaging" menu): the mode's title and its two commands.
+component StagingStrip inherits Rectangle {
+    background: Theme.diff-toolbar-bg;
+    min-height: 34px;
+    preferred-height: 34px;
+    max-height: 34px;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.diff-sep; }
+    HorizontalLayout {
+        padding: 4px;
+        padding-left: 8px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            vertical-alignment: center;
+            overflow: elide;
+            text: PatchPane.staging == 1 ? "View Patch - index to working tree" : "View Patch - HEAD to index";
+        }
+        Button {
+            text: PatchPane.staging == 1 ? "Stage selected lines" : "Unstage selected lines";
+            enabled: PatchPane.can-stage;
+            clicked => { PatchPane.stage(false); }
+        }
+        Button {
+            text: PatchPane.staging == 1 ? "Stage selected hunks" : "Unstage selected hunks";
+            enabled: PatchPane.can-stage;
+            clicked => { PatchPane.stage(true); }
+        }
+    }
 }
 
 // The find bar: the edit, "< Previous", "Next >" and "Match case".
@@ -158,12 +215,22 @@ export component PatchPaneView inherits Rectangle {
             reject
         }
         VerticalLayout {
+            if PatchPane.staging != 0: StagingStrip { }
             Rectangle {
                 vertical-stretch: 1;
                 list-focus := FocusScope {
                     // Enter does nothing in the patch view; a click gives it the focus.
                     key-pressed(e) => {
                         if (e.text == Key.Return && !e.modifiers.control) { return accept; }
+                        // Shift+Up and Shift+Down move the end of the staging selection.
+                        if (PatchPane.staging != 0 && ViewerKeys.chord(e) == "Shift+" + Key.UpArrow) {
+                            PatchPane.move-selection(-1);
+                            return accept;
+                        }
+                        if (PatchPane.staging != 0 && ViewerKeys.chord(e) == "Shift+" + Key.DownArrow) {
+                            PatchPane.move-selection(1);
+                            return accept;
+                        }
                         if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
                             PatchPane.scroll-y = ViewerKeys.scrolled(ViewerKeys.chord(e), PatchPane.scroll-y, list.visible-height, list.content-height, PatchPane.row-height);
                             root.end-scrolled = ViewerKeys.ends(ViewerKeys.chord(e));
@@ -184,6 +251,10 @@ export component PatchPaneView inherits Rectangle {
                         for line[i] in PatchPane.lines: Rectangle {
                             height: PatchPane.row-height;
                             background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : line.kind == 5 ? Theme.diff-header : transparent;
+                            // The staging selection: over the line kind's colour, under the text and the match.
+                            if PatchPane.staging != 0 && PatchPane.sel-anchor >= 0 && i >= min(PatchPane.sel-anchor, PatchPane.sel-end) && i <= max(PatchPane.sel-anchor, PatchPane.sel-end): Rectangle {
+                                background: Theme.selection;
+                            }
                             if i == PatchPane.match-line: Rectangle {
                                 x: 6px + PatchPane.match-col * PatchPane.char-width;
                                 width: PatchPane.match-len * PatchPane.char-width;
@@ -198,6 +269,32 @@ export component PatchPaneView inherits Rectangle {
                                 font-size: PatchPane.font-size;
                                 font-weight: line.kind == 4 || line.kind == 5 ? 700 : 400;
                                 color: line.kind == 3 ? Theme.diff-hunk-fg : line.kind == 6 ? Theme.diff-comment-fg : Palette.foreground;
+                            }
+                            // Staging mode: a click selects the line, Shift+click moves the
+                            // selection's end, a right-click opens the staging menu.
+                            if PatchPane.staging != 0: TouchArea {
+                                pointer-event(e) => {
+                                    if (e.kind != PointerEventKind.down) { return; }
+                                    if (e.button == PointerEventButton.left) {
+                                        list-focus.focus();
+                                        if (e.modifiers.shift && PatchPane.sel-anchor >= 0) {
+                                            PatchPane.sel-end = i;
+                                        } else {
+                                            PatchPane.sel-anchor = i;
+                                            PatchPane.sel-end = i;
+                                        }
+                                    } else if (e.button == PointerEventButton.right) {
+                                        list-focus.focus();
+                                        if (PatchPane.sel-anchor < 0 || i < min(PatchPane.sel-anchor, PatchPane.sel-end) || i > max(PatchPane.sel-anchor, PatchPane.sel-end)) {
+                                            PatchPane.sel-anchor = i;
+                                            PatchPane.sel-end = i;
+                                        }
+                                        staging-menu.show({
+                                            x: self.absolute-position.x + self.mouse-x - root.absolute-position.x,
+                                            y: self.absolute-position.y + self.mouse-y - root.absolute-position.y,
+                                        });
+                                    }
+                                }
                             }
                         }
                         content-y <=> PatchPane.scroll-y;
@@ -225,6 +322,25 @@ export component PatchPaneView inherits Rectangle {
                 }
             }
             if PatchPane.find-visible: FindBar { }
+        }
+    }
+    // The staging commands of the current mode (upstream's context menu).
+    staging-menu := ContextMenuArea {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        Menu {
+            MenuItem {
+                title: PatchPane.staging == 1 ? "Stage selected lines" : "Unstage selected lines";
+                enabled: PatchPane.can-stage;
+                activated => { PatchPane.stage(false); }
+            }
+            MenuItem {
+                title: PatchPane.staging == 1 ? "Stage selected hunks" : "Unstage selected hunks";
+                enabled: PatchPane.can-stage;
+                activated => { PatchPane.stage(true); }
+            }
         }
     }
 }

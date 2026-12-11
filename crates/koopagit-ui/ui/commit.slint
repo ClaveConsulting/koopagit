@@ -38,6 +38,13 @@ export component CommitDialog inherits KoopaWindow {
     // "View Patch>>": the patch pane at the right of the controls and its width
     // (remembered with the window as `PatchDlgWidth`).
     in-out property <bool> patch-visible;
+    // What the pane shows: 0 "View Patch", 1 Partial Staging (index to
+    // working tree), 2 Partial Unstaging (HEAD to index).
+    in-out property <int> patch-mode;
+    // "Staging support (EXPERIMENTAL)" (`tgit.commitstagingsupport`).
+    in-out property <bool> staging-support;
+    // A stage or unstage runs: the check boxes and the staging commands wait.
+    in-out property <bool> staging-busy;
     in-out property <length> patch-width: 480px;
     in property <bool> amend-enabled: true;
     // "Show diff to last commit": the list and the diffs compare with HEAD
@@ -78,6 +85,9 @@ export component CommitDialog inherits KoopaWindow {
     callback options-changed();
     callback amend-toggled();
     callback toggle-patch();
+    callback staging-toggled();
+    // "Partial Staging>>" (1) or "Partial Unstaging>>" (2).
+    callback partial-staging(int);
     callback amend-diff-toggled();
     callback sign-off();
     callback commit();
@@ -343,6 +353,7 @@ export component CommitDialog inherits KoopaWindow {
                     menu-enabled: true;
                     enabled: !root.message-only;
                     busy: root.loading;
+                    checks-enabled: !root.staging-support || (!root.loading && !root.staging-busy);
                     empty-text: root.empty-text;
                     toggled(i, c) => { root.row-toggled(i, c); }
                     activated(i, _shift) => { root.row-activated(i); }
@@ -371,9 +382,27 @@ export component CommitDialog inherits KoopaWindow {
                         checked <=> root.message-only;
                         toggled => { root.options-changed(); }
                     }
-                    LinkLabel {
+                }
+                HorizontalBox {
+                    padding: 0;
+                    staging-check := CheckBox {
+                        text: "Staging support (EXPERIMENTAL)";
+                        enabled: !root.loading && !root.staging-busy;
+                        checked <=> root.staging-support;
+                        toggled => { root.staging-toggled(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.staging-support: LinkLabel {
                         text: root.patch-visible ? "Hide Patch<<" : "View Patch>>";
                         clicked => { root.toggle-patch(); }
+                    }
+                    if root.staging-support: LinkLabel {
+                        text: root.patch-visible && root.patch-mode == 1 ? "Hide Staging<<" : "Partial Staging>>";
+                        clicked => { root.partial-staging(1); }
+                    }
+                    if root.staging-support: LinkLabel {
+                        text: root.patch-visible && root.patch-mode == 2 ? "Hide Unstaging<<" : "Partial Unstaging>>";
+                        clicked => { root.partial-staging(2); }
                     }
                 }
                 NoticeBar {

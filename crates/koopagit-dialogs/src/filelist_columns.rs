@@ -461,6 +461,7 @@ mod tests {
             checked: false,
             is_dir: false,
             parent_no: 0,
+            staging: None,
             meta: FileMeta::default(),
         }
     }

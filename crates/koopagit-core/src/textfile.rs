@@ -202,6 +202,24 @@ fn encode(text: &str, encoding: Encoding) -> Option<Vec<u8>> {
     }
 }
 
+/// Splits `bytes` into lines as they are, for a patch: no BOM handling and no
+/// read-only fallback. A line ends after each LF, a CR right before the LF
+/// makes the terminator CRLF, and a lone CR is part of the line. Each line's
+/// `text` is for display only: UTF-8 when its bytes are valid UTF-8, else
+/// Windows-1252 (its `encoding` says which).
+pub fn split_lines(bytes: &[u8]) -> Vec<Line> {
+    split(bytes, |b| decode(b, Encoding::Utf8), Encoding::Utf8)
+        .into_iter()
+        .map(|mut l| {
+            if std::str::from_utf8(&l.bytes).is_err() {
+                l.encoding = Encoding::Windows1252;
+                l.text = decode(&l.bytes, Encoding::Windows1252);
+            }
+            l
+        })
+        .collect()
+}
+
 /// Splits after each LF; a `0D` right before it makes the terminator CRLF.
 fn split(body: &[u8], decode: impl Fn(&[u8]) -> String, encoding: Encoding) -> Vec<Line> {
     body.split_inclusive(|&b| b == b'\n')
@@ -271,6 +289,38 @@ mod tests {
         round_trip(b"\xEF\xBB\xBFfirst\r\nsecond");
         round_trip(b"");
         round_trip(b"\n\r\n\n");
+    }
+
+    #[test]
+    fn split_lines_round_trips_any_bytes() {
+        let cases: [&[u8]; 6] = [
+            b"a\r\nb\r\n",
+            b"a\rb\nc\r",
+            b"caf\xE9 \x80\nok\n",
+            b"a\x00b\n\x00\n",
+            b"no final newline",
+            b"",
+        ];
+        for bytes in cases {
+            let lines = split_lines(bytes);
+            let joined: Vec<u8> = lines
+                .iter()
+                .flat_map(|l| l.bytes.iter().chain(l.eol.bytes()).copied())
+                .collect();
+            assert_eq!(joined, bytes, "{bytes:?}");
+        }
+        let l = split_lines(b"x\r\ny\rz\ncaf\xE9\n\xEF\xBB\xBFw");
+        assert_eq!(
+            l.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["x", "y\rz", "café", "\u{FEFF}w"]
+        );
+        assert_eq!(
+            l.iter().map(|l| l.eol).collect::<Vec<_>>(),
+            [Eol::CrLf, Eol::Lf, Eol::Lf, Eol::None]
+        );
+        assert_eq!(l[2].encoding, Encoding::Windows1252);
+        assert_eq!(l[0].encoding, Encoding::Utf8);
+        assert_eq!(split_lines(b"a\x00b")[0].text, "a\0b");
     }
 
     #[test]
