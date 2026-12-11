@@ -28,36 +28,7 @@ const READ_ELSEWHERE: &[(&str, &str)] = &[
 /// Keys whose reader belongs to another open item, with the area.
 const OTHER_ITEMS: &[(&str, &str)] = &[
     ("LanguageID", "LanguageID"),
-    ("EnableDragContextMenu", "EnableDragContextMenu"),
-    ("LogFontName", "Dialogs 1 log display options"),
-    ("LogFontSize", "Dialogs 1 log display options"),
-    ("LogDateFormat", "Dialogs 1 log display options"),
-    ("AsteriskLogPrefix", "Dialogs 1 log display options"),
-    ("UseSystemLocaleForDates", "Dialogs 1 log display options"),
-    ("AbbreviateRenamings", "Dialogs 1 log display options"),
-    ("SymbolizeRefNames", "Dialogs 1 log display options"),
-    ("EnableLogCache", "Dialogs 1 log display options"),
-    ("EnableGravatar", "Dialogs 1 log display options"),
-    ("GravatarUrl", "Dialogs 1 log display options"),
-    (
-        "DrawTagsBranchesOnRightSide",
-        "Dialogs 1 log display options",
-    ),
-    (
-        "FullCommitMessageOnLogLine",
-        "Dialogs 1 log display options",
-    ),
-    ("ShowBranchRevisionNumber", "Dialogs 1 log display options"),
-    ("ShowDescribe", "Dialogs 1 log display options"),
-    ("DescribeStrategy", "Dialogs 1 log display options"),
-    ("DescribeAbbreviatedSize", "Dialogs 1 log display options"),
-    ("DescribeAlwaysLong", "Dialogs 1 log display options"),
-    (
-        "DescribeOnlyFollowFirstParent",
-        "Dialogs 1 log display options",
-    ),
     ("ShowGitexeTimings", "ShowGitexeTimings"),
-    ("UseMailmap", "UseMailmap"),
     (r"Colors\Conflict", "Colors 1 colours"),
     (r"Colors\Added", "Colors 1 colours"),
     (r"Colors\Deleted", "Colors 1 colours"),
@@ -76,30 +47,6 @@ const OTHER_ITEMS: &[(&str, &str)] = &[
     (r"Colors\RemoteBranch", "Colors 2 colours"),
     (r"Colors\Tag", "Colors 2 colours"),
     (r"Colors\FilterMatch", "Colors 2 colours"),
-    ("DiffViewer", "unified-diff viewer settings"),
-    ("BlameNewColor", "TortoiseGitBlame options"),
-    ("BlameOldColor", "TortoiseGitBlame options"),
-    ("BlameTabSize", "TortoiseGitBlame options"),
-    (
-        r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLines",
-        "TortoiseGitBlame options",
-    ),
-    (
-        r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersWithinFile",
-        "TortoiseGitBlame options",
-    ),
-    (
-        r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersFromFiles",
-        "TortoiseGitBlame options",
-    ),
-    (
-        r"TortoiseGitBlame\Workspace\IgnoreWhitespace",
-        "TortoiseGitBlame options",
-    ),
-    (
-        r"TortoiseGitBlame\Workspace\OnlyFirstParent",
-        "TortoiseGitBlame options",
-    ),
     (
         r"TortoiseGitBlame\Workspace\ShowCompleteLog",
         "TortoiseGitBlame options",
@@ -120,7 +67,6 @@ const OTHER_ITEMS: &[(&str, &str)] = &[
     ("UDiffBackAddedColor", "TortoiseGitUDiff options"),
     ("UDiffForeRemovedColor", "TortoiseGitUDiff options"),
     ("UDiffBackRemovedColor", "TortoiseGitUDiff options"),
-    ("UDiffTabSize", "TortoiseGitUDiff options"),
     (
         "bugtraq.provideruuid",
         "bugtraq.provider* (Issue Tracker Integration)",
