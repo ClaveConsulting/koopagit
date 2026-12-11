@@ -75,10 +75,13 @@ If Finder doesn't show KoopaGit, turn it on in **System Settings → General →
 Login Items & Extensions → Finder**. To limit Finder's badges and menus to
 some folders, list them one per line in `~/.config/koopagit/finder-roots`.
 
-**Update:** run `koopagit update`. It fetches the latest `main` into the source checkout your
-installation was built from, and runs that checkout's installer with `--update`. Your install
-location, `koopagit` command and file-manager integration stay as they are. Running the install
-command again also works.
+**Update:** run `koopagit update`. It downloads the latest `main` into a folder of its own and
+runs that folder's installer with `--update`. Your install location, `koopagit` command and
+file-manager integration stay as they are. The checkout you installed from is not changed,
+whatever branch or changes it has. The folder is `~/Library/Caches/KoopaGit/update` on macOS,
+`~/.cache/koopagit/update` on Linux and `%LOCALAPPDATA%\KoopaGit\update` on Windows. It keeps
+the build, so later updates are faster. Uninstalling removes it. Running the install command
+again also works.
 
 **Check** what's installed and what's missing, without changing anything,
 or **uninstall**:
