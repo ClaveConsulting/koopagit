@@ -7,11 +7,20 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-No releases yet. KoopaGit is in early development and is installed by
-building from source; see the [README](README.md).
+## [0.1.0] - 2026-12-11
+
+The first release of KoopaGit, with prebuilt archives for Windows x64, macOS
+(Apple silicon and Intel) and Linux x86_64 (glibc 2.35 or newer). Each archive
+is listed in `SHA256SUMS`.
 
 ### Added
 
+- Prebuilt releases. `install.sh` and `install.ps1` download and install the
+  latest release when one fits the machine, and build from source otherwise
+  or with `--from-source` / `-FromSource`. On Windows a prebuilt install is
+  listed in Add/Remove Programs and the Start Menu.
+- `koopagit update` on a prebuilt installation runs the installer with
+  `--update` / `-Update`, so it updates to the latest release.
 - Explorer, Finder and Nautilus show the new overlays when a KoopaGit command
   that changes the working tree ends.
 - `koopagit-shell status --stdin` reads the path list from standard input,
@@ -41,4 +50,5 @@ building from source; see the [README](README.md).
   status), keeps a bounded status cache, sends folders and selections of any
   size on standard input, and clears a badge whose file no longer has one.
 
-[Unreleased]: https://github.com/ClaveConsulting/koopagit/commits/main
+[Unreleased]: https://github.com/ClaveConsulting/koopagit/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ClaveConsulting/koopagit/releases/tag/v0.1.0

@@ -11,9 +11,9 @@ dialogs modelled on TortoiseGit's: Commit, Log, Diff, Merge, Rebase,
 Push/Pull/Fetch, Blame, Settings and the rest. KoopaGitMerge is the diff and
 conflict viewer.
 
-> **Status: early development.** There are no prebuilt releases yet:
-> KoopaGit is built from source on your machine, which the installer does for
-> you. The Windows Explorer extension is experimental.
+> **Status: early development.** The installer downloads a prebuilt release
+> when one fits your machine, and builds KoopaGit from source otherwise. The
+> Windows Explorer extension is experimental.
 
 | Platform | File manager integration |
 |---|---|
