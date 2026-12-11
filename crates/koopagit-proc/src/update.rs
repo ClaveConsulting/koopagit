@@ -1341,7 +1341,9 @@ mod tests {
     #[test]
     fn a_build_folder_binary_stops_before_any_download() {
         let fx = Fixture::new();
-        let exe = fx.user.join("target").join("release").join("koopagit-proc");
+        // The command canonicalizes both paths; /var is a symlink on macOS.
+        let user = fx.user.canonicalize().unwrap();
+        let exe = user.join("target").join("release").join("koopagit-proc");
         let err = update(Os::Linux, &fx.env(), &fx.user, &exe).unwrap_err();
         assert!(
             err.starts_with("this koopagit runs from a build folder"),
