@@ -153,6 +153,37 @@ impl TextFile {
         file
     }
 
+    /// The encoding's name in KoopaGitMerge's status line: "UTF-8" ("UTF-8
+    /// BOM" with a BOM), "Windows-1252", or "UTF-16" / "UTF-32" for a file
+    /// read as those.
+    pub fn encoding_name(&self) -> &'static str {
+        match (self.read_only, self.encoding) {
+            (Some(ReadOnly::Utf16), _) => "UTF-16",
+            (Some(ReadOnly::Utf32), _) => "UTF-32",
+            (_, Encoding::Utf8) if !self.prefix.is_empty() => "UTF-8 BOM",
+            (_, e) => e.name(),
+        }
+    }
+
+    /// The usual line ending's name, "CRLF" or "LF"; `None` when the file
+    /// has no terminator.
+    pub fn eol_name(&self) -> Option<&'static str> {
+        self.usual_eol.map(|e| match e {
+            Eol::CrLf => "CRLF",
+            Eol::Lf | Eol::None => "LF",
+        })
+    }
+
+    /// The file's form as upstream's status bar shows it: the encoding name,
+    /// then the line-ending name ("UTF-8 BOM CRLF", "Windows-1252 LF",
+    /// "UTF-8").
+    pub fn form_name(&self) -> String {
+        match self.eol_name() {
+            Some(eol) => format!("{} {eol}", self.encoding_name()),
+            None => self.encoding_name().to_owned(),
+        }
+    }
+
     /// The decoded text of every line, for diff and display.
     pub fn texts(&self) -> Vec<&str> {
         self.lines.iter().map(|l| l.text.as_str()).collect()
@@ -408,5 +439,36 @@ mod tests {
             SaveError::ReadOnly(ReadOnly::Utf16).to_string(),
             "the file cannot be saved: it is encoded as UTF-16"
         );
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    fn form(bytes: &[u8]) -> String {
+        TextFile::load(bytes).form_name()
+    }
+
+    #[test]
+    fn form_names_the_encoding_then_the_line_ending() {
+        assert_eq!(form(b"a\nb\n"), "UTF-8 LF");
+        assert_eq!(form(b"\xEF\xBB\xBFa\r\nb\r\n"), "UTF-8 BOM CRLF");
+        assert_eq!(form(b"caf\xE9\n"), "Windows-1252 LF");
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in "a\r\n".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(form(&utf16), "UTF-16 CRLF");
+        assert_eq!(form(b"\xFF\xFE\x00\x00a\x00\x00\x00"), "UTF-32");
+        assert_eq!(form(b"a\x00b\n"), "UTF-8 LF");
+        // No terminator at all: the encoding alone.
+        assert_eq!(form(b"just text"), "UTF-8");
+        assert_eq!(form(b""), "UTF-8");
+        // Mixed endings: the ending most lines have.
+        assert_eq!(form(b"a\r\nb\r\nc\n"), "UTF-8 CRLF");
+        assert_eq!(form(b"a\r\nb\nc\n"), "UTF-8 LF");
+        let f = TextFile::load(b"\xEF\xBB\xBFx");
+        assert_eq!((f.encoding_name(), f.eol_name()), ("UTF-8 BOM", None));
     }
 }
