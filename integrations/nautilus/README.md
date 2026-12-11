@@ -20,6 +20,12 @@ nautilus -q
 found via `KOOPAGIT_PROC` / `KOOPAGIT_MERGE`. `koopagit-askpass` must sit next to
 `koopagit-proc` (or be named by `KOOPAGIT_ASKPASS`) for git to ask for credentials. Set `KOOPAGIT_SHELL` if the helper is not on Nautilus's PATH.
 
+## Refresh after a command
+
+When a KoopaGit command that changes a working tree ends, `koopagit-proc` emits
+the D-Bus signal `dev.koopagit.Shell.StatusChanged` on the session bus, and the
+extension asks Nautilus for the emblems of that working tree again.
+
 ## Tests
 
 The script has standard-library unit tests that stub Nautilus and GLib. Run

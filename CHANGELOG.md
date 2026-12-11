@@ -12,6 +12,8 @@ building from source; see the [README](README.md).
 
 ### Added
 
+- Explorer, Finder and Nautilus show the new overlays when a KoopaGit command
+  that changes the working tree ends.
 - `koopagit-shell status --stdin` reads the path list from standard input,
   separated by NUL when the input contains one, else by newlines, so callers
   are not limited by the command-line length. `koopagit-shell --help` prints

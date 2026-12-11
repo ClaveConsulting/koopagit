@@ -18,6 +18,9 @@ private let STATUS_TTL: TimeInterval = 2
 private let FAILURE_TTL: TimeInterval = 30
 /// Most folders kept in the status cache.
 private let CACHE_SIZE = 256
+/// The distributed notification `koopagit-proc` posts when a command changed a
+/// working tree. Its object is the working tree's root path.
+private let STATUS_CHANGED = Notification.Name("dev.koopagit.StatusChanged")
 
 /// Paths as the helper reads them with `--stdin`: UTF-8, each followed by one NUL byte.
 private func pathList(_ paths: [String]) -> Data {
@@ -89,6 +92,8 @@ class FinderSync: FIFinderSync {
     private var statusCache: [String: CacheEntry] = [:]
     /// Grows by one per cache lookup; orders entries for least-recently-used eviction.
     private var lookups: UInt64 = 0
+    /// The folders Finder shows (begin/endObservingDirectory). Read and written only on `queue`.
+    private var observed: Set<String> = []
     /// The invoke arrays of one menu item: the default, and those for Shift and Ctrl held.
     private struct ItemActions {
         let invoke: [String]
@@ -125,6 +130,10 @@ class FinderSync: FIFinderSync {
         for o in overlays {
             controller.setBadgeImage(badgeImage(color: o.color, glyph: o.glyph), label: o.label, forBadgeIdentifier: o.id)
         }
+        // Observed by name, never nil, as the sandbox requires.
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(statusChanged(_:)), name: STATUS_CHANGED, object: nil
+        )
     }
 
     /// Finder Sync only observes configured folders: one path per line in
@@ -210,6 +219,55 @@ class FinderSync: FIFinderSync {
         }
     }
 
+    override func beginObservingDirectory(at url: URL) {
+        let dir = url.path
+        queue.async { self.observed.insert(dir) }
+    }
+
+    override func endObservingDirectory(at url: URL) {
+        let dir = url.path
+        queue.async { self.observed.remove(dir) }
+    }
+
+    /// `koopagit-proc` finished a command that changed the working tree at the
+    /// notification's object. A notification without a root is ignored.
+    @objc private func statusChanged(_ notification: Notification) {
+        guard let root = notification.object as? String, !root.isEmpty else { return }
+        queue.async { self.refresh(root: root) }
+    }
+
+    /// Drops the listings of the folders `root` affects and sets the badges of
+    /// every entry of the affected folders Finder shows. Finder has no call that
+    /// makes it ask `requestBadgeIdentifier` again. Runs on `queue`.
+    private func refresh(root: String) {
+        var roots = [root]
+        let resolved = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        if resolved != root { roots.append(resolved) }
+        for dir in statusCache.keys where isAffected(dir, roots: roots) {
+            statusCache.removeValue(forKey: dir)
+        }
+        let controller = FIFinderSyncController.default()
+        for dir in observed where isAffected(dir, roots: roots) {
+            lookups += 1
+            let listing = fetchStatus(dir)
+            store(dir, ok: listing.ok, statuses: listing.statuses)
+            for path in listing.paths {
+                // As requestBadgeIdentifier decides: `none` or a missing path clears the badge.
+                let id = listing.statuses[path] ?? "none"
+                controller.setBadgeIdentifier(id == "none" ? "" : id, for: URL(fileURLWithPath: path))
+            }
+        }
+    }
+
+    /// Whether the listing of `dir` can change when the working tree at one of
+    /// `roots` changes: the root itself, a folder under it, or the root's parent,
+    /// which lists the root folder.
+    private func isAffected(_ dir: String, roots: [String]) -> Bool {
+        roots.contains { root in
+            dir == root || dir.hasPrefix(root + "/") || dir == (root as NSString).deletingLastPathComponent
+        }
+    }
+
     /// The cached listing of `dir`, fetched when missing or expired. Runs on `queue`.
     private func directoryStatus(_ dir: String) -> [String: String] {
         lookups += 1
@@ -218,7 +276,13 @@ class FinderSync: FIFinderSync {
             statusCache[dir] = entry
             return entry.statuses
         }
-        let (ok, statuses) = fetchStatus(dir)
+        let listing = fetchStatus(dir)
+        store(dir, ok: listing.ok, statuses: listing.statuses)
+        return listing.ok ? listing.statuses : [:]
+    }
+
+    /// Caches a listing fetched just now and bounds the cache. Runs on `queue`.
+    private func store(_ dir: String, ok: Bool, statuses: [String: String]) {
         // Stamped now, when the helper returned, not when it started.
         let now = Date()
         statusCache[dir] = CacheEntry(
@@ -233,19 +297,18 @@ class FinderSync: FIFinderSync {
                 statusCache.removeValue(forKey: key)
             }
         }
-        return ok ? statuses : [:]
     }
 
-    /// (ok, [path: overlay id]) for the entries of `dir`. A folder that cannot
-    /// be listed, or a helper that fails, is a failure with no statuses.
-    private func fetchStatus(_ dir: String) -> (ok: Bool, statuses: [String: String]) {
+    /// (ok, listed paths, [path: overlay id]) for the entries of `dir`. A folder
+    /// that cannot be listed, or a helper that fails, is a failure with no statuses.
+    private func fetchStatus(_ dir: String) -> (ok: Bool, paths: [String], statuses: [String: String]) {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else {
-            return (false, [:])
+            return (false, [], [:])
         }
         let paths = names.filter { $0 != ".git" }.map { (dir as NSString).appendingPathComponent($0) }
-        if paths.isEmpty { return (true, [:]) }
+        if paths.isEmpty { return (true, [], [:]) }
         guard let out = runHelper(["status", "--stdin"], input: pathList(paths), timeout: STATUS_TIMEOUT) else {
-            return (false, [:])
+            return (false, paths, [:])
         }
         var result: [String: String] = [:]
         // NUL-terminated `<id>\t<path>` records; a record that is not UTF-8 is
@@ -255,7 +318,7 @@ class FinderSync: FIFinderSync {
             let parts = text.split(separator: "\t", maxSplits: 1).map(String.init)
             if parts.count == 2 { result[parts[1]] = parts[0] }
         }
-        return (true, result)
+        return (true, paths, result)
     }
 
     // MARK: - Context menu

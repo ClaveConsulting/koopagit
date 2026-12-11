@@ -60,6 +60,9 @@ the file is missing, the home folder is watched.
   which runs `koopagit-shell invoke` and starts `koopagit-proc` unsandboxed.
   The host ignores request files from anywhere else. `KoopaGit invoke <args>`
   does the same from a terminal.
+- When a KoopaGit command that changes a working tree ends, `koopagit-proc`
+  posts the distributed notification `dev.koopagit.StatusChanged`, and the
+  extension sets the badges of that working tree's folders that Finder shows.
 
 ## Status
 

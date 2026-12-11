@@ -5,7 +5,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, AtomicU16, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::registry::{self, Key, Removal, Root, Scope};
@@ -21,7 +21,8 @@ use koopagit_shell::pathfile;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_POINTER,
-    E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HINSTANCE, S_FALSE, S_OK, WIN32_ERROR,
+    E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HINSTANCE, S_FALSE, S_OK,
+    WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC,
@@ -39,6 +40,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
 };
@@ -56,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MIIM_SUBMENU,
 };
 use windows::core::{
-    BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PSTR, PWSTR, Ref, implement,
+    BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PSTR, PWSTR, Ref, implement, w,
 };
 
 /// CLSID of the context-menu handler.
@@ -159,9 +161,30 @@ fn overlay_settings() -> OverlaySettings {
 /// in all), so each handler sets its bit there.
 static LOADED: AtomicU16 = AtomicU16::new(0);
 
+/// The auto-reset event `koopagit-proc` sets when a command changed a working
+/// tree (upstream's `TortoiseGitCacheInvalidationEvent`), opened once and kept for
+/// the life of the DLL. Stored as an integer because a `HANDLE` is not `Sync`;
+/// 0 means it could not be opened, and the cache then only expires.
+static INVALIDATION_EVENT: OnceLock<usize> = OnceLock::new();
+
+/// Whether the launcher set the invalidation event since the last check. The
+/// event is auto-reset, so this check consumes it, as upstream's does.
+fn cache_invalidated() -> bool {
+    let event = *INVALIDATION_EVENT.get_or_init(|| {
+        // SAFETY: a valid, NUL-terminated name; the handle is never closed.
+        unsafe { CreateEventW(None, false, false, w!("KoopaGitCacheInvalidationEvent")) }
+            .map_or(0, |h| h.0 as usize)
+    });
+    // SAFETY: `event` is the handle opened above, still open.
+    event != 0 && unsafe { WaitForSingleObject(HANDLE(event as *mut c_void), 0) } == WAIT_OBJECT_0
+}
+
 /// The overlay for `path`. No lock is held while the status is computed, so
 /// two threads that miss at the same time each compute it once.
 fn cached_overlay(path: PathBuf) -> Option<Overlay> {
+    if cache_invalidated() {
+        lock(&LAST_STATUS).clear();
+    }
     let hit = lock(&LAST_STATUS).get(&path, Instant::now()).copied();
     if let Some(overlay) = hit {
         return overlay;

@@ -24,6 +24,12 @@ class _Recorder:
     def reset(self):
         self.idle = []
         self.completed = []
+        # uri -> file Nautilus still has (`Nautilus.FileInfo.lookup_for_uri`).
+        self.known = {}
+        # What `Gio.bus_get_sync` raises, else None.
+        self.bus_error = None
+        self.bus_calls = []
+        self.connection = None
 
 
 REC = _Recorder()
@@ -92,12 +98,62 @@ _Gdk = types.SimpleNamespace(
     Display=types.SimpleNamespace(get_default=lambda: _display if GDK.display else None),
 )
 
+
+class _GLibError(Exception):
+    pass
+
+
+class _Connection:
+    def __init__(self):
+        self.subscriptions = []
+
+    def signal_subscribe(self, sender, iface, member, path, arg0, flags, callback, *user_data):
+        self.subscriptions.append((sender, iface, member, path, arg0, flags, callback))
+        return len(self.subscriptions)
+
+
+def _bus_get_sync(bus_type, cancellable):
+    REC.bus_calls.append((bus_type, cancellable))
+    if REC.bus_error is not None:
+        raise REC.bus_error
+    REC.connection = _Connection()
+    return REC.connection
+
+
+def _uri(path):
+    return "file://" + quote(os.fsencode(path))
+
+
+class _GioFile:
+    def __init__(self, path):
+        self.path = path
+
+    @staticmethod
+    def new_for_path(path):
+        return _GioFile(path)
+
+    def get_uri(self):
+        return _uri(self.path)
+
+
+class _FileInfo:
+    @staticmethod
+    def lookup_for_uri(uri):
+        return REC.known.get(uri)
+
+
 _gi = types.ModuleType("gi")
 _gi.require_version = lambda _name, _version: None
 _repo = types.ModuleType("gi.repository")
 _repo.Gdk = _Gdk
 _repo.GObject = types.SimpleNamespace(GObject=type("GObject", (), {}))
-_repo.GLib = types.SimpleNamespace(idle_add=_idle_add)
+_repo.GLib = types.SimpleNamespace(idle_add=_idle_add, Error=_GLibError)
+_repo.Gio = types.SimpleNamespace(
+    bus_get_sync=_bus_get_sync,
+    BusType=types.SimpleNamespace(SESSION="session"),
+    DBusSignalFlags=types.SimpleNamespace(NONE="none"),
+    File=_GioFile,
+)
 _repo.Nautilus = types.SimpleNamespace(
     MenuProvider=type("MenuProvider", (), {}),
     InfoProvider=type("InfoProvider", (), {}),
@@ -105,6 +161,7 @@ _repo.Nautilus = types.SimpleNamespace(
     info_provider_update_complete_invoke=_complete,
     MenuItem=_MenuItem,
     Menu=_Menu,
+    FileInfo=_FileInfo,
 )
 _gi.repository = _repo
 sys.modules["gi"] = _gi
@@ -142,8 +199,12 @@ class FakeExecutor:
 
 class FakeFile:
     def __init__(self, path):
-        self.uri = "file://" + quote(os.fsencode(path))
+        self.uri = _uri(path)
         self.emblems = []
+        self.invalidated = 0
+
+    def invalidate_extension_info(self):
+        self.invalidated += 1
 
     def get_uri(self):
         return self.uri
@@ -366,6 +427,147 @@ class EmblemTest(Base):
         self.assertEqual(self.request(remote, 2), COMPLETE)
         self.assertEqual(self.ext._executor.jobs, [])
         self.assertEqual(helper.calls, [])
+
+
+# ---- the refresh after a KoopaGit command -------------------------------------
+
+
+class _Bytes:
+    def __init__(self, data):
+        self.data = data
+
+    def get_data(self):
+        return self.data
+
+
+class _Variant:
+    """A `(ay)` signal body."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def get_child_value(self, index):
+        assert index == 0
+        return types.SimpleNamespace(get_data_as_bytes=lambda: _Bytes(self.data))
+
+
+def emit(root):
+    """Delivers the launcher's signal for `root` (str or raw bytes)."""
+    [subscription] = REC.connection.subscriptions
+    callback = subscription[6]
+    raw = root if isinstance(root, bytes) else os.fsencode(root)
+    callback(REC.connection, ":1.42", "/dev/koopagit/Shell", "dev.koopagit.Shell",
+             "StatusChanged", _Variant(raw))
+
+
+class RefreshTest(Base):
+    def put(self, *directories):
+        for d in directories:
+            self.ext._cache.put(d, True, {})
+
+    def known(self, path):
+        file = FakeFile(path)
+        REC.known[file.uri] = file
+        return file
+
+    def test_subscribes_to_the_launcher_signal(self):
+        self.assertEqual(REC.bus_calls, [("session", None)])
+        [(sender, iface, member, path, arg0, flags, callback)] = REC.connection.subscriptions
+        self.assertEqual(
+            (sender, iface, member, path, arg0, flags),
+            (None, "dev.koopagit.Shell", "StatusChanged", "/dev/koopagit/Shell", None, "none"),
+        )
+        self.assertEqual(callback, self.ext._on_status_changed)
+
+    def test_no_session_bus_leaves_the_extension_working(self):
+        REC.reset()
+        REC.bus_error = kn.GLib.Error("no bus")
+        ext = kn.KoopaGitExtension()
+        ext._executor = FakeExecutor()
+        a = self.touch("a")
+        kn._run = HelperStub(status_answer({os.fsencode(a): b"modified"}))
+        file = FakeFile(a)
+        self.assertEqual(ext.update_file_info_full(ext, 1, "c", file), IN_PROGRESS)
+        ext._executor.run_all()
+        run_idle()
+        self.assertEqual(file.emblems, ["emblem-koopagit-modified"])
+
+    def test_signal_drops_the_root_folders_under_it_and_its_parent(self):
+        self.put("/r/repo", "/r/repo/src", "/r/repo/src/deep", "/r", "/r/repo2", "/other")
+        emit("/r/repo")
+        for d in ["/r/repo", "/r/repo/src", "/r/repo/src/deep", "/r"]:
+            self.assertIsNone(self.ext._cache.get(d), d)
+        for d in ["/r/repo2", "/other"]:
+            self.assertIsNotNone(self.ext._cache.get(d), d)
+
+    def test_signal_matches_the_resolved_root(self):
+        real = os.path.join(self.dir, "real")
+        os.mkdir(real)
+        link = os.path.join(self.dir, "link")
+        os.symlink(real, link)
+        resolved = os.path.realpath(real)
+        self.put(resolved, os.path.join(resolved, "sub"))
+        emit(link)
+        self.assertIsNone(self.ext._cache.get(resolved))
+        self.assertIsNone(self.ext._cache.get(os.path.join(resolved, "sub")))
+
+    def test_empty_root_is_ignored(self):
+        self.put("/r")
+        emit(b"")
+        self.assertIsNotNone(self.ext._cache.get("/r"))
+
+    def test_asked_files_of_affected_folders_are_invalidated(self):
+        kn._run = HelperStub(status_answer({}))
+        inside = self.known("/r/repo/a")
+        deeper = self.known("/r/repo/src/b")
+        sibling = self.known("/r/repo2/c")
+        gone = FakeFile("/r/repo/gone")  # Nautilus no longer has it
+        for i, f in enumerate([inside, deeper, sibling, gone]):
+            self.request(f, i)
+        emit("/r/repo")
+        self.assertEqual(inside.invalidated, 1)
+        self.assertEqual(deeper.invalidated, 1)
+        self.assertEqual(sibling.invalidated, 0)
+        self.assertEqual(gone.invalidated, 0)
+
+    def test_pending_fetch_completes_but_is_not_cached(self):
+        a = self.touch("a")
+        kn._run = helper = HelperStub(status_answer({os.fsencode(a): b"modified"}))
+        fa = FakeFile(a)
+        self.assertEqual(self.request(fa, 1), IN_PROGRESS)
+        self.ext._executor.run_all()  # the listing was taken before the signal
+        emit(self.dir)
+        run_idle()
+        self.assertEqual(REC.completed, [("closure-1", self.ext, 1, COMPLETE)])
+        self.assertEqual(fa.emblems, ["emblem-koopagit-modified"])
+        self.assertEqual(fa.invalidated, 1)
+        self.assertIsNone(self.ext._cache.get(self.dir))
+        self.assertEqual(self.ext._stale, set())
+        # Nautilus asks again and gets a fresh fetch, which is cached.
+        self.assertEqual(self.request(FakeFile(a), 2), IN_PROGRESS)
+        self.ext._executor.run_all()
+        run_idle()
+        self.assertEqual(len(helper.calls), 2)
+        self.assertIsNotNone(self.ext._cache.get(self.dir))
+
+    def test_root_that_is_not_utf8_matches_the_same_bytes(self):
+        root = b"/r/caf\xe9"
+        directory = os.fsdecode(root + b"/sub")
+        self.put(directory, os.fsdecode(b"/r/caf\xc3\xa9/sub"))
+        file = self.known(os.fsdecode(root + b"/sub/f"))
+        self.request(file, 1)
+        emit(root)
+        self.assertIsNone(self.ext._cache.get(directory))
+        self.assertIsNotNone(self.ext._cache.get(os.fsdecode(b"/r/caf\xc3\xa9/sub")))
+        self.assertEqual(file.invalidated, 1)
+
+    def test_asked_folders_are_bounded(self):
+        kn._run = HelperStub(status_answer({}))
+        for i in range(kn.CACHE_SIZE + 10):
+            self.request(FakeFile(f"/d{i}/f"), i)
+            self.assertLessEqual(len(self.ext._asked), kn.CACHE_SIZE)
+        self.assertNotIn("/d0", self.ext._asked)
+        self.assertIn(f"/d{kn.CACHE_SIZE + 9}", self.ext._asked)
 
 
 # ---- the helper's input -----------------------------------------------------

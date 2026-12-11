@@ -13,6 +13,11 @@ Thin by design: every decision is made by the `koopagit-shell` helper.
   pick `ctrlInvoke` / `shiftInvoke` over `invoke`. Where GDK cannot tell, the
   menu is always extended (as upstream's Windows 11 menu) and a click runs
   `invoke`.
+- When a KoopaGit command that changes a working tree ends, the launcher emits
+  the D-Bus signal `dev.koopagit.Shell.StatusChanged` (object path
+  `/dev/koopagit/Shell`, body `(ay)`: the working tree's root as raw bytes) on
+  the session bus. The extension drops the listings of that working tree and
+  asks Nautilus to request the emblems of the files it showed again.
 """
 
 import collections
@@ -25,7 +30,7 @@ import time
 from urllib.parse import unquote_to_bytes, urlparse
 
 import gi
-from gi.repository import GLib, GObject, Nautilus
+from gi.repository import Gio, GLib, GObject, Nautilus
 
 try:
     gi.require_version("Gdk", "4.0")
@@ -39,6 +44,11 @@ STATUS_TIMEOUT = 10  # seconds; status runs in the background
 STATUS_TTL = 2.0  # seconds a successful listing is reused, from when the helper returned
 FAILURE_TTL = 30.0  # seconds a failed or timed-out listing is reused
 CACHE_SIZE = 256  # most folders kept in the status cache
+
+# The launcher's signal after a command that changed a working tree.
+SIGNAL_INTERFACE = "dev.koopagit.Shell"
+SIGNAL_MEMBER = "StatusChanged"
+SIGNAL_PATH = "/dev/koopagit/Shell"
 
 # Overlay ids printed by `koopagit-shell status` -> installed emblem icon names.
 EMBLEMS = {
@@ -115,6 +125,33 @@ class _StatusCache:
             del self._entries[stale]
         while len(self._entries) > CACHE_SIZE:
             self._entries.popitem(last=False)
+
+    def directories(self):
+        """The folders with an entry, expired or not."""
+        return list(self._entries)
+
+    def drop(self, directory):
+        """Forgets the listing of `directory`, so the next lookup misses."""
+        self._entries.pop(directory, None)
+
+
+def _roots(root):
+    """The root as sent and its resolved form, so /tmp and /private/tmp both match."""
+    root = root.rstrip(os.sep) or os.sep
+    resolved = os.path.realpath(root)
+    return [root] if resolved == root else [root, resolved]
+
+
+def _affected(directory, roots):
+    """Whether the listing of `directory` can change when the working tree at one
+    of `roots` changes: the root, a folder under it, or the root's parent, which
+    lists the root folder itself."""
+    return any(
+        directory == root
+        or directory.startswith(root + os.sep)
+        or directory == os.path.dirname(root)
+        for root in roots
+    )
 
 
 def _fetch_status(directory):
@@ -212,6 +249,23 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
         # A folder in here has a request in flight, so it is never submitted twice.
         self._pending = {}
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        # directory -> {path} Nautilus asked about, least recently asked first.
+        self._asked = collections.OrderedDict()
+        # Folders whose pending listing was taken before the launcher's signal.
+        self._stale = set()
+        try:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._bus.signal_subscribe(
+                None,
+                SIGNAL_INTERFACE,
+                SIGNAL_MEMBER,
+                SIGNAL_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_status_changed,
+            )
+        except GLib.Error:
+            self._bus = None  # no session bus: emblems refresh only when Nautilus asks
 
     # ---- emblems -----------------------------------------------------------
 
@@ -220,6 +274,7 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
         if not path or ".git" in path.split(os.sep):
             return Nautilus.OperationResult.COMPLETE
         directory = os.path.dirname(path)
+        self._remember(directory, path)
         listing = self._cache.get(directory)
         if listing is not None:
             _add_emblem(file, listing.get(path))
@@ -244,15 +299,62 @@ class KoopaGitExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
         GLib.idle_add(self._finish_fetch, directory, ok, listing)
 
     def _finish_fetch(self, directory, ok, listing):
-        """Main thread: caches the listing and completes every waiting file."""
-        self._cache.put(directory, ok, listing)
+        """Main thread: caches the listing and completes every waiting file.
+
+        A listing taken before the launcher's signal is not cached, and its files
+        are invalidated, so Nautilus asks again and gets a fresh listing.
+        """
+        stale = directory in self._stale
+        self._stale.discard(directory)
+        if not stale:
+            self._cache.put(directory, ok, listing)
         listing = listing if ok else {}
-        for provider, handle, closure, file, path in self._pending.pop(directory, []):
+        waiters = self._pending.pop(directory, [])
+        for provider, handle, closure, file, path in waiters:
             _add_emblem(file, listing.get(path))
             Nautilus.info_provider_update_complete_invoke(
                 closure, provider, handle, Nautilus.OperationResult.COMPLETE
             )
+        if stale:
+            for waiter in waiters:
+                waiter[3].invalidate_extension_info()
         return False
+
+    def _remember(self, directory, path):
+        """Records that Nautilus asked about `path`, bounded like the status cache."""
+        paths = self._asked.get(directory)
+        if paths is None:
+            paths = self._asked[directory] = set()
+        paths.add(path)
+        self._asked.move_to_end(directory)
+        while len(self._asked) > CACHE_SIZE:
+            self._asked.popitem(last=False)
+
+    def _on_status_changed(self, _connection, _sender, _path, _interface, _signal, params, *_):
+        """Main thread: the launcher's signal, with the working tree's root as bytes."""
+        try:
+            raw = bytes(params.get_child_value(0).get_data_as_bytes().get_data())
+        except (AttributeError, TypeError, ValueError):
+            return
+        if raw:
+            self.refresh(os.fsdecode(raw))
+
+    def refresh(self, root):
+        """Drops the listings `root` affects and makes Nautilus ask again for the
+        emblems of the files it showed there."""
+        roots = _roots(root)
+        for directory in self._cache.directories():
+            if _affected(directory, roots):
+                self._cache.drop(directory)
+        self._stale.update(d for d in self._pending if _affected(d, roots))
+        # Copies: an invalidated file may be asked about again at once.
+        for directory, paths in list(self._asked.items()):
+            if not _affected(directory, roots):
+                continue
+            for path in list(paths):
+                file = Nautilus.FileInfo.lookup_for_uri(Gio.File.new_for_path(path).get_uri())
+                if file is not None:
+                    file.invalidate_extension_info()
 
     # ---- context menu ------------------------------------------------------
 
