@@ -449,14 +449,39 @@ fn merge_ranges(mut v: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize
     out
 }
 
-/// The changed character ranges (char indices) of a left/right line pair.
+/// What the changed-character highlight compares (TortoiseGitMerge's
+/// "Inline diff word-wise").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineMode {
+    /// Runs of word chars, runs of white space and single other chars.
+    #[default]
+    Word,
+    /// Every character on its own.
+    Char,
+}
+
+/// Every char of `s` as its own token, as `(char range, text)`.
+fn char_tokens(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    s.char_indices()
+        .enumerate()
+        .map(|(n, (b, c))| (n..n + 1, &s[b..b + c.len_utf8()]))
+        .collect()
+}
+
+/// The changed character ranges (char indices) of a left/right line pair,
+/// compared by words or by characters.
 pub fn changed_segments(
     left: &str,
     right: &str,
+    mode: InlineMode,
 ) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
     use gix::diff::blob::{Algorithm, Diff, InternedInput};
 
-    let (lt, rt) = (tokens(left), tokens(right));
+    let split = match mode {
+        InlineMode::Word => tokens,
+        InlineMode::Char => char_tokens,
+    };
+    let (lt, rt) = (split(left), split(right));
     let mut input: InternedInput<&str> = InternedInput::default();
     input.update_before(lt.iter().map(|t| t.1));
     input.update_after(rt.iter().map(|t| t.1));
@@ -482,15 +507,19 @@ pub fn changed_segments(
 /// Changed-character ranges (char indices) of a left/right line pair.
 pub type Segments = (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>);
 
-/// Per-row segments for `Changed` rows (`None` for the others), over display lines.
+/// Per-row segments for `Changed` rows (`None` for the others), over display
+/// lines, by words or by characters.
 pub fn row_segments(
     rows: &[AlignedRow],
     left: &[String],
     right: &[String],
+    mode: InlineMode,
 ) -> Vec<Option<Segments>> {
     rows.iter()
         .map(|r| match (r.kind, r.left, r.right) {
-            (RowKind::Changed, Some(l), Some(rr)) => Some(changed_segments(&left[l], &right[rr])),
+            (RowKind::Changed, Some(l), Some(rr)) => {
+                Some(changed_segments(&left[l], &right[rr], mode))
+            }
             _ => None,
         })
         .collect()
@@ -898,12 +927,12 @@ mod tests {
     #[allow(clippy::single_range_in_vec_init)]
     fn segments_use_char_columns() {
         assert_eq!(
-            changed_segments("let x = 1;", "let x = 2;"),
+            changed_segments("let x = 1;", "let x = 2;", InlineMode::Word),
             (vec![8..9], vec![8..9])
         );
         // multi-byte and expanded tabs: "æøå" are 3 chars, 6 bytes
         assert_eq!(
-            changed_segments("    æøå = 1", "    æøå = 22"),
+            changed_segments("    æøå = 1", "    æøå = 22", InlineMode::Word),
             (vec![10..11], vec![10..12])
         );
     }
@@ -979,8 +1008,32 @@ mod terminated_tests {
         );
         let lines = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            row_segments(&rows, &lines(&ta), &lines(&tb)),
+            row_segments(&rows, &lines(&ta), &lines(&tb), InlineMode::Word),
             [Some((vec![], vec![]))]
+        );
+    }
+}
+
+#[cfg(test)]
+mod inline_mode_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn char_mode_marks_single_characters() {
+        assert_eq!(
+            changed_segments("abc", "abd", InlineMode::Char),
+            (vec![2..3], vec![2..3])
+        );
+        assert_eq!(
+            changed_segments("abc", "abd", InlineMode::Word),
+            (vec![0..3], vec![0..3])
+        );
+        assert_eq!(InlineMode::default(), InlineMode::Word);
+        // Multi-byte chars count as one.
+        assert_eq!(
+            changed_segments("æøå x", "æøa x", InlineMode::Char),
+            (vec![2..3], vec![2..3])
         );
     }
 }

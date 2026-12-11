@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 pub use crate::compare::Content;
 use crate::compare::MAX_DIFF_LINES;
 use crate::diff::{
-    AlignedRow, DEFAULT_TAB_SIZE, DiffOptions, RowKind, Segments, align, diff_lines,
+    AlignedRow, DEFAULT_TAB_SIZE, DiffOptions, InlineMode, RowKind, Segments, align, diff_lines,
     difference_blocks, display_line, raw_line, row_segments, split_lines,
 };
 use crate::linecols::{LONG_LINE_COLS, Line, LineCols};
@@ -119,6 +119,12 @@ impl LongLines {
 }
 
 impl FileDiff {
+    /// Computes `segments` again from the rows and the display lines, by
+    /// words or by characters, without diffing again.
+    pub fn resegment(&mut self, mode: InlineMode) {
+        self.segments = row_segments(&self.rows, &self.left, &self.right, mode);
+    }
+
     /// The raw line `idx` of side `side` (0 left, 1 right), with its index.
     pub fn raw_line_at(&self, side: usize, idx: usize) -> Option<Line<'_>> {
         let lines = if side == 0 {
@@ -203,7 +209,7 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let raw_left: Vec<String> = a.iter().map(|l| raw_line(l)).collect();
     let raw_right: Vec<String> = b.iter().map(|l| raw_line(l)).collect();
     FileDiff {
-        segments: row_segments(&rows, &left, &right),
+        segments: row_segments(&rows, &left, &right, InlineMode::Word),
         long_lines: LongLines::build(&raw_left, &raw_right, &left, &right, tab),
         tab_size: tab,
         raw_left,
@@ -695,5 +701,32 @@ mod eol_tests {
         assert_eq!(d.eol_left, [Eol::None]);
         assert!(d.eol_right.is_empty());
         assert!(FileDiff::default().eol_left.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod resegment_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn resegment_switches_modes_without_changing_rows() {
+        let mut d = file_diff(
+            &Content::Text("same\nlet abc = 1;\n".into()),
+            &Content::Text("same\nlet abd = 1;\n".into()),
+            &DiffOptions::default(),
+        );
+        let rows = d.rows.clone();
+        assert_eq!(d.segments[1], Some((vec![4..7], vec![4..7])));
+        d.resegment(InlineMode::Char);
+        assert_eq!(d.rows, rows);
+        assert_eq!(d.segments[0], None);
+        assert_eq!(d.segments[1], Some((vec![6..7], vec![6..7])));
+        d.resegment(InlineMode::Word);
+        assert_eq!(d.segments[1], Some((vec![4..7], vec![4..7])));
+        // A placeholder has nothing to segment.
+        let mut p = file_diff(&Content::Binary, &Content::Binary, &DiffOptions::default());
+        p.resegment(InlineMode::Char);
+        assert!(p.segments.is_empty());
     }
 }
