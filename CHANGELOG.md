@@ -7,6 +7,12 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- A dialog command typed in a terminal returns to the prompt at once, and
+  closing the terminal leaves the dialog open. `--wait` (`/wait`) waits until
+  the dialog closes, as before.
+
 ## [0.1.0] - 2026-12-11
 
 The first release of KoopaGit, with prebuilt archives for Windows x64, macOS

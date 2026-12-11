@@ -379,7 +379,15 @@ koopagit log                          # conventional subcommands
 koopagit commit src/main.rs
 koopagit help log                     # a command's options
 koopagit /command:log /path:.         # TortoiseGitProc's syntax
+koopagit log --wait                   # wait until the dialog closes
 ```
+
+A dialog command opens its dialog and returns to the prompt at once, like
+TortoiseGitProc. Add `--wait` (`/wait` in TortoiseGitProc's syntax) to wait
+until the dialog closes; the command then exits with status 0 when the dialog
+succeeded and 1 otherwise. Help, usage errors and `koopagit update` always run
+in the terminal. If no dialog opens, run the command again with `--wait` to see
+the error in the terminal.
 
 The `koopagit` command is `koopagit-proc`, under whatever name you installed
 it.

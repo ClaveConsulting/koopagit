@@ -3,6 +3,7 @@
 //! Also accepts `koopagit <command> [options] [path...]` (see [`cli`]).
 
 mod cli;
+mod detach;
 mod notify;
 mod refresh;
 mod update;
@@ -153,6 +154,26 @@ fn main() -> ExitCode {
         apply_git_exe_path(&Settings::load_default());
         return update::run();
     }
+    let invocation = match parsed {
+        Some(i) => Ok(i),
+        None => Invocation::parse(args.iter().cloned()),
+    };
+    // Without `/wait`, a copy of the launcher runs the command and the
+    // terminal gets its prompt back at once, as for the GUI TortoiseGitProc.
+    if let Ok(inv) = &invocation
+        && detaches(Some(inv))
+    {
+        return match start_copy(inv) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(text) => {
+                let text = format!("could not start the dialog: {text}");
+                eprintln!("koopagit: {text}");
+                koopagit_dialogs::platform::init();
+                msgbox::error("KoopaGit", &text);
+                ExitCode::FAILURE
+            }
+        };
+    }
     koopagit_dialogs::platform::init();
     // `DeleteOldTempFiles`, in the background so the command never waits for it.
     std::thread::spawn(|| {
@@ -164,15 +185,12 @@ fn main() -> ExitCode {
     if settings.dword(keys::DEBUG, 0) == 1 {
         msgbox::info("KoopaGit", &startup::debug_text(&args));
     }
-    let invocation = match parsed {
-        Some(i) => i,
-        None => match Invocation::parse(args) {
-            Ok(i) => i,
-            Err(e) => {
-                msgbox::error("KoopaGit", &e.to_string());
-                return ExitCode::FAILURE;
-            }
-        },
+    let invocation = match invocation {
+        Ok(i) => i,
+        Err(e) => {
+            msgbox::error("KoopaGit", &e.to_string());
+            return ExitCode::FAILURE;
+        }
     };
     // `/urlhandler:<url>` replaces the whole command line with a clone.
     let invocation = if invocation.has("urlhandler") {
@@ -322,6 +340,20 @@ fn main() -> ExitCode {
         notify::changed(root, &changed_paths);
     }
     exit_code(result)
+}
+
+/// Whether the launcher starts a copy of itself and exits at once: it has an
+/// invocation, and the invocation has no `/wait`. A command line that does
+/// not parse shows its error in this process.
+fn detaches(invocation: Option<&Invocation>) -> bool {
+    invocation.is_some_and(|i| !i.has("wait"))
+}
+
+/// Starts this executable again with `inv` and `/wait`. The error is
+/// `<exe>: <error>`.
+fn start_copy(inv: &Invocation) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("koopagit-proc: {e}"))?;
+    detach::detach(&exe, inv).map_err(|e| format!("{}: {e}", exe.display()))
 }
 
 /// The process status for a dialog's result; an error is shown first.
@@ -736,6 +768,14 @@ mod tests {
                 "{name} is not in COMMANDS"
             );
         }
+    }
+
+    #[test]
+    fn only_an_invocation_without_wait_detaches() {
+        // A parse error shows its box in the launcher's own process.
+        assert!(!detaches(None));
+        assert!(detaches(Some(&Invocation::new("log"))));
+        assert!(!detaches(Some(&Invocation::new("log").with_switch("wait"))));
     }
 
     #[test]
