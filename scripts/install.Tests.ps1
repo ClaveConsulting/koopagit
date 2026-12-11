@@ -6,7 +6,7 @@ BeforeAll {
     $ast = [Management.Automation.Language.Parser]::ParseFile($script:Path, [ref]$null, [ref]$null)
     $names = 'Get-ReleaseFromLocation', 'Get-ChecksumFor', 'Get-ForwardedArguments', 'Get-UninstallCommand',
         'Test-Archive', 'Test-Checkout', 'Get-ProgramFolders', 'Find-Release', 'Join-Arguments', 'Resolve-InstallFolder',
-        'Test-SameFolder', 'Uninstall-Files', 'Get-KoopaGitFiles', 'Invoke-Uninstall'
+        'Test-SameFolder', 'Uninstall-Files', 'Get-KoopaGitFiles', 'Invoke-Uninstall', 'Fail'
     foreach ($fn in $ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
         if ($names -contains $fn.Name) { . ([scriptblock]::Create($fn.Extent.Text)) }
     }
@@ -129,5 +129,98 @@ Describe 'Uninstall-Files' {
         Test-Path (Join-Path $script:D 'install.ps1') | Should -BeTrue
         Test-Path (Join-Path $script:D 'koopagit-merge.exe') | Should -BeFalse
         $script:Unregistered | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Invoke-Uninstall' {
+    BeforeAll {
+        # Every function Invoke-Uninstall calls is a stub here, mocked in BeforeEach.
+        function Show-Screen($n, $title) { $null = $n, $title }
+        function Info($m) { $null = $m }
+        function Note($m) { $null = $m }
+        function Title($m) { $null = $m }
+        function Ok($m) { $null = $m }
+        function Warn($m) { $null = $m }
+        function Get-InstalledDest { '' }
+        function Get-RegisteredDest($scope) { $null = $scope; '' }
+        function Test-ExplorerRegistered { $false }
+        function Test-MachineRegistered { $false }
+        function Test-Writable($folder) { $null = $folder; $true }
+        function Test-Admin { $false }
+        function Get-InstallerPath { '' }
+        function Select-Menu($default, $items) { $null = $default, $items; 1 }
+        function Unregister-Explorer($dest, $scope) { $null = $dest, $scope; $false }
+        function Restart-Explorer { }
+        function Invoke-Elevated($stepName, $register) { $null = $stepName, $register }
+        function Unregister-Installation($scope, $dest) { $null = $scope, $dest }
+        function Remove-UserPath($dest) { $null = $dest }
+    }
+    BeforeEach {
+        $script:Temp = Join-Path ([IO.Path]::GetTempPath()) ('kgiu-' + [guid]::NewGuid())
+        New-Item -ItemType Directory $script:Temp | Out-Null
+        $script:Appdata = $env:APPDATA
+        $script:LocalAppdata = $env:LOCALAPPDATA
+        $env:APPDATA = Join-Path $script:Temp 'roaming'
+        $env:LOCALAPPDATA = Join-Path $script:Temp 'local'
+        $script:LogDir = Join-Path $script:Temp 'log'
+        $script:DestGiven = $true
+        $script:Dest = Join-Path $script:Temp 'KoopaGit'
+        $script:ProgramFilesDest = Join-Path $script:Temp 'Program Files\KoopaGit'
+        $script:Installer = Join-Path $script:Temp 'install.ps1'
+        Mock Show-Screen { }
+        Mock Info { }
+        Mock Note { }
+        Mock Title { }
+        Mock Ok { }
+        Mock Warn { }
+        Mock Get-InstalledDest { '' }
+        Mock Resolve-InstallFolder { $args[0] }
+        Mock Get-RegisteredDest { '' }
+        Mock Get-KoopaGitFiles { ,@('koopagit-proc.exe') }
+        Mock Test-ExplorerRegistered { $false }
+        Mock Test-MachineRegistered { $true }
+        Mock Test-Writable { $true }
+        Mock Test-Admin { $false }
+        Mock Get-InstallerPath { $script:Installer }
+        Mock Select-Menu { 1 }
+        Mock Unregister-Explorer { $false }
+        Mock Restart-Explorer { }
+        Mock Invoke-Elevated { }
+        Mock Uninstall-Files { }
+        Mock Unregister-Installation { }
+        Mock Remove-UserPath { }
+    }
+    AfterEach {
+        $env:APPDATA = $script:Appdata
+        $env:LOCALAPPDATA = $script:LocalAppdata
+        Remove-Item -Recurse -Force $script:Temp
+    }
+    It 'stops first when it needs administrator rights and has no installer to run' {
+        $message = try { Invoke-Uninstall; '' } catch { $_.Exception.Message }
+        $message.Contains("$($script:Dest)\install.ps1 -Uninstall") | Should -BeTrue
+        $message.StartsWith("cannot remove KoopaGit from $($script:Dest): it needs administrator rights") | Should -BeTrue
+        $message.Contains('Settings > Apps') | Should -BeTrue
+        $message.Contains('-OutFile install.ps1') | Should -BeTrue
+        Should -Invoke Select-Menu -Times 0 -Exactly
+        Should -Invoke Unregister-Explorer -Times 0 -Exactly
+        Should -Invoke Invoke-Elevated -Times 0 -Exactly
+        Should -Invoke Uninstall-Files -Times 0 -Exactly
+        Should -Invoke Unregister-Installation -Times 0 -Exactly
+    }
+    It 'goes on to the elevated step when the installer is a file' {
+        Set-Content $script:Installer 'x'
+        { Invoke-Uninstall } | Should -Not -Throw
+        Should -Invoke Invoke-Elevated -Times 1 -Exactly -ParameterFilter { $stepName -eq 'uninstall' }
+    }
+    It 'goes on as administrator without an installer file' {
+        Mock Test-Admin { $true }
+        { Invoke-Uninstall } | Should -Not -Throw
+        Should -Invoke Invoke-Elevated -Times 1 -Exactly
+    }
+    It 'does not stop when no administrator rights are needed' {
+        Mock Test-MachineRegistered { $false }
+        { Invoke-Uninstall } | Should -Not -Throw
+        Should -Invoke Uninstall-Files -Times 1 -Exactly
+        Should -Invoke Invoke-Elevated -Times 0 -Exactly
     }
 }

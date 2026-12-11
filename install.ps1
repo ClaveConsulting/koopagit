@@ -1276,6 +1276,16 @@ function Invoke-Uninstall {
         Info "KoopaGit is not installed in $script:Dest."
         return
     }
+    $needAdmin = (Test-MachineRegistered) -or ($entries -contains 'machine') -or
+        ((Test-Path $script:Dest) -and -not (Test-Writable $script:Dest))
+    # Decided before anything is shown, asked or removed: Invoke-Elevated runs a
+    # copy of the installer, and under `irm | iex` there may be none to copy.
+    if ($needAdmin -and -not (Test-Admin) -and -not (Test-Path -LiteralPath (Get-InstallerPath) -PathType Leaf)) {
+        Fail ("cannot remove KoopaGit from ${script:Dest}: it needs administrator rights, and this run has no installer file to run as administrator. " +
+            "Run $script:Dest\install.ps1 -Uninstall, or uninstall KoopaGit in Settings > Apps. " +
+            'If neither is there, save the installer with `irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1 -OutFile install.ps1` ' +
+            "and run ``.\install.ps1 -Uninstall -Dest `"$script:Dest`"``.")
+    }
     Info "KoopaGit's files in $script:Dest"
     if (Test-ExplorerRegistered) { Info 'The Explorer extension' }
     if ($entries) { Info 'The Add/Remove Programs entry and the Start Menu shortcuts' }
@@ -1292,8 +1302,6 @@ function Invoke-Uninstall {
     # The current user's registration first, from this (non-elevated) process:
     # an elevated process may run as another user.
     if (Unregister-Explorer $script:Dest 'user') { Restart-Explorer }
-    $needAdmin = (Test-MachineRegistered) -or ($entries -contains 'machine') -or
-        ((Test-Path $script:Dest) -and -not (Test-Writable $script:Dest))
     if ($needAdmin) { Invoke-Elevated 'uninstall' $false } else { Uninstall-Files $script:Dest }
     # Your entry and shortcuts, once the files are gone (see Uninstall-Files).
     if (-not @(Get-KoopaGitFiles $script:Dest)) { Unregister-Installation 'user' $script:Dest }
