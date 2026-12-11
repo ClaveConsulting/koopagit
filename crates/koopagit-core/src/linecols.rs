@@ -166,6 +166,32 @@ impl<'a> Line<'a> {
     }
 }
 
+/// Where "Wrap long lines" cuts `display` (a display line, tabs expanded)
+/// into screen rows of at most `width` chars (at least 1): the char index
+/// where each row after the first starts. A row breaks after the last space
+/// that fits, or at `width` chars when none does. A line of `width` chars or
+/// fewer gives no break. One pass over the chars.
+pub fn wrap_starts(display: &str, width: usize) -> Vec<usize> {
+    let width = width.max(1);
+    let mut starts = Vec::new();
+    let mut start = 0;
+    // The last space at or after `start`.
+    let mut space: Option<usize> = None;
+    for (i, c) in display.chars().enumerate() {
+        if i - start == width {
+            // Char `i` would not fit: no space lies between `start` and `i`
+            // after the break, so the next row is shorter than `width`.
+            start = space.map_or(i, |k| k + 1);
+            space = None;
+            starts.push(start);
+        }
+        if c == ' ' {
+            space = Some(i);
+        }
+    }
+    starts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +276,49 @@ mod tests {
         assert_eq!(ix.marks.len(), 100_000usize.div_ceil(CHECKPOINT));
         assert_eq!(ix.byte_of(&line, 99_999), 99_999);
         assert_eq!(ix.char_at_col(&line, 77_777), 77_777);
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn short_and_exact_lines_do_not_break() {
+        assert!(wrap_starts("", 5).is_empty());
+        assert!(wrap_starts("abc", 5).is_empty());
+        assert!(wrap_starts("abcde", 5).is_empty());
+        assert!(wrap_starts("ab de", 5).is_empty());
+    }
+
+    #[test]
+    fn breaks_after_the_last_space_that_fits() {
+        // "hello " / "world " / "foo"
+        assert_eq!(wrap_starts("hello world foo", 8), [6, 12]);
+        // Multi-byte chars count once.
+        assert_eq!(wrap_starts("æø å æøå", 4), [3, 5]);
+    }
+
+    #[test]
+    fn a_word_longer_than_the_row_breaks_at_the_width() {
+        assert_eq!(wrap_starts("abcdefghij", 4), [4, 8]);
+        assert_eq!(wrap_starts("ab abcdefgh", 4), [3, 7]);
+        assert_eq!(wrap_starts("abc", 1), [1, 2]);
+        assert_eq!(wrap_starts("a b", 1), [1, 2]);
+        // A width of 0 counts as 1.
+        assert_eq!(wrap_starts("ab", 0), [1]);
+    }
+
+    #[test]
+    fn a_very_long_line_is_cheap() {
+        let line = "x".repeat(100_000);
+        let t = std::time::Instant::now();
+        let starts = wrap_starts(&line, 80);
+        assert_eq!(starts.len(), 1249);
+        assert_eq!(starts[0], 80);
+        let words = "ab ".repeat(33_334);
+        let starts = wrap_starts(&words, 80);
+        assert!(starts.windows(2).all(|w| w[1] - w[0] <= 80));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 }

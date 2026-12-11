@@ -13,6 +13,44 @@ use std::collections::BTreeSet;
 use crate::diff::{self, AlignedRow, DiffOptions, Edit, RowKind};
 use crate::textfile::{Eol, Line, SaveError, TextFile};
 
+/// The notice when the shown diff has no difference but the files do not
+/// match (`IDS_TEXTIDENTICAL_*`): one line for whitespace changes (the lines
+/// differ when whitespace is compared, with the same case option), one for
+/// the encodings (`TextFile::encoding_name`, a BOM counts) and one for the
+/// usual line endings. `None` when nothing differs.
+pub fn identical_note(left: &TextFile, right: &TextFile, o: &DiffOptions) -> Option<String> {
+    let mut found = Vec::new();
+    let strict = DiffOptions {
+        whitespace: diff::Whitespace::Compare,
+        ..*o
+    };
+    let (a, b) = (left.texts(), right.texts());
+    if diff::diff_lines(&a, &b, &strict)
+        .iter()
+        .any(|e| !matches!(e, Edit::Equal(..)))
+    {
+        found.push("Whitespace changes (tabs, spaces)".to_owned());
+    }
+    let (le, re) = (left.encoding_name(), right.encoding_name());
+    if le != re {
+        found.push(format!("Encoding ({le}, {re})"));
+    }
+    if left.usual_eol != right.usual_eol {
+        found.push("Newlines".to_owned());
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let mut text =
+        "The text is identical, but the files do not match!\nThe following differences were found:"
+            .to_owned();
+    for f in found {
+        text.push('\n');
+        text.push_str(&f);
+    }
+    Some(text)
+}
+
 /// Files over this size (20 MB) load only after the user confirms.
 pub const LARGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Files of this size (2 GiB) or more are refused, as in TortoiseGitMerge.
@@ -654,5 +692,57 @@ mod file_check_tests {
         assert_eq!(check_file(LARGE_FILE_BYTES + 1, b"\0"), FileCheck::Binary);
         assert_eq!(MAX_FILE_BYTES, 2_147_483_647);
         assert_eq!(LARGE_FILE_BYTES, 20_971_520);
+    }
+}
+
+#[cfg(test)]
+mod identical_note_tests {
+    use super::*;
+    use crate::diff::Whitespace;
+
+    const HEAD: &str =
+        "The text is identical, but the files do not match!\nThe following differences were found:";
+
+    fn note(a: &[u8], b: &[u8], whitespace: Whitespace) -> Option<String> {
+        let o = DiffOptions {
+            whitespace,
+            ..DiffOptions::default()
+        };
+        identical_note(&TextFile::load(a), &TextFile::load(b), &o)
+    }
+
+    #[test]
+    fn names_each_difference_found() {
+        assert_eq!(
+            note(b"a b\n", b"a  b\n", Whitespace::IgnoreChanges),
+            Some(format!("{HEAD}\nWhitespace changes (tabs, spaces)"))
+        );
+        assert_eq!(
+            note(b"a\n", b"\xEF\xBB\xBFa\n", Whitespace::Compare),
+            Some(format!("{HEAD}\nEncoding (UTF-8, UTF-8 BOM)"))
+        );
+        assert_eq!(
+            note(b"a\r\nb\r\n", b"a\nb\n", Whitespace::Compare),
+            Some(format!("{HEAD}\nNewlines"))
+        );
+        assert_eq!(
+            note(b"\ta\r\n", b"\xEF\xBB\xBF  a\n", Whitespace::IgnoreAll),
+            Some(format!(
+                "{HEAD}\nWhitespace changes (tabs, spaces)\nEncoding (UTF-8, UTF-8 BOM)\nNewlines"
+            ))
+        );
+    }
+
+    #[test]
+    fn identical_files_have_no_note() {
+        assert_eq!(note(b"a\nb\n", b"a\nb\n", Whitespace::Compare), None);
+        assert_eq!(note(b"", b"", Whitespace::Compare), None);
+        // Case is not a whitespace change.
+        let o = DiffOptions {
+            ignore_case: true,
+            ..DiffOptions::default()
+        };
+        let (a, b) = (TextFile::load(b"A\n"), TextFile::load(b"a\n"));
+        assert_eq!(identical_note(&a, &b, &o), None);
     }
 }

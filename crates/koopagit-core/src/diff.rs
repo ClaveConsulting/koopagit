@@ -4,6 +4,8 @@
 //! pass that pairs removed/added runs into "changed" rows so both panes
 //! scroll together.
 
+use crate::textfile::Eol;
+
 /// Whitespace handling (TortoiseGitMerge's "Ignore whitespace" options).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Whitespace {
@@ -117,15 +119,53 @@ fn normalize(line: &str, o: &DiffOptions) -> String {
 /// Computes an edit script turning `a` into `b` (histogram diff, with git's
 /// slider post-processing so hunks sit where a reader expects them).
 pub fn diff_lines(a: &[&str], b: &[&str], o: &DiffOptions) -> Vec<Edit> {
+    diff_keys(
+        a.iter().map(|l| normalize(l, o)),
+        b.iter().map(|l| normalize(l, o)),
+        a.len(),
+    )
+}
+
+/// As `diff_lines`, over lines with their terminators. The text is
+/// normalized by the whitespace and case options; unless `o.ignore_eol`,
+/// the terminator is then compared too (LF, CRLF and none are three
+/// terminators). The options never apply to the terminator, so "Ignore all
+/// whitespaces" does not hide a CRLF / LF difference.
+///
+/// The texts hold no `\n`. The terminator is keyed after the text as `\n`
+/// for LF, `\n\r` for CRLF and nothing for none: white space only, so the
+/// slider heuristics still see blank lines as blank.
+pub fn diff_terminated(a: &[(&str, Eol)], b: &[(&str, Eol)], o: &DiffOptions) -> Vec<Edit> {
+    let key = |&(l, e): &(&str, Eol)| {
+        let mut k = normalize(l, o);
+        if !o.ignore_eol {
+            k.push_str(match e {
+                Eol::Lf => "\n",
+                Eol::CrLf => "\n\r",
+                Eol::None => "",
+            });
+        }
+        k
+    };
+    diff_keys(a.iter().map(key), b.iter().map(key), a.len())
+}
+
+/// The edit script between two lists of comparison keys; `a_len` is the
+/// length of the first.
+fn diff_keys(
+    a: impl Iterator<Item = String>,
+    b: impl Iterator<Item = String>,
+    a_len: usize,
+) -> Vec<Edit> {
     use gix::diff::blob::{Algorithm, Diff, InternedInput};
 
     let mut input: InternedInput<String> = InternedInput::default();
-    input.update_before(a.iter().map(|l| normalize(l, o)));
-    input.update_after(b.iter().map(|l| normalize(l, o)));
+    input.update_before(a);
+    input.update_after(b);
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     diff.postprocess_lines(&input);
 
-    let mut edits = Vec::with_capacity(a.len().max(b.len()));
+    let mut edits = Vec::with_capacity(a_len);
     let (mut i, mut j) = (0usize, 0usize);
     for h in diff.hunks() {
         let (bs, be) = (h.before.start as usize, h.before.end as usize);
@@ -139,7 +179,7 @@ pub fn diff_lines(a: &[&str], b: &[&str], o: &DiffOptions) -> Vec<Edit> {
         edits.extend((as_..ae).map(Edit::Insert));
         (i, j) = (be, ae);
     }
-    while i < a.len() {
+    while i < a_len {
         edits.push(Edit::Equal(i, j));
         i += 1;
         j += 1;
@@ -409,14 +449,39 @@ fn merge_ranges(mut v: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize
     out
 }
 
-/// The changed character ranges (char indices) of a left/right line pair.
+/// What the changed-character highlight compares (TortoiseGitMerge's
+/// "Inline diff word-wise").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InlineMode {
+    /// Runs of word chars, runs of white space and single other chars.
+    #[default]
+    Word,
+    /// Every character on its own.
+    Char,
+}
+
+/// Every char of `s` as its own token, as `(char range, text)`.
+fn char_tokens(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    s.char_indices()
+        .enumerate()
+        .map(|(n, (b, c))| (n..n + 1, &s[b..b + c.len_utf8()]))
+        .collect()
+}
+
+/// The changed character ranges (char indices) of a left/right line pair,
+/// compared by words or by characters.
 pub fn changed_segments(
     left: &str,
     right: &str,
+    mode: InlineMode,
 ) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
     use gix::diff::blob::{Algorithm, Diff, InternedInput};
 
-    let (lt, rt) = (tokens(left), tokens(right));
+    let split = match mode {
+        InlineMode::Word => tokens,
+        InlineMode::Char => char_tokens,
+    };
+    let (lt, rt) = (split(left), split(right));
     let mut input: InternedInput<&str> = InternedInput::default();
     input.update_before(lt.iter().map(|t| t.1));
     input.update_after(rt.iter().map(|t| t.1));
@@ -442,15 +507,19 @@ pub fn changed_segments(
 /// Changed-character ranges (char indices) of a left/right line pair.
 pub type Segments = (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>);
 
-/// Per-row segments for `Changed` rows (`None` for the others), over display lines.
+/// Per-row segments for `Changed` rows (`None` for the others), over display
+/// lines, by words or by characters.
 pub fn row_segments(
     rows: &[AlignedRow],
     left: &[String],
     right: &[String],
+    mode: InlineMode,
 ) -> Vec<Option<Segments>> {
     rows.iter()
         .map(|r| match (r.kind, r.left, r.right) {
-            (RowKind::Changed, Some(l), Some(rr)) => Some(changed_segments(&left[l], &right[rr])),
+            (RowKind::Changed, Some(l), Some(rr)) => {
+                Some(changed_segments(&left[l], &right[rr], mode))
+            }
             _ => None,
         })
         .collect()
@@ -858,13 +927,113 @@ mod tests {
     #[allow(clippy::single_range_in_vec_init)]
     fn segments_use_char_columns() {
         assert_eq!(
-            changed_segments("let x = 1;", "let x = 2;"),
+            changed_segments("let x = 1;", "let x = 2;", InlineMode::Word),
             (vec![8..9], vec![8..9])
         );
         // multi-byte and expanded tabs: "æøå" are 3 chars, 6 bytes
         assert_eq!(
-            changed_segments("    æøå = 1", "    æøå = 22"),
+            changed_segments("    æøå = 1", "    æøå = 22", InlineMode::Word),
             (vec![10..11], vec![10..12])
+        );
+    }
+}
+
+#[cfg(test)]
+mod terminated_tests {
+    use super::*;
+
+    fn opts(ignore_eol: bool) -> DiffOptions {
+        DiffOptions {
+            ignore_eol,
+            ..DiffOptions::default()
+        }
+    }
+
+    fn all_equal(e: &[Edit]) -> bool {
+        e.iter().all(|e| matches!(e, Edit::Equal(..)))
+    }
+
+    #[test]
+    fn crlf_against_lf_differs_only_when_endings_are_compared() {
+        let a = [("a", Eol::CrLf), ("b", Eol::CrLf)];
+        let b = [("a", Eol::Lf), ("b", Eol::CrLf)];
+        let compared = diff_terminated(&a, &b, &opts(false));
+        assert_eq!(
+            compared,
+            [Edit::Delete(0), Edit::Insert(0), Edit::Equal(1, 1)]
+        );
+        assert!(all_equal(&diff_terminated(&a, &b, &opts(true))));
+        assert_eq!(diff_terminated(&a, &b, &opts(true)).len(), 2);
+    }
+
+    #[test]
+    fn a_missing_terminator_is_its_own_ending() {
+        let a = [("x", Eol::Lf), ("last", Eol::None)];
+        let b = [("x", Eol::Lf), ("last", Eol::Lf)];
+        assert!(!all_equal(&diff_terminated(&a, &b, &opts(false))));
+        assert!(all_equal(&diff_terminated(&a, &b, &opts(true))));
+        let c = [("x", Eol::Lf), ("last", Eol::CrLf)];
+        assert!(!all_equal(&diff_terminated(&a, &c, &opts(false))));
+    }
+
+    #[test]
+    fn whitespace_options_never_hide_an_ending() {
+        let a = [("a  b", Eol::CrLf)];
+        let b = [("ab", Eol::Lf)];
+        let o = DiffOptions {
+            whitespace: Whitespace::IgnoreAll,
+            ignore_case: true,
+            ..opts(false)
+        };
+        assert!(!all_equal(&diff_terminated(&a, &b, &o)));
+        // The text alone is equal under these options.
+        let c = [("A B", Eol::Lf)];
+        assert!(all_equal(&diff_terminated(&c, &b, &o)));
+    }
+
+    #[test]
+    fn an_ending_only_change_is_a_changed_row_without_segments() {
+        let a = [("same text", Eol::CrLf)];
+        let b = [("same text", Eol::Lf)];
+        let e = diff_terminated(&a, &b, &opts(false));
+        let (ta, tb) = (["same text"], ["same text"]);
+        let rows = align(&e, &ta, &tb);
+        assert_eq!(
+            rows,
+            [AlignedRow {
+                left: Some(0),
+                right: Some(0),
+                kind: RowKind::Changed
+            }]
+        );
+        let lines = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            row_segments(&rows, &lines(&ta), &lines(&tb), InlineMode::Word),
+            [Some((vec![], vec![]))]
+        );
+    }
+}
+
+#[cfg(test)]
+mod inline_mode_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn char_mode_marks_single_characters() {
+        assert_eq!(
+            changed_segments("abc", "abd", InlineMode::Char),
+            (vec![2..3], vec![2..3])
+        );
+        assert_eq!(
+            changed_segments("abc", "abd", InlineMode::Word),
+            (vec![0..3], vec![0..3])
+        );
+        assert_eq!(InlineMode::default(), InlineMode::Word);
+        // Multi-byte chars count as one.
+        assert_eq!(
+            changed_segments("æøå x", "æøa x", InlineMode::Char),
+            (vec![2..3], vec![2..3])
         );
     }
 }

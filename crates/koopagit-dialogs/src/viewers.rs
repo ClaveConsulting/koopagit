@@ -175,7 +175,7 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
     let raw_left = raw(left);
     let raw_right = raw(right);
     FileDiff {
-        segments: diff::row_segments(&rows, &dl, &dr),
+        segments: diff::row_segments(&rows, &dl, &dr, diff::InlineMode::Word),
         long_lines: LongLines::build(&raw_left, &raw_right, &dl, &dr, opts.tab_size),
         tab_size: opts.tab_size,
         raw_left,
@@ -185,6 +185,7 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
         blocks: diff::difference_blocks(&rows),
         rows,
         placeholder: None,
+        ..FileDiff::default()
     }
 }
 

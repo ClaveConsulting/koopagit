@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 pub use crate::compare::Content;
 use crate::compare::MAX_DIFF_LINES;
 use crate::diff::{
-    AlignedRow, DEFAULT_TAB_SIZE, DiffOptions, RowKind, Segments, align, diff_lines,
+    AlignedRow, DEFAULT_TAB_SIZE, DiffOptions, InlineMode, RowKind, Segments, align, diff_lines,
     difference_blocks, display_line, raw_line, row_segments, split_lines,
 };
 use crate::linecols::{LONG_LINE_COLS, Line, LineCols};
+use crate::textfile::Eol;
 
 pub const BINARY_TEXT: &str = "Binary files differ. Press Enter to open them in KoopaGitMerge.";
 pub const TOO_LARGE_TEXT: &str = "This file is too large for the built-in diff (over 1 MB or 20,000 lines). Press Enter to open it in KoopaGitMerge.";
@@ -38,6 +39,10 @@ pub struct FileDiff {
     /// The tab size the display lines were expanded with; the caret and the
     /// selection count raw columns with it.
     pub tab_size: usize,
+    /// The terminator of every line of each side, as loaded; empty when the
+    /// diff was built from lines without them.
+    pub eol_left: Vec<Eol>,
+    pub eol_right: Vec<Eol>,
 }
 
 impl Default for FileDiff {
@@ -53,6 +58,8 @@ impl Default for FileDiff {
             placeholder: None,
             long_lines: LongLines::default(),
             tab_size: DEFAULT_TAB_SIZE,
+            eol_left: Vec::new(),
+            eol_right: Vec::new(),
         }
     }
 }
@@ -112,6 +119,12 @@ impl LongLines {
 }
 
 impl FileDiff {
+    /// Computes `segments` again from the rows and the display lines, by
+    /// words or by characters, without diffing again.
+    pub fn resegment(&mut self, mode: InlineMode) {
+        self.segments = row_segments(&self.rows, &self.left, &self.right, mode);
+    }
+
     /// The raw line `idx` of side `side` (0 left, 1 right), with its index.
     pub fn raw_line_at(&self, side: usize, idx: usize) -> Option<Line<'_>> {
         let lines = if side == 0 {
@@ -144,7 +157,27 @@ fn placeholder(text: &'static str) -> FileDiff {
     }
 }
 
-/// Diffs two sides of one file. Line endings are always ignored.
+/// The terminator of each line of `split_lines(text)`: a line ending in
+/// `\r` before its `\n` is CRLF, and a last line without `\n` has none.
+fn eols(text: &str, lines: &[&str]) -> Vec<Eol> {
+    let n = lines.len();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if i + 1 == n && !text.ends_with('\n') {
+                Eol::None
+            } else if l.ends_with('\r') {
+                Eol::CrLf
+            } else {
+                Eol::Lf
+            }
+        })
+        .collect()
+}
+
+/// Diffs two sides of one file. Line endings are always ignored, but each
+/// line's terminator is recorded.
 pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let sides = [old, new];
     if sides.iter().any(|c| matches!(c, Content::Submodule)) {
@@ -176,7 +209,7 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let raw_left: Vec<String> = a.iter().map(|l| raw_line(l)).collect();
     let raw_right: Vec<String> = b.iter().map(|l| raw_line(l)).collect();
     FileDiff {
-        segments: row_segments(&rows, &left, &right),
+        segments: row_segments(&rows, &left, &right, InlineMode::Word),
         long_lines: LongLines::build(&raw_left, &raw_right, &left, &right, tab),
         tab_size: tab,
         raw_left,
@@ -186,6 +219,8 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
         blocks: difference_blocks(&rows),
         rows,
         placeholder: None,
+        eol_left: eols(&a_text, &a),
+        eol_right: eols(&b_text, &b),
     }
 }
 
@@ -641,5 +676,57 @@ mod tests {
             line_stats(&file_diff(&Content::Binary, &t, &Default::default())),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod eol_tests {
+    use super::*;
+
+    #[test]
+    fn file_diff_records_each_line_ending() {
+        let d = file_diff(
+            &Content::Text("a\r\nb\nc".into()),
+            &Content::Text("a\nb\r\n".into()),
+            &DiffOptions::default(),
+        );
+        assert_eq!(d.eol_left, [Eol::CrLf, Eol::Lf, Eol::None]);
+        assert_eq!(d.eol_right, [Eol::Lf, Eol::CrLf]);
+        // A lone CR at the end of the last line is content, not an ending.
+        let d = file_diff(
+            &Content::Text("x\r".into()),
+            &Content::Missing,
+            &DiffOptions::default(),
+        );
+        assert_eq!(d.eol_left, [Eol::None]);
+        assert!(d.eol_right.is_empty());
+        assert!(FileDiff::default().eol_left.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod resegment_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn resegment_switches_modes_without_changing_rows() {
+        let mut d = file_diff(
+            &Content::Text("same\nlet abc = 1;\n".into()),
+            &Content::Text("same\nlet abd = 1;\n".into()),
+            &DiffOptions::default(),
+        );
+        let rows = d.rows.clone();
+        assert_eq!(d.segments[1], Some((vec![4..7], vec![4..7])));
+        d.resegment(InlineMode::Char);
+        assert_eq!(d.rows, rows);
+        assert_eq!(d.segments[0], None);
+        assert_eq!(d.segments[1], Some((vec![6..7], vec![6..7])));
+        d.resegment(InlineMode::Word);
+        assert_eq!(d.segments[1], Some((vec![4..7], vec![4..7])));
+        // A placeholder has nothing to segment.
+        let mut p = file_diff(&Content::Binary, &Content::Binary, &DiffOptions::default());
+        p.resegment(InlineMode::Char);
+        assert!(p.segments.is_empty());
     }
 }

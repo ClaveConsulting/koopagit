@@ -19,7 +19,7 @@ use koopagit_core::settings::Settings;
 use slint::platform::Key;
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker, SharedString, VecModel};
 
-use crate::diffcaret::{self, Caret, Drawn, Move, Pos, SideView};
+use crate::diffcaret::{self, Caret, Drawn, Lines, Move, Pos, SideView};
 use crate::{DiffPane, DiffRow, RulerMark, Seg, TextSpan};
 
 /// TortoiseGitMerge's font settings, which the pane uses.
@@ -1358,7 +1358,7 @@ impl DiffPaneModel {
                 self.follow_caret(side);
                 self.followed.set(Some(side));
             }
-            PaneKey::SelectAll => self.with_caret(side, diffcaret::select_all),
+            PaneKey::SelectAll => self.with_caret(side, |v, c| diffcaret::select_all(v, c)),
             PaneKey::Copy => self.copy(),
             PaneKey::Change(d) => {
                 if self.change_from_caret(side, d) {
@@ -1858,6 +1858,7 @@ mod tests {
             blocks: vec![0],
             placeholder: None,
             tab_size: 4,
+            ..FileDiff::default()
         })
     }
 
