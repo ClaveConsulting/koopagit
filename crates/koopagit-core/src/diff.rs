@@ -75,7 +75,14 @@ pub fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
+/// `line` as the options compare it. A trailing line feed (the three-way
+/// merge's mark of a last line without a terminator) is kept as it is.
 fn normalize(line: &str, o: &DiffOptions) -> String {
+    if let Some(body) = line.strip_suffix('\n') {
+        let mut s = normalize(body, o);
+        s.push('\n');
+        return s;
+    }
     let line = if o.ignore_eol {
         line.trim_end_matches('\r')
     } else {
@@ -602,6 +609,28 @@ mod tests {
             b"",
         ] {
             assert_eq!(reflect_headers(other, "o", "m"), other);
+        }
+    }
+
+    #[test]
+    fn normalize_keeps_a_trailing_line_feed() {
+        for whitespace in [
+            Whitespace::Compare,
+            Whitespace::IgnoreChanges,
+            Whitespace::IgnoreAll,
+        ] {
+            let o = DiffOptions {
+                whitespace,
+                ignore_case: true,
+                ignore_eol: true,
+                ..DiffOptions::default()
+            };
+            assert!(normalize("A b \n", &o).ends_with('\n'), "{whitespace:?}");
+            assert_eq!(
+                normalize("A b \n", &o).trim_end_matches('\n'),
+                normalize("A b ", &o)
+            );
+            assert!(!normalize("A b ", &o).ends_with('\n'));
         }
     }
 
