@@ -46,6 +46,7 @@ pub mod tempfiles;
 pub mod textfile;
 pub mod tools;
 pub mod trace;
+pub mod viewopts;
 // Worker E: remaining commands.
 pub mod bugtraq;
 pub mod hooks;
