@@ -689,6 +689,10 @@ pub fn pane_key_action(
     if is(Key::Return) {
         return (!shift && !ctrl).then_some(PaneKey::Enter);
     }
+    // F7 / Shift+F7: the next / previous change, as in KoopaGitMerge.
+    if is(Key::F7) {
+        return (!ctrl).then_some(PaneKey::Change(if shift { -1 } else { 1 }));
+    }
     if ctrl {
         if key.eq_ignore_ascii_case("a") {
             return Some(PaneKey::SelectAll);
@@ -1663,6 +1667,18 @@ mod tests {
         );
         assert_eq!(act("x", false, false, false), None);
         assert_eq!(act(&k(Key::Tab), false, false, false), None);
+        // F7 / Shift+F7 step changes, as in KoopaGitMerge; other chords stay.
+        assert_eq!(
+            act(&k(Key::F7), false, false, false),
+            Some(PaneKey::Change(1))
+        );
+        assert_eq!(
+            act(&k(Key::F7), true, false, false),
+            Some(PaneKey::Change(-1))
+        );
+        assert_eq!(act(&k(Key::F7), false, true, false), None);
+        assert_eq!(act(&k(Key::F7), true, true, false), None);
+        assert_eq!(act(&k(Key::F7), false, false, true), None);
     }
 
     /// 41 lines "line {i}", line 10 changed to "line ten" on the right.

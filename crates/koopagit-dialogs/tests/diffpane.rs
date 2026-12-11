@@ -741,6 +741,10 @@ fn keys_a_side_takes_are_not_seen_by_the_window() {
     assert_eq!((g.get_caret_row(), g.get_caret_col()), (5, 7));
     assert_eq!(g.get_scroll_y(), y);
     // Keys the pane leaves alone still reach the window.
+    press(w, K::F11);
+    assert_eq!(next.get(), 1);
+    // F7 is taken by the focused side: the window's handler never runs, so
+    // the caret steps one change, not two.
     press(w, K::F7);
     assert_eq!(next.get(), 1);
 }
@@ -1239,4 +1243,57 @@ fn ctrl_up_down_in_a_side_start_from_the_caret() {
     // The other side's caret is its own.
     key(&g, 1, K::DownArrow, false, true);
     assert_eq!((g.get_current(), pane.caret(1).pos), (20, at(20)));
+}
+
+/// With `five_blocks()` shown in `dlg` and a side focused, F7 / Shift+F7 move
+/// the caret and `current` to the change after / before the caret (not after
+/// `current`), as Ctrl+Down / Ctrl+Up do. Ctrl+F7 and Alt+F7 are not taken.
+fn f7_in_a_focused_side_starts_from_the_caret<C>(dlg: &C)
+where
+    C: ComponentHandle + 'static,
+    for<'a> koopagit_dialogs::DiffPane<'a>: slint::Global<'a, C>,
+{
+    use koopagit_dialogs::DiffPane;
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    let pane = DiffPaneModel::attach(dlg);
+    dlg.show().unwrap();
+    dlg.window()
+        .set_size(slint::LogicalSize::new(1100.0, 700.0));
+    settle();
+    pane.set(std::sync::Arc::new(five_blocks()), "l", "r");
+    pane.set_whole_file(true);
+    let w = dlg.window();
+    let g = dlg.global::<DiffPane>();
+    press(w, K::F6);
+    assert_eq!(g.get_focus_side(), 0, "the left side has focus");
+    let at = |row| Pos { row, ch: 0 };
+    assert_eq!((g.get_current(), pane.caret(0).pos), (10, at(10)));
+    // Between the changes at 20 and 30.
+    pane.set_caret_row(0, 25);
+    press(w, K::F7);
+    assert_eq!((g.get_current(), pane.caret(0).pos), (30, at(30)));
+    // Shift+F7 from between 30 and 40: the change before the caret.
+    pane.set_caret_row(0, 35);
+    shift(w, K::F7);
+    assert_eq!((g.get_current(), pane.caret(0).pos), (30, at(30)));
+    // Not taken with Ctrl or Alt.
+    pane.set_caret_row(0, 25);
+    ctrl(w, K::F7);
+    alt(w, K::F7);
+    assert_eq!((g.get_current(), pane.caret(0).pos), (30, at(25)));
+}
+
+#[test]
+fn f7_in_a_log_side_starts_from_the_caret() {
+    init();
+    let dlg = koopagit_dialogs::LogDialog::new().unwrap();
+    f7_in_a_focused_side_starts_from_the_caret(&dlg);
+}
+
+#[test]
+fn f7_in_a_compare_revisions_side_starts_from_the_caret() {
+    init();
+    let dlg = koopagit_dialogs::FileDiffDialog::new().unwrap();
+    f7_in_a_focused_side_starts_from_the_caret(&dlg);
 }
