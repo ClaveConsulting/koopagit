@@ -456,9 +456,10 @@ fn run_per_root(name: &str, invocation: &Invocation, paths: &[PathBuf]) -> ExitC
             paths: vec![root.clone()],
         };
         let result = dispatch(name, Some(&mut ctx), invocation);
-        // Pull changes each working tree it runs in; push sends nothing.
+        // Pull changes each working tree it runs in; push sends nothing. Explorer
+        // is told about the whole root, so no single paths are needed.
         if let Some(changed) = refresh::refresh_root(name, Some(&root), None, &root) {
-            notify::changed(&changed, std::slice::from_ref(&root));
+            notify::changed(&changed, &[]);
         }
         match result {
             Ok(0) => {}
