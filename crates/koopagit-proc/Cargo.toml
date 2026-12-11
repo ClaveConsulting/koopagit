@@ -34,3 +34,6 @@ core-foundation-sys = "0.8"
 # As koopagit-dialogs pins it; Slint already builds zbus into the launcher.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = ">=5, <5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[build-dependencies]
+embed-resource.workspace = true
