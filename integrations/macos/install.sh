@@ -5,6 +5,8 @@
 #
 #   integrations/macos/install.sh [apps-dir]      (default: /Applications)
 #   KOOPAGIT_BIN_DIR                              (default: ~/.local/bin)
+#   KOOPAGIT_PREBUILT_APP                         a built KoopaGit.app to install
+#                                                 instead of building one
 #
 # Re-run to update. Watched folders: ~/.config/koopagit/finder-roots (see
 # README.md); the home folder is watched when that file is missing.
@@ -23,7 +25,17 @@ if [ ! -w "$dest" ]; then
     exit 1
 fi
 
-"$here/build.sh" "$dest"
+if [ -n "${KOOPAGIT_PREBUILT_APP:-}" ]; then
+    # ditto keeps the signature.
+    rm -rf "$app"
+    ditto "$KOOPAGIT_PREBUILT_APP" "$app"
+    # A browser download marks the app as quarantined, and macOS refuses to
+    # open an ad-hoc signed app that carries the mark.
+    xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+    echo "Copied $app"
+else
+    "$here/build.sh" "$dest"
+fi
 
 # Drop registrations of other copies (e.g. an earlier target/macos build) so
 # Finder loads this one.

@@ -15,6 +15,6 @@ cp "$here"/emblems/*.svg "$icon_dir/"
 gtk-update-icon-cache -q -t "$data/icons/hicolor" 2>/dev/null || true
 
 if ! command -v koopagit-shell >/dev/null 2>&1; then
-    echo "warning: koopagit-shell is not on PATH; install it (cargo install --path crates/koopagit-shell)" >&2
+    echo "warning: koopagit-shell is not on PATH; install KoopaGit with its install.sh" >&2
 fi
 echo "Installed. Restart Nautilus with: nautilus -q"
