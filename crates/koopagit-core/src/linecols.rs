@@ -3,7 +3,7 @@
 //! display column, or the char at a display column, costs at most one
 //! checkpoint's walk instead of a walk from the line's start.
 
-use crate::diff::TAB_WIDTH;
+use crate::diff::tab_cols;
 
 /// Characters a display line may have before it counts as long: longer
 /// lines are indexed and only the part in view is drawn.
@@ -12,26 +12,25 @@ pub const LONG_LINE_COLS: usize = 4096;
 /// Characters between two checkpoints of a `LineCols`.
 pub const CHECKPOINT: usize = 256;
 
-/// The display column after char `c` that starts at column `col`.
-fn advance(col: usize, c: char) -> usize {
-    col + if c == '\t' {
-        TAB_WIDTH - col % TAB_WIDTH
-    } else {
-        1
-    }
+/// The display column after char `c` that starts at column `col`, with
+/// `tab`-column stops.
+fn advance(col: usize, c: char, tab: usize) -> usize {
+    col + if c == '\t' { tab_cols(col, tab) } else { 1 }
 }
 
 /// The index of one line: its char count and, for every `CHECKPOINT`-th
-/// char, its byte offset and display column (tabs to 4-column stops).
+/// char, its byte offset and display column (tabs to `tab`-column stops).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LineCols {
     len: usize,
     /// `(byte, col)` of char `k * CHECKPOINT`.
     marks: Vec<(usize, usize)>,
+    /// The tab size the columns were counted with.
+    tab: usize,
 }
 
 impl LineCols {
-    pub fn new(line: &str) -> Self {
+    pub fn new(line: &str, tab: usize) -> Self {
         let mut marks = Vec::with_capacity(line.len() / CHECKPOINT + 1);
         let mut col = 0;
         let mut len = 0usize;
@@ -39,10 +38,10 @@ impl LineCols {
             if len.is_multiple_of(CHECKPOINT) {
                 marks.push((b, col));
             }
-            col = advance(col, c);
+            col = advance(col, c, tab);
             len += 1;
         }
-        LineCols { len, marks }
+        LineCols { len, marks, tab }
     }
 
     /// The line's char count.
@@ -83,7 +82,7 @@ impl LineCols {
         line[b..]
             .chars()
             .take(ch.min(self.len) - k)
-            .fold(col, advance)
+            .fold(col, |col, c| advance(col, c, self.tab))
     }
 
     /// As `diff::char_at_col`: the char boundary nearest display column
@@ -97,7 +96,7 @@ impl LineCols {
         };
         let mut ch = m * CHECKPOINT;
         for c in line[b..].chars() {
-            let next = advance(at, c);
+            let next = advance(at, c, self.tab);
             if next > col {
                 return if col - at <= next - col { ch } else { ch + 1 };
             }
@@ -110,16 +109,22 @@ impl LineCols {
 
 /// A line and its index when it has one: the one way the pane asks a line
 /// for its length, byte offsets and columns. Without an index the line is
-/// short and is walked.
+/// short and is walked, with `tab`-column stops.
 #[derive(Debug, Clone, Copy)]
 pub struct Line<'a> {
     pub text: &'a str,
     pub cols: Option<&'a LineCols>,
+    /// The tab size of the walk; an index keeps its own.
+    pub tab: usize,
 }
 
 impl<'a> Line<'a> {
-    pub fn plain(text: &'a str) -> Self {
-        Line { text, cols: None }
+    pub fn plain(text: &'a str, tab: usize) -> Self {
+        Line {
+            text,
+            cols: None,
+            tab,
+        }
     }
 
     /// The char count.
@@ -149,14 +154,14 @@ impl<'a> Line<'a> {
     pub fn display_col(&self, ch: usize) -> usize {
         match self.cols {
             Some(ix) => ix.display_col(self.text, ch),
-            None => crate::diff::display_col(self.text, ch),
+            None => crate::diff::display_col(self.text, ch, self.tab),
         }
     }
 
     pub fn char_at_col(&self, col: usize) -> usize {
         match self.cols {
             Some(ix) => ix.char_at_col(self.text, col),
-            None => crate::diff::char_at_col(self.text, col),
+            None => crate::diff::char_at_col(self.text, col, self.tab),
         }
     }
 }
@@ -188,43 +193,60 @@ mod tests {
 
     #[test]
     fn index_answers_as_a_full_walk() {
-        for line in samples() {
-            let ix = LineCols::new(&line);
-            let n = line.chars().count();
-            assert_eq!(ix.len(), n);
-            let full = Line::plain(&line);
-            let fast = Line {
-                text: &line,
-                cols: Some(&ix),
-            };
-            for ch in 0..=n + 3 {
-                let want = line.char_indices().nth(ch).map_or(line.len(), |(b, _)| b);
-                assert_eq!(ix.byte_of(&line, ch), want, "byte of {ch}");
-                assert_eq!(
-                    ix.display_col(&line, ch),
-                    display_col(&line, ch),
-                    "col {ch}"
-                );
-                assert_eq!(fast.byte_of(ch), full.byte_of(ch));
-                assert_eq!(fast.display_col(ch), full.display_col(ch));
+        for tab in [2, 4, 8] {
+            for line in samples() {
+                let ix = LineCols::new(&line, tab);
+                let n = line.chars().count();
+                assert_eq!(ix.len(), n);
+                let full = Line::plain(&line, tab);
+                let fast = Line {
+                    text: &line,
+                    cols: Some(&ix),
+                    tab,
+                };
+                for ch in 0..=n + 3 {
+                    let want = line.char_indices().nth(ch).map_or(line.len(), |(b, _)| b);
+                    assert_eq!(ix.byte_of(&line, ch), want, "byte of {ch}");
+                    assert_eq!(
+                        ix.display_col(&line, ch),
+                        display_col(&line, ch, tab),
+                        "col {ch}, tab {tab}"
+                    );
+                    assert_eq!(fast.byte_of(ch), full.byte_of(ch));
+                    assert_eq!(fast.display_col(ch), full.display_col(ch));
+                }
+                let width = display_col(&line, n, tab);
+                for col in 0..=width + 5 {
+                    assert_eq!(
+                        ix.char_at_col(&line, col),
+                        char_at_col(&line, col, tab),
+                        "char at {col}, tab {tab}"
+                    );
+                    assert_eq!(fast.char_at_col(col), full.char_at_col(col));
+                }
+                assert_eq!(fast.len(), full.len());
             }
-            let width = display_col(&line, n);
-            for col in 0..=width + 5 {
-                assert_eq!(
-                    ix.char_at_col(&line, col),
-                    char_at_col(&line, col),
-                    "char at {col}"
-                );
-                assert_eq!(fast.char_at_col(col), full.char_at_col(col));
+        }
+    }
+
+    #[test]
+    fn tab_size_sets_the_columns() {
+        let line = "\ta\tb";
+        for (tab, cols) in [(2, [0, 2, 3, 4, 5]), (8, [0, 8, 9, 16, 17])] {
+            let ix = LineCols::new(line, tab);
+            let plain = Line::plain(line, tab);
+            for (ch, &want) in cols.iter().enumerate() {
+                assert_eq!(ix.display_col(line, ch), want);
+                assert_eq!(plain.display_col(ch), want);
             }
-            assert_eq!(fast.len(), full.len());
+            assert_eq!(ix.char_at_col(line, cols[3]), 3);
         }
     }
 
     #[test]
     fn checkpoints_bound_the_walk() {
         let line = "y".repeat(100_000);
-        let ix = LineCols::new(&line);
+        let ix = LineCols::new(&line, 4);
         assert_eq!(ix.marks.len(), 100_000usize.div_ceil(CHECKPOINT));
         assert_eq!(ix.byte_of(&line, 99_999), 99_999);
         assert_eq!(ix.char_at_col(&line, 77_777), 77_777);

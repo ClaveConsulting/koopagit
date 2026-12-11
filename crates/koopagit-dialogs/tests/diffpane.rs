@@ -497,6 +497,9 @@ fn pane_toolbar_options_add_to_the_dialog_options() {
         ..base
     };
     assert_eq!(pane_options(&dlg, all).whitespace, Whitespace::IgnoreAll);
+    // The pane's tab size (`TortoiseGitMerge\TabSize`) comes along.
+    g.set_tab_size(8);
+    assert_eq!(pane_options(&dlg, base).tab_size, 8);
 }
 
 /// 200 lines; lines 5 and 190 changed; line 100 is 400 'x'.

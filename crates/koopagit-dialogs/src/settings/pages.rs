@@ -828,6 +828,7 @@ fn diff_viewer() -> Vec<Opt> {
         group("Font"),
         text("Font:", r"TortoiseGitMerge\LogFontName", "Cascadia Code"),
         number("Font size:", r"TortoiseGitMerge\LogFontSize", "13"),
+        number("Tab size:", r"TortoiseGitMerge\TabSize", "4"),
     ]);
     v
 }
@@ -1098,6 +1099,8 @@ fn email() -> Vec<Opt> {
     ]
 }
 
+use koopagit_core::blame as blame_keys;
+
 /// TortoiseGitBlame (`IDD_SETTINGSTBLAME`, `SettingsTBlame.cpp:43-54`).
 fn blame() -> Vec<Opt> {
     vec![
@@ -1112,7 +1115,7 @@ fn blame() -> Vec<Opt> {
         group("Blame"),
         combo_index(
             "Detect moved or copied lines:",
-            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLines",
+            blame_keys::KEY_DETECT,
             "0",
             &[
                 "Disabled",
@@ -1123,24 +1126,12 @@ fn blame() -> Vec<Opt> {
             ],
         ),
         note("Number of characters required for moved or copied line detection:"),
-        number(
-            "Within a file:",
-            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersWithinFile",
-            "20",
-        ),
-        number(
-            "Between files:",
-            r"TortoiseGitBlame\Workspace\DetectMovedOrCopiedLinesNumCharactersFromFiles",
-            "40",
-        ),
-        check(
-            "Ignore whitespace",
-            r"TortoiseGitBlame\Workspace\IgnoreWhitespace",
-            false,
-        ),
+        number("Within a file:", blame_keys::KEY_WITHIN_CHARS, "20"),
+        number("Between files:", blame_keys::KEY_FROM_CHARS, "40"),
+        check("Ignore whitespace", blame_keys::KEY_IGNORE_WS, false),
         check(
             "Only consider first parents on blame",
-            r"TortoiseGitBlame\Workspace\OnlyFirstParent",
+            blame_keys::KEY_FIRST_PARENT,
             false,
         ),
         group("Log"),
@@ -1384,6 +1375,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn diff_viewer_page_has_the_tab_size() {
+        let opts = diff_viewer();
+        let at = opts
+            .iter()
+            .position(|o| o.store == Store::Reg(r"TortoiseGitMerge\TabSize", "4"))
+            .expect("TortoiseGitMerge\\TabSize on the Diff Viewer page");
+        assert_eq!(opts[at].label, "Tab size:");
+        assert_eq!(opts[at].kind, Kind::Number);
+        assert_eq!(opts[at - 1].label, "Font size:");
     }
 
     #[test]

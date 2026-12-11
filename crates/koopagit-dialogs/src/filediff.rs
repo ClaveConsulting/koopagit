@@ -248,6 +248,7 @@ fn pane_options(d: &FileDiffDialog) -> diff::DiffOptions {
         },
         ignore_case: false,
         ignore_eol: true,
+        tab_size: diff::DEFAULT_TAB_SIZE,
     };
     crate::diffpane::pane_options(d, menu)
 }

@@ -163,7 +163,7 @@ where
         let raw: Vec<&str> = text.lines().collect();
         let shown: Vec<String> = raw
             .iter()
-            .map(|l| koopagit_core::diff::display_line(l))
+            .map(|l| koopagit_core::diff::display_line(l, koopagit_core::diff::DEFAULT_TAB_SIZE))
             .collect();
         self.lines.set_vec(
             raw.iter()

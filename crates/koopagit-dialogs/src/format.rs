@@ -5,6 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, FixedOffset, Locale, Offset, TimeZone};
 use koopagit_core::settings::Settings;
 
+/// `COLORREF` (`0x00BBGGRR`), as the settings store colours, to RGB.
+pub fn colorref_rgb(c: u32) -> [u8; 3] {
+    [c as u8, (c >> 8) as u8, (c >> 16) as u8]
+}
+
 /// Current local wall-clock time as `HH:MM:SS` (UTC; no time-zone database).
 pub fn now_hms() -> String {
     let secs = SystemTime::now()

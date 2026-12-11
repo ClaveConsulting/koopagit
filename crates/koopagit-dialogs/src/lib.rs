@@ -8,6 +8,7 @@ pub mod about;
 pub mod afterfetch;
 pub mod applypatch;
 pub mod askpass;
+pub mod blame;
 pub mod clone;
 pub mod commit;
 pub mod confirm;

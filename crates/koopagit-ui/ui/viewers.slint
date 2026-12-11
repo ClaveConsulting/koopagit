@@ -288,6 +288,21 @@ export component UDiffViewer inherits KoopaWindow {
     in property <[UDiffLine]> lines;
     in property <string> status-text;
     callback close-viewer();
+    // Sideways scrolling, as the diff pane's: `max-cols` is the longest
+    // display line's char count (set by Rust), `h-offset` how far the text is
+    // scrolled.
+    in property <int> max-cols;
+    in-out property <length> h-offset;
+    out property <length> content-width: ViewerStyle.col(root.max-cols + 1);
+    out property <length> max-offset: max(0px, root.content-width - root.text-width);
+    changed max-offset => { root.h-offset = min(root.h-offset, root.max-offset); }
+
+    // Left and Right scroll by 4 columns.
+    function scroll-cols(n: int) {
+        root.h-offset = max(0px, min(root.max-offset, root.h-offset + ViewerStyle.col(n)));
+    }
+    // The text area: the list less its 6px margins.
+    property <length> text-width: list.visible-width - 12px;
     title: root.dialog-title;
     preferred-width: 900px;
     preferred-height: 640px;
@@ -300,6 +315,8 @@ export component UDiffViewer inherits KoopaWindow {
     keys := FocusScope {
         key-pressed(e) => {
             if (ViewerKeys.chord(e) == Key.Escape || ViewerKeys.chord(e) == "Ctrl+w") { root.close-viewer(); return accept; }
+            if (ViewerKeys.chord(e) == Key.LeftArrow) { root.scroll-cols(-4); return accept; }
+            if (ViewerKeys.chord(e) == Key.RightArrow) { root.scroll-cols(4); return accept; }
             if (ViewerKeys.scrolls(ViewerKeys.chord(e))) {
                 list.content-y = ViewerKeys.scrolled(ViewerKeys.chord(e), list.content-y, list.visible-height, list.content-height, ViewerStyle.row-height);
                 return accept;
@@ -319,19 +336,55 @@ export component UDiffViewer inherits KoopaWindow {
             Rectangle {
                 vertical-stretch: 1;
                 background: Theme.diff-bg;
+                TouchArea {
+                scroll-event(e) => {
+                    // Shift+wheel and the horizontal wheel scroll sideways; a
+                    // plain wheel is left to the list.
+                    if (e.modifiers.shift || e.delta-x != 0px) {
+                        let d = e.delta-x != 0px ? e.delta-x : e.delta-y;
+                        root.h-offset = max(0px, min(root.max-offset, root.h-offset - d));
+                        return accept;
+                    }
+                    return reject;
+                }
                 list := ListView {
                 for line in root.lines: Rectangle {
                     height: ViewerStyle.row-height;
+                    clip: true;
                     background: line.kind == 1 ? ViewerStyle.added-bg : line.kind == 2 ? ViewerStyle.removed-bg : line.kind == 3 ? Theme.diff-fold-bg : line.kind == 5 ? Theme.diff-header : transparent;
                     MonoText {
-                        x: 6px;
-                        width: parent.width - 12px;
+                        x: 6px - root.h-offset;
+                        width: max(parent.width - 12px, root.content-width);
                         text: line.text;
                         font-weight: line.kind == 4 || line.kind == 5 ? 700 : 400;
                         color: line.kind == 3 ? Theme.diff-hunk-fg : line.kind == 6 ? Theme.diff-comment-fg : Palette.foreground;
                     }
                 }
             }
+            }
+            }
+            // Sideways scroll bar, as the diff pane's.
+            Rectangle {
+                height: root.max-offset > 0px ? 8px : 0px;
+                visible: root.max-offset > 0px;
+                background: ViewerStyle.gutter.with-alpha(0.15);
+                Rectangle {
+                    property <length> thumb: max(16px, parent.width * root.text-width / max(1px, root.content-width));
+                    width: thumb;
+                    x: (parent.width - thumb) * root.h-offset / max(1px, root.max-offset);
+                    border-radius: 4px;
+                    background: ViewerStyle.gutter.with-alpha(0.6);
+                }
+                TouchArea {
+                    property <length> grab;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) { self.grab = root.h-offset; }
+                    }
+                    moved => {
+                        let track = max(1px, parent.width - max(16px, parent.width * root.text-width / max(1px, root.content-width)));
+                        root.h-offset = max(0px, min(root.max-offset, self.grab + (self.mouse-x - self.pressed-x) * root.max-offset / track));
+                    }
+                }
             }
             Text { text: root.status-text; }
         }
@@ -343,10 +396,19 @@ export struct BlameRow {
     commit: string,
     author: string,
     date: string,
+    // The line's path in its commit.
+    filename: string,
+    orig-line: string,
     text: string,
-    // Alternating group shading per commit run.
-    shade: bool,
+    // The line's commit in a list of the blame's commits.
+    commit-index: int,
+    // The commit, author, date and file name are drawn on this row.
     first-of-group: bool,
+    // The age colour of the text column on a light and a dark background.
+    age-light: color,
+    age-dark: color,
+    // False for "Not Committed Yet" lines, which get no age colour.
+    aged: bool,
 }
 
 export component BlameViewer inherits KoopaWindow {
@@ -354,6 +416,58 @@ export component BlameViewer inherits KoopaWindow {
     in property <[BlameRow]> rows;
     in property <string> status-text;
     in-out property <int> current: -1;
+    // The current line's commit: every line of it is highlighted.
+    out property <int> current-commit: root.current >= 0 && root.current < root.rows.length ? root.rows[root.current].commit-index : -1;
+    // The View menu's column toggles and "Color by age, continuous".
+    in-out property <bool> show-author: true;
+    in-out property <bool> show-date: false;
+    in-out property <bool> show-filename: false;
+    in-out property <bool> show-orig-line: false;
+    in-out property <bool> color-age: true;
+    // Width of the file name column in characters.
+    in property <int> filename-cols: 1;
+    // The tooltip of row `i`'s blame columns; Rust bumps `tips-version` when
+    // the text changes (commit bodies arrived, a new blame).
+    in-out property <int> tips-version;
+    pure callback line-tip(int, int) -> string;
+    // Sideways scrolling, as the diff pane's: `max-cols` is the longest
+    // display line's char count (set by Rust), `h-offset` how far the text is
+    // scrolled.
+    in property <int> max-cols;
+    in-out property <length> h-offset;
+    out property <length> content-width: ViewerStyle.col(root.max-cols + 1);
+    out property <length> max-offset: max(0px, root.content-width - root.text-width);
+    changed max-offset => { root.h-offset = min(root.h-offset, root.max-offset); }
+
+    // Left and Right scroll by 4 columns.
+    function scroll-cols(n: int) {
+        root.h-offset = max(0px, min(root.max-offset, root.h-offset + ViewerStyle.col(n)));
+    }
+    // The text area: the list less the blame columns, the line number and
+    // the separator, with their spacing.
+    property <length> text-width: list.visible-width - 4px - ViewerStyle.col(9)
+        - (root.show-author ? 6px + ViewerStyle.col(18) : 0px)
+        - (root.show-date ? 6px + ViewerStyle.col(17) : 0px)
+        - (root.show-filename ? 6px + ViewerStyle.col(root.filename-cols) : 0px)
+        - (root.show-orig-line ? 6px + ViewerStyle.col(5) : 0px)
+        - 6px - ViewerStyle.col(5) - 6px - 1px - 6px;
+    // The View menu's blame options: "Detect moved or copied lines" as one
+    // flag per level (exactly one is set), "Ignore whitespace" and "Only
+    // consider first parents on blame".
+    in-out property <bool> detect-0: true;
+    in-out property <bool> detect-1;
+    in-out property <bool> detect-2;
+    in-out property <bool> detect-3;
+    in-out property <bool> detect-4;
+    in-out property <bool> ignore-whitespace;
+    in-out property <bool> first-parent;
+    // File > Settings...: the KoopaGitBlame settings page.
+    callback open-settings();
+    // A View column toggle or "Color by age" changed: 0 author, 1 date,
+    // 2 file name, 3 original line number, 4 colour by age.
+    callback view-changed(int);
+    // A blame option changed: the detect level is in `detect-<n>`.
+    callback options-changed();
     callback activated(int);
     callback selected(int);
     pure callback line-menu(int) -> [MenuBlock];
@@ -368,12 +482,58 @@ export component BlameViewer inherits KoopaWindow {
     min-height: 240px;
     forward-focus: keys;
 
+    function choose-detect(level: int) {
+        root.detect-0 = level == 0;
+        root.detect-1 = level == 1;
+        root.detect-2 = level == 2;
+        root.detect-3 = level == 3;
+        root.detect-4 = level == 4;
+        root.options-changed();
+    }
+
+    // IDR_TORTOISE_GIT_BLAME_MAINFRAME's File, Edit and View menus, with the
+    // items KoopaGit has.
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem { title: "Settings..."; activated => { root.open-settings(); } }
+            MenuSeparator { }
+            MenuItem { title: "Exit"; activated => { root.close-viewer(); } }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem { title: "Copy"; activated => { root.copy(); } }
+        }
+        Menu {
+            title: "View";
+            MenuItem { title: "Show author"; checkable: true; checked <=> root.show-author; activated => { root.view-changed(0); } }
+            MenuItem { title: "Show date"; checkable: true; checked <=> root.show-date; activated => { root.view-changed(1); } }
+            MenuItem { title: "Show file name"; checkable: true; checked <=> root.show-filename; activated => { root.view-changed(2); } }
+            MenuItem { title: "Show original line number"; checkable: true; checked <=> root.show-orig-line; activated => { root.view-changed(3); } }
+            MenuSeparator { }
+            Menu {
+                title: "Detect moved or copied lines";
+                MenuItem { title: "Disabled"; checkable: true; checked <=> root.detect-0; activated => { root.choose-detect(0); } }
+                MenuItem { title: "Within file"; checkable: true; checked <=> root.detect-1; activated => { root.choose-detect(1); } }
+                MenuItem { title: "From modified files"; checkable: true; checked <=> root.detect-2; activated => { root.choose-detect(2); } }
+                MenuItem { title: "At file creation"; checkable: true; checked <=> root.detect-3; activated => { root.choose-detect(3); } }
+                MenuItem { title: "From existing files"; checkable: true; checked <=> root.detect-4; activated => { root.choose-detect(4); } }
+            }
+            MenuItem { title: "Ignore whitespace"; checkable: true; checked <=> root.ignore-whitespace; activated => { root.options-changed(); } }
+            MenuItem { title: "Only consider first parents on blame"; checkable: true; checked <=> root.first-parent; activated => { root.options-changed(); } }
+            MenuSeparator { }
+            MenuItem { title: "Color by age, continuous"; checkable: true; checked <=> root.color-age; activated => { root.view-changed(4); } }
+        }
+    }
+
     // IDR_TORTOISE_GIT_BLAME_MAINFRAME accelerators. The caret keys move the
     // current line, which stands in for the Scintilla caret.
     keys := FocusScope {
         key-pressed(e) => {
             if (ViewerKeys.chord(e) == Key.Escape || ViewerKeys.chord(e) == "Ctrl+q") { root.close-viewer(); return accept; }
             if (ViewerKeys.chord(e) == "Ctrl+c" || ViewerKeys.chord(e) == "Ctrl+" + Key.Insert) { root.copy(); return accept; }
+            if (ViewerKeys.chord(e) == Key.LeftArrow) { root.scroll-cols(-4); return accept; }
+            if (ViewerKeys.chord(e) == Key.RightArrow) { root.scroll-cols(4); return accept; }
             if (ViewerKeys.chord(e) == Key.UpArrow) { root.go-to(root.current - 1); return accept; }
             if (ViewerKeys.chord(e) == Key.DownArrow) { root.go-to(root.current + 1); return accept; }
             if (ViewerKeys.chord(e) == Key.PageUp) { root.go-to(root.current - root.page()); return accept; }
@@ -387,10 +547,22 @@ export component BlameViewer inherits KoopaWindow {
             Rectangle {
                 vertical-stretch: 1;
                 background: Theme.diff-bg;
+                TouchArea {
+                scroll-event(e) => {
+                    // Shift+wheel and the horizontal wheel scroll sideways; a
+                    // plain wheel is left to the list.
+                    if (e.modifiers.shift || e.delta-x != 0px) {
+                        let d = e.delta-x != 0px ? e.delta-x : e.delta-y;
+                        root.h-offset = max(0px, min(root.max-offset, root.h-offset - d));
+                        return accept;
+                    }
+                    return reject;
+                }
                 list := ListView {
                 for row[i] in root.rows: Rectangle {
+                    property <bool> highlighted: root.current-commit >= 0 && row.commit-index == root.current-commit;
                     height: ViewerStyle.row-height;
-                    background: i == root.current ? Theme.selection : row.shade ? Theme.diff-pad-stripe : transparent;
+                    background: highlighted ? Theme.selection : transparent;
                     DynMenuArea {
                         blocks() => { return root.line-menu(i); }
                         chosen(id) => { root.line-menu-action(i, id); }
@@ -407,17 +579,85 @@ export component BlameViewer inherits KoopaWindow {
                         }
                     }
                     HorizontalLayout {
-                        spacing: 6px;
                         padding-left: 4px;
-                        MonoText { text: row.first-of-group ? row.commit : ""; width: ViewerStyle.col(9); color: Theme.link; }
-                        MonoText { text: row.first-of-group ? row.author : ""; width: ViewerStyle.col(18); }
-                        MonoText { text: row.first-of-group ? row.date : ""; width: ViewerStyle.col(17); color: Theme.diff-lno; }
-                        MonoText { text: row.line-no; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
-                        Rectangle { width: 1px; background: Theme.diff-sep; }
-                        MonoText { text: row.text; horizontal-stretch: 1; min-width: 0px; }
+                        spacing: 6px;
+                        // The blame columns keep the window background. Hovering
+                        // them shows the commit's details.
+                        Rectangle {
+                            Tooltip {
+                                Rectangle {
+                                    background: Theme.popup-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.border-strong;
+                                    HorizontalLayout {
+                                        padding: 6px;
+                                        Text { text: root.line-tip(i, root.tips-version); color: Palette.foreground; }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                            spacing: 6px;
+                            MonoText { text: row.first-of-group ? row.commit : ""; width: ViewerStyle.col(9); color: Theme.link; }
+                            if root.show-author: MonoText { text: row.first-of-group ? row.author : ""; width: ViewerStyle.col(18); overflow: elide; }
+                            if root.show-date: MonoText { text: row.first-of-group ? row.date : ""; width: ViewerStyle.col(17); color: Theme.diff-lno; }
+                            if root.show-filename: MonoText { text: row.first-of-group ? row.filename : ""; width: ViewerStyle.col(root.filename-cols); overflow: elide; }
+                            if root.show-orig-line: MonoText { text: row.orig-line; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
+                            }
+                        }
+                        // The text column: line number, separator and text, on
+                        // the age colour (upstream colours the text area).
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            background: highlighted || !root.color-age || !row.aged ? transparent : Theme.dark ? row.age-dark : row.age-light;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                MonoText { text: row.line-no; width: ViewerStyle.col(5); horizontal-alignment: right; color: Theme.diff-lno; }
+                                Rectangle { width: 1px; background: Theme.diff-sep; }
+                                // Only the text moves sideways.
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    clip: true;
+                                    MonoText {
+                                        x: -root.h-offset;
+                                        width: max(parent.width, root.content-width);
+                                        text: row.text;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if i == root.current: Rectangle {
+                        border-width: 1px;
+                        border-color: ViewerStyle.current-border;
                     }
                 }
             }
+            }
+            }
+            // Sideways scroll bar, as the diff pane's.
+            Rectangle {
+                height: root.max-offset > 0px ? 8px : 0px;
+                visible: root.max-offset > 0px;
+                background: ViewerStyle.gutter.with-alpha(0.15);
+                Rectangle {
+                    property <length> thumb: max(16px, parent.width * root.text-width / max(1px, root.content-width));
+                    width: thumb;
+                    x: (parent.width - thumb) * root.h-offset / max(1px, root.max-offset);
+                    border-radius: 4px;
+                    background: ViewerStyle.gutter.with-alpha(0.6);
+                }
+                TouchArea {
+                    property <length> grab;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) { self.grab = root.h-offset; }
+                    }
+                    moved => {
+                        let track = max(1px, parent.width - max(16px, parent.width * root.text-width / max(1px, root.content-width)));
+                        root.h-offset = max(0px, min(root.max-offset, self.grab + (self.mouse-x - self.pressed-x) * root.max-offset / track));
+                    }
+                }
             }
             Text { text: root.status-text; wrap: word-wrap; }
         }

@@ -26,6 +26,23 @@ use crate::{DiffPane, DiffRow, RulerMark, Seg, TextSpan};
 const FONT_NAME: &str = r"TortoiseGitMerge\LogFontName";
 const FONT_SIZE: &str = r"TortoiseGitMerge\LogFontSize";
 
+/// TortoiseGitMerge's tab size, which the pane uses.
+pub const TAB_SIZE: &str = r"TortoiseGitMerge\TabSize";
+
+/// The largest tab size a setting may give; a mistyped value above it would
+/// make every tab a page wide.
+pub const MAX_TAB_SIZE: usize = 64;
+
+/// A tab size from settings: the number under `key`, or
+/// `DEFAULT_TAB_SIZE` when missing, not a number, 0 or above
+/// `MAX_TAB_SIZE`.
+pub fn tab_setting(s: &Settings, key: &str) -> usize {
+    s.get(key)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| (1..=MAX_TAB_SIZE).contains(v))
+        .unwrap_or(diff::DEFAULT_TAB_SIZE)
+}
+
 /// The pane font: `TortoiseGitMerge\LogFontName` and `LogFontSize` (in
 /// pixels), defaulting to the bundled Cascadia Code at 13.
 pub fn font_from_settings(s: &Settings) -> (String, f32) {
@@ -55,7 +72,7 @@ pub fn font_setting(
     (name.to_owned(), size)
 }
 
-/// Gives `c`'s pane the font from `s`.
+/// Gives `c`'s pane the font and the tab size from `s`.
 pub fn apply_font<C>(c: &C, s: &Settings)
 where
     C: ComponentHandle,
@@ -65,6 +82,19 @@ where
     let g = c.global::<DiffPane>();
     g.set_font_family(name.into());
     g.set_font_size(size);
+    g.set_tab_size(tab_setting(s, TAB_SIZE) as i32);
+}
+
+/// The tab size `apply_font` gave `c`'s pane.
+pub fn pane_tab_size<C>(c: &C) -> usize
+where
+    C: ComponentHandle,
+    for<'a> DiffPane<'a>: slint::Global<'a, C>,
+{
+    usize::try_from(c.global::<DiffPane>().get_tab_size())
+        .ok()
+        .filter(|v| (1..=MAX_TAB_SIZE).contains(v))
+        .unwrap_or(diff::DEFAULT_TAB_SIZE)
 }
 
 /// Sets up the pane of a built-in diff (Compare Revisions, the Log): its
@@ -79,7 +109,8 @@ where
 }
 
 /// The diff options of the pane toolbar's whitespace and case choices, on
-/// top of `base` (whose whitespace choice applies when it ignores more).
+/// top of `base` (whose whitespace choice applies when it ignores more),
+/// with the pane's tab size.
 pub fn pane_options<C>(c: &C, base: diff::DiffOptions) -> diff::DiffOptions
 where
     C: ComponentHandle,
@@ -103,6 +134,7 @@ where
             base.whitespace
         },
         ignore_case: base.ignore_case || g.get_ignore_case(),
+        tab_size: pane_tab_size(c),
         ..base
     }
 }
@@ -1509,6 +1541,24 @@ mod tests {
     use super::*;
     use koopagit_core::highlight::TokenClass;
 
+    #[test]
+    fn tab_setting_falls_back_to_four() {
+        let mut s = Settings::default();
+        assert_eq!(tab_setting(&s, "K"), 4);
+        for (v, want) in [
+            ("", 4),
+            ("  ", 4),
+            ("wide", 4),
+            ("0", 4),
+            ("65", 4),
+            ("8", 8),
+            ("64", 64),
+        ] {
+            s.set("K", v);
+            assert_eq!(tab_setting(&s, "K"), want, "{v:?}");
+        }
+    }
+
     fn spans(v: &ModelRc<TextSpan>) -> Vec<(String, i32, i32)> {
         v.iter()
             .map(|s| (s.text.to_string(), s.col, s.cls))
@@ -1788,7 +1838,7 @@ mod tests {
             kind,
         };
         Arc::new(FileDiff {
-            long_lines: LongLines::build(&left, &right, &left, &right),
+            long_lines: LongLines::build(&left, &right, &left, &right, 4),
             raw_left: left.clone(),
             raw_right: right.clone(),
             left,
@@ -1807,6 +1857,7 @@ mod tests {
             ],
             blocks: vec![0],
             placeholder: None,
+            tab_size: 4,
         })
     }
 
@@ -1920,7 +1971,7 @@ mod tests {
                 class: TokenClass::Number,
             },
         ]];
-        let line = Some(Line::plain(&lines[0]));
+        let line = Some(Line::plain(&lines[0], 4));
         let w = column_window(0.0, 0.0, 1.0);
         let got = spans(&line_spans(line, Some(&hl[0]), w));
         assert_eq!(

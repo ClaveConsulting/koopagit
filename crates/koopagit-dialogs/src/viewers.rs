@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use koopagit_core::Repo;
-use koopagit_core::blame::{Blame, BlameOptions};
 use koopagit_core::compare::BINARY_HEAD_BYTES;
 use koopagit_core::conflict::{self, Choice, Conflict, ConflictFile, Segment};
 use koopagit_core::diff::{self, DiffOptions, Whitespace};
@@ -22,9 +20,11 @@ use crate::diffpane::{DiffPaneModel, Highlight, HighlightJob};
 use crate::menus::viewers::{self as vmenu, DiffMenuInput, Pane, ViewAction};
 use crate::worker::{Emit, LatestWorker};
 
+pub use crate::blame::run_blame;
+
 use crate::{
-    BlameRow, BlameViewer, ConflictRow, ConflictViewer, DialogResult, DiffPane, DiffViewer,
-    UDiffLine, UDiffViewer, ViewerStyle, spawn_launcher,
+    ConflictRow, ConflictViewer, DialogResult, DiffPane, DiffViewer, UDiffLine, UDiffViewer,
+    ViewerStyle, spawn_launcher,
 };
 
 /// Gives a viewer window the font in `s`: `family_key`/`size_key` (size in
@@ -68,14 +68,16 @@ fn read_file(p: &Path) -> TextFile {
     TextFile::load(&std::fs::read(p).unwrap_or_default())
 }
 
-/// Expands tabs to 4 columns for display.
-fn display(line: &str) -> String {
-    koopagit_core::diff::display_line(line)
+/// Expands tabs to `tab` columns for display.
+fn display(line: &str, tab: usize) -> String {
+    koopagit_core::diff::display_line(line, tab)
 }
 
-/// The diff options chosen in the viewer's toolbar.
+/// The diff options chosen in the viewer's toolbar, with the pane's tab size
+/// (`TortoiseGitMerge\TabSize`).
 fn diff_options(d: &DiffViewer) -> DiffOptions {
     DiffOptions {
+        tab_size: crate::diffpane::pane_tab_size(d),
         whitespace: match d.get_whitespace() {
             1 => Whitespace::IgnoreChanges,
             2 => Whitespace::IgnoreAll,
@@ -159,8 +161,8 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
         let a: Vec<&str> = left.iter().map(String::as_str).collect();
         let b: Vec<&str> = right.iter().map(String::as_str).collect();
         let rows = diff::align(&diff::diff_lines(&a, &b, opts), &a, &b);
-        let dl: Vec<String> = a.iter().map(|l| display(l)).collect();
-        let dr: Vec<String> = b.iter().map(|l| display(l)).collect();
+        let dl: Vec<String> = a.iter().map(|l| display(l, opts.tab_size)).collect();
+        let dr: Vec<String> = b.iter().map(|l| display(l, opts.tab_size)).collect();
         (rows, dl, dr)
     };
     // `diff::raw_line`, in place.
@@ -174,7 +176,8 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
     let raw_right = raw(right);
     FileDiff {
         segments: diff::row_segments(&rows, &dl, &dr),
-        long_lines: LongLines::build(&raw_left, &raw_right, &dl, &dr),
+        long_lines: LongLines::build(&raw_left, &raw_right, &dl, &dr, opts.tab_size),
+        tab_size: opts.tab_size,
         raw_left,
         raw_right,
         left: dl,
@@ -987,8 +990,8 @@ pub fn conflict_rows(segments: &[Segment], choices: &[Choice]) -> Vec<ConflictRo
     for s in segments {
         match s {
             Segment::Common(lines) => rows.extend(lines.iter().map(|l| ConflictRow {
-                ltext: display(&l.text).into(),
-                rtext: display(&l.text).into(),
+                ltext: display(&l.text, diff::DEFAULT_TAB_SIZE).into(),
+                rtext: display(&l.text, diff::DEFAULT_TAB_SIZE).into(),
                 kind: 0,
                 block: -1,
                 resolved: false,
@@ -1032,7 +1035,11 @@ fn block_rows(k: usize, c: &Conflict, choice: Choice) -> Vec<ConflictRow> {
         .into(),
     }];
     for i in 0..c.ours.len().max(c.theirs.len()) {
-        let t = |v: &Vec<Line>| v.get(i).map(|l| display(&l.text)).unwrap_or_default();
+        let t = |v: &Vec<Line>| {
+            v.get(i)
+                .map(|l| display(&l.text, diff::DEFAULT_TAB_SIZE))
+                .unwrap_or_default()
+        };
         rows.push(ConflictRow {
             ltext: t(&c.theirs).into(),
             rtext: t(&c.ours).into(),
@@ -1700,21 +1707,35 @@ pub fn udiff_kind(line: &str) -> i32 {
     }
 }
 
+/// The char count of the longest of `lines`, for a viewer's sideways
+/// scrolling (`max-cols`).
+pub fn max_cols<'a>(lines: impl IntoIterator<Item = &'a str>) -> i32 {
+    lines
+        .into_iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(i32::MAX as usize) as i32
+}
+
 /// Shows a unified diff (TortoiseGitUDiff).
 pub fn run_udiff(title: &str, text: &str) -> DialogResult {
     let dlg = UDiffViewer::new()?;
-    set_style(
+    let settings = Settings::load_default();
+    set_style_from(
         &dlg,
+        &settings,
         "UDiffFontName",
         "UDiffFontSize",
         "Cascadia Code",
         13.0,
     );
+    let tab = crate::diffpane::tab_setting(&settings, "UDiffTabSize");
     dlg.set_dialog_title(format!("{title} - KoopaGitUDiff").into());
     let lines: Vec<UDiffLine> = text
         .lines()
         .map(|l| UDiffLine {
-            text: display(l).into(),
+            text: display(l, tab).into(),
             kind: udiff_kind(l),
         })
         .collect();
@@ -1731,6 +1752,7 @@ pub fn run_udiff(title: &str, text: &str) -> DialogResult {
         }
         .into(),
     );
+    dlg.set_max_cols(max_cols(lines.iter().map(|l| l.text.as_str())));
     dlg.set_lines(ModelRc::new(VecModel::from(lines)));
     {
         let weak = dlg.as_weak();
@@ -1741,231 +1763,6 @@ pub fn run_udiff(title: &str, text: &str) -> DialogResult {
         });
     }
     crate::window::run(&dlg, crate::window::names::UDIFF)?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Blame
-
-pub fn blame_rows(blame: &Blame) -> Vec<BlameRow> {
-    let mut rows = Vec::with_capacity(blame.lines.len());
-    let mut shade = false;
-    let mut prev: Option<&str> = None;
-    for l in &blame.lines {
-        let first = prev != Some(l.commit.as_str());
-        if first && prev.is_some() {
-            shade = !shade;
-        }
-        prev = Some(&l.commit);
-        let c = blame.commits.get(&l.commit);
-        rows.push(BlameRow {
-            line_no: l.final_line.to_string().into(),
-            commit: l.commit.chars().take(8).collect::<String>().into(),
-            author: c.map(|c| c.author.clone()).unwrap_or_default().into(),
-            date: c
-                .map(|c| crate::format::short_datetime(c.author_time, c.author_offset))
-                .unwrap_or_default()
-                .into(),
-            text: display(&l.content).into(),
-            shade,
-            first_of_group: first,
-        });
-    }
-    rows
-}
-
-/// TortoiseGitBlame for a repository-relative path. Double-click opens the log
-/// at the line's commit.
-pub fn run_blame(repo: &Repo, rel: &str, rev: Option<&str>, line: Option<usize>) -> DialogResult {
-    let blame = repo.blame(
-        rel,
-        &BlameOptions {
-            rev: rev.map(str::to_owned),
-            ..Default::default()
-        },
-    )?;
-    let dlg = BlameViewer::new()?;
-    set_style(
-        &dlg,
-        "BlameFontName",
-        "BlameFontSize",
-        "Cascadia Code",
-        13.0,
-    );
-    let abs = repo.workdir().join(rel);
-    dlg.set_dialog_title(
-        format!(
-            "{} - {} - KoopaGitBlame",
-            abs.display(),
-            rev.unwrap_or("Working Tree")
-        )
-        .into(),
-    );
-    dlg.set_rows(ModelRc::new(VecModel::from(blame_rows(&blame))));
-    dlg.set_status_text(format!("{} line(s)", blame.lines.len()).into());
-    let blame = Rc::new(blame);
-    {
-        let weak = dlg.as_weak();
-        let blame = blame.clone();
-        dlg.on_selected(move |i| {
-            let Some(d) = weak.upgrade() else { return };
-            if let Some(l) = blame.lines.get(i as usize)
-                && let Some(c) = blame.commits.get(&l.commit)
-            {
-                d.set_status_text(
-                    format!(
-                        "{}  {} <{}>  {}  {}",
-                        &c.id[..c.id.len().min(8)],
-                        c.author,
-                        c.author_mail,
-                        crate::format::short_datetime(c.author_time, c.author_offset),
-                        c.summary
-                    )
-                    .into(),
-                );
-            }
-        });
-    }
-    {
-        let blame = blame.clone();
-        let abs = abs.clone();
-        dlg.on_activated(move |i| {
-            if let Some(l) = blame.lines.get(i as usize) {
-                if l.commit.bytes().all(|b| b == b'0') {
-                    return; // "Not Committed Yet"
-                }
-                spawn_launcher(
-                    &Invocation::new("log")
-                        .with_paths([abs.clone()])
-                        .with("rev", l.commit.clone()),
-                );
-            }
-        });
-    }
-    // Line menu (spec-menus.md §9.1).
-    let previous = {
-        let blame = blame.clone();
-        let workdir = repo.workdir().to_owned();
-        let rel = rel.to_owned();
-        move |i: i32| -> Vec<koopagit_core::blame::PreviousFile> {
-            let Some(l) = usize::try_from(i).ok().and_then(|i| blame.lines.get(i)) else {
-                return Vec::new();
-            };
-            if l.commit.bytes().all(|b| b == b'0') {
-                return Vec::new();
-            }
-            let file = blame
-                .commits
-                .get(&l.commit)
-                .map(|c| c.filename.clone())
-                .filter(|f| !f.is_empty())
-                .unwrap_or_else(|| rel.clone());
-            Repo::discover(&workdir)
-                .and_then(|r| r.previous_files(&l.commit, &file))
-                .unwrap_or_default()
-        }
-    };
-    {
-        let previous = previous.clone();
-        let cache = Rc::new(crate::menus::MenuCache::default());
-        dlg.on_line_menu(move |i| {
-            let previous = previous.clone();
-            cache.get(i, move || vmenu::blame_line(previous(i).len()))
-        });
-    }
-    {
-        let blame = blame.clone();
-        let workdir = repo.workdir().to_owned();
-        let abs = abs.clone();
-        dlg.on_line_menu_action(move |i, id| {
-            let Some((action, parent)) = vmenu::decode_blame(id) else {
-                return;
-            };
-            let Some(l) = usize::try_from(i).ok().and_then(|i| blame.lines.get(i)) else {
-                return;
-            };
-            let sha = l.commit.clone();
-            let commit = blame.commits.get(&sha);
-            let file = commit
-                .map(|c| workdir.join(&c.filename))
-                .unwrap_or_else(|| abs.clone());
-            let prev = previous(i);
-            let target = prev.get(parent.saturating_sub(1));
-            match action {
-                vmenu::BlameAction::BlamePrevious => {
-                    if let Some(p) = target {
-                        spawn_launcher(
-                            &Invocation::new("blame")
-                                .with_paths([workdir.join(&p.path)])
-                                .with("endrev", p.parent.clone())
-                                .with("line", l.orig_line.to_string()),
-                        );
-                    }
-                }
-                vmenu::BlameAction::CompareWithPrevious => {
-                    if let Some(p) = target {
-                        spawn_launcher(
-                            &Invocation::new("diff")
-                                .with_paths([workdir.join(&p.path)])
-                                .with("startrev", p.parent.clone())
-                                .with("endrev", sha),
-                        );
-                    }
-                }
-                vmenu::BlameAction::ShowLog => spawn_launcher(
-                    &Invocation::new("log")
-                        .with_paths([file])
-                        .with("rev", sha.clone())
-                        .with("endrev", sha),
-                ),
-                vmenu::BlameAction::CopySha => {
-                    let _ = crate::clipboard::copy(&sha);
-                }
-                vmenu::BlameAction::CopyLog => {
-                    // The §2.4 "Full data" format, as the Log copies it.
-                    let entry = koopagit_core::Repo::discover(&workdir)
-                        .ok()
-                        .and_then(|r| r.log_entries(std::slice::from_ref(&sha)).ok())
-                        .and_then(|e| e.into_iter().next());
-                    if let Some(e) = entry {
-                        let commit = crate::logactions::full_copy_commit(&workdir, &e);
-                        let text = crate::log_menu::copy_text(
-                            crate::log_menu::LogAction::CopyFull,
-                            &[commit],
-                            false,
-                        );
-                        let _ = crate::clipboard::copy(&text);
-                    }
-                }
-            }
-        });
-    }
-    {
-        let weak = dlg.as_weak();
-        let blame = blame.clone();
-        dlg.on_copy(move || {
-            let Some(d) = weak.upgrade() else { return };
-            if let Some(l) = usize::try_from(d.get_current())
-                .ok()
-                .and_then(|i| blame.lines.get(i))
-            {
-                let _ = crate::clipboard::copy(l.content.trim_end_matches(['\r', '\n']));
-            }
-        });
-    }
-    {
-        let weak = dlg.as_weak();
-        dlg.on_close_viewer(move || {
-            if let Some(d) = weak.upgrade() {
-                let _ = d.hide();
-            }
-        });
-    }
-    if let Some(l) = line {
-        let row = l.saturating_sub(1).min(blame.lines.len().saturating_sub(1));
-        dlg.set_current(row as i32);
-    }
-    crate::window::run(&dlg, crate::window::names::BLAME)?;
     Ok(())
 }
 
@@ -2432,7 +2229,13 @@ mod tests {
     }
 
     #[test]
-    fn udiff_classes_and_blame_groups() {
+    fn max_cols_is_the_longest_line() {
+        assert_eq!(max_cols([]), 0);
+        assert_eq!(max_cols(["ab", "æøå€x", ""]), 5);
+    }
+
+    #[test]
+    fn udiff_classes() {
         assert_eq!(
             [
                 "diff --git a b",
@@ -2455,21 +2258,6 @@ mod tests {
             ]
             .map(udiff_kind),
             [5, 5, 4, 4, 4, 3, 3, 2, 1, 0, 0, 6, 6, 6, 6, 6, 6]
-        );
-        let sha = |c: char| c.to_string().repeat(40);
-        let out = format!(
-            "{a} 1 1 2\nauthor A\nauthor-time 0\nsummary s\n\tl1\n{a} 2 2\n\tl2\n{b} 3 3 1\nauthor B\nauthor-time 0\nsummary t\n\tl3\n",
-            a = sha('a'),
-            b = sha('b')
-        );
-        let rows = blame_rows(&koopagit_core::blame::parse_porcelain(&out));
-        assert_eq!(
-            rows.iter().map(|r| r.first_of_group).collect::<Vec<_>>(),
-            [true, false, true]
-        );
-        assert_eq!(
-            rows.iter().map(|r| r.shade).collect::<Vec<_>>(),
-            [false, false, true]
         );
     }
 }
