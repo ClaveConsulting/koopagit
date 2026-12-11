@@ -219,6 +219,18 @@ impl Repo {
         Git::new(&self.workdir)
     }
 
+    /// TortoiseGit's project properties of this repository: the local
+    /// config, then `.tgitconfig` (`HEAD:.tgitconfig` when bare), then the rest.
+    pub fn project_config(&self) -> crate::gitconfig::ProjectConfig {
+        use crate::gitconfig::{ProjectConfig, ProjectSource};
+        let source = if self.is_bare() {
+            ProjectSource::HeadBlob
+        } else {
+            ProjectSource::File(self.workdir.join(".tgitconfig"))
+        };
+        ProjectConfig::read(self.git(), source)
+    }
+
     /// The path of `path` relative to the working tree root, with `/` separators,
     /// as git expects in pathspecs. Only the parent folder is resolved, so a
     /// symlink stays itself. Fails with [`Error::PathOutsideWorkTree`] when

@@ -1,6 +1,8 @@
 //! `/command:settings [/page:<id>]` — the TortoiseGit settings dialog (`CSettings`).
 
 use crate::editor;
+#[cfg(windows)]
+mod credentials;
 pub mod pages;
 
 use std::cell::RefCell;
@@ -54,6 +56,16 @@ struct GitPage {
     filled: bool,
 }
 
+/// How the Remote page's notices show: upstream's balloon icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Notice {
+    Info,
+    Warning,
+}
+
+/// The Settings page (index) and level a Bugtraq Regex Tester was opened from.
+type TesterTarget = (usize, ConfigScope);
+
 #[derive(Debug, Clone, Default)]
 struct RemoteEdit {
     list: Vec<String>,
@@ -65,8 +77,34 @@ struct RemoteEdit {
     tags: usize,
     push_default: bool,
     prune: Option<bool>,
-    dirty: bool,
+    /// The fields edited since a remote was selected; save writes only these.
+    changed: HashSet<RemoteField>,
+    /// The name collides with another remote's fetch refspec.
+    collides: bool,
+    /// Show the hint for an empty remote list.
+    hint: bool,
 }
+
+/// Every field "Add New/Save" writes for a new remote.
+const REMOTE_FIELDS: [RemoteField; 7] = [
+    RemoteField::Name,
+    RemoteField::Url,
+    RemoteField::PushUrl,
+    RemoteField::PuttyKey,
+    RemoteField::Tags,
+    RemoteField::PushDefault,
+    RemoteField::Prune,
+];
+
+/// The stored answer to the tag question: 6 Yes, 7 No (`IDYES`, `IDNO`).
+const TAG_OPT_DECISION: &str = "TagOptNoTagsWarning";
+
+const REMOTE_COLLIDES: &str =
+    "This remote name collides with fetch refspec of other remotes\nPlease use another name";
+
+const REMOTE_HINT: &str = "When you type the URL, the remote name will be automatically filled with \"origin\" if the remote name is empty, so you do not have to.";
+
+const DONT_SHOW_AGAIN: &str = "Don't show this message again";
 
 struct State {
     pages: Vec<Page>,
@@ -101,6 +139,9 @@ struct State {
     ssh_dirty: bool,
     /// The Email page's "From": `<user.name> <<user.email>>`, or empty.
     sender: String,
+    /// "Test" was clicked: open the Bugtraq Regex Tester with this value; its
+    /// OK writes back into the page and level Test was clicked on.
+    open_tester: Option<(TesterTarget, String)>,
 }
 
 fn new_hook() -> Hook {
@@ -182,6 +223,7 @@ impl State {
             proxy_dirty: false,
             ssh_dirty: false,
             sender,
+            open_tester: None,
         };
         st.hooks = hooks::parse(&st.settings.string(hooks::SETTINGS_KEY, ""));
         for i in 0..st.pages.len() {
@@ -234,6 +276,38 @@ impl State {
             self.remotes_loaded = true;
             self.reload_remotes(None);
         }
+        // The hint shows each time the page opens on an empty list.
+        self.remote.hint = self.pages[page].special == Special::Remote
+            && self.remote.list.is_empty()
+            && self.remote.name.is_empty();
+    }
+
+    /// The Remote page's notice without buttons: the collision warning, else
+    /// the empty-list hint.
+    fn remote_notice(&self) -> Option<(&'static str, Notice)> {
+        if self.page().special != Special::Remote {
+            return None;
+        }
+        if self.remote.collides {
+            Some((REMOTE_COLLIDES, Notice::Warning))
+        } else if self.remote.hint {
+            Some((REMOTE_HINT, Notice::Info))
+        } else {
+            None
+        }
+    }
+
+    /// Checks the name against the Local config's refspecs.
+    fn check_collision(&mut self) {
+        let name = self.remote.name.trim().to_owned();
+        self.remote.collides = !name.is_empty()
+            && gitconfig::remote_name_collides(self.level(ConfigScope::Local), &name);
+    }
+
+    /// Marks a remote field edited; the hint goes away at the first edit.
+    fn remote_changed(&mut self, field: RemoteField) {
+        self.remote.changed.insert(field);
+        self.remote.hint = false;
     }
 
     /// The map of one level, read on first use.
@@ -243,13 +317,15 @@ impl State {
     }
 
     /// The value of `key` at `scope`, as [`GitConfig::get`] returns it:
-    /// for Effective with `honor_project`, `.tgitconfig` below the rest.
+    /// for Effective with `honor_project`, Local, then `.tgitconfig`, then
+    /// the rest, the order the Commit dialog reads project properties in.
     fn config_value(&mut self, scope: ConfigScope, key: &str, honor: bool) -> Option<String> {
-        let v = self.level(scope).get(key).map(str::to_owned);
-        if v.is_none() && scope == ConfigScope::Effective && honor {
-            return self.level(ConfigScope::Project).get(key).map(str::to_owned);
+        if scope == ConfigScope::Effective && honor && self.in_repo {
+            return [ConfigScope::Local, ConfigScope::Project, scope]
+                .into_iter()
+                .find_map(|s| self.level(s).get(key).map(str::to_owned));
         }
-        v
+        self.level(scope).get(key).map(str::to_owned)
     }
 
     /// Forgets every level after a write; the next read loads it again.
@@ -296,6 +372,7 @@ impl State {
         // Effective on a page that honors `.tgitconfig` reads it again too.
         self.config.remove(&scope);
         if scope == ConfigScope::Effective && self.git.get(&page).is_some_and(|g| g.honor_project) {
+            self.config.remove(&ConfigScope::Local);
             self.config.remove(&ConfigScope::Project);
         }
         self.load_git(page);
@@ -391,7 +468,12 @@ impl State {
                 .filter(|k| self.settings.get(k).is_some())
                 .count(),
             ClearTarget::TempFiles => tempfiles::clear_count(&tools::temp_dir()),
-            ClearTarget::LogCache | ClearTarget::Authentication => 0,
+            #[cfg(windows)]
+            ClearTarget::Authentication => credentials::count(),
+            // Upstream's button is always disabled: KoopaGit has no log cache.
+            ClearTarget::LogCache => 0,
+            #[cfg(not(windows))]
+            ClearTarget::Authentication => 0,
         }
     }
 
@@ -435,7 +517,11 @@ impl State {
                 tempfiles::clear(&tools::temp_dir());
                 return Ok(());
             }
-            ClearTarget::LogCache | ClearTarget::Authentication => return Ok(()),
+            #[cfg(windows)]
+            ClearTarget::Authentication => return credentials::clear(),
+            ClearTarget::LogCache => return Ok(()),
+            #[cfg(not(windows))]
+            ClearTarget::Authentication => return Ok(()),
         };
         self.settings.save_where(pick).map_err(|e| e.to_string())
     }
@@ -485,6 +571,26 @@ impl State {
             }
             _ => {}
         }
+        self.fill_store(&mut row, opt, git, read_only, cache_default);
+        if let Kind::Button(a) = &opt.kind {
+            self.button_enabled(&mut row, *a, git, read_only);
+        }
+        if opt.unavailable {
+            row.enabled = false;
+            row.label = format!("{}{}", opt.label, pages::UNAVAILABLE).into();
+        }
+        row
+    }
+
+    /// The row's value from where the option is stored.
+    fn fill_store(
+        &self,
+        row: &mut OptRow,
+        opt: &Opt,
+        git: Option<&GitPage>,
+        read_only: bool,
+        cache_default: bool,
+    ) {
         match &opt.store {
             Store::None => {}
             Store::Sender => {
@@ -505,7 +611,7 @@ impl State {
                         ((c >> 16) & 0xFF) as u8,
                     );
                 } else {
-                    fill_value(&mut row, &opt.kind, Some(&v), false);
+                    fill_value(row, &opt.kind, Some(&v), false);
                 }
                 if pages::PROXY_ENABLED != *key && key.contains("http-proxy-") {
                     row.enabled &= self.settings.bool(pages::PROXY_ENABLED, false);
@@ -532,7 +638,7 @@ impl State {
                 }
             }
             Store::Git(key) => {
-                let Some(g) = git else { return row };
+                let Some(g) = git else { return };
                 let v = g.values.get(key).cloned().flatten();
                 row.enabled &= !read_only;
                 row.inherit_visible = opt.inherit;
@@ -546,7 +652,7 @@ impl State {
                     }
                     _ => v.clone(),
                 };
-                fill_value(&mut row, &opt.kind, shown.as_deref(), true);
+                fill_value(row, &opt.kind, shown.as_deref(), true);
                 if matches!(opt.kind, Kind::TriState)
                     && v.is_none()
                     && g.scope == ConfigScope::Effective
@@ -579,15 +685,41 @@ impl State {
                 }
             }
         }
-        if let Kind::Button(a) = &opt.kind {
-            if matches!(a, Action::RemoteRemove | Action::RemoteRename) {
+    }
+
+    /// Buttons that are enabled only in some states.
+    fn button_enabled(&self, row: &mut OptRow, a: Action, git: Option<&GitPage>, read_only: bool) {
+        match a {
+            Action::RemoteRemove | Action::RemoteRename => {
                 row.enabled &= self.remote.selected.is_some();
             }
-            if matches!(a, Action::HookRemove | Action::HookCopy) {
+            Action::HookRemove | Action::HookCopy => {
                 row.enabled &= self.hook_selected.is_some();
             }
+            // Test: not on a read-only level, and not while logregex inherits.
+            Action::BugtraqTest => {
+                row.enabled &= !read_only
+                    && git.is_some_and(|g| {
+                        g.values
+                            .get("bugtraq.logregex")
+                            .cloned()
+                            .flatten()
+                            .is_some()
+                    });
+            }
+            // Upstream enables Show and Clear only while the log file exists.
+            Action::ShowActionLog | Action::ClearActionLog => {
+                row.enabled &= koopagit_core::actionlog::path().exists();
+            }
+            // KoopaGit does not raise its rights (docs/divergences.md).
+            Action::EditSystemConfig => {
+                row.enabled &= self
+                    .cfg
+                    .file_of(ConfigScope::System)
+                    .is_some_and(|p| can_write(&p));
+            }
+            _ => {}
         }
-        row
     }
 
     // ----- edits -----
@@ -619,6 +751,7 @@ impl State {
             }
             Store::Remote(field) => {
                 let r = &mut self.remote;
+                let mut name_changed = field == RemoteField::Name;
                 match field {
                     RemoteField::Name => r.name = text.to_owned(),
                     RemoteField::Url => {
@@ -626,13 +759,18 @@ impl State {
                         // Typing a URL with no remotes and no name pre-fills "origin".
                         if r.name.is_empty() && r.list.is_empty() {
                             r.name = "origin".to_owned();
+                            name_changed = true;
                         }
                     }
                     RemoteField::PushUrl => r.push_url = text.to_owned(),
                     RemoteField::PuttyKey => r.putty_key = text.to_owned(),
                     _ => {}
                 }
-                r.dirty = true;
+                self.remote_changed(field);
+                if name_changed {
+                    self.remote_changed(RemoteField::Name);
+                    self.check_collision();
+                }
             }
             _ => {}
         }
@@ -681,7 +819,7 @@ impl State {
             }
             Store::Remote(RemoteField::PushDefault) => {
                 self.remote.push_default = checked;
-                self.remote.dirty = true;
+                self.remote_changed(RemoteField::PushDefault);
             }
             _ => {}
         }
@@ -700,7 +838,7 @@ impl State {
             Store::Git(key) => self.set_git(key, value.map(|b| b.to_string())),
             Store::Remote(RemoteField::Prune) => {
                 self.remote.prune = value;
-                self.remote.dirty = true;
+                self.remote_changed(RemoteField::Prune);
             }
             _ => {}
         }
@@ -731,7 +869,7 @@ impl State {
             }
             Store::Remote(RemoteField::Tags) => {
                 self.remote.tags = index;
-                self.remote.dirty = true;
+                self.remote_changed(RemoteField::Tags);
             }
             Store::Hook(HookField::Type) => {
                 if let Some(t) = HookType::ALL.get(index) {
@@ -853,6 +991,26 @@ impl State {
         );
     }
 
+    /// The `bugtraq.logregex` field of the current page.
+    fn logregex(&self) -> String {
+        self.git_page()
+            .and_then(|g| g.values.get("bugtraq.logregex").cloned().flatten())
+            .unwrap_or_default()
+    }
+
+    /// The tester's OK: the expressions go back into the field it was opened
+    /// from, marked changed. Once that page shows another level, the field is
+    /// gone and OK writes nothing.
+    fn set_logregex(&mut self, (page, scope): TesterTarget, part: &str, id: &str) {
+        if let Some(g) = self.git.get_mut(&page)
+            && g.scope == scope
+        {
+            g.values
+                .insert("bugtraq.logregex", Some(join_logregex(part, id)));
+            g.dirty.insert("bugtraq.logregex");
+        }
+    }
+
     fn set_git(&mut self, key: &'static str, value: Option<String>) {
         if let Some(g) = self.git.get_mut(&self.current) {
             g.values.insert(key, value);
@@ -901,21 +1059,49 @@ impl State {
         );
     }
 
+    /// The value an Advanced entry has now: the stored one, or the default.
+    fn advanced_value(&self, e: &pages::AdvEntry) -> u32 {
+        self.settings.dword(e.name, e.default)
+    }
+
+    /// Upstream's Advanced values, each stored or at its default.
     fn advanced(&self) -> Vec<KvRow> {
-        self.settings
-            .keys()
-            .map(|k| KvRow {
-                key: k.into(),
-                value: self.settings.get(k).unwrap_or_default().into(),
+        pages::ADVANCED
+            .iter()
+            .map(|e| KvRow {
+                key: if e.read {
+                    e.name.into()
+                } else {
+                    format!("{}{}", e.name, pages::UNAVAILABLE).into()
+                },
+                value: e.show(self.advanced_value(e)).into(),
+                enabled: e.read,
             })
             .collect()
     }
 
-    fn edit_advanced(&mut self, i: usize, value: &str) {
-        let key = self.settings.keys().nth(i).map(str::to_owned);
-        if let Some(k) = key {
-            self.settings.set(&k, value);
-            self.reg_dirty = true;
+    /// An edit of Advanced entry `i`: an empty text removes the value, a
+    /// valid one is stored when it differs from the current value.
+    fn edit_advanced(&mut self, i: usize, text: &str) -> Result<(), String> {
+        let Some(e) = pages::ADVANCED.get(i) else {
+            return Ok(());
+        };
+        match e.parse(text.trim()) {
+            Err(()) => Err(format!("Invalid value for {}.", e.name)),
+            Ok(None) => {
+                if self.settings.get(e.name).is_some() {
+                    self.settings.remove(e.name);
+                    self.reg_dirty = true;
+                }
+                Ok(())
+            }
+            Ok(Some(v)) => {
+                if v != self.advanced_value(e) {
+                    self.settings.set(e.name, v);
+                    self.reg_dirty = true;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -950,7 +1136,7 @@ impl State {
                 tags: gitconfig::tagopt_index(get(format!("remote.{n}.tagopt")).as_deref()),
                 push_default: get("remote.pushdefault".to_owned()).as_deref() == Some(n.as_str()),
                 prune: gitconfig::tristate(get(format!("remote.{n}.prune")).as_deref()),
-                dirty: false,
+                ..Default::default()
             },
             None => RemoteEdit {
                 list: std::mem::take(&mut self.remote.list),
@@ -958,6 +1144,7 @@ impl State {
             },
         };
         self.remote = r;
+        self.check_collision();
     }
 
     /// "Add New/Save" (`CSettingGitRemote::Save`). Returns an error message, or
@@ -982,8 +1169,17 @@ impl State {
             return Ok(());
         }
         let added = !exists;
+        // A new remote writes every field; a selected one only the edited ones.
+        if added || self.remote.selected.is_none() {
+            self.remote.changed.extend(REMOTE_FIELDS);
+        }
         if added && !self.remote.list.is_empty() && self.remote.tags != 1 {
-            match self.tag_answer {
+            let stored = match self.settings.dword(TAG_OPT_DECISION, 0) {
+                6 => Some(true),
+                7 => Some(false),
+                _ => None,
+            };
+            match self.tag_answer.or(stored) {
                 None => {
                     self.pending = Pending::TagOpt;
                     return Ok(());
@@ -1004,8 +1200,21 @@ impl State {
         Ok(())
     }
 
+    /// The answer to the tag question. With "Don't show this message again"
+    /// ticked, it is stored at once, as upstream's `CMessageBox::ShowCheck`.
+    fn answer_tag(&mut self, yes: bool, remember: bool) -> Result<(), String> {
+        if remember {
+            self.settings.set(TAG_OPT_DECISION, if yes { 6 } else { 7 });
+            self.settings
+                .save_where(|k| k == TAG_OPT_DECISION)
+                .map_err(|e| e.to_string())?;
+        }
+        self.tag_answer = Some(yes);
+        self.save_remote()
+    }
+
     /// The git writes of "Add New/Save": `git remote add` for a new remote,
-    /// then the remote's keys at the Local level.
+    /// then the edited fields' keys at the Local level.
     fn write_remote(&self, name: &str, url: &str, added: bool) -> Result<(), String> {
         if added {
             self.cfg
@@ -1023,30 +1232,42 @@ impl State {
                     )
                 })
         };
-        set(format!("remote.{name}.url"), Some(url))?;
-        set(
-            format!("remote.{name}.pushurl"),
-            (!r.push_url.trim().is_empty()).then(|| r.push_url.trim()),
-        )?;
-        if cfg!(windows) {
+        let changed = |f: RemoteField| r.changed.contains(&f);
+        // `git remote add` wrote the URL.
+        if changed(RemoteField::Url) && !added {
+            set(format!("remote.{name}.url"), Some(url))?;
+        }
+        if changed(RemoteField::PushUrl) {
+            set(
+                format!("remote.{name}.pushurl"),
+                (!r.push_url.trim().is_empty()).then(|| r.push_url.trim()),
+            )?;
+        }
+        if cfg!(windows) && changed(RemoteField::PuttyKey) {
             set(
                 format!("remote.{name}.puttykeyfile"),
                 (!r.putty_key.trim().is_empty()).then(|| r.putty_key.trim()),
             )?;
         }
-        set(
-            format!("remote.{name}.tagopt"),
-            gitconfig::tagopt_value(r.tags),
-        )?;
-        let prune = r.prune.map(|b| b.to_string());
-        set(format!("remote.{name}.prune"), prune.as_deref())?;
-        let current_default = self
-            .cfg
-            .get(ConfigScope::Local, "remote.pushdefault", false);
-        if r.push_default {
-            set("remote.pushdefault".to_owned(), Some(name))?;
-        } else if current_default.as_deref() == Some(name) {
-            set("remote.pushdefault".to_owned(), None)?;
+        if changed(RemoteField::Tags) {
+            set(
+                format!("remote.{name}.tagopt"),
+                gitconfig::tagopt_value(r.tags),
+            )?;
+        }
+        if changed(RemoteField::Prune) {
+            let prune = r.prune.map(|b| b.to_string());
+            set(format!("remote.{name}.prune"), prune.as_deref())?;
+        }
+        if changed(RemoteField::PushDefault) {
+            let current_default = self
+                .cfg
+                .get(ConfigScope::Local, "remote.pushdefault", false);
+            if r.push_default {
+                set("remote.pushdefault".to_owned(), Some(name))?;
+            } else if current_default.as_deref() == Some(name) {
+                set("remote.pushdefault".to_owned(), None)?;
+            }
         }
         Ok(())
     }
@@ -1085,7 +1306,9 @@ impl State {
     // ----- apply -----
 
     fn dirty(&self) -> bool {
-        self.reg_dirty || self.remote.dirty || self.git.values().any(|g| !g.dirty.is_empty())
+        self.reg_dirty
+            || !self.remote.changed.is_empty()
+            || self.git.values().any(|g| !g.dirty.is_empty())
     }
 
     /// Writes all pending changes. Sets [`Pending::SaveTo`] instead when a git
@@ -1127,9 +1350,9 @@ impl State {
             }
             self.git.get_mut(&p).expect("page").dirty.clear();
         }
-        if self.remote.dirty && self.remote.selected.is_some() {
+        // A saved remote is selected again, which clears its changed fields.
+        if !self.remote.changed.is_empty() && self.remote.selected.is_some() {
             self.save_remote()?;
-            self.remote.dirty = false;
         }
         Ok(())
     }
@@ -1159,7 +1382,9 @@ impl State {
             Action::EditProjectConfig => open(self.cfg.project_file()),
             Action::EditGlobalConfig => open(self.cfg.file_of(ConfigScope::Global)),
             Action::EditXdgConfig => open(gitconfig::xdg_config_file()),
-            Action::ViewSystemConfig => open(self.cfg.file_of(ConfigScope::System)),
+            Action::EditSystemConfig | Action::ViewSystemConfig => {
+                open(self.cfg.file_of(ConfigScope::System))
+            }
             Action::ViewEffectiveConfig => {
                 let text = self.cfg.effective_listing().map_err(|e| e.to_string())?;
                 let (path, mut file) =
@@ -1168,6 +1393,17 @@ impl State {
                 std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| e.to_string())?;
                 drop(file);
                 open(Some(path))
+            }
+            Action::ShowEnvironment => {
+                let path = write_environment(&self.cfg.environment())
+                    .map_err(|e| format!("Could not get environment variables:\n{e}"))?;
+                open(Some(path))
+            }
+            Action::BugtraqTest => {
+                if let Some(g) = self.git_page() {
+                    self.open_tester = Some(((self.current, g.scope), self.logregex()));
+                }
+                Ok(())
             }
             Action::RemoteSave => self.save_remote(),
             Action::RemoteRename => self.rename_remote(),
@@ -1181,9 +1417,9 @@ impl State {
                 }
                 Ok(())
             }
-            Action::ShowActionLog => open(Some(action_log())),
+            Action::ShowActionLog => open(Some(koopagit_core::actionlog::path())),
             Action::ClearActionLog => {
-                let _ = std::fs::remove_file(action_log());
+                let _ = std::fs::remove_file(koopagit_core::actionlog::path());
                 Ok(())
             }
             Action::RestoreDefaults => {
@@ -1193,6 +1429,7 @@ impl State {
                     .iter()
                     .filter_map(|o| match (&o.kind, &o.store) {
                         (Kind::Color, Store::Reg(k, _)) => Some(*k),
+                        (_, Store::Reg(k, _)) if o.restorable => Some(*k),
                         _ => None,
                     })
                     .collect();
@@ -1260,12 +1497,96 @@ impl State {
     }
 }
 
-/// KoopaGit does not write an action log yet; the path mirrors upstream's
-/// `%LOCALAPPDATA%\TortoiseGit\logfile.txt` next to the settings file.
-fn action_log() -> PathBuf {
-    Settings::default_path()
-        .and_then(|p| p.parent().map(|d| d.join("logfile.txt")))
-        .unwrap_or_else(|| tools::temp_dir().join("logfile.txt"))
+/// The current user can open `path` for writing ("Edit systemwide gitconfig").
+fn can_write(path: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+/// Upstream's sample message of the Bugtraq Regex Tester (`IDS_SAMPLEBUGTRAQTESTMSG`).
+const BUGTRAQ_SAMPLE: &str = "Sample log message to test the bugtraq: regex strings.\n\nTesting mentions of issues inside a text: Mention single issue #55. Mention issues #77, #78, and #79. Mention more issues #123, #124 and #125 and some more separate ones: Issue #45, issue #46 and issue #47.\n\n\nUpdate issue #101\nFixes issue #202\nFixed issue #123\nResolves issue #88.\nCloses issue #99.\n";
+
+/// The tester's two fields from a `bugtraq.logregex` value: the message part
+/// expression and the Bug-ID expression. One line is the Bug-ID expression.
+fn split_logregex(v: &str) -> (String, String) {
+    let lines: Vec<&str> = v.lines().filter(|l| !l.trim().is_empty()).collect();
+    match lines.as_slice() {
+        [] => (String::new(), String::new()),
+        [id] => (String::new(), (*id).to_owned()),
+        [part, id, ..] => ((*part).to_owned(), (*id).to_owned()),
+    }
+}
+
+/// The value the tester's OK stores: the message part first, then the
+/// Bug-ID expression, without an empty first line.
+fn join_logregex(part: &str, id: &str) -> String {
+    if part.trim().is_empty() {
+        id.to_owned()
+    } else {
+        format!("{part}\n{id}")
+    }
+}
+
+/// The tester's "Found Bug-IDs:" line.
+fn found_ids(part: &str, id: &str, sample: &str) -> String {
+    match koopagit_core::bugtraq::BugTraq::find_ids(&join_logregex(part, id), sample) {
+        Ok(ids) => ids.join(", "),
+        Err(e) => e,
+    }
+}
+
+/// Opens the Bugtraq Regex Tester for `value`; OK hands the two expressions
+/// to `on_ok`.
+fn open_tester(
+    value: &str,
+    on_ok: impl Fn(String, String) + 'static,
+) -> Result<crate::BugtraqRegexTester, String> {
+    let w = crate::BugtraqRegexTester::new().map_err(|e| e.to_string())?;
+    let (part, id) = split_logregex(value);
+    w.set_sample(BUGTRAQ_SAMPLE.into());
+    w.set_found(found_ids(&part, &id, BUGTRAQ_SAMPLE).into());
+    w.set_message_part(part.into());
+    w.set_bug_id(id.into());
+    let weak = w.as_weak();
+    w.on_changed(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_found(found_ids(&w.get_message_part(), &w.get_bug_id(), &w.get_sample()).into());
+        }
+    });
+    let weak = w.as_weak();
+    w.on_ok(move || {
+        if let Some(w) = weak.upgrade() {
+            on_ok(w.get_message_part().into(), w.get_bug_id().into());
+            let _ = w.hide();
+        }
+    });
+    let weak = w.as_weak();
+    w.on_cancel(move || {
+        if let Some(w) = weak.upgrade() {
+            let _ = w.hide();
+        }
+    });
+    crate::window::show(&w, "BugtraqRegexTesterDlg").map_err(|e| e.to_string())?;
+    Ok(w)
+}
+
+/// Writes `NAME=value` lines, in the given order, to a read-only temp file
+/// `environment.txt` (`SetMainPage.cpp`, `OnBnClickedButtonShowEnv`).
+fn write_environment(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> std::io::Result<PathBuf> {
+    let (path, mut file) = tempfiles::new_file("environment", ".txt")?;
+    let mut text = String::new();
+    for (k, v) in env {
+        text.push_str(&format!(
+            "{}={}\n",
+            k.to_string_lossy(),
+            v.to_string_lossy()
+        ));
+    }
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    let mut perm = file.metadata()?.permissions();
+    perm.set_readonly(true);
+    drop(file);
+    std::fs::set_permissions(&path, perm)?;
+    Ok(path)
 }
 
 fn kind_code(k: &Kind) -> i32 {
@@ -1491,12 +1812,30 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
                     false,
                 ),
             };
-            // Errors are shown by `report` and kept until the next action.
+            d.set_notice_check_text(
+                if st.pending == Pending::TagOpt {
+                    DONT_SHOW_AGAIN
+                } else {
+                    ""
+                }
+                .into(),
+            );
+            // A question first, then an error (shown by `report` and kept
+            // until the next action), then the Remote page's notices.
             if !(text.is_empty() && d.get_notice_error()) {
+                let mut warning = false;
+                let text = if text.is_empty() {
+                    let notice = st.remote_notice();
+                    warning = notice.is_some_and(|(_, k)| k == Notice::Warning);
+                    notice.map(|(t, _)| t).unwrap_or_default().to_owned()
+                } else {
+                    text
+                };
                 d.set_notice_text(text.into());
                 let b: Vec<SharedString> = buttons.iter().map(|s| (*s).into()).collect();
                 d.set_notice_buttons(ModelRc::new(VecModel::from(b)));
                 d.set_notice_error(error);
+                d.set_notice_warning(warning);
             }
         })
     };
@@ -1505,6 +1844,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         Rc::new(move |r: Result<(), String>| {
             let Some(d) = weak.upgrade() else { return };
             d.set_notice_error(false);
+            d.set_notice_warning(false);
             d.set_notice_text(SharedString::new());
             if let Err(e) = r {
                 d.set_notice_text(e.into());
@@ -1591,6 +1931,35 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         },
         false
     );
+    // The tester is opened outside the state borrow; it stays open beside the dialog.
+    let tester: Rc<RefCell<Option<crate::BugtraqRegexTester>>> = Rc::default();
+    let _tester_timer = {
+        let (state, refresh, report, tester) = (
+            state.clone(),
+            refresh.clone(),
+            report.clone(),
+            tester.clone(),
+        );
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(100),
+            move || {
+                let Some((target, value)) = state.borrow_mut().open_tester.take() else {
+                    return;
+                };
+                let (st, refresh) = (state.clone(), refresh.clone());
+                match open_tester(&value, move |part, id| {
+                    st.borrow_mut().set_logregex(target, &part, &id);
+                    refresh(true);
+                }) {
+                    Ok(w) => *tester.borrow_mut() = Some(w),
+                    Err(e) => report(Err(e)),
+                }
+            },
+        );
+        timer
+    };
     on!(
         on_checklist_toggled,
         |st, i: i32, c: bool| {
@@ -1655,17 +2024,20 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
     );
     on!(
         on_advanced_edited,
-        |st, i: i32, v: SharedString| {
-            st.edit_advanced(i as usize, v.as_str());
-            Ok(())
-        },
+        |st, i: i32, v: SharedString| { st.edit_advanced(i as usize, v.as_str()) },
         false
     );
     {
         let state = state.clone();
         let refresh = refresh.clone();
         let report = report.clone();
+        let weak = dlg.as_weak();
         dlg.on_notice_clicked(move |i| {
+            let remember = weak.upgrade().is_some_and(|d| {
+                let checked = d.get_notice_checked();
+                d.set_notice_checked(false);
+                checked
+            });
             let pending = std::mem::replace(&mut state.borrow_mut().pending, Pending::None);
             let r = {
                 let st = &mut *state.borrow_mut();
@@ -1674,10 +2046,7 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
                         st.save_to_confirmed = true;
                         st.apply()
                     }
-                    (Pending::TagOpt, a) => {
-                        st.tag_answer = Some(a == 0);
-                        st.save_remote()
-                    }
+                    (Pending::TagOpt, a) => st.answer_tag(a == 0, remember),
                     (Pending::Overwrite, 0) => {
                         st.overwrite_confirmed = true;
                         st.save_remote()
@@ -1786,7 +2155,7 @@ mod tests {
         let mut st = state(&dir, false);
         assert_eq!(st.page().id, "main");
         goto(&mut st, "dialog2");
-        let i = row_index(&st, "Disable sounds");
+        let i = row_index(&st, "Sort tag list in reversed order");
         assert!(!st.rows()[i].checked);
         st.edit_checked(i, true);
         let i = row_index(&st, "Autoclose Git.exe dialog:");
@@ -1808,7 +2177,7 @@ mod tests {
         assert!(st.dirty());
         st.apply().unwrap();
         let s = Settings::load(&dir.path().join("settings.ini")).unwrap();
-        assert!(s.bool("NoSounds", false));
+        assert!(s.bool("SortTagsReversed", false));
         assert_eq!(s.dword("AutoCloseGitProgress", 0), 2);
         assert_eq!(s.dword("CacheType", 1), 0);
         assert_eq!(s.string("Diff", ""), "meld %base %mine");
@@ -2017,6 +2386,224 @@ mod tests {
     }
 
     #[test]
+    fn remote_save_writes_only_changed_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        st.cfg
+            .run_git(&gitconfig::remote_add("origin", "/srv/a"))
+            .unwrap();
+        goto(&mut st, "gitremote");
+        st.select_remote(Some(0));
+        // Another writer changes the remote behind the dialog's back.
+        st.cfg
+            .set(ConfigScope::Local, "remote.origin.url", "/srv/b")
+            .unwrap();
+        st.cfg
+            .set(ConfigScope::Local, "remote.origin.prune", "true")
+            .unwrap();
+        st.edit_text(row_index(&st, "Push URL:"), "/srv/push");
+        assert_eq!(st.remote.changed, HashSet::from([RemoteField::PushUrl]));
+        st.save_remote().unwrap();
+        let get = |k| st.cfg.get(ConfigScope::Local, k, false);
+        assert_eq!(get("remote.origin.pushurl").as_deref(), Some("/srv/push"));
+        assert_eq!(get("remote.origin.url").as_deref(), Some("/srv/b"));
+        assert_eq!(get("remote.origin.prune").as_deref(), Some("true"));
+        assert!(st.remote.changed.is_empty(), "selecting clears the set");
+    }
+
+    #[test]
+    fn remote_page_hint_and_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "gitremote");
+        assert_eq!(st.remote_notice(), Some((REMOTE_HINT, Notice::Info)));
+        let name = row_index(&st, "Remote:");
+        st.edit_text(name, "o");
+        assert_eq!(st.remote_notice(), None, "the first edit hides the hint");
+
+        st.cfg
+            .run_git(&gitconfig::remote_add("origin", "/srv/a"))
+            .unwrap();
+        st.cfg
+            .run_git(&[
+                "config".to_owned(),
+                "--add".to_owned(),
+                "remote.origin.fetch".to_owned(),
+                "+refs/heads/x:refs/remotes/taken".to_owned(),
+            ])
+            .unwrap();
+        st.reload_remotes(None);
+        goto(&mut st, "gitconfig");
+        goto(&mut st, "gitremote");
+        assert_eq!(st.remote_notice(), None, "no hint with remotes");
+        st.edit_text(name, "taken");
+        assert_eq!(st.remote_notice(), Some((REMOTE_COLLIDES, Notice::Warning)));
+        st.edit_text(name, "taken2");
+        assert_eq!(st.remote_notice(), None);
+        st.select_remote(Some(0));
+        assert_eq!(st.remote_notice(), None, "its own fetch does not collide");
+    }
+
+    #[test]
+    fn stored_tag_answer_skips_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        st.cfg
+            .run_git(&gitconfig::remote_add("origin", "/srv/a"))
+            .unwrap();
+        goto(&mut st, "gitremote");
+        st.remote.name = "fork".into();
+        st.remote.url = "/x".into();
+        st.settings.set(TAG_OPT_DECISION, 6);
+        st.save_remote().unwrap();
+        assert_eq!(st.pending, Pending::Fetch("fork".into()));
+        assert_eq!(
+            st.cfg
+                .get(ConfigScope::Local, "remote.fork.tagopt", false)
+                .as_deref(),
+            Some("--no-tags")
+        );
+
+        // "Don't show this message again" stores the answer at once.
+        st.settings.remove(TAG_OPT_DECISION);
+        st.select_remote(None);
+        st.remote.name = "third".into();
+        st.remote.url = "/y".into();
+        st.save_remote().unwrap();
+        assert_eq!(st.pending, Pending::TagOpt);
+        st.pending = Pending::None;
+        st.answer_tag(false, true).unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.dword(TAG_OPT_DECISION, 0), 7);
+        assert_eq!(
+            st.cfg.get(ConfigScope::Local, "remote.third.tagopt", false),
+            None
+        );
+    }
+
+    #[test]
+    fn advanced_lists_upstreams_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, false);
+        goto(&mut st, "advanced");
+        let rows = st.advanced();
+        assert_eq!(rows.len(), 52);
+        let at = |name: &str| pages::ADVANCED.iter().position(|e| e.name == name).unwrap();
+        let row = |st: &State, name: &str| st.advanced()[at(name)].clone();
+        // Never stored: the default shows.
+        let r = row(&st, "NamedRemoteFetchAll");
+        assert_eq!(
+            (r.key.as_str(), r.value.as_str()),
+            ("NamedRemoteFetchAll", "true")
+        );
+        assert!(r.enabled);
+        assert_eq!(row(&st, "NumDiffWarning").value.as_str(), "10");
+        let off = row(&st, "CacheSave");
+        assert!(!off.enabled);
+        assert_eq!(off.key.as_str(), "CacheSave (not available in KoopaGit)");
+        assert!(!row(&st, "VersionCheck").enabled);
+
+        // A value equal to the current one is not stored.
+        st.edit_advanced(at("FetchVerbose"), "true").unwrap();
+        assert_eq!(st.settings.get("FetchVerbose"), None);
+        assert!(!st.dirty());
+        st.edit_advanced(at("FetchVerbose"), "false").unwrap();
+        assert_eq!(st.settings.get("FetchVerbose"), Some("0"));
+        st.edit_advanced(at("FetchVerbose"), "true").unwrap();
+        assert_eq!(st.settings.get("FetchVerbose"), Some("1"));
+        st.edit_advanced(at("NumDiffWarning"), "25").unwrap();
+        assert_eq!(
+            st.edit_advanced(at("NumDiffWarning"), "abc"),
+            Err("Invalid value for NumDiffWarning.".to_owned())
+        );
+        assert_eq!(
+            st.edit_advanced(at("FetchVerbose"), "yes"),
+            Err("Invalid value for FetchVerbose.".to_owned())
+        );
+        assert_eq!(row(&st, "NumDiffWarning").value.as_str(), "25");
+        st.apply().unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.dword("NumDiffWarning", 10), 25);
+        assert!(file.bool("FetchVerbose", false));
+
+        // An empty text removes the value, so the default applies.
+        st.edit_advanced(at("NumDiffWarning"), "").unwrap();
+        st.apply().unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.get("NumDiffWarning"), None);
+        assert_eq!(row(&st, "NumDiffWarning").value.as_str(), "10");
+    }
+
+    #[test]
+    fn environment_file_is_sorted_and_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(&dir, false);
+        let env = st.cfg.environment();
+        assert!(env.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1")
+        );
+        let path = write_environment(&env).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("GIT_TERMINAL_PROMPT=0\n"));
+        assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+        let mut p = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(&path, p).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn logregex_test_button_and_fields() {
+        assert_eq!(split_logregex("a\nb"), ("a".into(), "b".into()));
+        assert_eq!(split_logregex("b"), (String::new(), "b".into()));
+        assert_eq!(join_logregex("", "b"), "b");
+        assert_eq!(join_logregex("a", "b"), "a\nb");
+        assert_eq!(found_ids("", "#(\\d+)", "x #1 #22"), "1, 22");
+        assert!(!found_ids("", "(", "x").is_empty());
+        assert_eq!(
+            found_ids("[Ii]ssues? #\\d+", "(\\d+)", BUGTRAQ_SAMPLE),
+            "55, 77, 123, 45, 46, 47, 101, 202, 123, 88, 99"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "bugtraqconfig");
+        let test = row_index(&st, "Test");
+        assert!(!st.rows()[test].enabled, "Effective is read-only");
+        let page = st.current;
+        st.set_scope(page, ConfigScope::Local);
+        assert!(!st.rows()[test].enabled, "logregex inherits");
+        let re = row_index(&st, "bugtraq.logregex");
+        st.edit_inherit(re, false);
+        assert!(st.rows()[test].enabled);
+        st.button(Action::BugtraqTest).unwrap();
+        let (target, value) = st.open_tester.take().unwrap();
+        assert_eq!((target, value.as_str()), ((page, ConfigScope::Local), ""));
+        // OK lands on the page and level Test was clicked on, not on the one shown.
+        goto(&mut st, "gitconfig");
+        st.set_logregex(target, "part", "#(\\d+)");
+        assert!(
+            st.git_page()
+                .is_none_or(|g| !g.dirty.contains("bugtraq.logregex"))
+        );
+        st.show_page(page);
+        st.apply().unwrap();
+        assert_eq!(
+            st.cfg
+                .get(ConfigScope::Local, "bugtraq.logregex", false)
+                .as_deref(),
+            Some("part\n#(\\d+)")
+        );
+        // The level changed since Test: OK no longer has a field to write into.
+        st.set_scope(page, ConfigScope::Global);
+        st.set_logregex(target, "other", "x");
+        assert!(!st.git[&page].dirty.contains("bugtraq.logregex"));
+    }
+
+    #[test]
     fn saved_data_counts_and_clear() {
         let dir = tempfile::tempdir().unwrap();
         let mut st = state(&dir, false);
@@ -2035,6 +2622,129 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_rows_are_disabled_and_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, true);
+        goto(&mut st, "dialog2");
+        for label in [
+            "Disable sounds",
+            "Use auto-completion of file paths and keywords",
+            "Timeout in seconds to stop the auto-completion parsing",
+            "Hide unchanged refs in Ref Compare List",
+        ] {
+            let row = &st.rows()[row_index(&st, label)];
+            assert!(!row.enabled, "{label}");
+            assert_eq!(
+                row.label.as_str(),
+                format!("{label} (not available in KoopaGit)")
+            );
+        }
+        let sync = &st.rows()[row_index(&st, "Randomize Sync Dialog startup position")];
+        assert!(sync.enabled);
+        assert_eq!(
+            sync.label.as_str(),
+            "Randomize Sync Dialog startup position"
+        );
+        goto(&mut st, "main");
+        let row = &st.rows()[row_index(&st, "Automatically check for newer versions every week")];
+        assert!(!row.enabled);
+        goto(&mut st, "dialog3");
+        let page = st.current;
+        st.set_scope(page, ConfigScope::Local);
+        for label in ["Language:", "Overlay Icon:"] {
+            assert!(!st.rows()[row_index(&st, label)].enabled, "{label}");
+        }
+        assert!(
+            st.rows()[row_index(&st, "Overlay Icon:")]
+                .label
+                .ends_with(" (not available in KoopaGit)")
+        );
+        goto(&mut st, "save");
+        let auth = &st.rows()[row_index(&st, "Authentication data")];
+        assert_eq!(
+            auth.label.ends_with(" (not available in KoopaGit)"),
+            !cfg!(windows)
+        );
+        let log_cache = &st.rows()[row_index(&st, "Log messages (Show log dialog)")];
+        assert!(!log_cache.enabled);
+        assert_eq!(log_cache.text.as_str(), "0");
+    }
+
+    #[test]
+    fn restore_default_resets_the_marked_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir, false);
+        goto(&mut st, "color1");
+        let local = row_index(&st, "Use local branch color for current branch");
+        st.edit_checked(local, true);
+        st.edit_checked(row_index(&st, "Dark theme"), true);
+        st.edit_text(row_index(&st, "added files"), "#123456");
+        st.button(Action::RestoreDefaults).unwrap();
+        assert_eq!(
+            st.settings
+                .get(r"TortoiseProc\Graph\RevGraphUseLocalForCur"),
+            None
+        );
+        assert_eq!(st.settings.get(r"Colors\Added"), None);
+        assert!(st.settings.bool("DarkTheme", false), "Dark theme stays");
+        assert!(!st.rows()[local].checked);
+
+        goto(&mut st, "color3");
+        let width = row_index(&st, "Line width");
+        let node = row_index(&st, "Node size");
+        st.edit_text(width, "5");
+        st.edit_text(node, "3");
+        st.button(Action::RestoreDefaults).unwrap();
+        assert_eq!(st.rows()[width].text.as_str(), "2");
+        assert_eq!(st.rows()[node].text.as_str(), "10");
+        st.apply().unwrap();
+        let file = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        assert_eq!(file.get(r"TortoiseProc\Graph\LogLineWidth"), None);
+        assert!(file.bool("DarkTheme", false));
+    }
+
+    #[test]
+    fn edit_system_config_needs_a_writable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // `git config --system` ignores GIT_CONFIG_NOSYSTEM, so point it at a
+        // missing file: CI machines (Windows) can have a writable one.
+        let _ = state(&dir, false);
+        let cfg = GitConfig::new(None)
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+            .with_env("GIT_CONFIG_SYSTEM", dir.path().join("missing"));
+        let settings = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        let st = State::new(None, settings, cfg, None);
+        let row = |st: &State| {
+            let i = st.pages.iter().position(|p| p.id == "gitconfig").unwrap();
+            let edit = st.pages[i]
+                .options
+                .iter()
+                .position(|o| o.kind == Kind::Button(Action::EditSystemConfig))
+                .unwrap();
+            let view = st.pages[i]
+                .options
+                .iter()
+                .position(|o| o.kind == Kind::Button(Action::ViewSystemConfig))
+                .unwrap();
+            assert_eq!(edit + 1, view, "Edit comes before View");
+            assert_eq!(st.pages[i].options[edit].label, "Edit systemwide gitconfig");
+            st.row(&st.pages[i].options[edit], None, false, true)
+                .enabled
+        };
+        assert!(!row(&st), "no system config file");
+
+        let system = dir.path().join("system");
+        std::fs::write(&system, "[core]\n\tx = 1\n").unwrap();
+        let cfg = GitConfig::new(None)
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+            .with_env("GIT_CONFIG_SYSTEM", &system);
+        let settings = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        let st = State::new(None, settings, cfg, None);
+        assert!(row(&st));
+        assert!(!can_write(&dir.path().join("missing")));
+    }
+
+    #[test]
     fn clear_does_not_save_other_edits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.ini");
@@ -2042,14 +2752,18 @@ mod tests {
         st.settings.push_history(r"History\PushURLS", "url", "a", 5);
         st.settings.save().unwrap();
         goto(&mut st, "dialog2");
-        let i = row_index(&st, "Disable sounds");
+        let i = row_index(&st, "Sort tag list in reversed order");
         st.edit_checked(i, true);
         st.clear(ClearTarget::UrlHistory).unwrap();
         let file = Settings::load(&path).unwrap();
         assert!(file.history(r"History\PushURLS", "url").is_empty());
-        assert_eq!(file.get("NoSounds"), None);
+        assert_eq!(file.get("SortTagsReversed"), None);
         assert!(st.dirty());
         st.apply().unwrap();
-        assert!(Settings::load(&path).unwrap().bool("NoSounds", false));
+        assert!(
+            Settings::load(&path)
+                .unwrap()
+                .bool("SortTagsReversed", false)
+        );
     }
 }

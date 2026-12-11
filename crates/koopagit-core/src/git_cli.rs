@@ -171,26 +171,45 @@ impl Git {
         let args = compat_args(args, || version_of(&self.exe));
         let mut cmd = Command::new(&self.exe);
         cmd.current_dir(&self.workdir)
-            // Never let git block on an interactive prompt or open an editor/pager.
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_EDITOR", "true")
-            .env("GIT_PAGER", "cat")
-            .env("LC_ALL", "C")
-            // KoopaGit's dialogs stay open for a long time. Git's opportunistic index refresh
-            // (a lock it takes only to be helpful) must not collide with the user's own commands.
-            .env("GIT_OPTIONAL_LOCKS", "0")
+            .envs(self.child_env())
             .stdin(Stdio::null())
             .args(args);
+        Ok(cmd)
+    }
+
+    /// The variables [`Git::command`] sets on every git child.
+    fn child_env(&self) -> Vec<(&'static str, OsString)> {
+        let mut v: Vec<(&'static str, OsString)> = vec![
+            // Never let git block on an interactive prompt or open an editor/pager.
+            ("GIT_TERMINAL_PROMPT", "0".into()),
+            ("GIT_EDITOR", "true".into()),
+            ("GIT_PAGER", "cat".into()),
+            ("LC_ALL", "C".into()),
+            // KoopaGit's dialogs stay open for a long time. Git's opportunistic index refresh
+            // (a lock it takes only to be helpful) must not collide with the user's own commands.
+            ("GIT_OPTIONAL_LOCKS", "0".into()),
+        ];
         // Git and ssh ask the askpass program before they would try the terminal
         // (CGit::CheckMsysGitDir). `force` makes ssh use it without DISPLAY or with a
         // terminal; DISPLAY is left alone (docs/divergences.md).
         if let Some(askpass) = &self.askpass {
-            cmd.env("GIT_ASKPASS", askpass)
-                .env("SSH_ASKPASS", askpass)
-                .env("GIT_ASK_YESNO", askpass)
-                .env("SSH_ASKPASS_REQUIRE", "force");
+            for key in ["GIT_ASKPASS", "SSH_ASKPASS", "GIT_ASK_YESNO"] {
+                v.push((key, askpass.clone().into_os_string()));
+            }
+            v.push(("SSH_ASKPASS_REQUIRE", "force".into()));
         }
-        Ok(cmd)
+        v
+    }
+
+    /// The environment a git child of this [`Git`] gets: the process
+    /// environment with the variables [`Git::command`] sets laid over it
+    /// ("Show Environment Variables").
+    pub fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut env: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        for (k, v) in self.child_env() {
+            env.insert(k.into(), v);
+        }
+        env.into_iter().collect()
     }
 
     /// Runs `git <args>`, capturing output, without treating a non-zero exit as an error.
@@ -772,6 +791,18 @@ mod tests {
         assert_eq!(git.run(["config", "e.f"]).unwrap().trim(), "3");
         assert!(!git.output(["config", "g.h"]).unwrap().success());
         git.run_all(Vec::<Vec<String>>::new()).unwrap();
+    }
+
+    #[test]
+    fn environment_holds_every_command_variable() {
+        let git = Git::new(".").with_askpass(Some("/x/askpass".into()));
+        let cmd = git.command(["status"]).unwrap();
+        let env = git.environment();
+        for (k, v) in cmd.get_envs() {
+            let found = env.iter().find(|(ek, _)| ek == k).map(|(_, ev)| ev);
+            assert_eq!(found.map(OsString::as_os_str), v, "{k:?}");
+        }
+        assert!(cmd.get_envs().count() >= 9);
     }
 
     #[test]

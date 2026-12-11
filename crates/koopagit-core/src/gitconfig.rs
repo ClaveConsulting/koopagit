@@ -40,6 +40,8 @@ impl ConfigScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigMap {
     values: HashMap<String, String>,
+    /// Every entry in output order, repeated keys included.
+    entries: Vec<(String, String)>,
 }
 
 impl ConfigMap {
@@ -47,7 +49,7 @@ impl ConfigMap {
     /// ends at the first newline, and a key without one has an empty value.
     /// A repeated key keeps its last value, as `git config --get` returns.
     pub fn parse(output: &str) -> Self {
-        let values = output
+        let entries: Vec<(String, String)> = output
             .split('\0')
             .filter(|e| !e.is_empty())
             .map(|e| match e.split_once('\n') {
@@ -55,7 +57,8 @@ impl ConfigMap {
                 None => (e.to_owned(), String::new()),
             })
             .collect();
-        ConfigMap { values }
+        let values = entries.iter().cloned().collect();
+        ConfigMap { values, entries }
     }
 
     /// The value of `key`, matched as git matches it: section and variable
@@ -75,6 +78,103 @@ impl ConfigMap {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
+    }
+
+    /// Every entry as `(key, value)`, in output order and with every value of
+    /// a repeated key, keys as `git config --list` prints them.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+}
+
+/// Where the Project level of [`ProjectConfig`] comes from.
+#[derive(Debug, Clone)]
+pub enum ProjectSource {
+    /// `.tgitconfig` in the work tree.
+    File(PathBuf),
+    /// `HEAD:.tgitconfig` of a bare repository.
+    HeadBlob,
+}
+
+/// TortoiseGit's project properties (`ProjectProperties::ReadProps`): one
+/// lookup over the repository's own config, then `.tgitconfig`, then the
+/// merged rest (global, XDG, system).
+#[derive(Debug)]
+pub struct ProjectConfig {
+    git: Git,
+    envs: Vec<(OsString, OsString)>,
+    source: ProjectSource,
+    local: ConfigMap,
+    /// Read only when a key is missing from the local config.
+    project: std::cell::OnceCell<ConfigMap>,
+    effective: ConfigMap,
+}
+
+impl ProjectConfig {
+    /// Reads the Local and Effective maps of the repository `git` runs in.
+    pub fn read(git: Git, source: ProjectSource) -> Self {
+        Self::read_with_env(git, Vec::new(), source)
+    }
+
+    /// [`ProjectConfig::read`] with extra environment for every git call.
+    pub fn read_with_env(git: Git, envs: Vec<(OsString, OsString)>, source: ProjectSource) -> Self {
+        let mut pc = ProjectConfig {
+            git,
+            envs,
+            source,
+            local: ConfigMap::default(),
+            project: std::cell::OnceCell::new(),
+            effective: ConfigMap::default(),
+        };
+        pc.local = pc.list(&["config", "--local", "--list", "-z"]);
+        pc.effective = pc.list(&["config", "--list", "-z"]);
+        pc
+    }
+
+    /// One `git config ... --list -z`; empty when git fails.
+    fn list(&self, args: &[&str]) -> ConfigMap {
+        let Ok(mut cmd) = self.git.command(args.iter().copied()) else {
+            return ConfigMap::default();
+        };
+        cmd.envs(self.envs.iter().map(|(k, v)| (k, v)));
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                ConfigMap::parse(&crate::git_cli::decode(out.stdout))
+            }
+            _ => ConfigMap::default(),
+        }
+    }
+
+    /// The Project map, read on first use. Empty when there is no project file.
+    pub fn project(&self) -> &ConfigMap {
+        self.project.get_or_init(|| match &self.source {
+            ProjectSource::File(f) if f.exists() => {
+                let f = crate::git_cli::path_arg(f);
+                self.list(&["config", "--file", &f, "--list", "-z"])
+            }
+            ProjectSource::File(_) => ConfigMap::default(),
+            ProjectSource::HeadBlob => {
+                self.list(&["config", "--blob", "HEAD:.tgitconfig", "--list", "-z"])
+            }
+        })
+    }
+
+    /// The first value of `key` found in Local, Project, Effective.
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.local
+            .get(key)
+            .or_else(|| self.project().get(key))
+            .or_else(|| self.effective.get(key))
+            .map(str::to_owned)
+    }
+
+    /// Like [`ProjectConfig::get`], but an empty value at a level counts as
+    /// missing there, and the result is trimmed.
+    pub fn non_empty(&self, key: &str) -> Option<String> {
+        self.local
+            .non_empty(key)
+            .or_else(|| self.project().non_empty(key))
+            .or_else(|| self.effective.non_empty(key))
     }
 }
 
@@ -179,18 +279,20 @@ impl GitConfig {
     }
 
     /// The value of `key` at `scope`, or `None` when it is not set there.
-    /// For Effective, `.tgitconfig` is consulted below the local config when
-    /// `honor_project` is set (Dialogs 3 / Issue Tracker pages).
+    /// For Effective with `honor_project` (Dialogs 3 / Issue Tracker pages)
+    /// the order is [`ProjectConfig`]'s: Local, then `.tgitconfig`, then the rest.
     pub fn get(&self, scope: ConfigScope, key: &str, honor_project: bool) -> Option<String> {
+        if scope == ConfigScope::Effective && honor_project && self.has_repo() {
+            return self
+                .get(ConfigScope::Local, key, false)
+                .or_else(|| self.get(ConfigScope::Project, key, false))
+                .or_else(|| self.get(ConfigScope::Effective, key, false));
+        }
         let mut args = vec!["config".to_owned()];
         args.extend(self.scope_args(scope).ok()?);
         args.extend(["--get".to_owned(), key.to_owned()]);
         match self.output(&args) {
             Ok(out) if out.success() => Some(out.stdout.trim_end_matches('\n').to_owned()),
-            _ if scope == ConfigScope::Effective && honor_project => {
-                // Local and global win over the project file; only fall back to it.
-                self.get(ConfigScope::Project, key, false)
-            }
             _ => None,
         }
     }
@@ -301,6 +403,26 @@ impl GitConfig {
         }
     }
 
+    /// The environment every git child of this config gets ("Show
+    /// Environment Variables"), sorted by name.
+    pub fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut env: std::collections::BTreeMap<OsString, OsString> =
+            self.git.environment().into_iter().collect();
+        env.extend(self.envs.iter().cloned());
+        env.into_iter().collect()
+    }
+
+    /// The project properties of the work tree, read with this config's
+    /// environment. `None` without a repository.
+    pub fn project_config(&self) -> Option<ProjectConfig> {
+        let file = self.project_file()?;
+        Some(ProjectConfig::read_with_env(
+            self.git.clone(),
+            self.envs.clone(),
+            ProjectSource::File(file),
+        ))
+    }
+
     /// `git config --show-origin -l` ("View effective config").
     pub fn effective_listing(&self) -> Result<String> {
         self.run(&["config".into(), "--show-origin".into(), "-l".into()])
@@ -391,6 +513,30 @@ pub fn remote_add(name: &str, url: &str) -> Vec<String> {
         name.into(),
         url.replace('\\', "/"),
     ]
+}
+
+/// The Remote page's check (`CSettingGitRemote::IsRemoteCollideWithRefspec`):
+/// another remote's `fetch`, or an svn-remote's `fetch`, `branches` or `tags`,
+/// in the Local config maps into `refs/remotes/<name>`.
+pub fn remote_name_collides(local: &ConfigMap, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let own = format!("remote.{name}.fetch");
+    let target = format!(":refs/remotes/{name}");
+    local.iter().any(|(key, value)| {
+        let refspec_key = (key.starts_with("remote.") && key.ends_with(".fetch"))
+            || (key.starts_with("svn-remote.")
+                && [".fetch", ".branches", ".tags"]
+                    .iter()
+                    .any(|s| key.ends_with(s)));
+        refspec_key
+            && key != own
+            && value.match_indices(&target).any(|(i, m)| {
+                let rest = &value[i + m.len()..];
+                rest.is_empty() || rest.starts_with('/')
+            })
+    })
 }
 
 /// `git remote rm -- <name>`.
@@ -514,6 +660,41 @@ mod tests {
     }
 
     #[test]
+    fn config_map_iter_keeps_every_entry() {
+        let m = ConfigMap::parse("a.b\n1\0a.b\n2\0c.d\n3\0");
+        let all: Vec<_> = m.iter().collect();
+        assert_eq!(all, [("a.b", "1"), ("a.b", "2"), ("c.d", "3")]);
+    }
+
+    #[test]
+    fn remote_name_collision_rule() {
+        let m = ConfigMap::parse(concat!(
+            "remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0",
+            "remote.up.fetch\n+refs/heads/a:refs/remotes/upx\0",
+            "remote.up.fetch\n+refs/heads/*:refs/remotes/fork/*\0",
+            "svn-remote.svn.branches\nbranches/*:refs/remotes/svnb/*\0",
+            "svn-remote.svn.tags\ntags/*:refs/remotes/svnt\0",
+            "remote.origin.url\nx:refs/remotes/byurl\0",
+        ));
+        // Another remote's fetch, from the second value of a repeated key.
+        assert!(remote_name_collides(&m, "fork"));
+        // Only origin's own fetch maps into refs/remotes/origin.
+        assert!(!remote_name_collides(&m, "origin"));
+        // svn-remote branches and tags; the name must end or be followed by `/`.
+        assert!(remote_name_collides(&m, "svnb"));
+        assert!(remote_name_collides(&m, "svnt"));
+        assert!(remote_name_collides(&m, "upx"));
+        assert!(!remote_name_collides(&m, "up"));
+        assert!(!remote_name_collides(&m, "svn"));
+        // Only refspec keys count.
+        assert!(!remote_name_collides(&m, "byurl"));
+        assert!(!remote_name_collides(&m, ""));
+        // The remote's own fetch is skipped.
+        let own = ConfigMap::parse("remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0");
+        assert!(!remote_name_collides(&own, "origin"));
+    }
+
+    #[test]
     fn config_map_lookup_follows_git_case_rules() {
         let m = ConfigMap::parse("core.sshcommand\nssh\0remote.MyFork.url\nu\0");
         assert_eq!(m.get("core.sshCommand"), Some("ssh"));
@@ -523,13 +704,14 @@ mod tests {
     }
 
     /// The Settings dialog's rule: a level's map, and for Effective with
-    /// `honor_project` the project map below it.
+    /// `honor_project` Local, then the project map, then Effective.
     fn batched(cfg: &GitConfig, scope: ConfigScope, key: &str, honor: bool) -> Option<String> {
-        let v = cfg.list(scope).get(key).map(str::to_owned);
-        if v.is_none() && scope == ConfigScope::Effective && honor {
-            return cfg.list(ConfigScope::Project).get(key).map(str::to_owned);
+        if scope == ConfigScope::Effective && honor {
+            return [ConfigScope::Local, ConfigScope::Project, scope]
+                .into_iter()
+                .find_map(|s| cfg.list(s).get(key).map(str::to_owned));
         }
-        v
+        cfg.list(scope).get(key).map(str::to_owned)
     }
 
     #[test]
@@ -585,6 +767,72 @@ mod tests {
             }
         }
         assert_eq!(cfg.list(ConfigScope::Effective).get("sec.twice"), Some("2"));
+    }
+
+    #[test]
+    fn project_config_order_local_project_global() {
+        let (_dir, cfg) = isolated();
+        for (scope, v) in [
+            (ConfigScope::Local, "L"),
+            (ConfigScope::Project, "P"),
+            (ConfigScope::Global, "G"),
+        ] {
+            cfg.set(scope, "a.all", v).unwrap();
+        }
+        cfg.set(ConfigScope::Project, "a.pg", "P").unwrap();
+        cfg.set(ConfigScope::Global, "a.pg", "G").unwrap();
+        cfg.set(ConfigScope::Global, "a.g", "G").unwrap();
+        cfg.set(ConfigScope::Local, "a.empty", "").unwrap();
+        cfg.set(ConfigScope::Project, "a.empty", " P ").unwrap();
+        let pc = cfg.project_config().unwrap();
+        assert_eq!(pc.get("a.all").as_deref(), Some("L"));
+        assert_eq!(pc.get("a.pg").as_deref(), Some("P"));
+        assert_eq!(pc.get("a.g").as_deref(), Some("G"));
+        assert_eq!(pc.get("a.none"), None);
+        assert_eq!(pc.get("a.empty").as_deref(), Some(""));
+        assert_eq!(pc.non_empty("a.empty").as_deref(), Some("P"));
+        for key in ["a.all", "a.pg", "a.g", "a.none", "a.empty"] {
+            assert_eq!(
+                cfg.get(ConfigScope::Effective, key, true),
+                pc.get(key),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_config_of_a_bare_repository_reads_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let git = Git::new(&src);
+        git.run(["init", "-q"]).unwrap();
+        let bare = dir.path().join("bare.git");
+        let global = dir.path().join("global.gitconfig");
+        std::fs::write(&global, "").unwrap();
+        let envs: Vec<(OsString, OsString)> = vec![
+            ("GIT_CONFIG_GLOBAL".into(), global.clone().into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ];
+        let read =
+            || ProjectConfig::read_with_env(Git::new(&bare), envs.clone(), ProjectSource::HeadBlob);
+        git.run(["clone", "-q", "--bare", ".", "../bare.git"])
+            .unwrap();
+        assert_eq!(read().project(), &ConfigMap::default());
+        std::fs::write(src.join(".tgitconfig"), "[tgit]\n\tlogminsize = 9\n").unwrap();
+        git.run(["add", ".tgitconfig"]).unwrap();
+        git.run([
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "-qm",
+            "p",
+        ])
+        .unwrap();
+        git.run(["push", "-q", "../bare.git", "HEAD"]).unwrap();
+        assert_eq!(read().get("tgit.logminsize").as_deref(), Some("9"));
     }
 
     #[test]

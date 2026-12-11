@@ -554,9 +554,9 @@ fn start_inner(
     let dlg = ProgressDialog::new()?;
     crate::window::apply_theme(&dlg);
     dlg.set_dialog_title(job.title.clone().into());
-    let output = Arc::new(Mutex::new(OutputBuffer::new(output_limit(
-        &Settings::load_default(),
-    ))));
+    let settings = Settings::load_default();
+    let output = Arc::new(Mutex::new(OutputBuffer::new(output_limit(&settings))));
+    let log_cap = koopagit_core::actionlog::max_lines(&settings);
     let runner = Runner::new();
     let success = Arc::new(Mutex::new(false));
     if let Some(cb) = on_done.clone() {
@@ -667,6 +667,13 @@ fn start_inner(
         }
         *thread_success.lock().unwrap() = ok;
         let text = thread_output.lock().unwrap().text();
+        // The action log gets the output window's lines (`CProgressDlg::WriteLog`).
+        // A failed write is ignored, as upstream ignores it.
+        let _ = koopagit_core::actionlog::append(
+            job.git.workdir(),
+            &log_lines(&text, thread_runner.is_aborted()),
+            log_cap,
+        );
         let actions = offered_with(&job.post_actions, ok, &text, &facts);
         let notice = job
             .end
@@ -735,6 +742,16 @@ fn start_inner(
         output,
         post_clicked,
     })
+}
+
+/// The action log block of a job: the output window's lines, then
+/// `User canceled` when the user aborted.
+fn log_lines(text: &str, aborted: bool) -> Vec<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if aborted {
+        lines.push("User canceled".to_owned());
+    }
+    lines
 }
 
 /// Shows an end notice unless its "Do not show again" setting is on; checking
@@ -945,6 +962,16 @@ fn batch_line(failed: usize, total: usize, started: std::time::Instant) -> Strin
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn action_log_lines_mark_a_cancel() {
+        assert_eq!(log_lines("git fetch\nok\n", false), ["git fetch", "ok"]);
+        assert_eq!(
+            log_lines("git fetch\n", true),
+            ["git fetch", "User canceled"]
+        );
+    }
+
     use super::*;
 
     fn two(_: &Git, files: &[String]) -> Result<Vec<Vec<String>>, String> {

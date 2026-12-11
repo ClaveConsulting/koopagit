@@ -37,7 +37,7 @@ pub enum HookField {
     Hide,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RemoteField {
     Name,
     Url,
@@ -56,7 +56,13 @@ pub enum Action {
     ViewEffectiveConfig,
     EditGlobalConfig,
     EditXdgConfig,
+    /// "Edit systemwide gitconfig": enabled only when the file is writable.
+    EditSystemConfig,
     ViewSystemConfig,
+    /// "Show Environment Variables" (General).
+    ShowEnvironment,
+    /// "Test" beside `bugtraq.logregex`: the Bugtraq Regex Tester.
+    BugtraqTest,
     RemoteSave,
     RemoteRemove,
     RemoteRename,
@@ -174,7 +180,15 @@ pub struct Opt {
     pub inherit: bool,
     /// Only enabled while the repository is available.
     pub needs_repo: bool,
+    /// KoopaGit does not read it: shown disabled, with [`UNAVAILABLE`] after
+    /// the label (docs/divergences.md).
+    pub unavailable: bool,
+    /// "Restore Default" of the page removes it too.
+    pub restorable: bool,
 }
+
+/// The label suffix of an option KoopaGit does not read.
+pub const UNAVAILABLE: &str = " (not available in KoopaGit)";
 
 impl Opt {
     fn new(label: &str, kind: Kind, store: Store) -> Self {
@@ -184,6 +198,8 @@ impl Opt {
             store,
             inherit: false,
             needs_repo: false,
+            unavailable: false,
+            restorable: false,
         }
     }
 
@@ -194,6 +210,16 @@ impl Opt {
 
     fn needs_repo(mut self) -> Self {
         self.needs_repo = true;
+        self
+    }
+
+    fn unavailable(mut self) -> Self {
+        self.unavailable = true;
+        self
+    }
+
+    fn restorable(mut self) -> Self {
+        self.restorable = true;
         self
     }
 }
@@ -273,7 +299,7 @@ pub enum Special {
     Checklist(bool),
     /// Remote list on the left of the options.
     Remote,
-    /// Editable list of every stored value.
+    /// Upstream's fixed list of hidden values ([`ADVANCED`]).
     Advanced,
     /// Not implemented in KoopaGit.
     Stub,
@@ -438,14 +464,21 @@ pub fn pages(env: &Env) -> Vec<Page> {
         0,
         Special::None,
         None,
-        overlays(),
+        overlays(env),
     );
     add("overlays", "Icon Set", 1, Special::Stub, None, vec![]);
     add("proxy", "Network", 0, Special::None, None, network());
     add("smtp", "Email", 1, Special::None, None, email());
     add("diff", "Diff Viewer", 0, Special::None, None, diff_viewer());
     add("merge", "Merge Tool", 1, Special::None, None, merge_tool());
-    add("save", "Saved Data", 0, Special::None, None, saved_data());
+    add(
+        "save",
+        "Saved Data",
+        0,
+        Special::None,
+        None,
+        saved_data(env),
+    );
     add("blame", "KoopaGitBlame", 0, Special::None, None, blame());
     add("udiff", "KoopaGitUDiff", 0, Special::None, None, udiff());
     add(
@@ -493,7 +526,8 @@ fn general(env: &Env) -> Vec<Opt> {
             "Automatically check for newer versions every week",
             "VersionCheck",
             true,
-        ),
+        )
+        .unavailable(),
         button("Re-run First Start Wizard", Action::FirstStartWizard),
         group(if env.is_windows {
             "Git for Windows"
@@ -504,6 +538,7 @@ fn general(env: &Env) -> Vec<Opt> {
         button("Browse...", Action::BrowseFolder("MSysGit")),
         text("Extra PATH:", "MSysGitExtra", ""),
         note(&format!("Version: {}", env.git_version)),
+        button("Show Environment Variables", Action::ShowEnvironment),
     ]
 }
 
@@ -616,14 +651,15 @@ fn dialogs2() -> Vec<Opt> {
             "Hide unchanged refs in Ref Compare List",
             "RefCompareHideUnchanged",
             false,
-        ),
+        )
+        .unavailable(),
         check(
             "Show git.exe execution timings and timestamp",
             "ShowGitexeTimings",
             true,
         ),
         check("Sort tag list in reversed order", "SortTagsReversed", false),
-        check("Disable sounds", "NoSounds", false),
+        check("Disable sounds", "NoSounds", false).unavailable(),
         check(
             "Include FETCH_HEAD in branch selection boxes",
             "BranchesIncludeFetchHead",
@@ -635,12 +671,14 @@ fn dialogs2() -> Vec<Opt> {
             "Use auto-completion of file paths and keywords",
             "Autocompletion",
             true,
-        ),
+        )
+        .unavailable(),
         number(
             "Timeout in seconds to stop the auto-completion parsing",
             "AutocompleteParseTimeout",
             "5",
-        ),
+        )
+        .unavailable(),
         number(
             "Max. items to keep in the log message history",
             "MaxHistoryItems",
@@ -672,7 +710,8 @@ fn dialogs3() -> Vec<Opt> {
             "tgit.projectlanguage",
             &["", "(auto)", "(disable)", "English (United States)"],
             &["", "0", "-1", "1033"],
-        ),
+        )
+        .unavailable(),
         Opt::new(
             "Minimum number of chars for a commit message: Limit:",
             Kind::Number,
@@ -684,7 +723,8 @@ fn dialogs3() -> Vec<Opt> {
             Kind::Number,
             Store::Git("tgit.logwidthmarker"),
         )
-        .inherit(),
+        .inherit()
+        .unavailable(),
         git_combo(
             "Warn on missing Signed-Off-By on commit",
             "tgit.warnnosignedoffby",
@@ -692,7 +732,7 @@ fn dialogs3() -> Vec<Opt> {
             &["", "true", "false"],
         ),
         group("Dialogs"),
-        git_text("Overlay Icon:", "tgit.icon"),
+        git_text("Overlay Icon:", "tgit.icon").unavailable(),
     ]
 }
 
@@ -726,6 +766,10 @@ fn git(env: &Env) -> Vec<Opt> {
     if env.xdg_config_exists {
         v.push(button("Edit global XDG git/config", Action::EditXdgConfig));
     }
+    v.push(button(
+        "Edit systemwide gitconfig",
+        Action::EditSystemConfig,
+    ));
     v.push(button(
         "View systemwide gitconfig",
         Action::ViewSystemConfig,
@@ -768,8 +812,8 @@ fn remote(env: &Env) -> Vec<Opt> {
     v
 }
 
-fn overlays() -> Vec<Opt> {
-    vec![
+fn overlays(env: &Env) -> Vec<Opt> {
+    let mut v = vec![
         group("Icon Overlays"),
         check(
             "Unversioned files mark parent folder as modified",
@@ -781,11 +825,16 @@ fn overlays() -> Vec<Opt> {
             "TGitCacheRecurseSubmodules",
             false,
         ),
-        check(
+    ];
+    // Windows only: Explorer can run elevated (docs/divergences.md).
+    if env.is_windows {
+        v.push(check(
             "Disable status cache for elevated processes",
             "ShowOverlaysOnlyNonElevated",
             false,
-        ),
+        ));
+    }
+    v.extend(vec![
         group("Status cache"),
         Opt::new(
             "",
@@ -805,7 +854,8 @@ fn overlays() -> Vec<Opt> {
         group("Enabled Overlay Handlers"),
         check("Ignored", "ShowIgnoredOverlay", true),
         check("Unversioned", "ShowUnversionedOverlay", true),
-    ]
+    ]);
+    v
 }
 
 fn diff_viewer() -> Vec<Opt> {
@@ -852,7 +902,7 @@ fn merge_tool() -> Vec<Opt> {
     v
 }
 
-fn saved_data() -> Vec<Opt> {
+fn saved_data(env: &Env) -> Vec<Opt> {
     let mut v: Vec<Opt> = [
         ClearTarget::UrlHistory,
         ClearTarget::LogMessages,
@@ -863,7 +913,15 @@ fn saved_data() -> Vec<Opt> {
         ClearTarget::StoredDecisions,
     ]
     .into_iter()
-    .map(|t| Opt::new(t.label(), Kind::Clear(t), Store::None))
+    .map(|t| {
+        let o = Opt::new(t.label(), Kind::Clear(t), Store::None);
+        // Only Windows can list the stored git credentials (docs/divergences.md).
+        if t == ClearTarget::Authentication && !env.is_windows {
+            o.unavailable()
+        } else {
+            o
+        }
+    })
     .collect();
     v.push(group("Action log"));
     v.push(number(
@@ -901,7 +959,8 @@ fn colors1() -> Vec<Opt> {
             "Use local branch color for current branch",
             r"TortoiseProc\Graph\RevGraphUseLocalForCur",
             false,
-        ),
+        )
+        .restorable(),
         check("Dark theme", "DarkTheme", false),
         button("Restore Default", Action::RestoreDefaults),
     ]
@@ -932,8 +991,8 @@ fn colors3() -> Vec<Opt> {
         color("LINE6", r"Colors\BranchLine6", "32896"),
         color("LINE7", r"Colors\BranchLine7", "8421376"),
         color("LINE8", r"Colors\BranchLine8", "8388736"),
-        number("Line width", r"TortoiseProc\Graph\LogLineWidth", "2"),
-        number("Node size", r"TortoiseProc\Graph\LogNodeSize", "10"),
+        number("Line width", r"TortoiseProc\Graph\LogLineWidth", "2").restorable(),
+        number("Node size", r"TortoiseProc\Graph\LogNodeSize", "10").restorable(),
         button("Restore Default", Action::RestoreDefaults),
     ]
 }
@@ -1023,12 +1082,18 @@ fn bugtraq_config() -> Vec<Opt> {
     vec![
         group("BugTraq"),
         git_text("bugtraq.url", "bugtraq.url"),
-        yes_no("bugtraq.warningifnoissue", "bugtraq.warningifnoissue"),
+        yes_no("bugtraq.warningifnoissue", "bugtraq.warnifnoissue"),
         git_text("bugtraq.message", "bugtraq.message"),
         yes_no("bugtraq.append", "bugtraq.append"),
         git_text("bugtraq.label", "bugtraq.label"),
         yes_no("bugtraq.number", "bugtraq.number"),
-        git_text("bugtraq.logregex", "bugtraq.logregex"),
+        Opt::new(
+            "bugtraq.logregex",
+            Kind::Multiline,
+            Store::Git("bugtraq.logregex"),
+        )
+        .inherit(),
+        button("Test", Action::BugtraqTest),
         group("IBugTraqProvider"),
         git_text("Provider uuid win32:", "bugtraq.provideruuid"),
         git_text("Provider uuid x64:", "bugtraq.provideruuid64"),
@@ -1215,6 +1280,143 @@ fn udiff() -> Vec<Opt> {
         ),
     ]
 }
+
+/// The value type of an Advanced entry (`SettingsAdvanced.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvType {
+    /// Shown `true` / `false`, stored `1` / `0`.
+    Bool,
+    /// Shown and stored as a decimal number.
+    Dword,
+}
+
+/// One value of the Advanced page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvEntry {
+    pub name: &'static str,
+    pub kind: AdvType,
+    /// The default (`0` / `1` for a bool).
+    pub default: u32,
+    /// KoopaGit reads it; the others are shown as not available.
+    pub read: bool,
+}
+
+const fn adv(name: &'static str, kind: AdvType, default: u32, read: bool) -> AdvEntry {
+    AdvEntry {
+        name,
+        kind,
+        default,
+        read,
+    }
+}
+
+impl AdvEntry {
+    /// `value` as the page shows it.
+    pub fn show(&self, value: u32) -> String {
+        match self.kind {
+            AdvType::Bool => (value != 0).to_string(),
+            AdvType::Dword => value.to_string(),
+        }
+    }
+
+    /// Checks an edit as upstream does: `Ok(None)` for an empty text (remove
+    /// the value), `Ok(Some(v))` for a valid one, `Err(())` otherwise.
+    #[allow(clippy::result_unit_err)]
+    pub fn parse(&self, text: &str) -> Result<Option<u32>, ()> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        match self.kind {
+            AdvType::Bool => match text {
+                "true" => Ok(Some(1)),
+                "false" => Ok(Some(0)),
+                _ => Err(()),
+            },
+            AdvType::Dword if text.bytes().all(|b| b.is_ascii_digit()) => {
+                text.parse().map(Some).map_err(|_| ())
+            }
+            AdvType::Dword => Err(()),
+        }
+    }
+}
+
+/// The Advanced page: upstream's fixed set, in upstream's order, with its
+/// defaults (`SettingsAdvanced.cpp`). `ShortHashLengthForHyperLinkInLogMessage`
+/// defaults to git's short hash length upstream; KoopaGit's reader uses 7.
+pub const ADVANCED: &[AdvEntry] = &[
+    adv("AutoCompleteMinChars", AdvType::Dword, 3, false),
+    adv("AutocompleteParseMaxSize", AdvType::Dword, 300000, false),
+    adv("AutocompleteParseUnversioned", AdvType::Bool, 0, false),
+    adv("AutocompleteRemovesExtensions", AdvType::Bool, 0, false),
+    adv("BlockStatus", AdvType::Bool, 0, false),
+    adv("CacheTrayIcon", AdvType::Bool, 0, false),
+    adv("CacheSave", AdvType::Bool, 1, false),
+    adv("ConflictDontGuessBranchNames", AdvType::Bool, 0, false),
+    adv("CygwinHack", AdvType::Bool, 0, false),
+    adv("Debug", AdvType::Bool, 0, false),
+    adv("DebugOutputString", AdvType::Bool, 0, false),
+    adv("DialogTitles", AdvType::Dword, 0, false),
+    adv("DiffSimilarityIndexThreshold", AdvType::Dword, 50, false),
+    adv("DownloadAnimation", AdvType::Bool, 1, false),
+    adv("FetchVerbose", AdvType::Bool, 1, true),
+    adv("FullRowSelect", AdvType::Bool, 1, false),
+    adv("GroupTaskbarIconsPerRepo", AdvType::Dword, 3, false),
+    adv("GroupTaskbarIconsPerRepoOverlay", AdvType::Bool, 1, false),
+    adv("LogFontForFileListCtrl", AdvType::Bool, 0, false),
+    adv("LogFontForLogCtrl", AdvType::Bool, 0, false),
+    adv("LogTooManyItemsThreshold", AdvType::Dword, 1000, false),
+    adv("LogIncludeBoundaryCommits", AdvType::Bool, 0, false),
+    adv("LogIncludeWorkingTreeChanges", AdvType::Bool, 1, true),
+    adv(
+        "LogShowSuperProjectSubmodulePointer",
+        AdvType::Bool,
+        1,
+        false,
+    ),
+    adv("MaxRefHistoryItems", AdvType::Dword, 5, false),
+    adv("ModifyExplorerTitle", AdvType::Bool, 1, false),
+    adv("Msys2Hack", AdvType::Bool, 0, false),
+    adv("NamedRemoteFetchAll", AdvType::Bool, 1, true),
+    adv("NoSortLocalBranchesFirst", AdvType::Bool, 0, false),
+    adv("NumDiffWarning", AdvType::Dword, 10, true),
+    adv("OverlaysCaseSensitive", AdvType::Bool, 1, false),
+    adv("ProgressDlgLinesLimit", AdvType::Dword, 50000, false),
+    adv(
+        "ReaddUnselectedAddedFilesAfterCommit",
+        AdvType::Bool,
+        1,
+        false,
+    ),
+    adv(
+        "RefreshFileListAfterResolvingConflict",
+        AdvType::Bool,
+        1,
+        false,
+    ),
+    adv("RememberFileListPosition", AdvType::Bool, 1, false),
+    adv("SanitizeCommitMsg", AdvType::Bool, 1, false),
+    adv("ScintillaDirect2D", AdvType::Bool, 0, false),
+    adv("ShellMenuAccelerators", AdvType::Bool, 1, false),
+    adv(
+        "ShortHashLengthForHyperLinkInLogMessage",
+        AdvType::Dword,
+        7,
+        true,
+    ),
+    adv("ShowContextMenuIcons", AdvType::Bool, 1, false),
+    adv("ShowAppContextMenuIcons", AdvType::Bool, 1, false),
+    adv("ShowListBackgroundImage", AdvType::Bool, 1, false),
+    adv("ShowListFullPathTooltip", AdvType::Bool, 1, false),
+    adv("SquashDate", AdvType::Dword, 0, false),
+    adv("StyleCommitMessages", AdvType::Bool, 1, false),
+    adv("StyleGitOutput", AdvType::Bool, 1, false),
+    adv("TGitCacheCheckContentMaxSize", AdvType::Dword, 10240, false),
+    adv("UseCustomWordBreak", AdvType::Dword, 2, false),
+    adv("UseLibgit2", AdvType::Bool, 1, false),
+    adv("VersionCheck", AdvType::Bool, 1, false),
+    adv("VersionCheckPreview", AdvType::Bool, 0, false),
+    adv("Win8SpellChecker", AdvType::Bool, 0, false),
+];
 
 /// `COLORREF` (`0x00BBGGRR`) to `#RRGGBB`.
 pub fn colorref_to_hex(v: u32) -> String {

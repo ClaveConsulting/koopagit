@@ -34,6 +34,8 @@ export struct CheckRow {
 export struct KvRow {
     key: string,
     value: string,
+    // false for a value KoopaGit does not read ("not available").
+    enabled: bool,
 }
 
 // Tri-state checkbox: 0 unchecked, 1 checked, 2 indeterminate ("not set").
@@ -165,6 +167,9 @@ export component SettingsDialog inherits KoopaWindow {
     in property <string> notice-text;
     in property <[string]> notice-buttons;
     in property <bool> notice-error;
+    in property <bool> notice-warning;
+    in property <string> notice-check-text;
+    in-out property <bool> notice-checked;
 
     callback page-selected(int);
     callback opt-text(int, string);
@@ -292,6 +297,9 @@ export component SettingsDialog inherits KoopaWindow {
                         text: root.notice-text;
                         buttons: root.notice-buttons;
                         error: root.notice-error;
+                        warning: root.notice-warning;
+                        check-text: root.notice-check-text;
+                        checked <=> root.notice-checked;
                         clicked(i) => { root.notice-clicked(i); }
                     }
                     if root.show-config-source: HorizontalLayout {
@@ -447,11 +455,21 @@ export component SettingsDialog inherits KoopaWindow {
                                     }
                                     if row.kind == 5: VerticalLayout {
                                         spacing: 2px;
-                                        Text { text: row.label; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text { text: row.label; vertical-alignment: center; }
+                                            if row.inherit-visible: CheckBox {
+                                                width: 90px;
+                                                text: "inherit";
+                                                checked: row.inherited;
+                                                enabled: row.enabled;
+                                                toggled => { root.opt-inherit(i, self.checked); }
+                                            }
+                                        }
                                         TextEdit {
                                             height: 70px;
                                             text: row.text;
-                                            enabled: row.enabled;
+                                            enabled: row.enabled && !row.inherited;
                                             edited(t) => { root.opt-text(i, t); }
                                         }
                                     }
@@ -531,6 +549,7 @@ export component SettingsDialog inherits KoopaWindow {
                                         Text { text: kv.key; width: 300px; vertical-alignment: center; overflow: elide; }
                                         LineEdit {
                                             text: kv.value;
+                                            enabled: kv.enabled;
                                             edited(t) => { root.advanced-edited(i, t); }
                                             accepted => { root.ok(); }
                                         }
