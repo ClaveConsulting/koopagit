@@ -15,6 +15,12 @@
 - The build machine is macOS, so the Linux and Windows parts are checked with `sh -n`, PowerShell
   7's parser and PSScriptAnalyzer, a Docker container for the Linux installer, and CI's
   `release-build` job. The Windows resource is only compiled on CI.
+- The spec's macOS test installs an archive into `~/Applications`. The build machine already has
+  KoopaGit in `/Applications` with its Finder extension on, and that install would unregister it.
+  The test runs in a sandbox instead: a temporary `HOME` and `KOOPAGIT_APPS_DIR`, a local
+  `python3 -m http.server` as the release site (a copy of `install.sh` with `RELEASES_URL` pointed
+  at it, and `KOOPAGIT_VERSION` set), and stand-in `pluginkit` and `killall` scripts first on
+  `PATH`. The app is unregistered with `lsregister -u` afterwards.
 
 ## Global constraints
 
