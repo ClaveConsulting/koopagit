@@ -984,6 +984,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         origin: PathBuf,
+        #[cfg(unix)]
         user: PathBuf,
         other: PathBuf,
     }
@@ -1028,6 +1029,7 @@ mod tests {
                 _tmp: tmp,
                 root,
                 origin,
+                #[cfg(unix)]
                 user,
                 other,
             }
@@ -1048,6 +1050,7 @@ mod tests {
             git(&self.origin, &["rev-parse", "main"])
         }
 
+        #[cfg(unix)]
         fn env(&self) -> Env {
             Env {
                 home: Some(self.root.join("home")),
@@ -1058,18 +1061,22 @@ mod tests {
             }
         }
 
+        #[cfg(unix)]
         fn folder(&self) -> PathBuf {
             update_folder(Os::Linux, &self.env()).unwrap()
         }
 
+        #[cfg(unix)]
         fn exe(&self) -> PathBuf {
             self.root.join("bin").join("koopagit-proc")
         }
 
+        #[cfg(unix)]
         fn runs(&self) -> String {
             std::fs::read_to_string(self.root.join("installer-runs")).unwrap_or_default()
         }
 
+        #[cfg(unix)]
         fn installer_exit(&self, code: i32) {
             std::fs::write(self.root.join("installer-exit"), code.to_string()).unwrap();
         }
@@ -1187,6 +1194,7 @@ mod tests {
     }
 
     /// What the update must leave alone in a checkout.
+    #[cfg(unix)]
     #[derive(Debug, PartialEq, Eq)]
     struct Snapshot {
         head: String,
@@ -1197,6 +1205,7 @@ mod tests {
         index: Vec<u8>,
     }
 
+    #[cfg(unix)]
     fn snapshot(dir: &Path) -> Snapshot {
         fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap() {
@@ -1225,6 +1234,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn user_work(fx: &Fixture) {
         let user = &fx.user;
         git(user, &["checkout", "-q", "-b", "feature"]);
