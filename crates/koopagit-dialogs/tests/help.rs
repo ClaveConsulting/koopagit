@@ -611,6 +611,8 @@ const NO_HELP: &[&str] = &[
     "ConflictViewer",
     "UDiffViewer",
     "BlameViewer",
+    // Upstream's LFS Locks dialog has no Help button (docs/divergences.md).
+    "LfsLocksDialog",
 ];
 
 /// The Settings pages' topics in page order, as `settings::run` fills them.
