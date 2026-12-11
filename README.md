@@ -11,9 +11,10 @@ dialogs modelled on TortoiseGit's: Commit, Log, Diff, Merge, Rebase,
 Push/Pull/Fetch, Blame, Settings and the rest. KoopaGitMerge is the diff and
 conflict viewer.
 
-> **Status: early development.** The installer downloads a prebuilt release
-> when one fits your machine, and builds KoopaGit from source otherwise. The
-> Windows Explorer extension is experimental.
+> **Status: early development.** Prebuilt releases are published for Windows
+> x64, macOS (Apple silicon and Intel) and Linux x86_64; the installer
+> downloads the latest one. Other platforms build from source. The programs
+> are not code-signed yet. The Windows Explorer extension is experimental.
 
 | Platform | File manager integration |
 |---|---|
@@ -36,37 +37,63 @@ once, when it needs them):
 irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1 | iex
 ```
 
+The installer downloads the latest KoopaGit release for your machine from the
+[Releases page](https://github.com/ClaveConsulting/koopagit/releases), checks
+its SHA-256 checksum against the release's `SHA256SUMS`, and installs it. It
+builds KoopaGit from source instead when it runs in a clone of the repository,
+with `--from-source` (Windows: `-FromSource`), or when no release fits the
+machine: Windows on ARM64, Linux on ARM64, Linux with a glibc older than 2.35
+or musl, or no release published yet. In that last case it prints one line that
+says why, and `--check` (`-Check`) always reports the install method. A
+download that fails, or does not match its checksum, stops the installer, and
+nothing is installed.
+
 The installer is a full-screen wizard with a progress bar: **Check →
-Setup → Prepare → Build → Install → Finish**. After checking your system it
+Setup → Prepare → Install → Finish**. A build from source adds a **Build**
+step before Install. After checking your system it
 shows the recommended setup. Press Enter to install with it, or choose
 **Customize...** to pick the install location, where the `koopagit` command
 goes, the file-manager integration and PATH changes yourself. Use the arrow
 keys (or the item's number) to choose, and Enter to confirm.
 
-The prerequisites it installs when they're missing:
+What a prebuilt install installs when it's missing:
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Git | from the Xcode command-line tools, when there is no other git | system package | Git for Windows (winget) |
+| Libraries | built in | X11, Wayland, xkbcommon, OpenGL and fontconfig libraries (apt, dnf or pacman); nautilus-python when Nautilus is installed | built in |
+
+A build from source also installs:
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
 | Build tools | Xcode command-line tools | C compiler, pkg-config, fontconfig headers (apt, dnf or pacman) | Visual Studio 2022 Build Tools, C++ workload (winget) |
 | GUI libraries | built in | X11, Wayland, xkbcommon and OpenGL libraries (apt, dnf or pacman) | built in |
-| Git | comes with the command-line tools | system package | Git for Windows (winget) |
 | Rust 1.92+ | rustup | rustup | rustup |
 
-Then it downloads the source into `~/.local/src/koopagit` (Windows:
-`%LOCALAPPDATA%\KoopaGit\src`), builds it (the first build takes a few
-minutes), installs it, and checks that the result works. It also offers to
-set your git name and email if they're missing, like TortoiseGit's
-first-start wizard does.
+A prebuilt install downloads the archive into a temporary folder, removes the
+folder afterwards, and checks that the result works. A build from source
+downloads the source into `~/.local/src/koopagit` (Windows:
+`%LOCALAPPDATA%\KoopaGit\src`) and builds it, then installs it and checks that
+the result works. The first build takes a few minutes. Either way, the
+installer also offers to set your git name and email if they're missing, like
+TortoiseGit's first-start wizard does.
 
 The recommended setup, and the install locations **Customize...** offers:
 
 | | Recommended install location | Other locations | File manager |
 |---|---|---|---|
 | macOS | `/Applications/KoopaGit.app`, `koopagit` command in `~/.local/bin` | `~/Applications` (only for you), any folder | Finder extension, enabled for you; Finder restarts |
-| Linux | `~/.cargo/bin` (set by cargo; change with `CARGO_HOME`), `koopagit` command in `~/.local/bin` | command: `/usr/local/bin`, any folder, or none | Nautilus extension and emblems; log out and back in once |
-| Windows | `C:\Program Files\KoopaGit` (asks for admin rights), added to your `PATH` | `%LOCALAPPDATA%\Programs\KoopaGit` (only for you, no admin rights), any folder | Explorer extension off by default (experimental, see [Windows](#windows)) |
+| Linux | Prebuilt: the programs and the `koopagit` command in `~/.local/bin`. From source: `~/.cargo/bin` (set by cargo; change with `CARGO_HOME`), the `koopagit` command in `~/.local/bin` | Prebuilt: `/usr/local/bin` (needs to be writable) or any folder. From source, the command: `/usr/local/bin`, any folder, or none | Nautilus extension and emblems; log out and back in once |
+| Windows | `C:\Program Files\KoopaGit` (asks for admin rights), added to your `PATH` | `%LOCALAPPDATA%\Programs\KoopaGit` (only for you, no admin rights), any folder | Explorer extension off by default (experimental, see [Windows](#windows)); an Add/Remove Programs entry and a KoopaGit Start Menu folder with **Settings** and **About KoopaGit** |
 
-An existing installation is updated where it is. The build's output goes to
+On Windows, the Add/Remove Programs entry and the Start Menu folder are for
+every user when you install into Program Files, and only for you when you
+install into the "only for you" location. On Linux, changing between a prebuilt
+install and a build from source removes the other method's programs, so an old
+copy does not run instead.
+
+An existing installation is updated where it is. The installer's output goes to
 a log file (`~/Library/Logs/KoopaGit/install.log`,
 `~/.local/state/koopagit/install.log`, or `%LOCALAPPDATA%\KoopaGit\install.log`);
 if a step fails, the wizard shows the end of the log.
@@ -75,13 +102,42 @@ If Finder doesn't show KoopaGit, turn it on in **System Settings → General →
 Login Items & Extensions → Finder**. To limit Finder's badges and menus to
 some folders, list them one per line in `~/.config/koopagit/finder-roots`.
 
-**Update:** run `koopagit update`. It downloads the latest `main` into a folder of its own and
-runs that folder's installer with `--update`. Your install location, `koopagit` command and
-file-manager integration stay as they are. The checkout you installed from is not changed,
-whatever branch or changes it has. The folder is `~/Library/Caches/KoopaGit/update` on macOS,
-`~/.cache/koopagit/update` on Linux and `%LOCALAPPDATA%\KoopaGit\update` on Windows. It keeps
-the build, so later updates are faster. Uninstalling removes it. Running the install command
-again also works.
+**Download by hand:** download the archive for your machine
+(`koopagit-<version>-<platform>.tar.gz`, or `.zip` for Windows) and `SHA256SUMS`
+from the [Releases page](https://github.com/ClaveConsulting/koopagit/releases).
+Check the checksum, extract the archive and run the installer inside it:
+
+```sh
+grep koopagit-<version>-linux-x86_64.tar.gz SHA256SUMS | sha256sum -c      # macOS: shasum -a 256 -c
+tar -xzf koopagit-<version>-linux-x86_64.tar.gz
+./koopagit-<version>-linux-x86_64/install.sh
+```
+
+```powershell
+(Get-FileHash .\koopagit-<version>-windows-x64.zip).Hash   # compare with its line in SHA256SUMS
+Expand-Archive .\koopagit-<version>-windows-x64.zip .
+powershell -ExecutionPolicy Bypass -File .\koopagit-<version>-windows-x64\install.ps1
+```
+
+The `<platform>` is `windows-x64`, `macos-arm64` (Apple silicon),
+`macos-x86_64` (Intel) or `linux-x86_64`. The installer inside an archive
+installs the programs next to it and downloads nothing. On macOS a browser
+download marks the app as quarantined, and the installer removes that mark.
+
+**Update:** run `koopagit update`. Your install location, `koopagit` command and
+file-manager integration stay as they are.
+
+- A prebuilt installation downloads the installer from `main` and runs it with
+  `--update`. It installs the latest release, or says
+  `KoopaGit is already up to date (<version>).`
+- A build from source downloads the latest `main` into a folder of its own and
+  runs that folder's installer with `--update`. The checkout you installed from
+  is not changed, whatever branch or changes it has. The folder is
+  `~/Library/Caches/KoopaGit/update` on macOS, `~/.cache/koopagit/update` on
+  Linux and `%LOCALAPPDATA%\KoopaGit\update` on Windows. It keeps the build, so
+  later updates are faster. Uninstalling removes it.
+
+Running the install command again also works.
 
 **Check** what's installed and what's missing, without changing anything,
 or **uninstall**:
@@ -96,32 +152,40 @@ curl -fsSL https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/insta
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1))) -Uninstall
 ```
 
+On Windows you can also uninstall from **Settings → Apps → KoopaGit →
+Uninstall**, which runs `install.ps1 -Uninstall` from the install folder and
+needs no clone.
+
 From a clone, run `./install.sh` (Windows:
 `powershell -ExecutionPolicy Bypass -File .\install.ps1`) with the same
 options. The installer then builds that clone instead of downloading one.
 
 | Option (`install.sh` / `install.ps1`) | Effect |
 |---|---|
-| `--check` / `-Check` | Report what's installed and what's missing |
+| `--check` / `-Check` | Report the install method, and what's installed and what's missing |
 | `--uninstall` / `-Uninstall` | Remove KoopaGit (asks before deleting your settings) |
 | `--yes` / `-Yes` | Install with the recommended setup without asking |
 | `--update` / `-Update` | Update the existing installation with its current settings, without asking |
+| `--from-source` / `-FromSource` | Build KoopaGit from source instead of downloading a release |
 | `-Explorer` (Windows only) | Register the Explorer extension without asking |
 | `-Dest <folder>` (Windows only) | Install somewhere other than `C:\Program Files\KoopaGit` |
 
-Environment variables: `KOOPAGIT_SRC` (where to download the source),
-`KOOPAGIT_BIN_DIR` (where to put the `koopagit` command; macOS and Linux),
-`KOOPAGIT_APPS_DIR` (where to put `KoopaGit.app`; macOS), and
-`CARGO_BUILD_JOBS`. If you don't set `CARGO_BUILD_JOBS`, the installer allows
-one parallel build job per 3 GiB of RAM so the build doesn't run out of
-memory.
+Environment variables: `KOOPAGIT_VERSION` (install this release, for example
+`0.1.0`, instead of the latest one), `KOOPAGIT_SRC` (where to download the
+source, for a build from source),
+`KOOPAGIT_BIN_DIR` (where to put the `koopagit` command, and on Linux the
+prebuilt programs; macOS and Linux), `KOOPAGIT_APPS_DIR` (where to put
+`KoopaGit.app`; macOS), and `CARGO_BUILD_JOBS` (for a build from source). If
+you don't set `CARGO_BUILD_JOBS`, the installer allows one parallel build job
+per 3 GiB of RAM so the build doesn't run out of memory.
 
 The Windows installer is new. If it fails, follow the [manual steps](#windows)
 and [open an issue](https://github.com/ClaveConsulting/koopagit/issues).
 
 ## Manual install
 
-These are the steps the installer runs, if you'd rather do them yourself.
+These are the steps the installer runs for a build from source, if you'd
+rather do them yourself.
 
 ### Requirements (all platforms)
 

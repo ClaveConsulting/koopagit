@@ -73,6 +73,40 @@ You can run them yourself:
 Keep `main`'s history linear: rebase your branch onto the current `main` before
 you open the pull request (or when asked to), and don't merge `main` into it.
 
+## Releasing
+
+A release is a version tag on `main`. The release workflow builds the archives
+and publishes them.
+
+1. **Try the release workflow first.** In GitHub, open **Actions → Release →
+   Run workflow** on `main`. It builds the four archives, installs the Linux,
+   Windows and macOS (Apple silicon) archives as a smoke test, and publishes
+   nothing. Download one archive from the run to look at it.
+2. **Set the version.** The version is `[workspace.package] version` in
+   `Cargo.toml`, in [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+   When it changes, run `cargo build` so `Cargo.lock` follows, because the
+   release builds with `--locked`. A version with a `-` (for example
+   `0.2.0-rc.1`) is published as a pre-release, which the installers only
+   install with `KOOPAGIT_VERSION`.
+3. **Write the changelog.** In `CHANGELOG.md`, rename `## [Unreleased]` to
+   `## [<version>] - <YYYY-MM-DD>`, add an empty `## [Unreleased]` above it,
+   and update the links at the bottom: `[Unreleased]` compares
+   `v<version>...HEAD`, and `[<version>]` points to the release tag. The
+   release notes are this section, so the release fails when it is missing or
+   empty.
+4. **Commit on `main`, then tag and push the tag:**
+
+   ```sh
+   git tag v<version>
+   git push origin v<version>
+   ```
+
+   The tag must be `v` followed by the version in `Cargo.toml`, or the
+   workflow fails before it builds.
+5. The workflow publishes the release with the four archives and `SHA256SUMS`
+   once the builds and the install tests pass. From then on the installers and
+   `koopagit update` install it.
+
 ## License
 
 KoopaGit is licensed under the [GNU General Public License v3.0 or later](LICENSE).
