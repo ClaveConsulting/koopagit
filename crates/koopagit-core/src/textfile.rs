@@ -28,7 +28,7 @@ impl Encoding {
 
 /// A line's terminator. Only the last line of a file can have none; a lone CR
 /// is part of the line's content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Eol {
     #[default]
     Lf,

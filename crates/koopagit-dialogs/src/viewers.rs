@@ -185,6 +185,7 @@ pub fn lines_diff(left: Vec<String>, right: Vec<String>, opts: &DiffOptions) -> 
         blocks: diff::difference_blocks(&rows),
         rows,
         placeholder: None,
+        ..FileDiff::default()
     }
 }
 

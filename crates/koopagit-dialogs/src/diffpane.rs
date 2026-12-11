@@ -1858,6 +1858,7 @@ mod tests {
             blocks: vec![0],
             placeholder: None,
             tab_size: 4,
+            ..FileDiff::default()
         })
     }
 

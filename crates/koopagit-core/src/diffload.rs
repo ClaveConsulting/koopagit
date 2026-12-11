@@ -10,6 +10,7 @@ use crate::diff::{
     difference_blocks, display_line, raw_line, row_segments, split_lines,
 };
 use crate::linecols::{LONG_LINE_COLS, Line, LineCols};
+use crate::textfile::Eol;
 
 pub const BINARY_TEXT: &str = "Binary files differ. Press Enter to open them in KoopaGitMerge.";
 pub const TOO_LARGE_TEXT: &str = "This file is too large for the built-in diff (over 1 MB or 20,000 lines). Press Enter to open it in KoopaGitMerge.";
@@ -38,6 +39,10 @@ pub struct FileDiff {
     /// The tab size the display lines were expanded with; the caret and the
     /// selection count raw columns with it.
     pub tab_size: usize,
+    /// The terminator of every line of each side, as loaded; empty when the
+    /// diff was built from lines without them.
+    pub eol_left: Vec<Eol>,
+    pub eol_right: Vec<Eol>,
 }
 
 impl Default for FileDiff {
@@ -53,6 +58,8 @@ impl Default for FileDiff {
             placeholder: None,
             long_lines: LongLines::default(),
             tab_size: DEFAULT_TAB_SIZE,
+            eol_left: Vec::new(),
+            eol_right: Vec::new(),
         }
     }
 }
@@ -144,7 +151,27 @@ fn placeholder(text: &'static str) -> FileDiff {
     }
 }
 
-/// Diffs two sides of one file. Line endings are always ignored.
+/// The terminator of each line of `split_lines(text)`: a line ending in
+/// `\r` before its `\n` is CRLF, and a last line without `\n` has none.
+fn eols(text: &str, lines: &[&str]) -> Vec<Eol> {
+    let n = lines.len();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if i + 1 == n && !text.ends_with('\n') {
+                Eol::None
+            } else if l.ends_with('\r') {
+                Eol::CrLf
+            } else {
+                Eol::Lf
+            }
+        })
+        .collect()
+}
+
+/// Diffs two sides of one file. Line endings are always ignored, but each
+/// line's terminator is recorded.
 pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
     let sides = [old, new];
     if sides.iter().any(|c| matches!(c, Content::Submodule)) {
@@ -186,6 +213,8 @@ pub fn file_diff(old: &Content, new: &Content, opts: &DiffOptions) -> FileDiff {
         blocks: difference_blocks(&rows),
         rows,
         placeholder: None,
+        eol_left: eols(&a_text, &a),
+        eol_right: eols(&b_text, &b),
     }
 }
 
@@ -641,5 +670,30 @@ mod tests {
             line_stats(&file_diff(&Content::Binary, &t, &Default::default())),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod eol_tests {
+    use super::*;
+
+    #[test]
+    fn file_diff_records_each_line_ending() {
+        let d = file_diff(
+            &Content::Text("a\r\nb\nc".into()),
+            &Content::Text("a\nb\r\n".into()),
+            &DiffOptions::default(),
+        );
+        assert_eq!(d.eol_left, [Eol::CrLf, Eol::Lf, Eol::None]);
+        assert_eq!(d.eol_right, [Eol::Lf, Eol::CrLf]);
+        // A lone CR at the end of the last line is content, not an ending.
+        let d = file_diff(
+            &Content::Text("x\r".into()),
+            &Content::Missing,
+            &DiffOptions::default(),
+        );
+        assert_eq!(d.eol_left, [Eol::None]);
+        assert!(d.eol_right.is_empty());
+        assert!(FileDiff::default().eol_left.is_empty());
     }
 }
