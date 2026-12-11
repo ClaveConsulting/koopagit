@@ -29,7 +29,6 @@ pub fn parse_lfs_locks(json: &str) -> Result<HashMap<String, String>> {
         .collect())
 }
 
-
 /// One lock of the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LfsLock {
@@ -69,7 +68,6 @@ pub fn parse_locks(json: &str) -> std::result::Result<Vec<LfsLock>, String> {
         })
         .collect())
 }
-
 
 impl Repo {
     /// The LFS lock owners of the repository, by path (`git lfs locks --json`).
