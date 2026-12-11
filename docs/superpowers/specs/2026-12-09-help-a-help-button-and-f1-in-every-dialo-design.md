@@ -2,6 +2,8 @@
 
 Issue: #77
 
+Superseded by #147: KoopaGit has no Help button, F1 does nothing and nothing opens the TortoiseGit manual (`2026-12-11-remove-the-help-button-that-opens-the-to-design.md`).
+
 ## Goal
 
 Every KoopaGit dialog answers F1 the way TortoiseGit does: it opens the TortoiseGit manual at

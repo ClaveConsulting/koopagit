@@ -66,9 +66,7 @@ export component FileDiffDialog inherits KoopaWindow {
     forward-focus: list;
     // CFileDiffDlg::PreTranslateMessage: Enter outside the list does nothing
     // (OnOK is empty), Escape closes, F5 re-reads the differences.
-    in-out property <string> help-topic: "HIDD_DIFFFILES";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         cancel => { root.close-dialog(); }
       FocusScope {
         focus-on-click: false;

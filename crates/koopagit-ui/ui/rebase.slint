@@ -4,7 +4,7 @@ import { Colors } from "common.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { KoopaWindow } from "window.slint";
-import { DialogKeys, SpaceActivate, HelpButton } from "keys.slint";
+import { DialogKeys, SpaceActivate } from "keys.slint";
 import { KeyMenu } from "remote_widgets.slint";
 import { Theme } from "theme.slint";
 import { HeaderText, ListHeader, RowBackground } from "common.slint";
@@ -102,9 +102,7 @@ export component RebaseDialog inherits KoopaWindow {
     forward-focus: commit-list;
 
     // Continue is the default button; Escape is OnCancel, i.e. Abort.
-    in-out property <string> help-topic: "HIDD_REBASE";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         ok-enabled: root.continue-enabled;
         ok => { root.go(); }
         cancel => { root.abort(); }
@@ -423,7 +421,6 @@ export component RebaseDialog inherits KoopaWindow {
                         clicked => { root.go(); }
                     }
                     abort-button := Button { text: root.abort-text; enabled: root.abort-enabled; clicked => { root.abort(); } }
-                    HelpButton { topic: root.help-topic; }
                 }
             }
         }

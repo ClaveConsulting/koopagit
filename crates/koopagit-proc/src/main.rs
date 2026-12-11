@@ -47,7 +47,6 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("fetch", Needs::WorkingTree),
     ("formatpatch", Needs::WorkingTree),
     ("export", Needs::WorkingTree),
-    ("help", Needs::Nothing),
     ("ignore", Needs::WorkingTree),
     ("importpatch", Needs::Nothing),
     ("log", Needs::WorkingTreeOrBare),
@@ -55,7 +54,6 @@ const COMMANDS: &[(&str, Needs)] = &[
     ("prevdiff", Needs::WorkingTree),
     ("pull", Needs::WorkingTree),
     ("push", Needs::WorkingTree),
-    ("rtfm", Needs::Nothing),
     ("remove", Needs::WorkingTree),
     ("rebase", Needs::WorkingTree),
     ("rename", Needs::WorkingTree),
@@ -115,14 +113,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// Commands that run without git and without a path (TortoiseProc.cpp:221).
-const NO_GIT: &[&str] = &[
-    "about",
-    "help",
-    "rtfm",
-    "pgpfp",
-    "updatecheck",
-    "firststart",
-];
+const NO_GIT: &[&str] = &["about", "pgpfp", "updatecheck", "firststart"];
 
 const NOT_IMPLEMENTED: &str = "Command not implemented";
 
@@ -362,13 +353,7 @@ fn ask_git_problem(problem: &startup::GitProblem) -> ExitCode {
             exit_code(dispatch("firststart", None, &wizard))
         }
         Some(1) => {
-            if koopagit_core::process::spawn_detached(&mut koopagit_dialogs::help::browser_command(
-                problem.website,
-            ))
-            .is_err()
-            {
-                msgbox::info("KoopaGit", problem.website);
-            }
+            koopagit_dialogs::browser::open_url(problem.website);
             ExitCode::FAILURE
         }
         _ => ExitCode::FAILURE,
@@ -529,7 +514,6 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
         ("lfsunlock", Some(ctx)) => d::misc::lfs(ctx, false),
         ("lfslocks", Some(ctx)) => d::lfs::locks(ctx),
         ("cat", Some(ctx)) => d::misc::cat(ctx),
-        ("help" | "rtfm", _) => d::misc::help(),
         ("export", Some(ctx)) => d::export::export(ctx),
         ("formatpatch", Some(ctx)) => d::export::format_patch(ctx),
         ("importpatch", Some(ctx)) => d::applypatch::run(ctx),
@@ -618,7 +602,13 @@ fn extend_path(current: Option<&std::ffi::OsStr>, extra: &str) -> Option<OsStrin
 
 #[cfg(test)]
 mod tests {
-    use super::extend_path;
+    use super::{Lookup, extend_path, lookup};
+
+    #[test]
+    fn help_and_rtfm_open_about_like_any_unknown_command() {
+        assert!(matches!(lookup("help"), Lookup::About));
+        assert!(matches!(lookup("rtfm"), Lookup::About));
+    }
 
     #[test]
     fn extra_path_is_appended_once() {

@@ -1679,9 +1679,6 @@ pub fn run(repo: Option<&Repo>, settings: Settings, inv: &Invocation) -> DialogR
         })
         .collect();
     dlg.set_tree(ModelRc::new(VecModel::from(tree)));
-    let help_topics: Vec<SharedString> =
-        state.borrow().pages.iter().map(|p| p.help.into()).collect();
-    dlg.set_page_help_topics(ModelRc::new(VecModel::from(help_topics)));
 
     let rows = Rc::new(VecModel::<OptRow>::default());
     let checklist = Rc::new(VecModel::<CheckRow>::default());

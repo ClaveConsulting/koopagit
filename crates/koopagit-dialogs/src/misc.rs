@@ -1,5 +1,5 @@
 //! Commands that are a single git operation in a progress dialog:
-//! bisect, LFS locks, `cat` and `help`.
+//! bisect, LFS locks and `cat`.
 
 use crate::progress::{EndRules, PostAction, ProgressJob};
 use crate::{Context, DialogResult, msgbox};
@@ -26,32 +26,21 @@ fn run_job(
     Ok(if ok { 0 } else { 1 })
 }
 
-/// Help topic of the Bisect start prompts (`IDD_BISECTSTART`): upstream's one
-/// dialog with a Help button is two input boxes here, so F1 is the way to it.
-pub const BISECT_START_HELP: &str = "HIDD_BISECTSTART";
-
 /// `/command:bisect /start|/good|/bad|/skip|/reset`.
 pub fn bisect(ctx: &mut Context) -> DialogResult<i32> {
     let inv = &ctx.invocation;
     let log = ctx.launch("log");
     if inv.has("start") {
-        let Some(good) = crate::fileops::input(
-            BISECT_START_HELP,
-            "Bisect start",
-            "Good revision (known to work):",
-            "",
-            |v| v.trim().is_empty().then(|| s("Enter a revision")),
-        )?
+        let Some(good) =
+            crate::fileops::input("Bisect start", "Good revision (known to work):", "", |v| {
+                v.trim().is_empty().then(|| s("Enter a revision"))
+            })?
         else {
             return Ok(1);
         };
-        let bad = crate::fileops::input(
-            BISECT_START_HELP,
-            "Bisect start",
-            "Bad revision:",
-            "HEAD",
-            |v| v.trim().is_empty().then(|| s("Enter a revision")),
-        )?
+        let bad = crate::fileops::input("Bisect start", "Bad revision:", "HEAD", |v| {
+            v.trim().is_empty().then(|| s("Enter a revision"))
+        })?
         .unwrap_or_else(|| s("HEAD"));
         let cmd = vec![s("bisect"), s("start"), s("--")];
         let mark_bad = vec![s("bisect"), s("bad"), bad.trim().to_owned()];
@@ -122,12 +111,5 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
         return Ok(1);
     }
     std::fs::write(out, output.stdout)?;
-    Ok(0)
-}
-
-/// `/command:help` / `/command:rtfm`: opens the TortoiseGit manual (the
-/// behaviour KoopaGit clones) in the default browser, at its front page.
-pub fn help() -> DialogResult<i32> {
-    crate::help::open("");
     Ok(0)
 }

@@ -1,6 +1,5 @@
 //! Setup every KoopaGit window gets before it runs: the theme chosen under
-//! Settings > General > Theme, F1 and the Help button, the
-//! `KOOPAGIT_SNAPSHOT` debug hook and, for
+//! Settings > General > Theme, the `KOOPAGIT_SNAPSHOT` debug hook and, for
 //! the resizable windows, size/position memory (`run`/`show`).
 
 use std::cell::{Cell, RefCell};
@@ -13,7 +12,7 @@ use slint::ComponentHandle;
 
 use crate::geometry::{self, Geometry, Rect, Tracker};
 
-use crate::{HelpBridge, Theme};
+use crate::Theme;
 
 /// Settings key of the Theme combo (a KoopaGit addition, docs/divergences.md).
 pub const THEME_KEY: &str = "KoopaGitTheme";
@@ -72,13 +71,11 @@ fn parse_theme(v: &str) -> i32 {
     }
 }
 
-/// Applies the theme to `component` and installs [`install_help`]; call
-/// before showing it.
+/// Applies the theme to `component`; call before showing it.
 pub fn apply_theme<C>(component: &C)
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     let style = theme_style();
     if style != 0 {
@@ -99,19 +96,6 @@ where
             let _ = settings.save_where(|k| k == THEME_KEY);
         }
     });
-    install_help(component);
-}
-
-/// Makes F1 and the Help button of `component` open the manual page of the
-/// topic the dialog sends (`crate::help::open`).
-pub fn install_help<C>(component: &C)
-where
-    C: ComponentHandle,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
-{
-    component
-        .global::<HelpBridge>()
-        .on_open(|topic| crate::help::open(&topic));
 }
 
 /// Theme plus the snapshot hook: the common setup before `run()`/`show()`.
@@ -119,7 +103,6 @@ pub fn prepare<C>(component: &C)
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     apply_theme(component);
     crate::snapshot::arm(component);
@@ -206,7 +189,6 @@ pub fn run<C>(c: &C, name: &'static str) -> Result<(), slint::PlatformError>
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     run_with(c, name, Vec::new())
 }
@@ -220,7 +202,6 @@ pub fn run_with<C>(
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     arm(c, name, extras);
     let r = c.run();
@@ -236,7 +217,6 @@ pub fn show<C>(c: &C, name: &'static str) -> Result<(), slint::PlatformError>
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     show_with(c, name, Vec::new())
 }
@@ -250,7 +230,6 @@ pub fn show_with<C>(
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     arm(c, name, extras);
     c.show()
@@ -343,7 +322,6 @@ fn arm<C>(c: &C, name: &'static str, extras: Vec<Extra>)
 where
     C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
-    for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
     prepare(c);
     let settings = Settings::load_default();

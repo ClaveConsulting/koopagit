@@ -47,9 +47,7 @@ export component ProgressDialog inherits KoopaWindow {
 
     // Escape is Abort while git runs (`OnCancel`), and Close after. Enter does
     // nothing while git runs, and presses Close after.
-    in-out property <string> help-topic: "HIDD_GITPROGRESS";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         ok-enabled: !root.running;
         cancel-enabled: true;
         ok => { root.close-dialog(); }

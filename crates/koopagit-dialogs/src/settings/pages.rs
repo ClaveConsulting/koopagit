@@ -316,42 +316,6 @@ pub struct Page {
     /// `Some(honor_project)` when the page has the config-source selector.
     pub config_source: Option<bool>,
     pub options: Vec<Opt>,
-    /// Upstream help topic of the page, for F1 and the Help button.
-    pub help: &'static str,
-}
-
-/// The help topic of each settings page (`IDD_SETTINGS*` of the property page
-/// upstream shows for it).
-fn help_topic(id: &str) -> &'static str {
-    match id {
-        "main" => "HIDD_SETTINGSMAIN",
-        "look" => "HIDD_SETTINGSLOOKANDFEEL",
-        "extmenu" => "HIDD_SETTINGSEXTMENU",
-        "dialog" => "HIDD_SETTINGSDIALOGS",
-        "dialog2" => "HIDD_SETTINGSDIALOGS2",
-        "dialog3" => "HIDD_SETTINGSDIALOGS3",
-        "color1" => "HIDD_SETTINGSCOLORS_1",
-        "color2" => "HIDD_SETTINGSCOLORS_2",
-        "color3" => "HIDD_SETTINGSCOLORS_3",
-        "alternativeeditor" => "HIDD_SETTINGSPROGSALTERNATIVEEDITOR",
-        "gitconfig" => "HIDD_SETTINGIT_CONFIG",
-        "gitremote" => "HIDD_SETTINREMOTE",
-        "gitcredential" => "HIDD_SETTINGSCREDENTIAL",
-        "hooks" => "HIDD_SETTINGSHOOKS",
-        "bugtraq" => "HIDD_SETTINGSBUGTRAQ",
-        "bugtraqconfig" => "HIDD_SETTINGSBUGTRAQ_CONFIG",
-        "overlay" => "HIDD_SETTINGSOVERLAY",
-        "overlays" => "HIDD_SETOVERLAYICONS",
-        "proxy" => "HIDD_SETTINGSPROXY",
-        "smtp" => "HIDD_SETTINGSMTP",
-        "diff" => "HIDD_SETTINGSPROGSDIFF",
-        "merge" => "HIDD_SETTINGSPROGSMERGE",
-        "save" => "HIDD_SETTINGSSAVEDDATA",
-        "blame" => "HIDD_SETTINGSTBLAME",
-        "udiff" => "HIDD_SETTINGSUDIFF",
-        "advanced" => "HIDD_SETTINGS_CONFIG",
-        _ => "",
-    }
 }
 
 /// What the page builder needs to know about the environment.
@@ -374,7 +338,6 @@ pub fn pages(env: &Env) -> Vec<Page> {
             special,
             config_source,
             options,
-            help: help_topic(id),
         })
     };
     add("main", "General", 0, Special::None, None, general(env));
@@ -1556,27 +1519,6 @@ mod tests {
         assert_eq!(p[default_page(&in_repo, None, true)].id, "gitconfig");
         assert_eq!(p[default_page(&p, Some("save"), true)].id, "save");
         assert_eq!(p[default_page(&p, Some("nope"), false)].id, "main");
-    }
-
-    #[test]
-    fn every_page_has_a_known_help_topic() {
-        for in_repo in [false, true] {
-            for is_windows in [false, true] {
-                let env = Env {
-                    in_repo,
-                    is_windows,
-                    ..Default::default()
-                };
-                for p in pages(&env) {
-                    assert!(
-                        crate::help::PAGES.iter().any(|(t, _)| *t == p.help),
-                        "page {} has help topic {:?}, not in help::PAGES",
-                        p.id,
-                        p.help
-                    );
-                }
-            }
-        }
     }
 
     #[test]

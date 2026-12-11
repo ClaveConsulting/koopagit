@@ -7,7 +7,7 @@ use koopagit_core::launcher::Invocation;
 use koopagit_core::startup::GitProbe;
 use slint::ComponentHandle;
 
-use crate::{AboutDialog, DialogResult, msgbox};
+use crate::{AboutDialog, DialogResult};
 
 /// The "Version Information" text: the KoopaGit version, the folder that holds
 /// the launcher, and the git version with its path.
@@ -49,10 +49,7 @@ pub fn run() -> DialogResult<i32> {
         crate::spawn_launcher(&Invocation::new("updatecheck").with_switch("visible"));
     });
     dlg.on_visit_website(|| {
-        let url = env!("CARGO_PKG_REPOSITORY");
-        if koopagit_core::process::spawn_detached(&mut crate::help::browser_command(url)).is_err() {
-            msgbox::info("KoopaGit", url);
-        }
+        crate::browser::open_url(env!("CARGO_PKG_REPOSITORY"));
     });
     crate::window::prepare(&dlg);
     dlg.run()?;

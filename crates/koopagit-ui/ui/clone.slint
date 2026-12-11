@@ -2,7 +2,7 @@
 import { Button, CheckBox, GroupBox, LineEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
 import { EditCombo } from "remote_widgets.slint";
 import { NoticeBar } from "msgbox.slint";
-import { DialogKeys, HelpButton } from "keys.slint";
+import { DialogKeys } from "keys.slint";
 import { KoopaWindow } from "window.slint";
 
 export component CloneDialog inherits KoopaWindow {
@@ -31,9 +31,7 @@ export component CloneDialog inherits KoopaWindow {
     min-width: 480px;
     forward-focus: url-combo;
 
-    in-out property <string> help-topic: "HIDD_CLONE";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
         // IDD_CLONE: "&URL:", "&Directory:", "Bro&wse..." (the SVN, Putty key and
@@ -118,7 +116,6 @@ export component CloneDialog inherits KoopaWindow {
                 alignment: end;
                 Button { text: "OK"; primary: true; clicked => { root.ok(); } }
                 Button { text: "Cancel"; clicked => { root.cancel(); } }
-                HelpButton { topic: root.help-topic; }
             }
         }
     }

@@ -1,7 +1,7 @@
 // CSyncDlg (IDD_SYNC): caption "Git Synchronization".
 import { Button, CheckBox, ComboBox, LineEdit, ListView, TabWidget, TextEdit, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 import { EditCombo, KeyMenu } from "remote_widgets.slint";
-import { DialogKeys, HelpButton } from "keys.slint";
+import { DialogKeys } from "keys.slint";
 import { NoticeBar } from "msgbox.slint";
 import { DynMenuArea, MenuBlock } from "dynmenu.slint";
 import { FileList, FileRow, FileColumn } from "common.slint";
@@ -148,9 +148,7 @@ export component SyncDialog inherits KoopaWindow {
 
     // Close is IDOK: Enter closes, but not while git runs. Escape closes, and
     // while git runs it aborts the command and then closes the dialog.
-    in-out property <string> help-topic: "HIDD_SYNC";
     keys := DialogKeys {
-        help-topic: root.help-topic;
         ok-enabled: !root.running;
         cancel-enabled: true;
         ok => { root.close-dialog(); }
@@ -349,7 +347,6 @@ export component SyncDialog inherits KoopaWindow {
                 log-button := Button { text: "Show log"; clicked => { root.show-log(); } }
                 Button { text: "Commit"; clicked => { root.commit(); } }
                 Button { text: "Close"; enabled: !root.running; clicked => { root.close-dialog(); } }
-                HelpButton { topic: root.help-topic; }
             }
         }
     }
