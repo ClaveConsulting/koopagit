@@ -405,9 +405,12 @@ function Get-ChecksumFor([string[]]$lines, [string]$file) {
 
 # The command line arguments of this run, for the installer inside a
 # downloaded archive: set switches and string values, sorted by name.
+# Not -PauseAtEnd: the run that downloads waits once at its own end, after
+# the archive's installer has exited (also when that fails).
 function Get-ForwardedArguments([hashtable]$bound) {
     $out = @()
     foreach ($k in ($bound.Keys | Sort-Object)) {
+        if ($k -eq 'PauseAtEnd') { continue }
         $v = $bound[$k]
         if ($v -is [switch] -or $v -is [bool]) { if ($v) { $out += "-$k" } }
         else { $out += "-$k"; $out += [string]$v }
