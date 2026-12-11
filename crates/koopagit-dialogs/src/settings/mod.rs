@@ -2706,7 +2706,14 @@ mod tests {
     #[test]
     fn edit_system_config_needs_a_writable_file() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(&dir, false);
+        // `git config --system` ignores GIT_CONFIG_NOSYSTEM, so point it at a
+        // missing file: CI machines (Windows) can have a writable one.
+        let _ = state(&dir, false);
+        let cfg = GitConfig::new(None)
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+            .with_env("GIT_CONFIG_SYSTEM", dir.path().join("missing"));
+        let settings = Settings::load(&dir.path().join("settings.ini")).unwrap();
+        let st = State::new(None, settings, cfg, None);
         let row = |st: &State| {
             let i = st.pages.iter().position(|p| p.id == "gitconfig").unwrap();
             let edit = st.pages[i]
