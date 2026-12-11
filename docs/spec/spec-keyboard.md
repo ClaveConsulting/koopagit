@@ -1,4 +1,4 @@
-# TortoiseGit keyboard spec (KoopaGit parity reference)
+# TortoiseGit keyboard spec (reference for KoopaGit)
 
 Upstream: TortoiseGit 2.19.0 (src/version.h), shallow clone at `origin/master` 7338078f8ddd.
 All paths are relative to the upstream root. `rc` = `src/Resources/TortoiseProcENG.rc` unless noted.

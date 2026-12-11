@@ -3,9 +3,11 @@
 [![CI](https://github.com/ClaveConsulting/koopagit/actions/workflows/ci.yml/badge.svg)](https://github.com/ClaveConsulting/koopagit/actions/workflows/ci.yml)
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-A clone of [TortoiseGit](https://tortoisegit.org/) written in Rust that runs on
-Windows, macOS and Linux. It adds file-manager context menus and status icons,
-and has the same dialogs as TortoiseGit: Commit, Log, Diff, Merge, Rebase,
+KoopaGit is a Git client for Windows, macOS and Linux, written in Rust, and a
+homage to [TortoiseGit](https://tortoisegit.org/). It takes its dialogs,
+workflow and file-manager integration from TortoiseGit, and it is free to
+differ from it. It adds file-manager context menus and status icons, and has
+dialogs modelled on TortoiseGit's: Commit, Log, Diff, Merge, Rebase,
 Push/Pull/Fetch, Blame, Settings and the rest. KoopaGitMerge is the diff and
 conflict viewer.
 
@@ -377,8 +379,8 @@ cargo test
 ```
 
 The crate layout and the shell-extension flow are described in
-[docs/architecture.md](docs/architecture.md). Deliberate differences from
-TortoiseGit are listed in [docs/divergences.md](docs/divergences.md).
+[docs/architecture.md](docs/architecture.md). Where KoopaGit differs from
+TortoiseGit, and why, is listed in [docs/divergences.md](docs/divergences.md).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request, and
 [SECURITY.md](SECURITY.md) to report a vulnerability.
@@ -389,8 +391,9 @@ KoopaGit is free software: you can redistribute it and/or modify it under the
 terms of the [GNU General Public License](LICENSE), version 3 or (at your
 option) any later version.
 
-KoopaGit is not affiliated with the TortoiseGit project. It reimplements
-TortoiseGit's behaviour, and TortoiseGit is also licensed under the GPL.
+KoopaGit is not affiliated with the TortoiseGit project. It is inspired by
+TortoiseGit and follows much of its behaviour, and TortoiseGit is also licensed
+under the GPL.
 
 The diff view bundles the Cascadia Code font
 (`crates/koopagit-ui/ui/fonts/CascadiaCode-Regular.ttf`), Copyright (c) 2019 -

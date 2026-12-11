@@ -1,4 +1,4 @@
-//! `koopagit-proc /command:<name> /path:<path> ...` — the TortoiseGitProc launcher.
+//! `koopagit-proc /command:<name> /path:<path> ...` — KoopaGit's launcher, with TortoiseGitProc's command line.
 //!
 //! Also accepts `koopagit <command> [options] [path...]` (see [`cli`]).
 

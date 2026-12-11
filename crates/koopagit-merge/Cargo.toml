@@ -1,6 +1,6 @@
 [package]
 name = "koopagit-merge"
-description = "koopagit's TortoiseGitMerge: side-by-side diff, conflict editor and patch viewer."
+description = "KoopaGitMerge, modelled on TortoiseGitMerge: side-by-side diff, conflict editor and patch viewer."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

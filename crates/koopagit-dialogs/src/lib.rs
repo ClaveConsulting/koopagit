@@ -1,4 +1,4 @@
-//! Slint implementations of TortoiseProc's dialogs.
+//! Slint dialogs for KoopaGit, modelled on TortoiseProc's.
 
 // The Slint components live in their own crate so editing this one doesn't
 // recompile the generated code.

@@ -1,8 +1,8 @@
 # KoopaGit Explorer extension (Windows)
 
-In-process COM server providing TortoiseGit's classic Explorer context menu
-(`IShellExtInit` + `IContextMenu`) and status overlays (one
-`IShellIconOverlayIdentifier` class per overlay slot). On macOS/Linux this
+In-process COM server providing a context menu modelled on TortoiseGit's
+classic Explorer menu (`IShellExtInit` + `IContextMenu`) and status overlays
+(one `IShellIconOverlayIdentifier` class per overlay slot). On macOS/Linux this
 crate compiles to an empty library so the workspace stays buildable.
 
 **Status: unverified.** It type-checks and passes clippy for

@@ -1,8 +1,9 @@
 # Divergences from TortoiseGit
 
-KoopaGit clones TortoiseGit's behaviour (see `docs/spec/`). This file lists
-every place where it deliberately differs, and why. Add to it whenever a
-platform forces a change.
+KoopaGit is a homage to TortoiseGit. It follows TortoiseGit's behaviour (see
+`docs/spec/`) by default and is free to differ from it. This file lists every
+place where it differs, and why. Add to it whenever KoopaGit differs from
+TortoiseGit.
 
 ## Shell integration
 
@@ -232,7 +233,7 @@ platform forces a change.
 | Import patch outside a repository | `ChooseRepository` folder dialog. | Current directory first, then a native folder picker. | Same flow, platform picker. |
 | Worktree lock reason | libgit2 lock without a reason. | `git worktree lock` (no reason prompt either). | Same behaviour via the CLI. |
 | Submodule Add | PuTTY key. | Not offered. | PuTTY is Windows-only. |
-| Submodule Add `--force` | Quirk: `--force` replaces `-b <branch>`. | Kept. | Parity. |
+| Submodule Add `--force` | Quirk: `--force` replaces `-b <branch>`. | Kept. | Follows upstream. |
 | Submodule Update path list | A multi-select list box; a click toggles the row's highlight. | A row with a check box per path, as in Delete remote tags. Same behaviour. | A highlight-only toggle list is a custom Slint widget, and a highlight reads as focus. |
 | Submodule Update, a submodule below two selected folders | Listed once for each matching folder, so twice. | Listed once. | A duplicate row has no use and would pass the path twice to git. |
 | Submodule Update, list source | libgit2 submodule list, which also counts paths found only in `HEAD` or `.git/config`. | Gitlinks in the index and paths in the working tree's `.gitmodules`, read with `gix`. | `git submodule update` skips the other paths anyway. |

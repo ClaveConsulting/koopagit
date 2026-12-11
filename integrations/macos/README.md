@@ -1,7 +1,7 @@
 # KoopaGit for Finder (macOS)
 
-A Finder Sync extension providing TortoiseGit's context menu and status badges,
-packaged in `KoopaGit.app` together with the Rust binaries.
+A Finder Sync extension providing a context menu and status badges modelled on
+TortoiseGit's, packaged in `KoopaGit.app` together with the Rust binaries.
 
 ```
 KoopaGit.app/Contents/MacOS/KoopaGit          host app; runs menu actions (request files / `KoopaGit invoke ...`)

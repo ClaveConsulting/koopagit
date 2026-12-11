@@ -1,6 +1,6 @@
 [package]
 name = "koopagit-dialogs"
-description = "Slint dialogs (TortoiseProc's dialogs) for KoopaGit."
+description = "Slint dialogs for KoopaGit, modelled on TortoiseProc's."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

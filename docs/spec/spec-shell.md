@@ -399,7 +399,7 @@ Settings are re-read when `RegNotifyChangeKeyValue` signals a change under `HKCU
 
 ---
 
-## 5. Notes for a cross-platform clone
+## 5. Notes for KoopaGit on other platforms
 - Finder Sync, Nautilus and Dolphin have no 15-slot overlay limit and no "first S_OK wins" rule. Use one badge per path picked with the same mapping as §2.2, keeping the fallback chain only where the platform limits badges. Record this in `docs/divergences.md`.
 - Keep the `/command:` names and arguments in §1.3 exactly, so the launcher maps 1:1 with TortoiseGitProc.
 - The menu builder is pure logic: (flags, masks, the table above) → ordered list of entries, top/sub placement and separators. It can be unit-tested without any GUI. The quirks noted above (background INGIT, the BAREREPO overwrite, the first-item-only status) are part of the observable behaviour; decide explicitly whether to keep them.
