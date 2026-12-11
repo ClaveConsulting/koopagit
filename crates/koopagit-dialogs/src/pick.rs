@@ -77,9 +77,9 @@ pub fn launcher_picker(inv: Invocation, done: impl FnOnce(String) + Send + 'stat
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let inv = inv.with("outfile", out.as_os_str());
-    let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
+    let mut cmd = crate::launcher_command(&inv);
     std::thread::spawn(move || {
-        let status = std::process::Command::new(exe).args(inv.to_args()).status();
+        let status = cmd.status();
         let picked = std::fs::read_to_string(&out).unwrap_or_default();
         let _ = std::fs::remove_file(&out);
         let line = picked.lines().next().unwrap_or_default().trim().to_owned();

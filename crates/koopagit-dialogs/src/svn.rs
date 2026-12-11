@@ -146,11 +146,8 @@ pub fn rebase(ctx: &mut Context) -> DialogResult<i32> {
     } else {
         // Need a rebase: the Rebase dialog, waited for so the stash question
         // comes afterwards like upstream.
-        let exe = std::env::current_exe()?;
         let inv = ctx.launch("rebase").with("upstream", upstream);
-        let status = std::process::Command::new(exe)
-            .args(inv.to_args())
-            .status()?;
+        let status = crate::launcher_command(&inv).status()?;
         job_ctx_ok = status.success();
     }
     if stashed {

@@ -267,10 +267,12 @@ pub fn apply_clipboard_patch(
         .map_err(|e| format!("failed to start {}: {e}", merge_exe.display()))
 }
 
-/// Starts the launcher with `args` (a `/command:` invocation), passing many
-/// paths through a path file.
+/// Starts the launcher with `args` (a `/command:` invocation) and `/wait`,
+/// passing many paths through a path file. `/wait` makes the launcher run the
+/// dialog in the process started here, rather than start a copy of itself.
 fn launch(args: &[OsString], proc_exe: &Path) -> Result<(), String> {
     let inv = Invocation::parse(args.iter().cloned()).map_err(|e| e.to_string())?;
+    let inv = inv.with_switch("wait");
     let inv = crate::pathfile::use_pathfile(&inv, &crate::pathfile::temp_dir())
         .map_err(|e| e.to_string())?;
     spawn_detached(proc_exe, &inv.to_args())
@@ -481,7 +483,7 @@ mod tests {
         invoke_with(&args, &mut s, &exe, &exe).unwrap();
         assert_eq!(
             wait_for_args(&out),
-            b"/command:diff\0/path:/a\0/path2:/x/b.txt\0"
+            b"/command:diff\0/path:/a\0/path2:/x/b.txt\0/wait\0"
         );
         assert_eq!(s.string(DIFF_LATER_KEY, ""), "");
         let reloaded = Settings::load(&dir.path().join("s.ini")).unwrap();
@@ -596,7 +598,8 @@ mod tests {
         let got = wait_for_args(&out);
         let mut want = b"/command:log\0".to_vec();
         want.extend(path.as_bytes());
-        want.push(0);
+        // `/wait`, so the launcher runs the dialog and starts no copy of itself.
+        want.extend(b"\0/wait\0");
         assert_eq!(got, want);
     }
 }
