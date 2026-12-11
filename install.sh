@@ -1176,6 +1176,16 @@ uninstall() {
         rm -rf "$settings"
         ok "Removed $(tilde "$settings")"
     fi
+    # The folder `koopagit update` builds in: a full build, made again by the next update.
+    if [ "$os" = macos ]; then
+        update_dir=$HOME/Library/Caches/KoopaGit/update
+    else
+        update_dir=${XDG_CACHE_HOME:-$HOME/.cache}/koopagit/update
+    fi
+    if [ -e "$update_dir" ]; then
+        rm -rf "$update_dir"
+        ok "Removed $(tilde "$update_dir")"
+    fi
 
     screen 3 "Done"
     printf '  %s%sKoopaGit is removed.%s\n\n' "$c_bold" "$c_green" "$c_off"

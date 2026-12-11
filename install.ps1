@@ -929,6 +929,12 @@ function Invoke-Uninstall {
     if ($needAdmin) { Invoke-Elevated 'uninstall' $false } else { Uninstall-Files $script:Src $script:Dest }
     Remove-UserPath $script:Dest
     if ($dropSettings) { Remove-Item -Recurse -Force $settings; Ok "Removed $settings" }
+    # The folder `koopagit update` builds in: a full build, made again by the next update.
+    $updateDir = Join-Path $env:LOCALAPPDATA 'KoopaGit\update'
+    if (Test-Path -LiteralPath $updateDir) {
+        try { Remove-Item -LiteralPath $updateDir -Recurse -Force -ErrorAction Stop; Ok "Removed $updateDir" }
+        catch { Warn "Could not remove $updateDir ($($_.Exception.Message)). Delete it yourself." }
+    }
 
     Show-Screen 3 'Done'
     Write-Host '  KoopaGit is removed.' -ForegroundColor Green

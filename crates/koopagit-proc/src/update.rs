@@ -1,26 +1,30 @@
-//! `koopagit update`: fast-forwards the source checkout this installation was built from to
-//! `origin/main` and runs that checkout's installer with `--update` (`-Update` on Windows).
+//! `koopagit update`: fetches `main` from the origin of the checkout this installation was
+//! built from (or from the KoopaGit repository) into a folder of its own, and runs that
+//! folder's installer with `--update` (`-Update` on Windows). The checkout is only read.
 //!
 //! An addition beyond TortoiseGit (docs/divergences.md). The build and install logic stays in
-//! `install.sh` / `install.ps1`; this only finds the checkout, checks it and runs the installer.
+//! `install.sh` / `install.ps1`; this only finds the repository, keeps the update folder at the
+//! latest commit and runs the installer.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use koopagit_core::git_cli::Git;
+use koopagit_core::git_cli::{Git, GitOutput};
 
 /// The subcommand's name.
 pub const COMMAND: &str = "update";
 
-/// The branch an update follows, on the checkout's `origin`.
+/// The branch an update follows, on the repository's `origin`.
 const BRANCH: &str = "main";
 
-/// Recorded in the checkout's git folder while an update has not finished, so the next
-/// `koopagit update` installs again even though the checkout is already up to date.
-const PENDING: &str = "koopagit-update-pending";
+/// The repository the installers clone, and the one an update follows when no source
+/// checkout is found.
+const REPO_URL: &str = "https://github.com/ClaveConsulting/koopagit.git";
 
-const INSTALL_HELP: &str = "https://github.com/ClaveConsulting/koopagit#install";
+/// In the update folder's git folder: the full hash of the commit the last successful install
+/// built. Missing while an install has not finished, so the next update installs again.
+const RECORD: &str = "koopagit-installed";
 
 /// The platform, as a value, so every platform's branch is tested on every platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +54,7 @@ pub struct Env {
     pub local_app_data: Option<PathBuf>,
     pub koopagit_src: Option<OsString>,
     pub xdg_state_home: Option<OsString>,
+    pub xdg_cache_home: Option<OsString>,
     /// The entries of `PATH`.
     pub path: Vec<PathBuf>,
 }
@@ -64,6 +69,7 @@ impl Env {
             local_app_data: var("LOCALAPPDATA").map(PathBuf::from),
             koopagit_src: std::env::var_os("KOOPAGIT_SRC"),
             xdg_state_home: std::env::var_os("XDG_STATE_HOME"),
+            xdg_cache_home: std::env::var_os("XDG_CACHE_HOME"),
             path: std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default(),
@@ -79,33 +85,19 @@ pub struct Installer {
     pub env: Vec<(&'static str, PathBuf)>,
 }
 
-/// What the checkout looks like before the fetch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Checkout {
-    /// `None` on a detached HEAD.
-    pub branch: Option<String>,
-    /// Changes to tracked files; untracked files do not count.
-    pub local_changes: bool,
-}
-
-/// The checkout's commit against the fetched `origin/main`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Commits {
-    pub local: String,
-    pub latest: String,
-    /// `local` is an ancestor of `latest`.
-    pub can_fast_forward: bool,
-    /// An earlier update did not finish.
-    pub pending: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    Refuse(String),
     UpToDate,
-    /// Install again without a fast-forward: the last update did not finish.
-    Reinstall,
-    FastForward,
+    /// The last install was of this (other) commit.
+    Update(String),
+    Install,
+}
+
+/// The repository to follow, and the checkout that named it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Source {
+    url: String,
+    checkout: Option<PathBuf>,
 }
 
 /// The checkout this binary was built from: `koopagit-proc`'s manifest folder, two up.
@@ -147,17 +139,63 @@ fn is_checkout(dir: &Path) -> bool {
         && dir.join(".git").exists()
 }
 
-fn not_found(candidates: &[PathBuf]) -> String {
-    let mut msg = String::from(
-        "cannot find the KoopaGit source checkout this installation was built from.\nLooked in:\n",
-    );
-    for c in candidates {
-        msg.push_str(&format!("  {}\n", c.display()));
+/// The origin URL of `dir`, when it is a checkout that has one. This is the only git command
+/// the update runs in a user's checkout.
+fn origin_of(dir: &Path) -> Option<String> {
+    if !is_checkout(dir) {
+        return None;
     }
-    msg.push_str(&format!(
-        "Run the installer again instead; see {INSTALL_HELP}"
-    ));
-    msg
+    let out = Git::new(dir)
+        .output(["config", "--get", "remote.origin.url"])
+        .ok()?;
+    let url = out.stdout.trim();
+    (out.success() && !url.is_empty()).then(|| url.to_owned())
+}
+
+/// The repository to follow: the origin of the first candidate that has one, else the
+/// KoopaGit repository. `origin_of` reads a candidate's origin, `None` for a folder that is
+/// not a checkout or has no origin.
+fn find_source(candidates: &[PathBuf], origin_of: impl Fn(&Path) -> Option<String>) -> Source {
+    candidates
+        .iter()
+        .find_map(|c| {
+            origin_of(c).map(|url| Source {
+                url,
+                checkout: Some(c.clone()),
+            })
+        })
+        .unwrap_or_else(|| Source {
+            url: REPO_URL.to_owned(),
+            checkout: None,
+        })
+}
+
+/// The folder the update builds in and keeps between updates.
+fn update_folder(os: Os, env: &Env) -> Result<PathBuf, String> {
+    let missing = |name| format!("cannot find a folder to build in: {name} is not set.");
+    match os {
+        Os::Macos => env
+            .home
+            .as_ref()
+            .map(|h| h.join("Library").join("Caches").join("KoopaGit"))
+            .ok_or_else(|| missing("HOME")),
+        Os::Linux => {
+            let home = env.home.as_ref().ok_or_else(|| missing("HOME"))?;
+            let cache = env
+                .xdg_cache_home
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache"));
+            Ok(cache.join("koopagit"))
+        }
+        Os::Windows => env
+            .local_app_data
+            .as_ref()
+            .map(|d| d.join("KoopaGit"))
+            .ok_or_else(|| missing("LOCALAPPDATA")),
+    }
+    .map(|d| d.join("update"))
 }
 
 fn installer_script(os: Os, src: &Path) -> PathBuf {
@@ -165,6 +203,18 @@ fn installer_script(os: Os, src: &Path) -> PathBuf {
         Os::Windows => "install.ps1",
         Os::Macos | Os::Linux => "install.sh",
     })
+}
+
+/// A binary that runs from `<build_dir>/target/` is a build, not an installation.
+fn check_build_folder(os: Os, build_dir: &Path, exe: &Path) -> Result<(), String> {
+    if exe.starts_with(build_dir.join("target")) {
+        return Err(format!(
+            "this koopagit runs from a build folder ({}), not from an installation. Run {} to install it.",
+            exe.display(),
+            installer_script(os, build_dir).display()
+        ));
+    }
+    Ok(())
 }
 
 /// The folder holding `KoopaGit.app` when `exe` is `<folder>/KoopaGit.app/Contents/MacOS/koopagit-proc`.
@@ -181,8 +231,8 @@ fn apps_folder(exe: &Path) -> Option<&Path> {
     app.parent()
 }
 
-/// The installer run for `exe`, an installed binary built from `src`. `bin_dir` is the
-/// macOS `koopagit` command's folder, when found.
+/// The installer run for `exe`, an installed binary, built from `src` (the update folder).
+/// `bin_dir` is the macOS `koopagit` command's folder, when found.
 fn installer_command(
     os: Os,
     src: &Path,
@@ -190,13 +240,6 @@ fn installer_command(
     bin_dir: Option<&Path>,
 ) -> Result<Installer, String> {
     let script = installer_script(os, src);
-    if exe.starts_with(src.join("target")) {
-        return Err(format!(
-            "this koopagit runs from a build folder ({}), not from an installation. Run {} to install it.",
-            exe.display(),
-            script.display()
-        ));
-    }
     let sh = |env| Installer {
         program: PathBuf::from("sh"),
         args: vec![script.clone().into(), "--update".into()],
@@ -293,114 +336,146 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
-/// The checks that need no network: the branch, then local changes.
-fn refusal(src: &Path, checkout: &Checkout) -> Option<String> {
-    let src = src.display();
-    match &checkout.branch {
-        None => Some(format!(
-            "the source checkout {src} is not on a branch. Switch it to main, then run koopagit update again."
-        )),
-        Some(b) if b != BRANCH => Some(format!(
-            "the source checkout {src} is on branch '{b}', not main. Switch it to main, then run koopagit update again."
-        )),
-        Some(_) if checkout.local_changes => Some(format!(
-            "the source checkout {src} has local changes. Commit or discard them, then run koopagit update again."
-        )),
-        Some(_) => None,
+/// `path` canonicalized, or `None` when it does not exist.
+fn canonical(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path)
+        .map(without_verbatim_prefix)
+        .ok()
+}
+
+/// What an update does, from: the binary was built in the update folder, the commit the
+/// last successful install built (trimmed; `None` for no record), and the latest commit.
+fn decide(built_here: bool, record: Option<&str>, latest: &str) -> Decision {
+    match record {
+        Some(r) if built_here && r == latest => Decision::UpToDate,
+        Some(r) if built_here => Decision::Update(r.to_owned()),
+        _ => Decision::Install,
     }
 }
 
-fn decide(src: &Path, checkout: &Checkout, commits: &Commits) -> Decision {
-    if let Some(msg) = refusal(src, checkout) {
-        Decision::Refuse(msg)
-    } else if commits.local == commits.latest {
-        if commits.pending {
-            Decision::Reinstall
-        } else {
-            Decision::UpToDate
-        }
-    } else if commits.can_fast_forward {
-        Decision::FastForward
-    } else {
-        Decision::Refuse(format!(
-            "the source checkout {} has commits that are not on origin/main, so it cannot fast-forward. Run its installer yourself, or reset it to origin/main.",
-            src.display()
-        ))
-    }
-}
+// ------------------------------------------------------------ the update folder
 
-fn git_output(git: &Git, args: &[&str]) -> Result<koopagit_core::git_cli::GitOutput, String> {
-    git.output(args)
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))
-}
-
-fn git_text(git: &Git, args: &[&str]) -> Result<String, String> {
-    git.run(args)
-        .map(|s| s.trim().to_owned())
-        .map_err(|e| e.to_string())
-}
-
-fn failed(args: &[&str], out: &koopagit_core::git_cli::GitOutput) -> String {
+fn failed(args: &[&str], out: &GitOutput) -> String {
     let text = format!("{}{}", out.stderr, out.stdout);
     format!("git {} failed:\n{}", args.join(" "), text.trim_end())
 }
 
-fn read_checkout(git: &Git) -> Result<Checkout, String> {
-    let args = ["symbolic-ref", "--quiet", "--short", "HEAD"];
-    let out = git_output(git, &args)?;
-    let branch = match out.code {
-        Some(0) => Some(out.stdout.trim().to_owned()),
-        // --quiet: a detached HEAD exits 1 without a message.
-        Some(1) => None,
-        _ => return Err(failed(&args, &out)),
-    };
-    let status = git_text(git, &["status", "--porcelain", "--untracked-files=no"])?;
-    Ok(Checkout {
-        branch,
-        local_changes: !status.is_empty(),
-    })
-}
-
-fn fetch(git: &Git) -> Result<(), String> {
-    let args = ["fetch", "origin", BRANCH];
-    let out = git_output(git, &args)?;
+/// Runs `git <args>` and returns its trimmed stdout; a non-zero exit is the error text.
+fn git_text(git: &Git, args: &[&str]) -> Result<String, String> {
+    let out = git
+        .output(args)
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
     if out.success() {
-        Ok(())
+        Ok(out.stdout.trim().to_owned())
     } else {
-        Err(failed(&args, &out))
+        Err(failed(args, &out))
     }
 }
 
-fn pending_marker(git: &Git) -> Result<PathBuf, String> {
-    let dir = git_text(git, &["rev-parse", "--absolute-git-dir"])?;
-    Ok(PathBuf::from(dir).join(PENDING))
+/// Removes `<folder>/.git`, whatever it is, and nothing else.
+fn remove_git_data(folder: &Path) -> Result<(), String> {
+    let git_dir = folder.join(".git");
+    let result = match std::fs::symlink_metadata(&git_dir) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&git_dir),
+        Ok(_) => std::fs::remove_file(&git_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| format!("cannot remove {}: {e}", git_dir.display()))
 }
 
-fn read_commits(git: &Git, marker: &Path) -> Result<Commits, String> {
-    let local = git_text(git, &["rev-parse", "HEAD"])?;
-    let latest = git_text(git, &["rev-parse", "FETCH_HEAD"])?;
-    let args = ["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"];
-    let out = git_output(git, &args)?;
-    let can_fast_forward = match out.code {
-        Some(0) => true,
-        Some(1) => false,
-        _ => return Err(failed(&args, &out)),
-    };
-    Ok(Commits {
-        local,
-        latest,
-        can_fast_forward,
-        pending: marker.exists(),
-    })
+/// Steps 2 to 6 of "prepare the update folder": its own `.git`, its origin, the fetch of
+/// `main`. Gives the latest commit's full hash.
+fn prepare_once(folder: &Path, url: &str) -> Result<String, String> {
+    let git_dir = folder.join(".git");
+    let git = Git::new(folder);
+    // No git command runs before the folder has its own .git: a repository around it
+    // (a home folder kept in git) must never be used.
+    if !git_dir.is_dir() {
+        remove_git_data(folder)?;
+        git_text(&git, &["init", "-q"])?;
+    }
+    let found = git_text(&git, &["rev-parse", "--absolute-git-dir"])?;
+    let ours = canonical(Path::new(&found)).zip(canonical(&git_dir));
+    if !ours.is_some_and(|(found, expected)| found == expected) {
+        return Err(format!(
+            "git rev-parse --absolute-git-dir failed:\n{found} is not {}",
+            git_dir.display()
+        ));
+    }
+    git_text(&git, &["config", "remote.origin.url", url])?;
+    println!("Fetching {BRANCH} from {url}...");
+    git_text(&git, &["fetch", "--no-tags", "origin", BRANCH])?;
+    git_text(&git, &["rev-parse", "FETCH_HEAD"])
+}
+
+/// A failed git step means the folder's git data is damaged or half-made: remove `.git`
+/// (never `target/`), so the caller can make it again.
+fn recover(folder: &Path) -> Result<(), String> {
+    println!("The update folder's git data is damaged; downloading it again.");
+    remove_git_data(folder)
+}
+
+/// The update folder with its git data fetched from `url`. Gives the latest commit's full hash.
+fn prepare_folder(folder: &Path, url: &str) -> Result<String, String> {
+    std::fs::create_dir_all(folder)
+        .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    match prepare_once(folder, url) {
+        Ok(latest) => Ok(latest),
+        Err(_) => {
+            recover(folder)?;
+            prepare_once(folder, url)
+        }
+    }
+}
+
+fn check_out_once(folder: &Path) -> Result<(), String> {
+    let git = Git::new(folder);
+    git_text(&git, &["checkout", "--force", "--detach", "FETCH_HEAD"])?;
+    // Ignored files stay, so `target/` does.
+    git_text(&git, &["clean", "-ffdq"])?;
+    Ok(())
+}
+
+/// The update folder's working tree at the fetched commit. A failure recovers the folder as
+/// `prepare_folder` does, once. Gives the latest commit's full hash, as fetched last.
+fn check_out(folder: &Path, url: &str, latest: &str) -> Result<String, String> {
+    if check_out_once(folder).is_ok() {
+        return Ok(latest.to_owned());
+    }
+    recover(folder)?;
+    let latest = prepare_once(folder, url)?;
+    check_out_once(folder)?;
+    Ok(latest)
+}
+
+fn record_path(folder: &Path) -> PathBuf {
+    folder.join(".git").join(RECORD)
+}
+
+fn read_record(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The first 7 characters of `rev`, for a commit the folder does not have.
+fn first_seven(rev: &str) -> String {
+    rev.chars().take(7).collect()
+}
+
+fn short(git: &Git, rev: &str) -> String {
+    let commit = format!("{rev}^{{commit}}");
+    git_text(
+        git,
+        &["rev-parse", "--verify", "--quiet", "--short", &commit],
+    )
+    .unwrap_or_else(|_| first_seven(rev))
 }
 
 /// `<short hash> <subject>` of `rev`.
 fn describe(git: &Git, rev: &str) -> String {
-    git_text(git, &["log", "-1", "--format=%h %s", rev]).unwrap_or_else(|_| rev.to_owned())
-}
-
-fn short(git: &Git, rev: &str) -> String {
-    git_text(git, &["rev-parse", "--short", rev]).unwrap_or_else(|_| rev.to_owned())
+    git_text(git, &["log", "-1", "--format=%h %s", rev]).unwrap_or_else(|_| first_seven(rev))
 }
 
 pub fn run() -> ExitCode {
@@ -424,69 +499,70 @@ pub fn run() -> ExitCode {
 /// running binary, canonicalized.
 fn update(os: Os, env: &Env, build_dir: &Path, exe: &Path) -> Result<(), String> {
     let candidates = source_candidates(os, build_dir, env);
-    let src = candidates
-        .iter()
-        .find(|c| is_checkout(c))
-        .ok_or_else(|| not_found(&candidates))?;
-    let src = std::fs::canonicalize(src)
-        .map(without_verbatim_prefix)
-        .unwrap_or_else(|_| src.clone());
-    println!("Source: {}", src.display());
+    let source = find_source(&candidates, origin_of);
+    match &source.checkout {
+        Some(checkout) => {
+            let checkout = canonical(checkout).unwrap_or_else(|| checkout.clone());
+            println!("Source: {} (origin of {})", source.url, checkout.display());
+        }
+        None => println!(
+            "Source: {} (no source checkout found; using the KoopaGit repository)",
+            source.url
+        ),
+    }
 
+    let build = canonical(build_dir);
+    check_build_folder(os, build.as_deref().unwrap_or(build_dir), exe)?;
+    let folder = update_folder(os, env)?;
     let bin_dir = match os {
         Os::Macos => command_folder(&search_dirs(env), exe, |f| std::fs::read_to_string(f).ok()),
         Os::Linux | Os::Windows => None,
     };
-    let installer = installer_command(os, &src, exe, bin_dir.as_deref())?;
+    let installer = installer_command(os, &folder, exe, bin_dir.as_deref())?;
 
-    let git = Git::new(&src);
-    let checkout = read_checkout(&git)?;
-    if let Some(msg) = refusal(&src, &checkout) {
-        return Err(msg);
-    }
-    println!("Fetching origin {BRANCH}...");
-    fetch(&git)?;
-    let marker = pending_marker(&git)?;
-    let commits = read_commits(&git, &marker)?;
-    match decide(&src, &checkout, &commits) {
-        Decision::Refuse(msg) => return Err(msg),
+    println!("Building in {}", folder.display());
+    let latest = prepare_folder(&folder, &source.url)?;
+    let git = Git::new(&folder);
+    let record = record_path(&folder);
+    let built_here = build.is_some() && build == canonical(&folder);
+    match decide(built_here, read_record(&record).as_deref(), &latest) {
         Decision::UpToDate => {
             println!(
                 "KoopaGit is already up to date ({}).",
-                describe(&git, "HEAD")
+                describe(&git, &latest)
             );
             return Ok(());
         }
-        Decision::Reinstall => println!(
-            "The last update did not finish. Installing {} again.",
-            short(&git, "HEAD")
-        ),
-        Decision::FastForward => {
-            println!(
-                "Updating {}..{}",
-                short(&git, "HEAD"),
-                short(&git, "FETCH_HEAD")
-            );
-            let args = ["merge", "--ff-only", "FETCH_HEAD"];
-            let out = git_output(&git, &args)?;
-            if !out.success() {
-                return Err(failed(&args, &out));
-            }
+        Decision::Update(from) => {
+            println!("Updating {}..{}", short(&git, &from), short(&git, &latest))
         }
+        Decision::Install => println!("Installing {}", describe(&git, &latest)),
     }
 
-    std::fs::write(&marker, b"").map_err(|e| format!("cannot write {}: {e}", marker.display()))?;
+    let latest = check_out(&folder, &source.url, &latest)?;
+    match std::fs::remove_file(&record) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove {}: {e}", record.display())),
+    }
     // The installer draws its screens in this terminal and may ask for an
-    // administrator password, so it inherits stdin, stdout and stderr.
+    // administrator password, so it inherits stdin, stdout and stderr. It pulls in
+    // KOOPAGIT_SRC; the update folder's detached HEAD cannot pull.
     let status = std::process::Command::new(&installer.program)
         .args(&installer.args)
         .envs(installer.env.iter().map(|(k, v)| (k, v)))
-        .current_dir(&src)
+        .env_remove("KOOPAGIT_SRC")
+        .current_dir(&folder)
         .status();
     if status.as_ref().is_ok_and(|s| s.success()) {
-        // The update is done even when the marker cannot be removed; the next run installs again.
-        let _ = std::fs::remove_file(&marker);
-        println!("KoopaGit is updated to {}.", describe(&git, "HEAD"));
+        if let Err(e) = std::fs::write(&record, format!("{latest}\n")) {
+            eprintln!(
+                "warning: cannot write {}: {e}. The next koopagit update installs again.",
+                record.display()
+            );
+        }
+        println!("KoopaGit is updated to {}.", describe(&git, &latest));
+        println!("Built in {}.", folder.display());
         return Ok(());
     }
     if let Err(e) = status {
@@ -564,16 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn not_found_lists_every_candidate() {
-        assert_eq!(
-            not_found(&[p("/a"), p("/b")]),
-            "cannot find the KoopaGit source checkout this installation was built from.\n\
-             Looked in:\n  /a\n  /b\n\
-             Run the installer again instead; see https://github.com/ClaveConsulting/koopagit#install"
-        );
-    }
-
-    #[test]
     fn a_checkout_has_cargo_toml_the_launcher_crate_and_git() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -584,76 +650,6 @@ mod tests {
         // A worktree's .git is a file.
         std::fs::write(root.join(".git"), "gitdir: elsewhere").unwrap();
         assert!(is_checkout(root));
-    }
-
-    fn checkout(branch: Option<&str>, local_changes: bool) -> Checkout {
-        Checkout {
-            branch: branch.map(str::to_owned),
-            local_changes,
-        }
-    }
-
-    fn commits(local: &str, latest: &str, can_fast_forward: bool, pending: bool) -> Commits {
-        Commits {
-            local: local.into(),
-            latest: latest.into(),
-            can_fast_forward,
-            pending,
-        }
-    }
-
-    #[test]
-    fn decision_table() {
-        let src = Path::new("/src");
-        let main = checkout(Some("main"), false);
-        let equal = commits("a", "a", true, false);
-        assert_eq!(
-            decide(src, &checkout(None, false), &equal),
-            Decision::Refuse(
-                "the source checkout /src is not on a branch. Switch it to main, then run koopagit update again."
-                    .into()
-            )
-        );
-        assert_eq!(
-            decide(src, &checkout(Some("dev"), true), &equal),
-            Decision::Refuse(
-                "the source checkout /src is on branch 'dev', not main. Switch it to main, then run koopagit update again."
-                    .into()
-            ),
-            "the branch is checked before local changes"
-        );
-        assert_eq!(
-            decide(
-                src,
-                &checkout(Some("main"), true),
-                &commits("a", "b", false, false)
-            ),
-            Decision::Refuse(
-                "the source checkout /src has local changes. Commit or discard them, then run koopagit update again."
-                    .into()
-            ),
-            "local changes are checked before the commits"
-        );
-        assert_eq!(decide(src, &main, &equal), Decision::UpToDate);
-        assert_eq!(
-            decide(src, &main, &commits("a", "a", true, true)),
-            Decision::Reinstall
-        );
-        assert_eq!(
-            decide(src, &main, &commits("a", "b", true, false)),
-            Decision::FastForward
-        );
-        assert_eq!(
-            decide(src, &main, &commits("a", "b", true, true)),
-            Decision::FastForward
-        );
-        assert_eq!(
-            decide(src, &main, &commits("a", "b", false, false)),
-            Decision::Refuse(
-                "the source checkout /src has commits that are not on origin/main, so it cannot fast-forward. Run its installer yourself, or reset it to origin/main."
-                    .into()
-            )
-        );
     }
 
     fn args(a: &[&str]) -> Vec<OsString> {
@@ -720,26 +716,127 @@ mod tests {
     }
 
     #[test]
-    fn a_build_folder_binary_is_refused() {
-        let src = Path::new("/src");
-        let exe = src.join("target").join("debug").join("koopagit-proc");
+    fn the_update_folder_for_each_platform() {
+        assert_eq!(
+            update_folder(Os::Macos, &unix_env()),
+            Ok(p("/home/u").join("Library/Caches/KoopaGit/update"))
+        );
+        assert_eq!(
+            update_folder(Os::Linux, &unix_env()),
+            Ok(p("/home/u").join(".cache/koopagit/update"))
+        );
+        let empty = Env {
+            xdg_cache_home: Some("".into()),
+            ..unix_env()
+        };
+        assert_eq!(
+            update_folder(Os::Linux, &empty),
+            Ok(p("/home/u").join(".cache/koopagit/update")),
+            "an empty XDG_CACHE_HOME counts as unset"
+        );
+        let set = Env {
+            xdg_cache_home: Some("/cache".into()),
+            ..unix_env()
+        };
+        assert_eq!(
+            update_folder(Os::Linux, &set),
+            Ok(p("/cache").join("koopagit").join("update"))
+        );
+        let windows = Env {
+            local_app_data: Some(p(r"C:\Users\u\AppData\Local")),
+            ..Env::default()
+        };
+        assert_eq!(
+            update_folder(Os::Windows, &windows),
+            Ok(p(r"C:\Users\u\AppData\Local")
+                .join("KoopaGit")
+                .join("update"))
+        );
+    }
+
+    #[test]
+    fn the_update_folder_needs_home_or_local_app_data() {
         for os in [Os::Macos, Os::Linux] {
             assert_eq!(
-                installer_command(os, src, &exe, None),
+                update_folder(os, &Env::default()),
+                Err("cannot find a folder to build in: HOME is not set.".into())
+            );
+        }
+        assert_eq!(
+            update_folder(Os::Windows, &unix_env()),
+            Err("cannot find a folder to build in: LOCALAPPDATA is not set.".into())
+        );
+    }
+
+    #[test]
+    fn the_source_is_the_origin_of_the_first_checkout_that_has_one() {
+        let candidates = [p("/a"), p("/b"), p("/c")];
+        let origins = |dir: &Path| match dir.to_str().unwrap() {
+            "/b" => Some("https://example.invalid/b.git".to_owned()),
+            "/c" => Some("https://example.invalid/c.git".to_owned()),
+            // "/a" is a checkout without an origin, or not a checkout.
+            _ => None,
+        };
+        assert_eq!(
+            find_source(&candidates, origins),
+            Source {
+                url: "https://example.invalid/b.git".into(),
+                checkout: Some(p("/b")),
+            }
+        );
+        assert_eq!(
+            find_source(&candidates[..1], origins),
+            Source {
+                url: "https://github.com/ClaveConsulting/koopagit.git".into(),
+                checkout: None,
+            }
+        );
+        assert_eq!(find_source(&[], origins).checkout, None);
+    }
+
+    #[test]
+    fn the_decision_table() {
+        // Built in the update folder, and the record is the latest commit.
+        assert_eq!(decide(true, Some("b"), "b"), Decision::UpToDate);
+        // Built in the update folder, and the record is another commit.
+        assert_eq!(decide(true, Some("a"), "b"), Decision::Update("a".into()));
+        // Built in the update folder, and nothing was recorded.
+        assert_eq!(decide(true, None, "b"), Decision::Install);
+        // Built elsewhere, whatever the record says.
+        assert_eq!(decide(false, Some("b"), "b"), Decision::Install);
+        assert_eq!(decide(false, Some("a"), "b"), Decision::Install);
+        assert_eq!(decide(false, None, "b"), Decision::Install);
+    }
+
+    #[test]
+    fn a_build_folder_binary_is_refused() {
+        let build = Path::new("/src");
+        let exe = build.join("target").join("debug").join("koopagit-proc");
+        for os in [Os::Macos, Os::Linux] {
+            assert_eq!(
+                check_build_folder(os, build, &exe),
                 Err(format!(
                     "this koopagit runs from a build folder ({}), not from an installation. Run {} to install it.",
                     exe.display(),
-                    src.join("install.sh").display()
+                    build.join("install.sh").display()
                 ))
             );
         }
         assert_eq!(
-            installer_command(Os::Windows, src, &exe, None),
+            check_build_folder(Os::Windows, build, &exe),
             Err(format!(
                 "this koopagit runs from a build folder ({}), not from an installation. Run {} to install it.",
                 exe.display(),
-                src.join("install.ps1").display()
+                build.join("install.ps1").display()
             ))
+        );
+        assert_eq!(
+            check_build_folder(
+                Os::Linux,
+                build,
+                Path::new("/home/u/.cargo/bin/koopagit-proc")
+            ),
+            Ok(())
         );
     }
 
@@ -871,6 +968,8 @@ mod tests {
         Git::new(dir)
             .run(id.iter().chain(a))
             .unwrap_or_else(|e| panic!("git {a:?}: {e}"))
+            .trim()
+            .to_owned()
     }
 
     fn commit(dir: &Path, file: &str, text: &str) {
@@ -879,149 +978,377 @@ mod tests {
         git(dir, &["commit", "-q", "-m", text]);
     }
 
-    fn state(dir: &Path) -> Decision {
-        let g = Git::new(dir);
-        let checkout = read_checkout(&g).unwrap();
-        fetch(&g).unwrap();
-        let marker = pending_marker(&g).unwrap();
-        let commits = read_commits(&g, &marker).unwrap();
-        decide(dir, &checkout, &commits)
+    /// A bare `origin` with `main` (a stand-in installer, ignoring `target/`), a user's
+    /// checkout cloned from it, and a second clone that pushes new commits.
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        origin: PathBuf,
+        user: PathBuf,
+        other: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().to_path_buf();
+            let (seed, origin, user, other) = (
+                root.join("seed"),
+                root.join("origin.git"),
+                root.join("user"),
+                root.join("other"),
+            );
+            std::fs::create_dir_all(seed.join("crates/koopagit-proc")).unwrap();
+            git(&seed, &["init", "-q"]);
+            git(&seed, &["checkout", "-q", "-b", "main"]);
+            std::fs::write(seed.join("crates/koopagit-proc/main.rs"), "").unwrap();
+            std::fs::write(seed.join(".gitignore"), "target/\n").unwrap();
+            let runs = root.join("installer-runs");
+            let exit = root.join("installer-exit");
+            std::fs::write(
+                seed.join("install.sh"),
+                format!(
+                    "{{ echo \"args=$*\"; echo \"cwd=$(pwd)\"; echo \"src=${{KOOPAGIT_SRC-unset}}\"; }} >>'{}'\nexit \"$(cat '{}' 2>/dev/null || echo 0)\"\n",
+                    runs.display(),
+                    exit.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(seed.join("a.txt"), "one").unwrap();
+            git(
+                &seed,
+                &["add", "crates", ".gitignore", "install.sh", "a.txt"],
+            );
+            commit(&seed, "Cargo.toml", "one");
+            let s = |p: &Path| p.to_str().unwrap().to_owned();
+            git(&root, &["clone", "-q", "--bare", &s(&seed), &s(&origin)]);
+            git(&root, &["clone", "-q", &s(&origin), &s(&user)]);
+            git(&root, &["clone", "-q", &s(&origin), &s(&other)]);
+            Fixture {
+                _tmp: tmp,
+                root,
+                origin,
+                user,
+                other,
+            }
+        }
+
+        fn url(&self) -> String {
+            self.origin.to_str().unwrap().to_owned()
+        }
+
+        /// A commit on `origin/main`, made through the second clone.
+        fn push(&self, file: &str) -> String {
+            commit(&self.other, file, file);
+            git(&self.other, &["push", "-q", "origin", "main"]);
+            self.origin_main()
+        }
+
+        fn origin_main(&self) -> String {
+            git(&self.origin, &["rev-parse", "main"])
+        }
+
+        fn env(&self) -> Env {
+            Env {
+                home: Some(self.root.join("home")),
+                xdg_cache_home: Some(self.root.join("cache").into()),
+                xdg_state_home: Some(self.root.join("state").into()),
+                koopagit_src: Some(self.user.clone().into()),
+                ..Env::default()
+            }
+        }
+
+        fn folder(&self) -> PathBuf {
+            update_folder(Os::Linux, &self.env()).unwrap()
+        }
+
+        fn exe(&self) -> PathBuf {
+            self.root.join("bin").join("koopagit-proc")
+        }
+
+        fn runs(&self) -> String {
+            std::fs::read_to_string(self.root.join("installer-runs")).unwrap_or_default()
+        }
+
+        fn installer_exit(&self, code: i32) {
+            std::fs::write(self.root.join("installer-exit"), code.to_string()).unwrap();
+        }
+    }
+
+    /// The update folder brought to the latest commit, as `update` does before the install.
+    fn sync(folder: &Path, url: &str) -> String {
+        let latest = prepare_folder(folder, url).unwrap();
+        check_out(folder, url, &latest).unwrap()
     }
 
     #[test]
-    fn git_state_and_decision() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let (seed, origin, clone, other) = (
-            root.join("seed"),
-            root.join("origin.git"),
-            root.join("clone"),
-            root.join("other"),
+    fn a_missing_update_folder_is_made_at_origin_main() {
+        let fx = Fixture::new();
+        let folder = fx.root.join("deep").join("er").join("update");
+        let latest = sync(&folder, &fx.url());
+        assert_eq!(latest, fx.origin_main());
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), latest);
+        assert!(folder.join("Cargo.toml").is_file());
+        assert_eq!(
+            git(&folder, &["config", "remote.origin.url"]),
+            fx.url(),
+            "the folder stores the URL as its own origin"
         );
-        std::fs::create_dir(&seed).unwrap();
-        git(&seed, &["init", "-q"]);
-        git(&seed, &["checkout", "-q", "-b", "main"]);
-        commit(&seed, "a.txt", "one");
-        let s = |p: &Path| p.to_str().unwrap().to_owned();
-        git(root, &["clone", "-q", "--bare", &s(&seed), &s(&origin)]);
-        git(root, &["clone", "-q", &s(&origin), &s(&clone)]);
-        git(root, &["clone", "-q", &s(&origin), &s(&other)]);
-
-        // Up to date, and then a failed earlier update.
-        assert_eq!(state(&clone), Decision::UpToDate);
-        let marker = pending_marker(&Git::new(&clone)).unwrap();
-        assert!(marker.ends_with("koopagit-update-pending"));
-        std::fs::write(&marker, "").unwrap();
-        assert_eq!(state(&clone), Decision::Reinstall);
-        std::fs::remove_file(&marker).unwrap();
-
-        // Behind: it can fast-forward.
-        commit(&other, "b.txt", "two");
-        git(&other, &["push", "-q", "origin", "main"]);
-        assert_eq!(state(&clone), Decision::FastForward);
-        git(&clone, &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
-        assert_eq!(state(&clone), Decision::UpToDate);
-
-        // Ahead.
-        commit(&clone, "c.txt", "three");
-        assert!(matches!(state(&clone), Decision::Refuse(m) if m.contains("cannot fast-forward")));
-
-        // Diverged.
-        git(&other, &["pull", "-q", "--ff-only"]);
-        commit(&other, "d.txt", "four");
-        git(&other, &["push", "-q", "origin", "main"]);
-        assert!(matches!(state(&clone), Decision::Refuse(m) if m.contains("cannot fast-forward")));
-        git(&clone, &["reset", "-q", "--hard", "origin/main"]);
-        git(&clone, &["merge", "-q", "--ff-only", "FETCH_HEAD"]);
-        assert_eq!(state(&clone), Decision::UpToDate);
-
-        // Local changes; an untracked file is not one.
-        std::fs::write(clone.join("untracked.txt"), "x").unwrap();
-        assert_eq!(state(&clone), Decision::UpToDate);
-        std::fs::write(clone.join("a.txt"), "changed text").unwrap();
-        assert!(matches!(state(&clone), Decision::Refuse(m) if m.contains("has local changes")));
-        git(&clone, &["checkout", "-q", "--", "a.txt"]);
-
-        // Another branch, and a detached HEAD.
-        git(&clone, &["checkout", "-q", "-b", "feature"]);
-        let g = Git::new(&clone);
-        assert_eq!(read_checkout(&g).unwrap(), checkout(Some("feature"), false));
-        assert!(matches!(state(&clone), Decision::Refuse(m) if m.contains("on branch 'feature'")));
-        git(&clone, &["checkout", "-q", "--detach"]);
-        assert_eq!(read_checkout(&g).unwrap(), checkout(None, false));
     }
 
-    /// The whole command against a stand-in installer: a failed install is retried, and
-    /// the next run after a good one is up to date.
+    #[test]
+    fn a_folder_that_is_behind_is_moved_and_cleaned_but_keeps_ignored_files() {
+        let fx = Fixture::new();
+        let folder = fx.root.join("update");
+        sync(&folder, &fx.url());
+        std::fs::create_dir_all(folder.join("target")).unwrap();
+        std::fs::write(folder.join("target/keep"), "build").unwrap();
+        std::fs::write(folder.join("untracked.txt"), "x").unwrap();
+        std::fs::write(folder.join("a.txt"), "edited").unwrap();
+        let new = fx.push("b.txt");
+        assert_eq!(sync(&folder, &fx.url()), new);
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), new);
+        assert!(folder.join("b.txt").is_file());
+        assert!(!folder.join("untracked.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("a.txt")).unwrap(),
+            "one"
+        );
+        assert!(folder.join("target/keep").is_file());
+    }
+
+    #[test]
+    fn a_damaged_folder_recovers_and_keeps_target() {
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
+            ("a .git that is a file", |f| {
+                std::fs::remove_dir_all(f.join(".git")).unwrap();
+                std::fs::write(f.join(".git"), "gitdir: /nowhere").unwrap();
+            }),
+            ("a garbage HEAD", |f| {
+                std::fs::write(f.join(".git/HEAD"), "garbage").unwrap();
+            }),
+            ("a leftover index.lock", |f| {
+                std::fs::write(f.join(".git/index.lock"), "").unwrap();
+            }),
+        ];
+        for (name, damage) in damages {
+            let fx = Fixture::new();
+            let folder = fx.root.join("update");
+            sync(&folder, &fx.url());
+            std::fs::create_dir_all(folder.join("target")).unwrap();
+            std::fs::write(folder.join("target/keep"), "build").unwrap();
+            let new = fx.push("b.txt");
+            damage(&folder);
+            assert_eq!(sync(&folder, &fx.url()), new, "{name}");
+            assert_eq!(git(&folder, &["rev-parse", "HEAD"]), new, "{name}");
+            assert!(folder.join("b.txt").is_file(), "{name}");
+            assert!(folder.join("target/keep").is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_folder_inside_a_git_repository_gets_its_own_git_folder() {
+        let fx = Fixture::new();
+        let parent = fx.root.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        git(&parent, &["init", "-q"]);
+        commit(&parent, "p.txt", "parent");
+        let (head, files) = (
+            git(&parent, &["rev-parse", "HEAD"]),
+            git(&parent, &["ls-files"]),
+        );
+        let folder = parent.join("sub").join("update");
+        let latest = sync(&folder, &fx.url());
+        assert!(folder.join(".git").is_dir());
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), latest);
+        assert_eq!(git(&parent, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&parent, &["ls-files"]), files);
+        assert!(
+            Git::new(&parent)
+                .output(["config", "--get", "remote.origin.url"])
+                .unwrap()
+                .stdout
+                .is_empty(),
+            "the parent repository has no origin"
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_stops_after_one_retry() {
+        let fx = Fixture::new();
+        let folder = fx.root.join("update");
+        let err =
+            prepare_folder(&folder, fx.root.join("no-such-repo").to_str().unwrap()).unwrap_err();
+        assert!(
+            err.starts_with("git fetch --no-tags origin main failed:"),
+            "{err}"
+        );
+    }
+
+    /// What the update must leave alone in a checkout.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        head: String,
+        branch: String,
+        status: String,
+        stash: String,
+        git_files: Vec<PathBuf>,
+        index: Vec<u8>,
+    }
+
+    fn snapshot(dir: &Path) -> Snapshot {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                out.push(path.strip_prefix(base).unwrap().to_owned());
+                if path.is_dir() {
+                    walk(&path, base, out);
+                }
+            }
+        }
+        let mut git_files = Vec::new();
+        let git_dir = dir.join(".git");
+        walk(&git_dir, &git_dir, &mut git_files);
+        git_files.sort();
+        let branch = Git::new(dir)
+            .output(["symbolic-ref", "--quiet", "HEAD"])
+            .unwrap()
+            .stdout;
+        Snapshot {
+            head: git(dir, &["rev-parse", "HEAD"]),
+            branch,
+            status: git(dir, &["status", "--porcelain"]),
+            stash: git(dir, &["stash", "list"]),
+            git_files,
+            index: std::fs::read(git_dir.join("index")).unwrap(),
+        }
+    }
+
+    fn user_work(fx: &Fixture) {
+        let user = &fx.user;
+        git(user, &["checkout", "-q", "-b", "feature"]);
+        commit(user, "local.txt", "local commit");
+        std::fs::write(user.join("a.txt"), "stashed").unwrap();
+        git(user, &["stash", "push", "-q"]);
+        std::fs::write(user.join("a.txt"), "unstaged change").unwrap();
+        std::fs::write(user.join("Cargo.toml"), "staged change").unwrap();
+        git(user, &["add", "Cargo.toml"]);
+    }
+
+    #[cfg(unix)]
+    fn assert_installed_in_the_update_folder(fx: &Fixture, runs: usize) {
+        let folder = fx.folder();
+        let one = format!(
+            "args=--update\ncwd={}\nsrc=unset\n",
+            canonical(&folder).unwrap().display()
+        );
+        assert_eq!(fx.runs(), one.repeat(runs));
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), fx.origin_main());
+        assert_eq!(
+            read_record(&record_path(&folder)),
+            Some(fx.origin_main()),
+            "the record holds the installed commit"
+        );
+    }
+
+    /// A checkout on a feature branch, with a commit that is not on `origin/main`, a changed
+    /// tracked file, a staged change and a stash, is updated without being touched.
     #[cfg(unix)]
     #[test]
-    fn update_runs_the_installer_and_retries_a_failed_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let (seed, origin, clone, other) = (
-            root.join("seed"),
-            root.join("origin.git"),
-            root.join("clone"),
-            root.join("other"),
-        );
-        std::fs::create_dir_all(seed.join("crates/koopagit-proc")).unwrap();
-        git(&seed, &["init", "-q"]);
-        git(&seed, &["checkout", "-q", "-b", "main"]);
-        std::fs::write(seed.join("crates/koopagit-proc/main.rs"), "").unwrap();
-        std::fs::write(
-            seed.join("install.sh"),
-            "echo \"$@\" >>../installer-runs\nexit \"$(cat ../installer-exit)\"\n",
-        )
-        .unwrap();
-        git(&seed, &["add", "crates", "install.sh"]);
-        commit(&seed, "Cargo.toml", "one");
-        let s = |p: &Path| p.to_str().unwrap().to_owned();
-        git(root, &["clone", "-q", "--bare", &s(&seed), &s(&origin)]);
-        git(root, &["clone", "-q", &s(&origin), &s(&clone)]);
-        git(root, &["clone", "-q", &s(&origin), &s(&other)]);
+    fn a_checkout_on_a_feature_branch_is_left_as_it_was() {
+        let fx = Fixture::new();
+        fx.push("b.txt");
+        user_work(&fx);
+        snapshot(&fx.user); // the first status may refresh the index
+        let before = snapshot(&fx.user);
+        assert_eq!(update(Os::Linux, &fx.env(), &fx.user, &fx.exe()), Ok(()));
+        assert_eq!(snapshot(&fx.user), before);
+        assert_installed_in_the_update_folder(&fx, 1);
+    }
 
-        let env = Env {
-            home: Some(root.join("home")),
-            xdg_state_home: Some(root.join("state").into()),
-            ..Env::default()
-        };
-        let exe = root.join("bin").join("koopagit-proc");
-        let run = || update(Os::Linux, &env, &clone, &exe);
-        let runs = || std::fs::read_to_string(root.join("installer-runs")).unwrap_or_default();
-        let marker = pending_marker(&Git::new(&clone)).unwrap();
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_on_a_detached_head_is_left_as_it_was() {
+        let fx = Fixture::new();
+        git(&fx.user, &["checkout", "-q", "--detach"]);
+        std::fs::write(fx.user.join("a.txt"), "changed").unwrap();
+        fx.push("b.txt");
+        snapshot(&fx.user);
+        let before = snapshot(&fx.user);
+        assert_eq!(before.branch, "");
+        assert_eq!(update(Os::Linux, &fx.env(), &fx.user, &fx.exe()), Ok(()));
+        assert_eq!(snapshot(&fx.user), before);
+        assert_installed_in_the_update_folder(&fx, 1);
+    }
 
-        assert_eq!(run(), Ok(()));
-        assert_eq!(runs(), "", "up to date: no install");
+    #[cfg(unix)]
+    #[test]
+    fn up_to_date_installs_nothing_and_a_failed_install_is_retried() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let folder = fx.folder();
+        let run = |build: &Path| update(Os::Linux, &env, build, &fx.exe());
 
-        commit(&other, "b.txt", "two");
-        git(&other, &["push", "-q", "origin", "main"]);
-        std::fs::write(root.join("installer-exit"), "1").unwrap();
-        let log = root.join("state").join("koopagit").join("install.log");
+        // The first update, from the user's checkout.
+        assert_eq!(run(&fx.user), Ok(()));
+        assert_installed_in_the_update_folder(&fx, 1);
+
+        // Built in the update folder, and the record is the latest commit.
+        assert_eq!(run(&folder), Ok(()));
+        assert_installed_in_the_update_folder(&fx, 1);
+
+        // A new commit, and an installer that fails.
+        let new = fx.push("b.txt");
+        fx.installer_exit(1);
+        let log = fx.root.join("state").join("koopagit").join("install.log");
         assert_eq!(
-            run(),
+            run(&folder),
             Err(format!(
                 "the update failed. The installer's log is at {}. Run koopagit update again to retry.",
                 log.display()
             ))
         );
-        assert_eq!(runs(), "--update\n");
-        assert!(marker.exists());
-        assert_eq!(
-            git(&clone, &["rev-parse", "HEAD"]),
-            git(&other, &["rev-parse", "HEAD"]),
-            "the checkout was fast-forwarded"
-        );
+        assert_eq!(fx.runs().matches("args=--update").count(), 2);
+        assert_eq!(read_record(&record_path(&folder)), None);
+        assert_eq!(git(&folder, &["rev-parse", "HEAD"]), new);
 
-        std::fs::write(root.join("installer-exit"), "0").unwrap();
-        assert_eq!(run(), Ok(()));
-        assert_eq!(
-            runs(),
-            "--update\n--update\n",
-            "the failed update is retried"
-        );
-        assert!(!marker.exists());
+        // The next run installs again.
+        fx.installer_exit(0);
+        assert_eq!(run(&folder), Ok(()));
+        assert_eq!(fx.runs().matches("args=--update").count(), 3);
+        assert_eq!(read_record(&record_path(&folder)), Some(new));
 
-        assert_eq!(run(), Ok(()));
-        assert_eq!(runs(), "--update\n--update\n");
+        // And then it is up to date.
+        assert_eq!(run(&folder), Ok(()));
+        assert_eq!(fx.runs().matches("args=--update").count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_source_url_comes_from_koopagit_src_when_the_build_path_is_gone() {
+        let fx = Fixture::new();
+        let gone = fx.root.join("no-such-build-folder");
+        assert_eq!(update(Os::Linux, &fx.env(), &gone, &fx.exe()), Ok(()));
+        assert_eq!(
+            git(&fx.folder(), &["config", "remote.origin.url"]),
+            fx.url()
+        );
+        assert_installed_in_the_update_folder(&fx, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_folder_binary_stops_before_any_download() {
+        let fx = Fixture::new();
+        // The command canonicalizes both paths; /var is a symlink on macOS.
+        let user = fx.user.canonicalize().unwrap();
+        let exe = user.join("target").join("release").join("koopagit-proc");
+        let err = update(Os::Linux, &fx.env(), &fx.user, &exe).unwrap_err();
+        assert!(
+            err.starts_with("this koopagit runs from a build folder"),
+            "{err}"
+        );
+        assert!(!fx.folder().exists());
     }
 }
