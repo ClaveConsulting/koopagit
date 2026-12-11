@@ -1082,7 +1082,7 @@ fn bugtraq_config() -> Vec<Opt> {
     vec![
         group("BugTraq"),
         git_text("bugtraq.url", "bugtraq.url"),
-        yes_no("bugtraq.warningifnoissue", "bugtraq.warningifnoissue"),
+        yes_no("bugtraq.warningifnoissue", "bugtraq.warnifnoissue"),
         git_text("bugtraq.message", "bugtraq.message"),
         yes_no("bugtraq.append", "bugtraq.append"),
         git_text("bugtraq.label", "bugtraq.label"),
