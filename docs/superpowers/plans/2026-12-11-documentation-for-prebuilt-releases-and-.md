@@ -10,7 +10,9 @@ Make README.md, CHANGELOG.md, CONTRIBUTING.md and docs/divergences.md describe t
 
 ## Drift
 
-The tree matches the spec's "What is there today" section. The line numbers are the same as in commit f604c8d. Every claim in the spec was checked against `install.sh`, `install.ps1`, `integrations/macos/install.sh`, `scripts/release-notes.sh`, `.github/workflows/release.yml`, `scripts/package-release.sh` and `crates/koopagit-proc/src/update.rs`, and none disagrees with the code. The spec's own Documentation section is unchanged by this build.
+The tree matches the spec's "What is there today" section. The line numbers are the same as in commit f604c8d. Every claim in the spec was checked against `install.sh`, `install.ps1`, `integrations/macos/install.sh`, `scripts/release-notes.sh`, `.github/workflows/release.yml`, `scripts/package-release.sh` and `crates/koopagit-proc/src/update.rs`, and none disagrees with the code. 
+
+After the review, `main` moved: v0.1.0 was released (commit cb58fa6). Its changelog commit already renamed `## [Unreleased]` to `## [0.1.0] - 2026-12-11`, wrote its own prebuilt-release entries, and rewrote the README Status note. This build keeps `main`'s CHANGELOG.md as it is, because the 0.1.0 section is the published release notes and must not change. The CHANGELOG items of the spec are therefore not built. The README Status note keeps the spec's text (Decision 1). The CONTRIBUTING release steps stay valid for later releases.
 
 ## Global constraints
 
@@ -25,7 +27,7 @@ The tree matches the spec's "What is there today" section. The line numbers are 
 ## File list
 
 - `README.md`: the Status note, the Install section (items 1 to 12 of the spec) and one sentence in "Manual install".
-- `CHANGELOG.md`: the intro line under `## [Unreleased]`, five `### Added` entries and one `### Changed` entry.
+- `CHANGELOG.md`: not changed (see Drift).
 - `CONTRIBUTING.md`: a new "Releasing" section between "Before you open a pull request" and "License".
 - `docs/divergences.md`: the `update (command line)` row.
 - `docs/superpowers/plans/2026-12-11-documentation-for-prebuilt-releases-and-.md`: this plan.
