@@ -124,10 +124,3 @@ pub fn cat(ctx: &mut Context) -> DialogResult<i32> {
     std::fs::write(out, output.stdout)?;
     Ok(0)
 }
-
-/// `/command:help` / `/command:rtfm`: opens the TortoiseGit manual (the
-/// behaviour KoopaGit clones) in the default browser, at its front page.
-pub fn help() -> DialogResult<i32> {
-    crate::help::open("");
-    Ok(0)
-}

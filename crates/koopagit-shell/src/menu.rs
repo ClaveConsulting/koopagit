@@ -64,6 +64,8 @@ pub mod bits {
     pub const WORKTREE: u64 = 0x400_0000_0000_0000;
     pub const LFS: u64 = 0x1000_0000_0000_0000;
     pub const SETTINGS: u64 = 0x2000_0000_0000_0000;
+    /// No entry uses this bit. It stays defined so a stored
+    /// `ContextMenuEntries*` mask keeps its meaning and the bit is not reused.
     pub const HELP: u64 = 0x4000_0000_0000_0000;
     pub const ABOUT: u64 = 0x8000_0000_0000_0000;
 
@@ -803,16 +805,6 @@ static TABLE: &[Entry] = &[
         S::None,
     ),
     item(
-        B::HELP,
-        "&Help",
-        "Opens the help",
-        "help",
-        &[],
-        P::None,
-        ALWAYS,
-        S::None,
-    ),
-    item(
         B::ABOUT,
         "A&bout",
         "Shows information about KoopaGit",
@@ -1429,13 +1421,22 @@ mod tests {
     }
 
     #[test]
+    fn nothing_offers_a_help_entry() {
+        assert!(settings_entries().iter().all(|(_, label)| label != "Help"));
+        assert!(TABLE.iter().all(|e| match e {
+            Entry::Item(row) => row.bit != bits::HELP,
+            _ => true,
+        }));
+    }
+
+    #[test]
     fn folder_outside_repo_offers_clone_and_create() {
         let m = build(&sel(FOLDER | ONLYONE), &MenuSettings::default());
         assert_eq!(
             labels(&m.top),
             ["Git Clone...", "Git Create repository here..."]
         );
-        assert_eq!(labels(&m.submenu), ["Settings", "Help", "About"]);
+        assert_eq!(labels(&m.submenu), ["Settings", "About"]);
     }
 
     #[test]
@@ -1485,7 +1486,6 @@ mod tests {
                 "Apply Patch Serial...",
                 "---",
                 "Settings",
-                "Help",
                 "About",
             ]
         );

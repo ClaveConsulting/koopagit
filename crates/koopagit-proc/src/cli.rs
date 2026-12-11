@@ -766,7 +766,6 @@ const SPECS: &[Spec] = &[
         &[CLOSE],
     ),
     spec("revisiongraph", "Show the revision graph", REPO, &[]),
-    spec("rtfm", "Open the TortoiseGit manual", None, &[]),
     spec(
         "sendmail",
         "Open the Send Patch dialog",
@@ -1018,6 +1017,14 @@ mod tests {
     }
 
     #[test]
+    fn rtfm_is_an_unknown_subcommand() {
+        assert_eq!(
+            parse(["rtfm"]).unwrap_err().kind(),
+            ErrorKind::InvalidSubcommand
+        );
+    }
+
+    #[test]
     fn update_takes_no_arguments() {
         let inv = parse(["update"]).unwrap();
         assert_eq!(inv, Invocation::new("update"));
@@ -1043,10 +1050,9 @@ mod tests {
                 assert_eq!(opt.long.replace('-', ""), opt.key, "{}", spec.name);
             }
         }
-        // `help` is the CLI's own.
         for (name, _) in crate::COMMANDS {
             assert!(
-                *name == "help" || SPECS.iter().any(|s| s.name == *name),
+                SPECS.iter().any(|s| s.name == *name),
                 "{name} has no subcommand"
             );
         }
