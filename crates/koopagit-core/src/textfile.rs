@@ -122,8 +122,15 @@ const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 impl TextFile {
     /// Splits `bytes` into lines and detects the encoding.
     pub fn load(bytes: &[u8]) -> TextFile {
-        if bytes.starts_with(b"\xFF\xFE\x00\x00") || bytes.starts_with(b"\x00\x00\xFE\xFF") {
-            return read_only_lossy(bytes, ReadOnly::Utf32);
+        if let Some(le) = if bytes.starts_with(b"\xFF\xFE\x00\x00") {
+            Some(true)
+        } else if bytes.starts_with(b"\x00\x00\xFE\xFF") {
+            Some(false)
+        } else {
+            None
+        } {
+            let text = decode_utf32(&bytes[4..], le);
+            return read_only_lossy(text.as_bytes(), ReadOnly::Utf32);
         }
         if let Some(enc) = if bytes.starts_with(b"\xFF\xFE") {
             Some(encoding_rs::UTF_16LE)
@@ -222,6 +229,28 @@ fn decode(bytes: &[u8], encoding: Encoding) -> String {
     }
 }
 
+/// UTF-32 (little- or big-endian) without its BOM; a code point out of range
+/// and a tail shorter than four bytes become U+FFFD.
+fn decode_utf32(bytes: &[u8], le: bool) -> String {
+    let (chunks, rest) = bytes.as_chunks::<4>();
+    let tail = !rest.is_empty();
+    let mut text: String = chunks
+        .iter()
+        .map(|&b| {
+            let v = if le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            };
+            char::from_u32(v).unwrap_or('\u{FFFD}')
+        })
+        .collect();
+    if tail {
+        text.push('\u{FFFD}');
+    }
+    text
+}
+
 /// `text` in `encoding`, or `None` when a character does not fit.
 fn encode(text: &str, encoding: Encoding) -> Option<Vec<u8>> {
     match encoding {
@@ -288,7 +317,7 @@ fn from_lines(lines: Vec<Line>) -> TextFile {
 }
 
 /// A read-only file decoded as UTF-8 with replacement characters (shown only).
-/// A UTF-16 file arrives here already decoded.
+/// A UTF-16 or UTF-32 file arrives here already decoded.
 fn read_only_lossy(bytes: &[u8], why: ReadOnly) -> TextFile {
     let mut file = from_lines(split(
         bytes,
@@ -470,5 +499,31 @@ mod form_tests {
         assert_eq!(form(b"a\r\nb\nc\n"), "UTF-8 LF");
         let f = TextFile::load(b"\xEF\xBB\xBFx");
         assert_eq!((f.encoding_name(), f.eol_name()), ("UTF-8 BOM", None));
+    }
+}
+
+#[cfg(test)]
+mod utf32_tests {
+    use super::*;
+
+    #[test]
+    fn utf32_files_are_decoded_with_their_line_endings() {
+        let mut le = vec![0xFF, 0xFE, 0x00, 0x00];
+        for c in "a\r\nb\r\n".chars() {
+            le.extend_from_slice(&(c as u32).to_le_bytes());
+        }
+        let f = TextFile::load(&le);
+        assert_eq!(f.read_only, Some(ReadOnly::Utf32));
+        assert_eq!(f.texts(), ["a", "b"]);
+        assert_eq!(f.form_name(), "UTF-32 CRLF");
+        let mut be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for c in "é\n".chars() {
+            be.extend_from_slice(&(c as u32).to_be_bytes());
+        }
+        let f = TextFile::load(&be);
+        assert_eq!((f.texts(), f.form_name()), (vec!["é"], "UTF-32 LF".into()));
+        // A code point out of range or a short tail shows as U+FFFD.
+        let f = TextFile::load(b"\xFF\xFE\x00\x00\x00\xD8\x00\x00x");
+        assert_eq!(f.texts(), ["\u{FFFD}\u{FFFD}"]);
     }
 }
