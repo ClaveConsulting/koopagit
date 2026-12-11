@@ -1,6 +1,7 @@
 // Keyboard behaviour that Win32 dialogs and controls get for free and Slint
 // does not: see docs/spec/spec-keyboard.md.
 import { Palette, Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 
 export global KeyboardPrefs {
     // macOS has no access keys (Option+letter types characters). Tests force it on.
@@ -23,6 +24,7 @@ export global HelpBridge {
 // user clicks anything.
 // Single-line LineEdits consume Enter themselves: give them `accepted => { root.ok(); }`
 // where Enter should press the default button.
+// Ctrl+Alt+D calls `Theme.toggle-dark()`.
 // F1 (no modifier) sends `help-topic` to HelpBridge, as upstream's ID_HELP does;
 // an empty topic leaves F1 unhandled.
 export component DialogKeys inherits FocusScope {
@@ -41,6 +43,13 @@ export component DialogKeys inherits FocusScope {
         if (e.text == Key.F1 && root.help-topic != "" && !e.modifiers.control && !e.modifiers.alt
                 && !e.modifiers.meta && !e.modifiers.shift) {
             HelpBridge.open(root.help-topic);
+            return accept;
+        }
+        // CStandAloneDialogTmpl::PreTranslateMessage: Ctrl+Alt+D toggles the dark theme.
+        // Before the access keys, so no `&D` control gets it.
+        if (e.modifiers.control && e.modifiers.alt && !e.modifiers.meta && !e.modifiers.shift
+                && e.text.character-count == 1 && e.text.to-lowercase() == "d") {
+            Theme.toggle-dark();
             return accept;
         }
         if (KeyboardPrefs.access-keys && e.modifiers.alt && !e.modifiers.control && !e.modifiers.meta

@@ -204,6 +204,28 @@ pub fn spawn_launcher(invocation: &Invocation) {
     }
 }
 
+/// Starts the launcher as [`spawn_launcher`] does, and runs `done` on the UI
+/// thread once the launched process has exited (a dialog that refreshes after
+/// the one it opened closes). When the launcher cannot start, it reports on
+/// stderr and `done` does not run.
+pub fn spawn_launcher_then(invocation: &Invocation, done: impl FnOnce() + Send + 'static) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
+    let mut child = match std::process::Command::new(exe)
+        .args(invocation.to_args())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("koopagit: failed to launch {:?}: {e}", invocation.command);
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = slint::invoke_from_event_loop(done);
+    });
+}
+
 /// Writes `text` to a temporary UTF-8 file (`SaveCommitUnicodeFile`) and returns its path.
 /// The file is unique in this process's temp session.
 pub fn temp_message_file(text: &str) -> std::io::Result<PathBuf> {

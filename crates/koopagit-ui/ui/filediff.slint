@@ -107,7 +107,14 @@ export component FileDiffDialog inherits KoopaWindow {
                     }
                 }
                 Button { text: "Show log"; enabled: root.log-enabled; clicked => { root.show-log(); } }
-                Button { text: "⇅"; width: 36px; enabled: root.swap-enabled; clicked => { root.swap(); } }
+                Button {
+                    text: "⇅";
+                    width: 36px;
+                    enabled: root.swap-enabled;
+                    accessible-label: "Switches the comparison left<->right";
+                    clicked => { root.swap(); }
+                    Tooltip { text: @markdown("Switches the comparison left<->right"); }
+                }
             }
             GroupBox {
                 vertical-stretch: 0;

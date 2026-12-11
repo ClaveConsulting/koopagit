@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use koopagit_core::settings::Settings;
@@ -18,17 +18,50 @@ use crate::{HelpBridge, Theme};
 /// Settings key of the Theme combo (a KoopaGit addition, docs/divergences.md).
 pub const THEME_KEY: &str = "KoopaGitTheme";
 
+/// The theme of this process: the style new windows get, and the last style
+/// that was not Dark, which Ctrl+Alt+D returns to.
+struct ThemeState {
+    style: i32,
+    last_non_dark: i32,
+}
+
+fn theme_state() -> &'static Mutex<ThemeState> {
+    static STATE: OnceLock<Mutex<ThemeState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        // Debug aid alongside KOOPAGIT_SNAPSHOT: render a theme without changing settings.
+        let style = if let Some(v) = std::env::var_os("KOOPAGIT_THEME") {
+            parse_theme(&v.to_string_lossy())
+        } else {
+            let settings = koopagit_core::settings::Settings::load_default();
+            settings.dword(THEME_KEY, 0).min(2) as i32
+        };
+        Mutex::new(ThemeState {
+            style,
+            last_non_dark: if style == 2 { 1 } else { style },
+        })
+    })
+}
+
 /// 0 Classic, 1 Light, 2 Dark.
 pub fn theme_style() -> i32 {
-    static STYLE: OnceLock<i32> = OnceLock::new();
-    *STYLE.get_or_init(|| {
-        // Debug aid alongside KOOPAGIT_SNAPSHOT: render a theme without changing settings.
-        if let Some(v) = std::env::var_os("KOOPAGIT_THEME") {
-            return parse_theme(&v.to_string_lossy());
-        }
-        let settings = koopagit_core::settings::Settings::load_default();
-        settings.dword(THEME_KEY, 0).min(2) as i32
-    })
+    theme_state().lock().map_or(0, |s| s.style)
+}
+
+/// Ctrl+Alt+D (`CTheme::SetDarkTheme(!IsDarkTheme())`) on KoopaGit's three
+/// styles: from Dark back to the last style that was not Dark, else to Dark.
+pub fn toggled_style(current: i32, last_non_dark: i32) -> i32 {
+    if current == 2 { last_non_dark } else { 2 }
+}
+
+/// Switches the process to the other style and returns it.
+fn toggle_theme_style() -> i32 {
+    let mut state = theme_state().lock().unwrap_or_else(|e| e.into_inner());
+    let next = toggled_style(state.style, state.last_non_dark);
+    if state.style != 2 {
+        state.last_non_dark = state.style;
+    }
+    state.style = next;
+    next
 }
 
 fn parse_theme(v: &str) -> i32 {
@@ -43,7 +76,7 @@ fn parse_theme(v: &str) -> i32 {
 /// before showing it.
 pub fn apply_theme<C>(component: &C)
 where
-    C: ComponentHandle,
+    C: ComponentHandle + 'static,
     for<'a> Theme<'a>: slint::Global<'a, C>,
     for<'a> HelpBridge<'a>: slint::Global<'a, C>,
 {
@@ -51,6 +84,21 @@ where
     if style != 0 {
         component.global::<Theme>().set_style(style);
     }
+    // Ctrl+Alt+D in a dialog: this window changes now, windows opened later
+    // use the new style, and the setting is saved.
+    let weak = component.as_weak();
+    component.global::<Theme>().on_toggle_dark(move || {
+        let next = toggle_theme_style();
+        if let Some(c) = weak.upgrade() {
+            c.global::<Theme>().set_style(next);
+        }
+        // KOOPAGIT_THEME is a debug aid and must not change the settings.
+        if std::env::var_os("KOOPAGIT_THEME").is_none() {
+            let mut settings = Settings::load_default();
+            settings.set(THEME_KEY, next);
+            let _ = settings.save_where(|k| k == THEME_KEY);
+        }
+    });
     install_help(component);
 }
 
@@ -456,6 +504,16 @@ fn guard<C: ComponentHandle>(mem: &Weak<Memory>, c: &slint::Weak<C>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_alt_d_goes_to_dark_and_back_to_the_last_non_dark_style() {
+        // Classic user: Classic, Dark, Classic.
+        assert_eq!(toggled_style(0, 0), 2);
+        assert_eq!(toggled_style(2, 0), 0);
+        // Light user.
+        assert_eq!(toggled_style(1, 1), 2);
+        assert_eq!(toggled_style(2, 1), 1);
+    }
 
     #[test]
     fn theme_names_and_numbers() {

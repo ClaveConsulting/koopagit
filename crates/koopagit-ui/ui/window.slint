@@ -6,10 +6,12 @@ import { Theme } from "theme.slint";
 export component KoopaWindow inherits Window {
     icon: @image-url("images/koopagit.png");
     background: Theme.window-bg;
-    // Light and Dark force the widgets' colour scheme; Classic keeps the system's.
+    // Light and Dark force the widgets' colour scheme; Classic follows the system's.
     property <int> theme-style: Theme.style;
     changed theme-style => {
-        if (Theme.style == 1) {
+        if (Theme.style == 0) {
+            Palette.color-scheme = ColorScheme.unknown;
+        } else if (Theme.style == 1) {
             Palette.color-scheme = ColorScheme.light;
         } else if (Theme.style == 2) {
             Palette.color-scheme = ColorScheme.dark;
