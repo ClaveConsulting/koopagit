@@ -451,6 +451,22 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process another test thread forks while the script is open for
+        // writing holds that handle until it execs, and running the script
+        // then fails with ETXTBSY. Once one run succeeds no such handle is
+        // left, so the code under test never sees the error.
+        loop {
+            match std::process::Command::new(&script).status() {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                r => {
+                    r.unwrap();
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(out);
         script
     }
 
