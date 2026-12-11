@@ -73,7 +73,11 @@ fn lock_row(lock: &LfsLock, checked: bool) -> FileRow {
         checked,
         ..lock_item(lock)
     };
-    filelist::to_row(&item, &std::collections::HashMap::new())
+    FileRow {
+        // A lock has no status, so its path takes no status colour.
+        kind: 0,
+        ..filelist::to_row(&item, &std::collections::HashMap::new())
+    }
 }
 
 /// The file-list menu's view of a lock: a tracked file with only its path.
