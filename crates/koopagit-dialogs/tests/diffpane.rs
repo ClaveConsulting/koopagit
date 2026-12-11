@@ -257,6 +257,98 @@ fn ctrl_arrows_in_a_file_list_are_offered_to_the_dialog() {
 }
 
 #[test]
+fn f7_in_a_file_list_is_offered_to_the_dialog() {
+    use koopagit_dialogs::{FileDiffDialog, FileListBridge};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    init();
+    let dlg = FileDiffDialog::new().unwrap();
+    dlg.set_rows(file_rows(3));
+    let bridge = dlg.global::<FileListBridge>();
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let accept = Rc::new(std::cell::Cell::new(true));
+    {
+        let (steps, accept) = (steps.clone(), accept.clone());
+        bridge.on_change_step(move |list, step| {
+            steps.borrow_mut().push((list, step));
+            accept.get()
+        });
+    }
+    bridge.on_key(|_, code, _| if code == 1 { 1 } else { 0 });
+    dlg.show().unwrap();
+    let w = dlg.window();
+    press(w, K::F7);
+    assert_eq!(*steps.borrow(), [(1, 1)]);
+    assert_eq!(dlg.get_current_row(), -1, "the row stays");
+    shift(w, K::F7);
+    assert_eq!(*steps.borrow(), [(1, 1), (1, -1)]);
+    assert_eq!(dlg.get_current_row(), -1, "the row stays");
+    // Ctrl+F7 and Alt+F7 are not offered.
+    ctrl(w, K::F7);
+    alt(w, K::F7);
+    assert_eq!(steps.borrow().len(), 2);
+    // Declined: F7 moves no row, and the arrows still do.
+    accept.set(false);
+    press(w, K::F7);
+    assert_eq!(*steps.borrow().last().unwrap(), (1, 1));
+    assert_eq!(dlg.get_current_row(), -1);
+    press(w, K::DownArrow);
+    assert_eq!(dlg.get_current_row(), 1);
+}
+
+#[test]
+fn f7_in_the_log_lists_steps_the_change() {
+    use koopagit_dialogs::{FileListBridge, LogDialog, LogRow};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    init();
+    let dlg = LogDialog::new().unwrap();
+    dlg.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+        LogRow::default();
+        3
+    ])));
+    dlg.set_files(file_rows(3));
+    let commit_steps = Rc::new(RefCell::new(Vec::new()));
+    {
+        let steps = commit_steps.clone();
+        dlg.on_change_step(move |step| steps.borrow_mut().push(step));
+    }
+    let file_steps = Rc::new(RefCell::new(Vec::new()));
+    {
+        let steps = file_steps.clone();
+        dlg.global::<FileListBridge>()
+            .on_change_step(move |list, step| {
+                steps.borrow_mut().push((list, step));
+                true
+            });
+    }
+    dlg.global::<FileListBridge>()
+        .on_key(|_, code, _| if code == 1 { 1 } else { 0 });
+    dlg.show().unwrap();
+    settle();
+    let w = dlg.window();
+    // The commit list has the focus when the dialog opens.
+    press(w, K::F7);
+    shift(w, K::F7);
+    assert_eq!(*commit_steps.borrow(), [1, -1]);
+    ctrl(w, K::F7);
+    alt(w, K::F7);
+    assert_eq!(
+        commit_steps.borrow().len(),
+        2,
+        "Ctrl+F7 and Alt+F7 are not taken"
+    );
+    assert!(file_steps.borrow().is_empty());
+    // Back from the pane, the file list has the focus.
+    press(w, K::F6);
+    press(w, K::Escape);
+    press(w, K::F7);
+    shift(w, K::F7);
+    assert_eq!(*file_steps.borrow(), [(1, 1), (1, -1)]);
+    assert_eq!(commit_steps.borrow().len(), 2);
+}
+
+#[test]
 fn shift_wheel_scrolls_both_sides_horizontally_and_clamps() {
     use koopagit_core::diffload::{Content, file_diff};
     use koopagit_dialogs::diffpane::DiffPaneModel;

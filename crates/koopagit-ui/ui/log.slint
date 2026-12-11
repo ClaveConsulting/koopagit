@@ -487,6 +487,11 @@ export component LogDialog inherits KoopaWindow {
                                     root.change-step(e.text == Key.UpArrow ? -1 : 1);
                                     return accept;
                                 }
+                                // F7 / Shift+F7, as in KoopaGitMerge: the next / previous change.
+                                if (e.text == Key.F7 && !e.modifiers.control && !e.modifiers.meta) {
+                                    root.change-step(e.modifiers.shift ? -1 : 1);
+                                    return accept;
+                                }
                                 if (e.text == Key.UpArrow) { root.key-move(-1, e.modifiers.shift); return accept; }
                                 if (e.text == Key.DownArrow) { root.key-move(1, e.modifiers.shift); return accept; }
                                 if (e.text == Key.Home) { root.key-move(-root.rows.length, e.modifiers.shift); return accept; }

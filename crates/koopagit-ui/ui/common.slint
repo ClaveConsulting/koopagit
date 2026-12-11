@@ -370,6 +370,11 @@ export component FileList inherits Rectangle {
                     && FileListBridge.change-step(root.list-id, e.text == Key.UpArrow ? -1 : 1)) {
                     return accept;
                 }
+                // F7 / Shift+F7, as in KoopaGitMerge; rejected when the dialog has no diff pane.
+                if (e.text == Key.F7 && !e.modifiers.control && !e.modifiers.meta
+                    && FileListBridge.change-step(root.list-id, e.modifiers.shift ? -1 : 1)) {
+                    return accept;
+                }
                 if (e.text == Key.UpArrow) { root.current = FileListBridge.key(root.list-id, 0, e.modifiers.shift); return accept; }
                 if (e.text == Key.DownArrow) { root.current = FileListBridge.key(root.list-id, 1, e.modifiers.shift); return accept; }
                 if (e.text == Key.Home) { root.current = FileListBridge.key(root.list-id, 3, e.modifiers.shift); return accept; }
