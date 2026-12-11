@@ -1389,3 +1389,107 @@ fn f7_in_a_compare_revisions_side_starts_from_the_caret() {
     let dlg = koopagit_dialogs::FileDiffDialog::new().unwrap();
     f7_in_a_focused_side_starts_from_the_caret(&dlg);
 }
+
+/// Every glyph of the bundled Cascadia Code advances 1200 units of a
+/// 2048-unit em, so one column is `size * 1200 / 2048` px.
+const CASCADIA_ADVANCE_EM: f32 = 1200.0 / 2048.0;
+
+/// The most the width of one column may be off: under half a pixel over the
+/// 4096 columns of a line that is drawn whole.
+const CHAR_WIDTH_TOLERANCE: f32 = 0.5 / 4096.0;
+
+#[test]
+fn diff_pane_char_width_matches_the_font_at_any_size() {
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    init();
+    let dlg = DiffViewer::new().unwrap();
+    dlg.show().unwrap();
+    settle();
+    let g = dlg.global::<DiffPane>();
+    for size in [10.0, 13.0, 17.0, 24.0] {
+        g.set_font_size(size);
+        settle();
+        let want = size * CASCADIA_ADVANCE_EM;
+        let got = g.get_char_width();
+        assert!(
+            (got - want).abs() <= CHAR_WIDTH_TOLERANCE,
+            "{size} px: char-width {got}, the font's advance {want}"
+        );
+    }
+}
+
+#[test]
+fn patch_pane_char_width_matches_the_font_at_any_size() {
+    use koopagit_dialogs::{CommitDialog, PatchPane};
+    init();
+    let dlg = CommitDialog::new().unwrap();
+    dlg.set_patch_visible(true);
+    dlg.show().unwrap();
+    settle();
+    let g = dlg.global::<PatchPane>();
+    for size in [13.0, 17.0] {
+        g.set_font_size(size);
+        settle();
+        let want = size * CASCADIA_ADVANCE_EM;
+        let got = g.get_char_width();
+        assert!(
+            (got - want).abs() <= CHAR_WIDTH_TOLERANCE,
+            "{size} px: char-width {got}, the font's advance {want}"
+        );
+    }
+}
+
+#[test]
+fn a_click_far_along_a_long_line_lands_on_the_column_under_it() {
+    use koopagit_core::diffload::{Content, file_diff};
+    use koopagit_dialogs::diffcaret::Pos;
+    use koopagit_dialogs::diffpane::DiffPaneModel;
+    use koopagit_dialogs::{DiffPane, DiffViewer};
+    init();
+    let long = |tail: &str| format!("{}{tail}\n", "a".repeat(3000));
+    let diff = file_diff(
+        &Content::Text(format!("first\n{}", long("L"))),
+        &Content::Text(format!("first\n{}", long("R"))),
+        &Default::default(),
+    );
+    for size in [13.0f32, 17.0] {
+        let dlg = DiffViewer::new().unwrap();
+        let pane = DiffPaneModel::attach(&dlg);
+        dlg.global::<DiffPane>().set_font_size(size);
+        dlg.show().unwrap();
+        dlg.window()
+            .set_size(slint::LogicalSize::new(1000.0, 600.0));
+        settle();
+        pane.set(std::sync::Arc::new(diff.clone()), "l", "r");
+        settle();
+        let g = dlg.global::<DiffPane>();
+        let w = dlg.window();
+        let advance = size * CASCADIA_ADVANCE_EM;
+        let col = 2990.0f32;
+        // The pane starts with the caret on the first change (row 1): move
+        // it away, so a probe click can tell that it reached the line.
+        pane.set_caret_row(0, 0);
+        // Scroll so the column is near the middle of the side.
+        g.set_h_offset(col * advance - 150.0);
+        settle();
+        let h = g.get_h_offset();
+        let x = g.get_text_x() + col * advance - h + 1.0;
+        // The y of a probe that reaches the long line (row 1).
+        (0..300)
+            .step_by(2)
+            .map(|y| y as f32)
+            .find(|&y| {
+                click(w, x, y, PointerEventButton::Left);
+                g.get_caret_row() == 1
+            })
+            .expect("a y reaches the long line");
+        // The probe click that reached the line is the click under test (a
+        // second one at the same place would be a double-click).
+        assert_eq!(
+            pane.caret(0).pos,
+            Pos { row: 1, ch: 2990 },
+            "{size} px: clicked at x {x}, h-offset {h}, char-width {}",
+            g.get_char_width()
+        );
+    }
+}

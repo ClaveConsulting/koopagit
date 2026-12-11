@@ -107,6 +107,22 @@ component PaneText inherits Text {
     vertical-alignment: center;
 }
 
+// Measures the width of one character of a monospace font. Slint rounds a
+// text's `preferred-width` up to a whole pixel, so ten characters would be up
+// to 0.1 px per column too wide, and anything placed by column would drift off
+// the glyphs. Over 10,000 characters the rounding is at most 0.0001 px per
+// column. The caller sets `font-family` and `font-size`.
+export component CharMeasure inherits Text {
+    visible: false;
+    width: 0px;
+    height: 0px;
+    property <string> c10: "0000000000";
+    property <string> c100: c10 + c10 + c10 + c10 + c10 + c10 + c10 + c10 + c10 + c10;
+    property <string> c1000: c100 + c100 + c100 + c100 + c100 + c100 + c100 + c100 + c100 + c100;
+    text: c1000 + c1000 + c1000 + c1000 + c1000 + c1000 + c1000 + c1000 + c1000 + c1000;
+    out property <length> char-width: self.preferred-width / 10000;
+}
+
 // A run of text on one side of a row. `col` is the char column after tab
 // expansion; `cls` a syntax class (0 = plain).
 export struct TextSpan { text: string, col: int, cls: int }
@@ -398,7 +414,7 @@ export component DiffPaneView inherits Rectangle {
     forward-focus: right-keys;
     background: Theme.diff-bg;
     // The pane font's character width, for placing spans by column.
-    property <length> measured: measure.preferred-width / 10;
+    property <length> measured: measure.char-width;
     property <bool> whole-file: DiffPane.whole-file;
     changed whole-file => { DiffPane.whole-file-changed(); }
     property <length> h-offset: DiffPane.h-offset;
@@ -520,7 +536,7 @@ export component DiffPaneView inherits Rectangle {
         DiffPane.side-focus(side, false);
     }
 
-    measure := PaneText { text: "0000000000"; width: 0px; height: 0px; visible: false; }
+    measure := CharMeasure { font-family: DiffPane.font-family; font-size: DiffPane.font-size; }
 
     VerticalLayout {
         // Toolbar: the file, where the current change is, and the actions.

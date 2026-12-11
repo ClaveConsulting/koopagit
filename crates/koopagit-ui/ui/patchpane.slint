@@ -9,7 +9,7 @@ import "fonts/CascadiaCode-Regular.ttf";
 import { Button, CheckBox, LineEdit, ListView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { KeyboardPrefs } from "keys.slint";
-import { ViewerStyle, ViewerKeys } from "diffpane.slint";
+import { CharMeasure, ViewerStyle, ViewerKeys } from "diffpane.slint";
 
 export struct UDiffLine {
     text: string,
@@ -309,16 +309,11 @@ export component PatchPaneView inherits Rectangle {
                     vertical-alignment: center;
                 }
                 // Measures one character of the pane font.
-                measure := Text {
-                    visible: false;
-                    width: 0px;
-                    height: 0px;
-                    text: "0000000000";
+                measure := CharMeasure {
                     font-family: PatchPane.font-family;
                     font-size: PatchPane.font-size;
-                    property <length> measured: self.preferred-width / 10;
-                    init => { PatchPane.char-width = self.measured; }
-                    changed measured => { PatchPane.char-width = self.measured; }
+                    init => { PatchPane.char-width = self.char-width; }
+                    changed char-width => { PatchPane.char-width = self.char-width; }
                 }
             }
             if PatchPane.find-visible: FindBar { }
