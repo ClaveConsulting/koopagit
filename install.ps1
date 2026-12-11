@@ -249,7 +249,8 @@ function Select-Menu([int]$Default, [string[]]$Items) {
 # Quote arguments for Start-Process, which takes a single command line.
 function Join-Arguments([string[]]$Arguments) {
     ($Arguments | ForEach-Object {
-            if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+            # Backslashes before a quote, and before the closing quote, are doubled.
+            if ($_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ }
         }) -join ' '
 }
 
@@ -462,7 +463,34 @@ function Test-ExplorerRegistered {
     Test-Path "Registry::HKEY_CLASSES_ROOT\CLSID\$MenuClsid\InprocServer32"
 }
 
+# $p as a full path without a trailing separator (a drive root keeps its own).
+function Resolve-InstallFolder([string]$p) {
+    $full = [IO.Path]::GetFullPath($p)
+    $trimmed = $full.TrimEnd('\', '/')
+    if ($trimmed -and -not $trimmed.EndsWith(':')) { return $trimmed }
+    return $full
+}
+
+function Test-SameFolder([string]$a, [string]$b) {
+    if (-not $a -or -not $b) { return $false }
+    $a.TrimEnd('\', '/') -ieq $b.TrimEnd('\', '/')
+}
+
+# The install folder in $scope's Add/Remove Programs entry, or $null.
+function Get-RegisteredDest([string]$scope) {
+    $key = Get-UninstallKeyPath $scope
+    if (-not (Test-Path $key)) { return $null }
+    $loc = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).InstallLocation
+    if ($loc) { return [string]$loc } else { return $null }
+}
+
+# The folder of an existing installation: the one the Add/Remove Programs
+# entry names (yours first), else one of the two standard folders.
 function Get-InstalledDest {
+    foreach ($s in 'user', 'machine') {
+        $d = Get-RegisteredDest $s
+        if ($d -and (Test-Path (Join-Path $d 'koopagit-proc.exe'))) { return $d }
+    }
     foreach ($d in $ProgramFilesDest, $UserDest) {
         if (Test-Path (Join-Path $d 'koopagit-proc.exe')) { return $d }
     }
@@ -578,20 +606,27 @@ function Register-Installation([string]$dest, [string]$scope) {
     Ok "Added the Start Menu shortcuts in $menu"
 }
 
-# Remove $scope's Add/Remove Programs entry and Start Menu shortcuts: the
-# shortcuts by name, then the folder only when it is empty.
-function Unregister-Installation([string]$scope) {
+# Remove $scope's Add/Remove Programs entry and Start Menu shortcuts when
+# they belong to the installation in $dest: the entry whose InstallLocation
+# is $dest, and the shortcuts by name whose target is in $dest; then the
+# Start Menu folder only when it is empty.
+function Unregister-Installation([string]$scope, [string]$dest) {
     $key = Get-UninstallKeyPath $scope
-    if (Test-Path $key) {
+    if ((Test-Path $key) -and (Test-SameFolder (Get-RegisteredDest $scope) $dest)) {
         Remove-Item -Path $key -Force
         Ok $(if ($scope -eq 'user') { 'Removed KoopaGit from Apps (Add/Remove Programs) for you' } else { 'Removed KoopaGit from Apps (Add/Remove Programs) for every user' })
     }
     $menu = Get-StartMenuFolder $scope
     if (-not (Test-Path -LiteralPath $menu)) { return }
-    foreach ($s in $Shortcuts) {
-        $p = Join-Path $menu $s[0]
-        if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
-    }
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        foreach ($s in $Shortcuts) {
+            $p = Join-Path $menu $s[0]
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+            $target = $shell.CreateShortcut($p).TargetPath
+            if (Test-SameFolder (Split-Path $target) $dest) { Remove-Item -LiteralPath $p -Force }
+        }
+    } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
     if (-not (Get-ChildItem -LiteralPath $menu -Force)) {
         Remove-Item -LiteralPath $menu
         Ok "Removed the Start Menu folder $menu"
@@ -663,10 +698,12 @@ function Unregister-Explorer($dest, [string]$scope) {
 # current user's are removed by the non-elevated process.
 function Uninstall-Files($dest) {
     if (Unregister-Explorer $dest 'machine') { Restart-Explorer }
-    Unregister-Installation 'machine'
-    if (-not (Test-Path -LiteralPath $dest)) { return }
+    if (-not (Test-Path -LiteralPath $dest)) { Unregister-Installation 'machine' $dest; return }
+    # The programs first. The installer and the Add/Remove Programs entry go
+    # only when nothing is left, so the uninstall can be run again.
+    $installer = Join-Path $dest 'install.ps1'
     $left = @()
-    foreach ($p in @(Get-KoopaGitFiles $dest)) {
+    foreach ($p in @(Get-KoopaGitFiles $dest | Where-Object { $_ -ne $installer })) {
         try { Remove-Item -LiteralPath $p -Force }
         catch {
             $name = Split-Path $p -Leaf
@@ -678,6 +715,12 @@ function Uninstall-Files($dest) {
                 catch { $left += $p }
             } else { $left += $p }
         }
+    }
+    if ($left.Count -eq 0) {
+        if (Test-Path -LiteralPath $installer -PathType Leaf) {
+            try { Remove-Item -LiteralPath $installer -Force } catch { $left += $installer }
+        }
+        Unregister-Installation 'machine' $dest
     }
     $icons = Join-Path $dest 'icons'
     if ((Test-Path -LiteralPath $icons) -and -not (Get-ChildItem -LiteralPath $icons -Force)) {
@@ -694,7 +737,8 @@ function Uninstall-Files($dest) {
     if ($left.Count -gt 0) {
         Warn "Could not remove some of KoopaGit's files (Explorer may still have the DLL loaded):"
         foreach ($f in $left) { Info $f }
-        Info 'Restart Explorer or sign out, then run the uninstaller again.'
+        Info 'Close KoopaGit''s windows (or restart Explorer or sign out), then uninstall KoopaGit again:'
+        Info 'Settings > Apps > KoopaGit, or install.ps1 -Uninstall.'
     }
 }
 
@@ -959,7 +1003,7 @@ function Invoke-Checks {
 # setup instead: the installed folder, and no PATH change.
 function Set-Recommended {
     $installed = Get-InstalledDest
-    $script:Dest = if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest }
+    $script:Dest = Resolve-InstallFolder $(if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest })
     if ($Update -and -not (Test-Path (Join-Path $script:Dest 'koopagit-proc.exe'))) {
         Fail 'KoopaGit is not installed; run the installer without -Update'
     }
@@ -1010,7 +1054,7 @@ function Invoke-Customize {
     switch (Select-Menu $sel $items) {
         1 { $script:Dest = $ProgramFilesDest }
         2 { $script:Dest = $UserDest }
-        3 { $script:Dest = Ask 'Folder' $script:Dest }
+        3 { $script:Dest = Resolve-InstallFolder (Ask 'Folder' $script:Dest) }
     }
 
     Title 'Explorer context menu'
@@ -1223,8 +1267,8 @@ function Invoke-Uninstall {
     New-Item -ItemType Directory -Force $LogDir | Out-Null
     Show-Screen 1 'Uninstall KoopaGit'
     $installed = Get-InstalledDest
-    $script:Dest = if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest }
-    $entries = @('user', 'machine' | Where-Object { (Test-Path (Get-UninstallKeyPath $_)) -or (Test-Path -LiteralPath (Get-StartMenuFolder $_)) })
+    $script:Dest = Resolve-InstallFolder $(if ($DestGiven) { $Dest } elseif ($installed) { $installed } else { $ProgramFilesDest })
+    $entries = @('user', 'machine' | Where-Object { Test-SameFolder (Get-RegisteredDest $_) $script:Dest })
     if (-not @(Get-KoopaGitFiles $script:Dest) -and -not (Test-ExplorerRegistered) -and -not $entries) {
         Info "KoopaGit is not installed in $script:Dest."
         return
@@ -1245,10 +1289,11 @@ function Invoke-Uninstall {
     # The current user's registration first, from this (non-elevated) process:
     # an elevated process may run as another user.
     if (Unregister-Explorer $script:Dest 'user') { Restart-Explorer }
-    Unregister-Installation 'user'
     $needAdmin = (Test-MachineRegistered) -or ($entries -contains 'machine') -or
         ((Test-Path $script:Dest) -and -not (Test-Writable $script:Dest))
     if ($needAdmin) { Invoke-Elevated 'uninstall' $false } else { Uninstall-Files $script:Dest }
+    # Your entry and shortcuts, once the files are gone (see Uninstall-Files).
+    if (-not @(Get-KoopaGitFiles $script:Dest)) { Unregister-Installation 'user' $script:Dest }
     Remove-UserPath $script:Dest
     if ($dropSettings) { Remove-Item -Recurse -Force $settings; Ok "Removed $settings" }
     # The folder `koopagit update` builds in: a full build, made again by the next update.
