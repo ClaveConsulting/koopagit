@@ -1,6 +1,7 @@
 //! Caret model of the diff pane: positions, selection and keyboard moves on
 //! one side of a diff, independent of any GUI types.
 
+use koopagit_core::diff::DEFAULT_TAB_SIZE;
 use koopagit_core::diffload::{FileDiff, ViewRow, locate};
 use koopagit_core::linecols::Line;
 
@@ -55,7 +56,99 @@ pub enum Move {
     PageDown(usize),
 }
 
-/// One side (0 left, 1 right) of a diff as shown in `view`.
+/// A list of rows the caret moves over: "the line at list row `i`".
+///
+/// A caret position's `row` is a caret row. For a plain list it is the list
+/// row; a view that folds rows away (`SideView`) maps its caret rows to list
+/// rows and back, and overrides the provided methods.
+pub trait Lines {
+    /// The raw line at list row `i`, with its long-line index; `None` for
+    /// padding, a fold bar or past the end.
+    fn line_at(&self, i: usize) -> Option<Line<'_>>;
+
+    /// The number of list rows.
+    fn rows(&self) -> usize;
+
+    /// The list row showing caret row `row` (a hidden row: the row hiding
+    /// it). Default: the same row, kept inside the list.
+    fn list_row(&self, row: usize) -> usize {
+        row.min(self.rows().saturating_sub(1))
+    }
+
+    /// The caret row of list row `i`. Default: the same row.
+    fn diff_row(&self, i: usize) -> usize {
+        i
+    }
+
+    /// The number of caret rows, hidden ones included. Default: `rows`.
+    fn pos_rows(&self) -> usize {
+        self.rows()
+    }
+
+    /// The line of caret row `row`, also when it is hidden; `None` for
+    /// padding or past the end. Default: `line_at(row)`.
+    fn row_line(&self, row: usize) -> Option<Line<'_>> {
+        self.line_at(row)
+    }
+
+    /// Where "Select All" ends. Default: the end of the last list row.
+    fn doc_end(&self) -> Pos {
+        let last = self.rows().saturating_sub(1);
+        Pos {
+            row: self.diff_row(last),
+            ch: self.len_at(last),
+        }
+    }
+
+    /// (text line, char) of a caret position, for the copy: padding stands
+    /// for the start of the next real line, or the end of the text.
+    /// Default: caret rows are text lines.
+    fn text_pos(&self, p: Pos) -> (usize, usize) {
+        let n = self.pos_rows();
+        if p.row < n {
+            if self.row_line(p.row).is_some() {
+                return (p.row, p.ch);
+            }
+            if let Some(j) = (p.row..n).find(|&j| self.row_line(j).is_some()) {
+                return (j, 0);
+            }
+        }
+        (n, 0)
+    }
+
+    /// Text line `i` for the copy. Default: `row_line(i)`.
+    fn text_line(&self, i: usize) -> Option<Line<'_>> {
+        self.row_line(i)
+    }
+
+    /// Raw text at list row `i`; `None` for padding, a fold bar or past the end.
+    fn line(&self, i: usize) -> Option<&str> {
+        self.line_at(i).map(|l| l.text)
+    }
+
+    /// Chars of the line at list row `i` (0 for none).
+    fn len_at(&self, i: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.len())
+    }
+
+    /// Byte offset of char `ch` in the line at list row `i`.
+    fn byte_at(&self, i: usize, ch: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.byte_of(ch))
+    }
+
+    /// Display column of char `ch` in the line at list row `i`.
+    fn display_col_at(&self, i: usize, ch: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.display_col(ch))
+    }
+
+    /// The char nearest display column `col` in the line at list row `i`.
+    fn char_at_col_at(&self, i: usize, col: usize) -> usize {
+        self.line_at(i).map_or(0, |l| l.char_at_col(col))
+    }
+}
+
+/// One side (0 left, 1 right) of a diff as shown in `view`. Caret rows are
+/// diff rows (`FileDiff::rows`); a fold bar shows its `first` row.
 pub struct SideView<'a> {
     pub diff: &'a FileDiff,
     pub view: &'a [ViewRow],
@@ -63,22 +156,28 @@ pub struct SideView<'a> {
 }
 
 impl<'a> SideView<'a> {
-    /// Raw line at list row `i`, with its index when it is long; `None` for
-    /// padding, a fold bar or past the end.
-    pub fn line_at(&self, i: usize) -> Option<Line<'a>> {
+    /// Raw line of diff row `row` on this side; `None` for padding or past the end.
+    fn diff_line(&self, row: usize) -> Option<Line<'a>> {
+        let r = self.diff.rows.get(row)?;
+        let idx = if self.side == 0 { r.left } else { r.right }?;
+        self.diff.raw_line_at(self.side, idx)
+    }
+}
+
+impl Lines for SideView<'_> {
+    fn line_at(&self, i: usize) -> Option<Line<'_>> {
         let ViewRow::Row(k) = *self.view.get(i)? else {
             return None;
         };
-        row_line(self, k)
+        self.diff_line(k)
     }
 
-    /// Raw text at list row `i`; `None` for padding, a fold bar or past the end.
-    pub fn line(&self, i: usize) -> Option<&'a str> {
-        self.line_at(i).map(|l| l.text)
+    fn rows(&self) -> usize {
+        self.view.len()
     }
 
     /// List row showing diff row `row` (its fold bar when hidden).
-    pub fn list_row(&self, row: usize) -> usize {
+    fn list_row(&self, row: usize) -> usize {
         match locate(self.view, row) {
             Some(Ok(i)) | Some(Err(i)) => i,
             None => self.view.len().saturating_sub(1),
@@ -86,7 +185,7 @@ impl<'a> SideView<'a> {
     }
 
     /// Diff row of list row `i` (a fold bar: its first row).
-    pub fn diff_row(&self, i: usize) -> usize {
+    fn diff_row(&self, i: usize) -> usize {
         match self.view.get(i) {
             Some(ViewRow::Row(k)) => *k,
             Some(ViewRow::Fold { first, .. }) => *first,
@@ -94,24 +193,61 @@ impl<'a> SideView<'a> {
         }
     }
 
-    /// Chars of the line at list row `i` (0 for none).
-    pub fn len_at(&self, i: usize) -> usize {
-        self.line_at(i).map_or(0, |l| l.len())
+    fn pos_rows(&self) -> usize {
+        self.diff.rows.len()
     }
 
-    /// Byte offset of char `ch` in the line at list row `i`.
-    pub fn byte_at(&self, i: usize, ch: usize) -> usize {
-        self.line_at(i).map_or(0, |l| l.byte_of(ch))
+    fn row_line(&self, row: usize) -> Option<Line<'_>> {
+        self.diff_line(row)
     }
 
-    /// Display column of char `ch` in the line at list row `i`.
-    pub fn display_col_at(&self, i: usize, ch: usize) -> usize {
-        self.line_at(i).map_or(0, |l| l.display_col(ch))
+    /// A trailing fold hides lines the copy must include: end on its last row.
+    fn doc_end(&self) -> Pos {
+        let last = self.view.len().saturating_sub(1);
+        match self.view.get(last) {
+            Some(&ViewRow::Fold { first, count }) => {
+                let row = first + count - 1;
+                Pos {
+                    row,
+                    ch: self.diff_line(row).map_or(0, |l| l.len()),
+                }
+            }
+            _ => Pos {
+                row: self.diff_row(last),
+                ch: self.len_at(last),
+            },
+        }
     }
 
-    /// The char nearest display column `col` in the line at list row `i`.
-    pub fn char_at_col_at(&self, i: usize, col: usize) -> usize {
-        self.line_at(i).map_or(0, |l| l.char_at_col(col))
+    /// (line index of this side, char): padding stands for the start of the
+    /// next real line, or the end of the file.
+    fn text_pos(&self, p: Pos) -> (usize, usize) {
+        let rows = &self.diff.rows;
+        let line_of = |k: usize| {
+            if self.side == 0 {
+                rows[k].left
+            } else {
+                rows[k].right
+            }
+        };
+        if p.row < rows.len() {
+            if let Some(idx) = line_of(p.row) {
+                return (idx, p.ch);
+            }
+            if let Some(idx) = (p.row..rows.len()).find_map(line_of) {
+                return (idx, 0);
+            }
+        }
+        let lines = if self.side == 0 {
+            &self.diff.raw_left
+        } else {
+            &self.diff.raw_right
+        };
+        (lines.len(), 0)
+    }
+
+    fn text_line(&self, i: usize) -> Option<Line<'_>> {
+        self.diff.raw_line_at(self.side, i)
     }
 }
 
@@ -132,8 +268,8 @@ fn class(c: char) -> Class {
     }
 }
 
-pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
-    if v.view.is_empty() {
+pub fn move_caret(v: &impl Lines, c: &mut Caret, m: Move, extend: bool) {
+    if v.rows() == 0 {
         return;
     }
     if !extend && let Some((start, end)) = c.selection() {
@@ -146,7 +282,7 @@ pub fn move_caret(v: &SideView, c: &mut Caret, m: Move, extend: bool) {
     let i = v.list_row(c.pos.row);
     // A stale position (after a reload, say) may lie beyond the line.
     let ch = c.pos.ch.min(v.len_at(i));
-    let last = v.view.len() - 1;
+    let last = v.rows() - 1;
     let mut goal = None;
     let pos = match m {
         Move::Left | Move::WordLeft => {
@@ -283,13 +419,13 @@ pub struct Drawn {
     pub sel_end: (i32, i32),
 }
 
-fn xy(v: &SideView, p: Pos) -> (i32, i32) {
+fn xy(v: &impl Lines, p: Pos) -> (i32, i32) {
     let i = v.list_row(p.row);
     (i as i32, v.display_col_at(i, p.ch) as i32)
 }
 
-pub fn drawn(v: &SideView, c: &Caret) -> Drawn {
-    if v.view.is_empty() {
+pub fn drawn(v: &impl Lines, c: &Caret) -> Drawn {
+    if v.rows() == 0 {
         return Drawn {
             row: -1,
             col: 0,
@@ -310,20 +446,13 @@ pub fn drawn(v: &SideView, c: &Caret) -> Drawn {
     }
 }
 
-/// Raw line of diff row `row` on this side; `None` for padding or past the end.
-fn row_line<'a>(v: &SideView<'a>, row: usize) -> Option<Line<'a>> {
-    let r = v.diff.rows.get(row)?;
-    let idx = if v.side == 0 { r.left } else { r.right }?;
-    v.diff.raw_line_at(v.side, idx)
-}
-
 /// The caret at list row `i` (clamped) and display column `col` (clamped to
 /// the nearest char boundary).
-pub fn pos_at(v: &SideView, i: i32, col: i32) -> Pos {
-    if v.view.is_empty() {
+pub fn pos_at(v: &impl Lines, i: i32, col: i32) -> Pos {
+    if v.rows() == 0 {
         return Pos::default();
     }
-    let i = i.clamp(0, v.view.len() as i32 - 1) as usize;
+    let i = i.clamp(0, v.rows() as i32 - 1) as usize;
     Pos {
         row: v.diff_row(i),
         ch: v.char_at_col_at(i, col.max(0) as usize),
@@ -332,11 +461,11 @@ pub fn pos_at(v: &SideView, i: i32, col: i32) -> Pos {
 
 /// Selects the run of the class of the char at `at`, or of the char before it
 /// at the end of a line. On a padding row or empty line nothing is selected.
-pub fn select_word(v: &SideView, c: &mut Caret, at: Pos) {
+pub fn select_word(v: &impl Lines, c: &mut Caret, at: Pos) {
     c.goal = None;
     let line = v
         .line_at(v.list_row(at.row))
-        .unwrap_or(Line::plain("", v.diff.tab_size));
+        .unwrap_or(Line::plain("", DEFAULT_TAB_SIZE));
     let len = line.len();
     if len == 0 {
         *c = Caret::at(Pos { row: at.row, ch: 0 });
@@ -364,41 +493,27 @@ pub fn select_word(v: &SideView, c: &mut Caret, at: Pos) {
     };
 }
 
-pub fn select_all(v: &SideView, c: &mut Caret) {
-    if v.view.is_empty() {
+pub fn select_all(v: &impl Lines, c: &mut Caret) {
+    if v.rows() == 0 {
         return;
     }
-    let last = v.view.len() - 1;
     c.anchor = Pos {
         row: v.diff_row(0),
         ch: 0,
     };
-    // A trailing fold hides lines the copy must include: end on its last row.
-    c.pos = match v.view[last] {
-        ViewRow::Fold { first, count } => {
-            let row = first + count - 1;
-            Pos {
-                row,
-                ch: row_line(v, row).map_or(0, |l| l.len()),
-            }
-        }
-        ViewRow::Row(_) => Pos {
-            row: v.diff_row(last),
-            ch: v.len_at(last),
-        },
-    };
+    c.pos = v.doc_end();
     c.goal = None;
 }
 
 /// Brings rows and chars back inside the (possibly new) diff.
-pub fn clamp(v: &SideView, c: &mut Caret) {
-    let Some(last) = v.diff.rows.len().checked_sub(1) else {
+pub fn clamp(v: &impl Lines, c: &mut Caret) {
+    let Some(last) = v.pos_rows().checked_sub(1) else {
         *c = Caret::default();
         return;
     };
     let fix = |p: Pos| {
         let row = p.row.min(last);
-        let len = row_line(v, row).map_or(0, |l| l.len());
+        let len = v.row_line(row).map_or(0, |l| l.len());
         Pos {
             row,
             ch: p.ch.min(len),
@@ -408,46 +523,15 @@ pub fn clamp(v: &SideView, c: &mut Caret) {
     c.anchor = fix(c.anchor);
 }
 
-/// (line index of this side, char) for a caret position. Padding stands for
-/// the start of the next real line, or the end of the file.
-fn side_pos(v: &SideView, p: Pos) -> (usize, usize) {
-    let rows = &v.diff.rows;
-    let line_of = |k: usize| {
-        if v.side == 0 {
-            rows[k].left
-        } else {
-            rows[k].right
-        }
-    };
-    if p.row < rows.len() {
-        if let Some(idx) = line_of(p.row) {
-            return (idx, p.ch);
-        }
-        if let Some(idx) = (p.row..rows.len()).find_map(line_of) {
-            return (idx, 0);
-        }
-    }
-    let lines = if v.side == 0 {
-        &v.diff.raw_left
-    } else {
-        &v.diff.raw_right
-    };
-    (lines.len(), 0)
-}
-
-/// The selected raw text of this side, lines joined with `\n`; `None` when empty.
-pub fn selection_text(v: &SideView, c: &Caret) -> Option<String> {
+/// The selected raw text, lines joined with `\n`; `None` when empty.
+pub fn selection_text(v: &impl Lines, c: &Caret) -> Option<String> {
     let (a, b) = c.selection()?;
-    let (la, ca) = side_pos(v, a);
-    let (lb, cb) = side_pos(v, b);
+    let (la, ca) = v.text_pos(a);
+    let (lb, cb) = v.text_pos(b);
     if (la, ca) == (lb, cb) {
         return None;
     }
-    let line = |i: usize| {
-        v.diff
-            .raw_line_at(v.side, i)
-            .unwrap_or(Line::plain("", v.diff.tab_size))
-    };
+    let line = |i: usize| v.text_line(i).unwrap_or(Line::plain("", DEFAULT_TAB_SIZE));
     // Sliced by byte offset: no walk over the chars before the selection.
     let from = |i: usize, n: usize| {
         let l = line(i);
@@ -1151,5 +1235,75 @@ mod tests {
         move_caret(&l, &mut m, Move::Up, false);
         assert_eq!(m.pos.row, 13);
         assert_eq!(page_rows(100.0, 0.0), 1);
+    }
+}
+
+#[cfg(test)]
+mod plain_lines_tests {
+    use super::*;
+
+    /// A second `Lines`: a plain list of lines, one caret row per line.
+    struct Plain(Vec<&'static str>);
+
+    impl Lines for Plain {
+        fn line_at(&self, i: usize) -> Option<Line<'_>> {
+            self.0.get(i).map(|t| Line::plain(t, 4))
+        }
+        fn rows(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    fn at(row: usize, ch: usize) -> Pos {
+        Pos { row, ch }
+    }
+
+    fn go(v: &impl Lines, from: Pos, m: Move) -> Pos {
+        let mut c = Caret::at(from);
+        move_caret(v, &mut c, m, false);
+        c.pos
+    }
+
+    #[test]
+    fn moves_run_on_a_plain_list() {
+        let v = Plain(vec!["@@ -1 +1 @@", "-old line", "+new\tline", ""]);
+        assert_eq!(go(&v, at(0, 0), Move::Left), at(0, 0));
+        assert_eq!(go(&v, at(0, 11), Move::Right), at(1, 0));
+        assert_eq!(go(&v, at(1, 0), Move::Left), at(0, 11));
+        assert_eq!(go(&v, at(1, 1), Move::WordRight), at(1, 5));
+        assert_eq!(go(&v, at(1, 4), Move::End), at(1, 9));
+        assert_eq!(go(&v, at(1, 9), Move::Down), at(2, 6));
+        assert_eq!(go(&v, at(2, 6), Move::Down), at(3, 0));
+        assert_eq!(go(&v, at(1, 3), Move::DocEnd), at(3, 0));
+        assert_eq!(go(&v, at(2, 3), Move::DocStart), at(0, 0));
+        assert_eq!(go(&v, at(0, 3), Move::PageDown(2)), at(2, 3));
+        // Display columns follow the tab: col 9 of "+new\tline" is char 6.
+        assert_eq!(pos_at(&v, 2, 9), at(2, 6));
+        let mut c = Caret::at(at(2, 6));
+        assert_eq!(drawn(&v, &c).col, 9);
+        select_word(&v, &mut c, at(1, 2));
+        assert_eq!((c.anchor, c.pos), (at(1, 1), at(1, 4)));
+        assert_eq!(selection_text(&v, &c).as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn select_all_and_copy_on_a_plain_list() {
+        let v = Plain(vec!["a", "\tb", "c"]);
+        let mut c = Caret::default();
+        select_all(&v, &mut c);
+        assert_eq!((c.anchor, c.pos), (at(0, 0), at(2, 1)));
+        assert_eq!(selection_text(&v, &c).as_deref(), Some("a\n\tb\nc"));
+        c.anchor = at(1, 1);
+        assert_eq!(selection_text(&v, &c).as_deref(), Some("b\nc"));
+        // A shorter list clamps the caret.
+        let short = Plain(vec!["xy"]);
+        clamp(&short, &mut c);
+        assert_eq!((c.anchor, c.pos), (at(0, 1), at(0, 1)));
+        let empty = Plain(vec![]);
+        clamp(&empty, &mut c);
+        assert_eq!(c, Caret::default());
+        assert_eq!(drawn(&empty, &c).row, -1);
+        select_all(&empty, &mut c);
+        assert_eq!(selection_text(&empty, &c), None);
     }
 }
