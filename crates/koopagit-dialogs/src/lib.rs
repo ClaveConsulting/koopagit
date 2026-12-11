@@ -192,14 +192,20 @@ fn common_dir(paths: &[PathBuf]) -> Option<PathBuf> {
     Some(common)
 }
 
+/// The launcher (this executable) with `invocation` and `/wait`, so it runs the
+/// command in the process it starts and does not start a copy of itself.
+pub fn launcher_command(invocation: &Invocation) -> std::process::Command {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(invocation.clone().with_switch("wait").to_args());
+    cmd
+}
+
 /// Starts another launcher process for `/command:` invocations (post-command
 /// buttons, context-menu actions inside dialogs). Errors are reported on stderr;
 /// a failed spawn must not take down the current dialog.
 pub fn spawn_launcher(invocation: &Invocation) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
-    if let Err(e) = koopagit_core::process::spawn_detached(
-        std::process::Command::new(exe).args(invocation.to_args()),
-    ) {
+    if let Err(e) = koopagit_core::process::spawn_detached(&mut launcher_command(invocation)) {
         eprintln!("koopagit: failed to launch {:?}: {e}", invocation.command);
     }
 }
@@ -209,11 +215,7 @@ pub fn spawn_launcher(invocation: &Invocation) {
 /// the one it opened closes). When the launcher cannot start, it reports on
 /// stderr and `done` does not run.
 pub fn spawn_launcher_then(invocation: &Invocation, done: impl FnOnce() + Send + 'static) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "koopagit-proc".into());
-    let mut child = match std::process::Command::new(exe)
-        .args(invocation.to_args())
-        .spawn()
-    {
+    let mut child = match launcher_command(invocation).spawn() {
         Ok(child) => child,
         Err(e) => {
             eprintln!("koopagit: failed to launch {:?}: {e}", invocation.command);
@@ -238,6 +240,13 @@ pub fn temp_message_file(text: &str) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_command_adds_wait() {
+        let cmd = launcher_command(&Invocation::new("log"));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["/command:log", "/wait"]);
+    }
 
     #[test]
     fn message_files_go_to_the_session() {

@@ -3612,6 +3612,7 @@ dependencies = [
  "base64",
  "encoding_rs",
  "gix",
+ "libc",
  "regex",
  "serde_json",
  "syntect",

@@ -93,9 +93,18 @@ fn command() -> Command {
         .subcommand_required(true)
         .arg_required_else_help(true)
         .after_help(
-            "TortoiseGitProc's syntax is also accepted:\n  \
+            "The dialog opens and the command returns at once. \
+             Use --wait to wait until it closes.\n\n\
+             TortoiseGitProc's syntax is also accepted:\n  \
              koopagit /command:log /path:.\n\n\
              See 'koopagit help <command>' for a command's options.",
+        )
+        .arg(
+            Arg::new(WAIT)
+                .long(WAIT)
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Wait until the dialog closes, and exit with its status"),
         )
         .subcommands(SPECS.iter().map(subcommand))
 }
@@ -137,6 +146,9 @@ fn subcommand(spec: &Spec) -> Command {
 /// Argument id of the positional paths; not a valid upstream key.
 const PATHS: &str = " paths";
 
+/// The launcher's own `/wait`: run the command in this process (see `main`).
+const WAIT: &str = "wait";
+
 fn invocation(spec: &Spec, m: &ArgMatches) -> Invocation {
     let mut inv = Invocation::new(spec.name);
     for opt in spec.opts {
@@ -152,6 +164,10 @@ fn invocation(spec: &Spec, m: &ArgMatches) -> Invocation {
                 None => inv,
             },
         };
+    }
+    // `update` always runs in the terminal, so `--wait` means nothing there.
+    if m.get_flag(WAIT) && spec.name != "update" {
+        inv = inv.with_switch(WAIT);
     }
     // Only query PATHS when it is defined: clap panics on unknown ids.
     match spec
@@ -1021,6 +1037,30 @@ mod tests {
         assert_eq!(
             parse(["rtfm"]).unwrap_err().kind(),
             ErrorKind::InvalidSubcommand
+        );
+    }
+
+    #[test]
+    fn wait_reaches_the_invocation_in_both_syntaxes() {
+        let after = parse(["log", "--wait"]).unwrap();
+        let before = parse(["--wait", "log"]).unwrap();
+        let upstream = Invocation::parse(["/command:log", "/wait"]).unwrap();
+        assert!(after.has("wait"));
+        assert!(before.has("wait"));
+        assert!(upstream.has("wait"));
+        assert_eq!(after, upstream);
+        assert_eq!(before, upstream);
+        assert!(!parse(["log"]).unwrap().has("wait"));
+    }
+
+    #[test]
+    fn wait_shows_in_every_command_help() {
+        let help = parse(["log", "--help"]).unwrap_err().to_string();
+        assert!(help.contains("--wait"), "{help}");
+        let top = parse(["--help"]).unwrap_err().to_string();
+        assert!(
+            top.contains("The dialog opens and the command returns at once."),
+            "{top}"
         );
     }
 

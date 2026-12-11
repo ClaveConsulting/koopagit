@@ -22,7 +22,7 @@ docs/spec                  behaviour specs extracted from upstream TortoiseGit
      `koopagit-shell status ...` (NUL-terminated `overlay<TAB>path` records).
 2. Clicking a menu item runs its `invoke` array (`koopagit-shell invoke ...`),
    which starts `koopagit-proc` detached with TortoiseGitProc-compatible
-   arguments (multiple paths via `/pathfile:`).
+   arguments (multiple paths via `/pathfile:`) and `/wait`.
 3. `koopagit-proc` finds the repository, loads settings and opens the dialog.
    Mutating git operations shell out to `git` with TortoiseGit's arguments.
 
