@@ -26,6 +26,15 @@ const REPO_URL: &str = "https://github.com/ClaveConsulting/koopagit.git";
 /// built. Missing while an install has not finished, so the next update installs again.
 const RECORD: &str = "koopagit-installed";
 
+/// Set by the release workflow (`KOOPAGIT_PREBUILT=1`) for a prebuilt release binary.
+const PREBUILT: bool = matches!(option_env!("KOOPAGIT_PREBUILT"), Some(v) if !v.is_empty());
+
+/// The installers on `main`, as the README's install commands download them.
+const INSTALL_SH_URL: &str =
+    "https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh";
+const INSTALL_PS1_URL: &str =
+    "https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1";
+
 /// The platform, as a value, so every platform's branch is tested on every platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -231,6 +240,20 @@ fn apps_folder(exe: &Path) -> Option<&Path> {
     app.parent()
 }
 
+/// The environment the macOS installer needs: the folder holding `KoopaGit.app`, and the
+/// `koopagit` command's folder when found. Refuses a binary outside `KoopaGit.app`.
+fn macos_env(exe: &Path, bin_dir: Option<&Path>) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let apps = apps_folder(exe).ok_or_else(|| {
+        format!(
+            "koopagit update only updates KoopaGit.app; this koopagit runs from {}.",
+            exe.display()
+        )
+    })?;
+    let mut env = vec![("KOOPAGIT_APPS_DIR", apps.to_path_buf())];
+    env.extend(bin_dir.map(|d| ("KOOPAGIT_BIN_DIR", d.to_path_buf())));
+    Ok(env)
+}
+
 /// The installer run for `exe`, an installed binary, built from `src` (the update folder).
 /// `bin_dir` is the macOS `koopagit` command's folder, when found.
 fn installer_command(
@@ -246,34 +269,99 @@ fn installer_command(
         env,
     };
     Ok(match os {
-        Os::Macos => {
-            let apps = apps_folder(exe).ok_or_else(|| {
-                format!(
-                    "koopagit update only updates KoopaGit.app; this koopagit runs from {}.",
-                    exe.display()
-                )
-            })?;
-            let mut env = vec![("KOOPAGIT_APPS_DIR", apps.to_path_buf())];
-            env.extend(bin_dir.map(|d| ("KOOPAGIT_BIN_DIR", d.to_path_buf())));
-            sh(env)
-        }
+        Os::Macos => sh(macos_env(exe, bin_dir)?),
         Os::Linux => sh(Vec::new()),
-        Os::Windows => {
-            let dest = exe.parent().unwrap_or(exe);
-            let mut args: Vec<OsString> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
-                .iter()
-                .map(OsString::from)
-                .collect();
-            args.push(script.into());
-            args.extend(["-Update", "-Dest"].iter().map(OsString::from));
-            args.push(dest.into());
-            Installer {
-                program: PathBuf::from("powershell.exe"),
-                args,
-                env: Vec::new(),
-            }
-        }
+        Os::Windows => windows_installer(&script, exe),
     })
+}
+
+/// The Windows installer run: `install.ps1 -Update -Dest <folder of exe>`.
+fn windows_installer(script: &Path, exe: &Path) -> Installer {
+    let dest = exe.parent().unwrap_or(exe);
+    let mut args: Vec<OsString> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    args.push(script.into());
+    args.extend(["-Update", "-Dest"].iter().map(OsString::from));
+    args.push(dest.into());
+    Installer {
+        program: PathBuf::from("powershell.exe"),
+        args,
+        env: Vec::new(),
+    }
+}
+
+/// Where the installer of `os` is downloaded from.
+fn installer_url(os: Os) -> &'static str {
+    match os {
+        Os::Macos | Os::Linux => INSTALL_SH_URL,
+        Os::Windows => INSTALL_PS1_URL,
+    }
+}
+
+/// The `curl` run that downloads the installer to `file`.
+fn download_command(os: Os, file: &Path) -> Installer {
+    Installer {
+        program: PathBuf::from(match os {
+            Os::Windows => "curl.exe",
+            Os::Macos | Os::Linux => "curl",
+        }),
+        args: vec![
+            "-fsSL".into(),
+            installer_url(os).into(),
+            "-o".into(),
+            file.into(),
+        ],
+        env: Vec::new(),
+    }
+}
+
+/// The installer run for `exe`, a prebuilt binary, from the downloaded installer `file`.
+/// `bin_dir` is the macOS `koopagit` command's folder, when found; Linux and Windows
+/// ignore it.
+fn prebuilt_installer(
+    os: Os,
+    exe: &Path,
+    bin_dir: Option<&Path>,
+    file: &Path,
+) -> Result<Installer, String> {
+    let sh = |env| Installer {
+        program: PathBuf::from("sh"),
+        args: vec![file.into(), "--update".into()],
+        env,
+    };
+    Ok(match os {
+        Os::Macos => sh(macos_env(exe, bin_dir)?),
+        Os::Linux => sh(vec![(
+            "KOOPAGIT_BIN_DIR",
+            exe.parent().unwrap_or(exe).to_path_buf(),
+        )]),
+        Os::Windows => windows_installer(file, exe),
+    })
+}
+
+/// A new, empty folder `<base>/koopagit-update-<process id>`, or with `-1`, `-2`, ... after
+/// it when that name exists. `create_dir` fails on an existing name, so nothing that
+/// someone else made is ever written into.
+fn new_temp_folder(base: &Path) -> Result<PathBuf, String> {
+    let name = format!("koopagit-update-{}", std::process::id());
+    let mut last = String::new();
+    for n in 0..100 {
+        let folder = if n == 0 {
+            base.join(&name)
+        } else {
+            base.join(format!("{name}-{n}"))
+        };
+        match std::fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!(
+        "cannot create a temporary folder in {}: {last}",
+        base.display()
+    ))
 }
 
 /// The folder of the macOS `koopagit` command: the first of `dirs` holding a `koopagit`
@@ -483,6 +571,7 @@ pub fn run() -> ExitCode {
         .and_then(std::fs::canonicalize)
         .map(without_verbatim_prefix);
     let result = match exe {
+        Ok(exe) if PREBUILT => update_prebuilt(Os::current(), &Env::current(), &exe),
         Ok(exe) => update(Os::current(), &Env::current(), &build_checkout(), &exe),
         Err(e) => Err(format!("cannot find the running koopagit: {e}")),
     };
@@ -493,6 +582,75 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The whole command for a prebuilt binary: downloads the installer from `main` into a new
+/// temporary folder and runs it with `--update`. It stops early, by itself, when the
+/// installed version is the latest release. `exe` is the running binary, canonicalized.
+fn update_prebuilt(os: Os, env: &Env, exe: &Path) -> Result<(), String> {
+    println!("Checking the latest KoopaGit release...");
+    let bin_dir = match os {
+        Os::Macos => command_folder(&search_dirs(env), exe, |f| std::fs::read_to_string(f).ok()),
+        Os::Linux | Os::Windows => None,
+    };
+    let temp = new_temp_folder(&std::env::temp_dir())?;
+    let result = run_prebuilt_installer(os, env, exe, bin_dir.as_deref(), &temp);
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
+fn run_prebuilt_installer(
+    os: Os,
+    env: &Env,
+    exe: &Path,
+    bin_dir: Option<&Path>,
+    temp: &Path,
+) -> Result<(), String> {
+    let file = installer_script(os, temp);
+    let installer = prebuilt_installer(os, exe, bin_dir, &file)?;
+
+    let download = download_command(os, &file);
+    let url = installer_url(os);
+    let output = std::process::Command::new(&download.program)
+        .args(&download.args)
+        .output();
+    let failure = match output {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => {
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            Some(format!("{}{}", text(&o.stderr), text(&o.stdout)))
+        }
+        Err(e) => Some(format!("cannot run {}: {e}", download.program.display())),
+    };
+    if let Some(text) = failure {
+        let text = text.trim_end();
+        return Err(if text.is_empty() {
+            format!("cannot download {url}")
+        } else {
+            format!("cannot download {url}\n{text}")
+        });
+    }
+
+    // The installer draws its screens in this terminal and may ask for an administrator
+    // password, so it inherits stdin, stdout and stderr. It runs in the temporary folder:
+    // a KoopaGit clone as the current folder would make it build from source.
+    let status = std::process::Command::new(&installer.program)
+        .args(&installer.args)
+        .envs(installer.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(temp)
+        .status();
+    if status.as_ref().is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    if let Err(e) = status {
+        eprintln!("error: cannot run {}: {e}", installer.program.display());
+    }
+    let log = log_path(os, env)
+        .map(|l| l.display().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    Err(format!(
+        "the update failed. The installer's log is at {log}. Run koopagit update again to retry."
+    ))
 }
 
 /// The whole command. `build_dir` is the checkout the binary was built from, and `exe` the
@@ -713,6 +871,136 @@ mod tests {
                 env: vec![],
             })
         );
+    }
+
+    #[test]
+    fn prebuilt_installer_for_macos() {
+        let exe = Path::new("/Applications/KoopaGit.app/Contents/MacOS/koopagit-proc");
+        let file = Path::new("/tmp/x/install.sh");
+        assert_eq!(
+            prebuilt_installer(Os::Macos, exe, Some(Path::new("/home/u/bin")), file),
+            Ok(Installer {
+                program: p("sh"),
+                args: vec![file.into(), "--update".into()],
+                env: vec![
+                    ("KOOPAGIT_APPS_DIR", p("/Applications")),
+                    ("KOOPAGIT_BIN_DIR", p("/home/u/bin")),
+                ],
+            })
+        );
+        assert_eq!(
+            prebuilt_installer(Os::Macos, exe, None, file).unwrap().env,
+            [("KOOPAGIT_APPS_DIR", p("/Applications"))]
+        );
+    }
+
+    #[test]
+    fn prebuilt_installer_refuses_a_macos_binary_outside_koopagit_app() {
+        for exe in [
+            "/usr/local/bin/koopagit-proc",
+            "/Applications/Other.app/Contents/MacOS/koopagit-proc",
+            "/Applications/KoopaGit.app/Contents/MacOS/koopagit-merge",
+        ] {
+            assert_eq!(
+                prebuilt_installer(
+                    Os::Macos,
+                    Path::new(exe),
+                    None,
+                    Path::new("/tmp/x/install.sh")
+                ),
+                Err(format!(
+                    "koopagit update only updates KoopaGit.app; this koopagit runs from {exe}."
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn prebuilt_installer_for_linux() {
+        let exe = Path::new("/home/u/.local/bin/koopagit-proc");
+        let file = Path::new("/tmp/x/install.sh");
+        let expected = Installer {
+            program: p("sh"),
+            args: vec![file.into(), "--update".into()],
+            env: vec![("KOOPAGIT_BIN_DIR", p("/home/u/.local/bin"))],
+        };
+        assert_eq!(
+            prebuilt_installer(Os::Linux, exe, None, file),
+            Ok(expected.clone())
+        );
+        // The macOS command folder does not count on Linux.
+        assert_eq!(
+            prebuilt_installer(Os::Linux, exe, Some(Path::new("/elsewhere")), file),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn prebuilt_installer_for_windows() {
+        let dest = Path::new(r"C:\Program Files\KoopaGit");
+        let exe = dest.join("koopagit-proc.exe");
+        let file = Path::new(r"C:\Temp\x\install.ps1");
+        let mut expected = args(&["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+        expected.push(file.into());
+        expected.extend(args(&["-Update", "-Dest"]));
+        expected.push(dest.into());
+        assert_eq!(
+            prebuilt_installer(Os::Windows, &exe, None, file),
+            Ok(Installer {
+                program: p("powershell.exe"),
+                args: expected,
+                env: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn the_installer_urls() {
+        let sh = "https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh";
+        let ps1 = "https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.ps1";
+        assert_eq!(installer_url(Os::Macos), sh);
+        assert_eq!(installer_url(Os::Linux), sh);
+        assert_eq!(installer_url(Os::Windows), ps1);
+    }
+
+    #[test]
+    fn the_download_command() {
+        let file = Path::new("/tmp/x/install.sh");
+        for (os, program) in [
+            (Os::Macos, "curl"),
+            (Os::Linux, "curl"),
+            (Os::Windows, "curl.exe"),
+        ] {
+            let mut expected = args(&["-fsSL", installer_url(os), "-o"]);
+            expected.push(file.into());
+            assert_eq!(
+                download_command(os, file),
+                Installer {
+                    program: p(program),
+                    args: expected,
+                    env: vec![],
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn new_temp_folder_takes_a_name_that_is_free() {
+        let base = tempfile::tempdir().unwrap();
+        let taken = base
+            .path()
+            .join(format!("koopagit-update-{}", std::process::id()));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("keep"), "x").unwrap();
+        let first = new_temp_folder(base.path()).unwrap();
+        let second = new_temp_folder(base.path()).unwrap();
+        assert_ne!(first, second);
+        for folder in [&first, &second] {
+            assert_ne!(folder, &taken);
+            assert!(folder.starts_with(base.path()));
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+        }
+        assert!(taken.join("keep").exists());
     }
 
     #[test]
