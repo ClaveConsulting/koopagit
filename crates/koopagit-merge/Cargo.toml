@@ -14,3 +14,6 @@ path = "src/main.rs"
 [dependencies]
 koopagit-core.workspace = true
 koopagit-dialogs.workspace = true
+
+[build-dependencies]
+embed-resource.workspace = true

@@ -1,0 +1,50 @@
+// The Windows resource of KoopaGit's programs and of the Explorer extension:
+// a version resource, and the KoopaGit icon for the programs.
+//
+// Compiled by the build.rs of koopagit-proc, koopagit-merge, koopagit-askpass
+// and koopagit-explorer (assets/windows/resource.rs). The build script writes
+// koopagit-resource.h, which defines:
+//   KOOPAGIT_FILEVERSION        the numeric version as four numbers (0,1,0,0)
+//   KOOPAGIT_VERSION            the full version as a string ("0.2.0-rc.1")
+//   KOOPAGIT_FILETYPE           0x1 for a program, 0x2 for a DLL
+//   KOOPAGIT_DESCRIPTION        the program's FileDescription
+//   KOOPAGIT_ORIGINAL_FILENAME  the program's file name
+//   KOOPAGIT_ICON               only for the programs
+//
+// No application manifest: the Rust linker's default one stays.
+// The numbers stand for the winver.h names, which need the SDK's include path.
+
+#include "koopagit-resource.h"
+
+#ifdef KOOPAGIT_ICON
+// Icon ID 1 is the one Explorer, the taskbar and Add/Remove Programs show.
+1 ICON "KoopaGit.ico"
+#endif
+
+1 VERSIONINFO
+FILEVERSION KOOPAGIT_FILEVERSION
+PRODUCTVERSION KOOPAGIT_FILEVERSION
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L // VOS_NT_WINDOWS32
+FILETYPE KOOPAGIT_FILETYPE
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0" // U.S. English, Unicode
+        BEGIN
+            VALUE "CompanyName", "KoopaGit"
+            VALUE "FileDescription", KOOPAGIT_DESCRIPTION
+            VALUE "FileVersion", KOOPAGIT_VERSION
+            VALUE "LegalCopyright", "GPL-3.0-or-later"
+            VALUE "OriginalFilename", KOOPAGIT_ORIGINAL_FILENAME
+            VALUE "ProductName", "KoopaGit"
+            VALUE "ProductVersion", KOOPAGIT_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

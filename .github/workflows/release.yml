@@ -1,0 +1,207 @@
+name: Release
+
+# Pushing a tag v<version> builds the four archives, installs each one in a
+# smoke test, and publishes a GitHub release with the archives, SHA256SUMS and
+# the version's CHANGELOG.md section. A manual run builds and smoke-tests
+# without publishing; the archives stay as workflow artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: |
+          version=$(scripts/workspace-version.sh)
+          case $version in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::The tag $GITHUB_REF_NAME does not match the workspace version $version; tag v$version instead."
+              exit 1
+            fi
+            scripts/release-notes.sh "$version" > notes.md
+          fi
+          echo "KoopaGit $version (pre-release: $prerelease)"
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v5
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.platform }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          # Cross-compiled on the arm64 runner: GitHub is retiring its Intel macOS runners.
+          - platform: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          # glibc 2.35: the programs run on Ubuntu 22.04+, Debian 12+ and newer.
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      # Tells `koopagit update` that this is a prebuilt installation.
+      KOOPAGIT_PREBUILT: "1"
+    # No Rust cache: a release always builds clean.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig-dev
+      - name: Package
+        shell: bash
+        run: scripts/package-release.sh ${{ matrix.platform }} dist
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/koopagit-${{ needs.version.outputs.version }}-${{ matrix.platform }}.*
+          if-no-files-found: error
+
+  # Installs each archive with its own installer, as a person who downloaded
+  # it would, checks the result and removes it again. No checkout: the
+  # installer must work from the archive alone.
+  smoke:
+    name: smoke test (${{ matrix.platform }})
+    needs: [version, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+          - platform: windows-x64
+            os: windows-latest
+          - platform: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: ${{ matrix.platform }}
+          path: dist
+      - name: Install and uninstall (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cd dist
+          tar -xzf "koopagit-$VERSION-linux-x86_64.tar.gz"
+          dir=$PWD/koopagit-$VERSION-linux-x86_64
+          "$dir/install.sh" --yes
+          out=$("$HOME/.local/bin/koopagit-proc" --version)
+          echo "$out"
+          if [ "${out##* }" != "$VERSION" ]; then
+            echo "::error::koopagit-proc --version printed '$out', not version $VERSION"
+            exit 1
+          fi
+          "$dir/install.sh" --uninstall --yes
+          if [ -e "$HOME/.local/bin/koopagit-proc" ]; then
+            echo "::error::~/.local/bin/koopagit-proc is still there after the uninstall"
+            exit 1
+          fi
+      - name: Install and uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive "dist\koopagit-$env:VERSION-windows-x64.zip" -DestinationPath dist
+          $dir = "dist\koopagit-$env:VERSION-windows-x64"
+          $dest = "$env:LOCALAPPDATA\Programs\KoopaGit"
+          & "$dir\install.ps1" -Yes -Dest $dest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KoopaGit'
+          $entry = Get-ItemProperty $key
+          if ($entry.DisplayVersion -ne $env:VERSION) { throw "DisplayVersion is '$($entry.DisplayVersion)', not $env:VERSION" }
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'KoopaGit'
+          foreach ($link in 'Settings.lnk', 'About KoopaGit.lnk') {
+            if (-not (Test-Path -LiteralPath (Join-Path $menu $link))) { throw "the Start Menu shortcut $link is missing" }
+          }
+          $info = (Get-Item "$dest\koopagit-proc.exe").VersionInfo
+          if ($info.ProductName -ne 'KoopaGit' -or $info.ProductVersion -ne $env:VERSION) {
+            throw "koopagit-proc.exe's version resource says '$($info.ProductName)' '$($info.ProductVersion)'"
+          }
+
+          # Uninstall as Add/Remove Programs would: "<program>" <arguments>.
+          if ($entry.QuietUninstallString -notmatch '^"([^"]+)"\s+(.*)$') { throw "unexpected QuietUninstallString: $($entry.QuietUninstallString)" }
+          $p = Start-Process $Matches[1] -ArgumentList $Matches[2] -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode) { throw "the uninstall exited with code $($p.ExitCode)" }
+          if (Test-Path $key) { throw 'the Add/Remove Programs entry is still there' }
+          if (Test-Path -LiteralPath $menu) { throw 'the Start Menu folder is still there' }
+          if (Test-Path -LiteralPath $dest) { throw "$dest is still there" }
+      - name: Install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cd dist
+          tar -xzf "koopagit-$VERSION-macos-arm64.tar.gz"
+          mkdir -p "$HOME/Applications"
+          KOOPAGIT_APPS_DIR=$HOME/Applications "koopagit-$VERSION-macos-arm64/install.sh" --yes
+          codesign --verify --deep --strict "$HOME/Applications/KoopaGit.app"
+          out=$("$HOME/Applications/KoopaGit.app/Contents/MacOS/koopagit-proc" --version)
+          echo "$out"
+          if [ "${out##* }" != "$VERSION" ]; then
+            echo "::error::koopagit-proc --version printed '$out', not version $VERSION"
+            exit 1
+          fi
+
+  publish:
+    needs: [version, build, smoke]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Every artifact: the four archives and notes.md.
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        working-directory: dist
+        run: |
+          sha256sum "koopagit-$VERSION"-* > SHA256SUMS
+          cat SHA256SUMS
+          prerelease=
+          if [ "$PRERELEASE" = true ]; then prerelease=--prerelease; fi
+          # shellcheck disable=SC2086 # $prerelease is empty or one flag
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "KoopaGit $VERSION" --notes-file notes.md $prerelease \
+            "koopagit-$VERSION"-* SHA256SUMS

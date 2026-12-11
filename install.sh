@@ -2,10 +2,10 @@
 # shellcheck disable=SC2088,SC1091 # "~" in labels is display text; sourced files are external
 # KoopaGit setup wizard for macOS and Linux (Windows: install.ps1).
 #
-# Checks every prerequisite, installs the missing ones, builds KoopaGit from
-# source, installs the file-manager integration (Finder Sync on macOS,
-# Nautilus on Linux) and verifies the result. Choose the recommended setup to
-# accept every default with one key press, or customize each option.
+# Checks every prerequisite, installs the missing ones, installs KoopaGit and
+# the file-manager integration (Finder Sync on macOS, Nautilus on Linux) and
+# verifies the result. Choose the recommended setup to accept every default
+# with one key press, or customize each option.
 #
 #   ./install.sh                 run the wizard (also updates an existing install)
 #   ./install.sh --check         only report what is installed and what is missing
@@ -13,16 +13,23 @@
 #   ./install.sh --yes           use the recommended setup without asking
 #   ./install.sh --update        update the existing installation with its current
 #                                settings, without asking (what `koopagit update` runs)
+#   ./install.sh --from-source   build KoopaGit from source instead of downloading it
 #
-# Outside a checkout it clones the sources into $KOOPAGIT_SRC
-# (default: ~/.local/src/koopagit), so it also works as
+# Outside a checkout it downloads the latest release for this machine
+# ($KOOPAGIT_VERSION: that release instead), checks its SHA-256 checksum and
+# runs the installer inside it, so it also works as
 #   curl -fsSL https://raw.githubusercontent.com/ClaveConsulting/koopagit/main/install.sh | sh
+# In a checkout, with --from-source, or when no release fits this machine, it
+# builds from source; outside a checkout it clones the sources into
+# $KOOPAGIT_SRC (default: ~/.local/src/koopagit). The installer inside an
+# extracted release archive installs the programs next to it.
 set -eu
 
 MIN_RUST=1.92
 MIN_MACOS=12
 MIN_NAUTILUS=43
 REPO_URL=https://github.com/ClaveConsulting/koopagit.git
+RELEASES_URL=https://github.com/ClaveConsulting/koopagit/releases
 FINDER_EXT_ID=dev.koopagit.FinderSync
 MARKER="# added by the KoopaGit installer"
 CRATES="koopagit-shell koopagit-proc koopagit-merge koopagit-askpass"
@@ -30,11 +37,13 @@ CRATES="koopagit-shell koopagit-proc koopagit-merge koopagit-askpass"
 mode=install
 assume_yes=0
 update=0
+from_source=0
 for arg in "$@"; do
     case $arg in
         -y | --yes) assume_yes=1 ;;
         --update) update=1 assume_yes=1 ;;
         --check) mode=check ;;
+        --from-source) from_source=1 ;;
         --uninstall) mode=uninstall ;;
         -h | --help)
             sed -n '3,/^set -eu/s/^# \{0,1\}//p' "$0"
@@ -76,8 +85,10 @@ bar_w=$((cols - 6))
 
 stty_saved=
 bg_pid=
+download_dir=
 cleanup() {
     if [ -n "$bg_pid" ]; then kill "$bg_pid" 2>/dev/null || true; fi
+    if [ -n "$download_dir" ]; then rm -rf "$download_dir"; fi
     if [ -n "$stty_saved" ]; then stty "$stty_saved" </dev/tty 2>/dev/null || true; fi
     if [ "$fancy" = 1 ]; then printf '%s[?25h' "$esc"; fi
 }
@@ -494,20 +505,36 @@ gui_packages() {
     esac
 }
 
-# Prints the GUI libraries the dynamic linker can't find.
+# Prints the libraries of the list (default: the GUI libraries) the dynamic
+# linker can't find.
 missing_gui_libs() {
     cache=$({ command -v ldconfig >/dev/null && ldconfig -p || /sbin/ldconfig -p; } 2>/dev/null || true)
-    for lib in $GUI_LIBS; do
+    for lib in ${1:-$GUI_LIBS}; do
         case $cache in *"$lib "*) ;; *) printf '%s ' "$lib" ;; esac
     done
+}
+
+# The packages a prebuilt install needs: git and the run-time libraries.
+linux_runtime_packages() {
+    case $pm in
+        apt) pkgs="git libfontconfig1 $(gui_packages)" np=python3-nautilus ;;
+        dnf) pkgs="git fontconfig $(gui_packages)" np=nautilus-python ;;
+        pacman) pkgs="git fontconfig $(gui_packages)" np=python-nautilus ;;
+    esac
+    if is_missing nautilus; then echo "$pkgs"; else echo "$pkgs $np"; fi
+}
+
+# The packages of this install method.
+install_method_packages() {
+    if [ "$prebuilt" = 1 ]; then linux_runtime_packages; else linux_packages; fi
 }
 
 install_linux_packages() {
     # shellcheck disable=SC2046 # word splitting of the package list is intended
     case $pm in
-        apt) as_root apt-get update && as_root apt-get install -y $(linux_packages) ;;
-        dnf) as_root dnf install -y $(linux_packages) ;;
-        pacman) as_root pacman -S --needed --noconfirm $(linux_packages) ;;
+        apt) as_root apt-get update && as_root apt-get install -y $(install_method_packages) ;;
+        dnf) as_root dnf install -y $(install_method_packages) ;;
+        pacman) as_root pacman -S --needed --noconfirm $(install_method_packages) ;;
     esac
 }
 
@@ -524,6 +551,125 @@ elif is_checkout "$(pwd)"; then
 else
     src=$default_src
 fi
+
+# ---------------------------------------------------------------- install method
+
+# $method: archive (this script sits in an extracted release archive), prebuilt
+# (download one) or source. $release is the version of the archive; for a build
+# from source, $source_reason says why, and $fallback is the line printed when
+# it is a fallback.
+method=source release='' archive_platform='' source_reason='' fallback=''
+prebuilt=0
+
+# Whether this script sits in an extracted archive for this system.
+is_archive() {
+    [ -f "$here/VERSION" ] || return 1
+    if [ "$os" = macos ]; then [ -d "$here/KoopaGit.app" ]; else [ -x "$here/bin/koopagit-proc" ]; fi
+}
+
+# The archive that fits this machine, in $archive_platform; otherwise status 1
+# and the reason in $fallback.
+find_archive_platform() {
+    if [ "$os" = macos ]; then
+        # 1 on Apple silicon, also under Rosetta.
+        if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+            archive_platform=macos-arm64
+        else
+            archive_platform=macos-x86_64
+        fi
+        return 0
+    fi
+    machine=$(uname -m)
+    if [ "$machine" != x86_64 ]; then
+        fallback="No prebuilt KoopaGit for Linux $machine"
+        return 1
+    fi
+    # Fails on musl.
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+    case $glibc in
+        'glibc '*) ;;
+        *)
+            fallback="No prebuilt KoopaGit for Linux without glibc"
+            return 1
+            ;;
+    esac
+    if ! ver_ge "${glibc#glibc }" 2.35; then
+        fallback="No prebuilt KoopaGit for glibc ${glibc#glibc } (it needs 2.35 or newer)"
+        return 1
+    fi
+    archive_platform=linux-x86_64
+}
+
+# The release to install: $KOOPAGIT_VERSION, or the latest one, read from the
+# redirect of releases/latest. Status 1 when there is no release.
+find_release() {
+    if [ -n "${KOOPAGIT_VERSION:-}" ]; then
+        release=$KOOPAGIT_VERSION
+        return 0
+    fi
+    location=$(curl -fsSI "$RELEASES_URL/latest" 2>/dev/null | tr -d '\r' |
+        sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p' | tail -n 1 || true)
+    case $location in
+        */releases/tag/v?*) release=${location##*/releases/tag/v} ;;
+        *) return 1 ;;
+    esac
+}
+
+pick_method() {
+    if is_archive; then
+        method=archive release=$(cat "$here/VERSION")
+    elif [ "$from_source" = 1 ]; then
+        source_reason=--from-source
+    elif is_checkout "$here" || is_checkout "$(pwd)"; then
+        source_reason="a source checkout"
+    elif ! find_archive_platform; then
+        source_reason=$(echo "$fallback" | sed 's/^No/no/')
+    elif ! have curl; then
+        die "curl is needed to download KoopaGit; install curl, or run with --from-source"
+    elif find_release; then
+        method=prebuilt
+    else
+        fallback="No KoopaGit release is published yet"
+        source_reason="no KoopaGit release is published yet"
+    fi
+    if [ "$method" != source ]; then prebuilt=1; fi
+    return 0
+}
+
+method_line() {
+    case $method in
+        archive) echo "Install method: this archive (KoopaGit $release)" ;;
+        prebuilt) echo "Install method: prebuilt KoopaGit $release ($archive_platform)" ;;
+        source) echo "Install method: build from source ($source_reason)" ;;
+    esac
+}
+
+sha256() {
+    if have sha256sum; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{ print $1 }'
+}
+
+# Downloads the release archive and SHA256SUMS, checks the archive, extracts
+# it, and runs the installer inside it with this installer's arguments. Exits
+# with that installer's exit status.
+install_downloaded() {
+    download_dir=$(mktemp -d)
+    file=koopagit-$release-$archive_platform.tar.gz
+    base=$RELEASES_URL/download/v$release
+    printf 'Downloading KoopaGit %s for %s...\n' "$release" "$archive_platform"
+    for f in "$file" SHA256SUMS; do
+        curl -fsSL -o "$download_dir/$f" "$base/$f" ||
+            die "cannot download $base/$f. Run the installer with --from-source to build KoopaGit instead."
+    done
+    want=$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1; exit }' "$download_dir/SHA256SUMS")
+    if [ -z "$want" ] || [ "$want" != "$(sha256 "$download_dir/$file")" ]; then
+        die "the download of $file does not match its checksum in SHA256SUMS"
+    fi
+    tar -xzf "$download_dir/$file" -C "$download_dir"
+    if sh "$download_dir/koopagit-$release-$archive_platform/install.sh" "$@"; then status=0; else status=$?; fi
+    rm -rf "$download_dir"
+    download_dir=
+    exit "$status"
+}
 
 # ---------------------------------------------------------------- checks
 
@@ -561,7 +707,10 @@ check_git() {
     else
         bad "git not installed"
         need git
+        # A prebuilt install on macOS gets git from the command-line tools.
+        [ "$os" = macos ] && need clt
     fi
+    return 0
 }
 
 check_git_identity() {
@@ -638,6 +787,13 @@ check_fontconfig() {
     fi
 }
 
+check_fontconfig_lib() {
+    if [ -z "$(missing_gui_libs libfontconfig.so.1)" ]; then pass "fontconfig library"; else
+        bad "the fontconfig library (libfontconfig.so.1) is missing"
+        need fontconfig_lib
+    fi
+}
+
 check_gui_libs() {
     libs=$(missing_gui_libs)
     if [ -z "$libs" ]; then pass "GUI libraries (X11, Wayland, xkbcommon, OpenGL)"; else
@@ -692,6 +848,36 @@ check_source() {
     fi
 }
 
+# A prebuilt koopagit-proc: a regular file, not the koopagit link.
+is_prebuilt_proc() { [ -f "$1/koopagit-proc" ] && [ ! -L "$1/koopagit-proc" ]; }
+
+# The folder of the prebuilt programs on Linux: KOOPAGIT_BIN_DIR, else the
+# folder of an installed prebuilt koopagit-proc, else ~/.local/bin.
+prebuilt_bin_dir() {
+    if [ -n "${KOOPAGIT_BIN_DIR:-}" ]; then echo "$KOOPAGIT_BIN_DIR"; return 0; fi
+    for d in "$HOME/.local/bin" /usr/local/bin; do
+        if is_prebuilt_proc "$d"; then echo "$d"; return 0; fi
+    done
+    echo "$HOME/.local/bin"
+}
+
+# The installed koopagit-proc, of either install method. Status 1 when none.
+installed_proc() {
+    if [ "$os" = macos ]; then
+        for d in ${KOOPAGIT_APPS_DIR:+"$KOOPAGIT_APPS_DIR"} /Applications "$HOME/Applications"; do
+            if [ -x "$d/KoopaGit.app/Contents/MacOS/koopagit-proc" ]; then
+                echo "$d/KoopaGit.app/Contents/MacOS/koopagit-proc"
+                return 0
+            fi
+        done
+        return 1
+    fi
+    d=$(prebuilt_bin_dir)
+    if is_prebuilt_proc "$d"; then echo "$d/koopagit-proc"; return 0; fi
+    if [ -x "$cargo_bin/koopagit-proc" ]; then echo "$cargo_bin/koopagit-proc"; return 0; fi
+    return 1
+}
+
 installed_app=
 check_installed() {
     upd=
@@ -703,8 +889,8 @@ check_installed() {
                 ok "Installed: $(tilde "$d")/KoopaGit.app$upd"
             fi
         done
-    elif [ -x "$cargo_bin/koopagit-proc" ]; then
-        ok "Installed: $("$cargo_bin/koopagit-proc" --version 2>/dev/null) in $(tilde "$cargo_bin")$upd"
+    elif proc=$(installed_proc); then
+        ok "Installed: $("$proc" --version 2>/dev/null) in $(tilde "$(dirname "$proc")")$upd"
     fi
     return 0
 }
@@ -713,20 +899,26 @@ run_checks() {
     missing='' passed=0
     if [ "$os" = macos ]; then
         check_macos_version
-        check_clt
+        [ "$prebuilt" = 1 ] || check_clt
     else
         info "Package manager: ${pm:-unknown}"
-        check_cc
-        check_fontconfig
+        if [ "$prebuilt" = 1 ]; then
+            check_fontconfig_lib
+        else
+            check_cc
+            check_fontconfig
+        fi
         check_gui_libs
         check_nautilus
     fi
     check_git
     check_git_identity
-    check_rust
-    check_curl
-    check_memory
-    check_source
+    if [ "$prebuilt" = 0 ]; then
+        check_rust
+        check_curl
+        check_memory
+        check_source
+    fi
     check_installed
 }
 
@@ -738,7 +930,7 @@ is_installed() {
         [ -n "${KOOPAGIT_APPS_DIR:-}" ] && [ -d "$KOOPAGIT_APPS_DIR/KoopaGit.app" ] && return 0
         [ -n "$installed_app" ]
     else
-        [ -x "$cargo_bin/koopagit-proc" ]
+        [ -x "$cargo_bin/koopagit-proc" ] || is_prebuilt_proc "$(prebuilt_bin_dir)"
     fi
 }
 
@@ -746,6 +938,7 @@ is_installed() {
 # setup instead: no PATH changes, and only the integration already installed.
 recommend() {
     bin_dir=${KOOPAGIT_BIN_DIR:-$HOME/.local/bin}
+    if [ "$os" = linux ] && [ "$prebuilt" = 1 ]; then bin_dir=$(prebuilt_bin_dir); fi
     fix_path=
     if [ "$os" = macos ]; then
         if [ -n "${KOOPAGIT_APPS_DIR:-}" ]; then
@@ -772,18 +965,35 @@ recommend() {
             with_nautilus=1 env_d=1
             pgrep -x nautilus >/dev/null 2>&1 && restart_nautilus=1
         fi
-        for d in "$cargo_bin" "$bin_dir"; do
+        for d in $(program_dirs); do
             on_path "$d" || fix_path="$fix_path $d"
         done
     fi
+    # The prebuilt programs need their folder, and the command sits beside them.
+    if [ "$prebuilt" = 1 ]; then link_cmd=1; fi
+    return 0
+}
+
+# The folders that should be on PATH on Linux: the programs' and the command's.
+program_dirs() {
+    if [ "$prebuilt" = 1 ]; then echo "$bin_dir"; else echo "$cargo_bin $bin_dir"; fi
+}
+
+# Where the integration's files come from: this archive, or the checkout.
+files_root() {
+    if [ "$prebuilt" = 1 ]; then echo "$here"; else echo "$src"; fi
+}
+
+need_linux_packages() {
+    [ "$os" = linux ] && { is_missing cc || is_missing fontconfig || is_missing fontconfig_lib ||
+        is_missing gui_libs || is_missing git || is_missing curl || is_missing nautilus_python; }
 }
 
 # What the prepare step will install, in words.
 prereq_plan() {
     p=
     is_missing clt && p="$p, Xcode command-line tools"
-    if [ "$os" = linux ] && { is_missing cc || is_missing fontconfig || is_missing gui_libs ||
-        is_missing git || is_missing curl || is_missing nautilus_python; }; then
+    if need_linux_packages; then
         p="$p, system packages (${pm:-manual})"
     fi
     is_missing rust && p="$p, Rust (rustup)"
@@ -802,7 +1012,11 @@ print_plan() {
         plan_row Command "$(tilde "$bin_dir")/koopagit"
         plan_row Finder 'enable the KoopaGit extension (Finder restarts)'
     else
-        plan_row 'Install to' "$(tilde "$cargo_bin")  (koopagit-shell, koopagit-proc, koopagit-merge, koopagit-askpass)"
+        if [ "$prebuilt" = 1 ]; then
+            plan_row 'Install to' "$(tilde "$bin_dir")  (koopagit-shell, koopagit-proc, koopagit-merge, koopagit-askpass)"
+        else
+            plan_row 'Install to' "$(tilde "$cargo_bin")  (koopagit-shell, koopagit-proc, koopagit-merge, koopagit-askpass)"
+        fi
         if [ "$link_cmd" = 1 ]; then plan_row Command "$(tilde "$bin_dir")/koopagit"; else plan_row Command 'none'; fi
         if [ "$with_nautilus" = 1 ]; then
             n='menus and emblems'
@@ -815,7 +1029,9 @@ print_plan() {
     p=
     for d in $fix_path; do p="$p, $(tilde "$d")"; done
     if [ -n "$p" ]; then plan_row PATH "add ${p#, } in $(tilde "$(shell_rc)")"; fi
-    if is_checkout "$src"; then plan_row Source "$(tilde "$src")"; else plan_row Source "download to $(tilde "$src")"; fi
+    if [ "$prebuilt" = 1 ]; then
+        plan_row Version "KoopaGit $release (prebuilt)"
+    elif is_checkout "$src"; then plan_row Source "$(tilde "$src")"; else plan_row Source "download to $(tilde "$src")"; fi
     return 0
 }
 
@@ -857,21 +1073,31 @@ customize() {
             [ "$choice" = 1 ] && fix_path=$bin_dir
         fi
     else
-        printf '\n  %sInstall location%s\n' "$c_bold" "$c_off"
-        note "cargo installs the programs into $(tilde "$cargo_bin") (set CARGO_HOME to change it)."
+        if [ "$prebuilt" = 0 ]; then
+            printf '\n  %sInstall location%s\n' "$c_bold" "$c_off"
+            note "cargo installs the programs into $(tilde "$cargo_bin") (set CARGO_HOME to change it)."
+        fi
         if ! is_missing nautilus; then
             printf '\n  %sNautilus extension%s\n' "$c_bold" "$c_off"
             note "Adds the KoopaGit menu and status emblems to Nautilus (GNOME Files)."
             menu 1 "Install it|recommended" "Skip it|dialogs and the terminal command only"
             if [ "$choice" = 1 ]; then with_nautilus=1; else with_nautilus=0 env_d=0 restart_nautilus=0; fi
         fi
-        location_menu "Command location" "The folder for the koopagit terminal command (a link to koopagit-proc)." \
-            "$(tilde "$bin_dir")" "~/.local/bin|recommended" "/usr/local/bin|needs to be writable" \
-            "none|don't create the command"
-        if [ "$answer" = none ]; then link_cmd=0; else link_cmd=1 bin_dir=$answer; fi
+        if [ "$prebuilt" = 1 ]; then
+            location_menu "Install location" "The folder for KoopaGit's programs and the koopagit command." \
+                "$(tilde "$bin_dir")" "~/.local/bin|recommended" "/usr/local/bin|needs to be writable"
+            bin_dir=$answer
+        else
+            location_menu "Command location" "The folder for the koopagit terminal command (a link to koopagit-proc)." \
+                "$(tilde "$bin_dir")" "~/.local/bin|recommended" "/usr/local/bin|needs to be writable" \
+                "none|don't create the command"
+            if [ "$answer" = none ]; then link_cmd=0; else link_cmd=1 bin_dir=$answer; fi
+        fi
         if [ "$with_nautilus" = 1 ]; then
+            programs=$cargo_bin
+            [ "$prebuilt" = 1 ] && programs=$bin_dir
             printf '\n  %sDesktop session%s\n' "$c_bold" "$c_off"
-            note "Desktop sessions often lack ~/.cargo/bin on PATH, so Nautilus can't find"
+            note "Desktop sessions often lack $(tilde "$programs") on PATH, so Nautilus can't find"
             note "koopagit-shell. An environment.d entry points it there directly."
             menu 1 "Write ~/.config/environment.d/koopagit.conf|recommended" "Skip|"
             if [ "$choice" = 1 ]; then env_d=1; else env_d=0; fi
@@ -881,7 +1107,7 @@ customize() {
             fi
         fi
         fix_path=
-        for d in "$cargo_bin" "$bin_dir"; do
+        for d in $(program_dirs); do
             [ "$d" = "$bin_dir" ] && [ "$link_cmd" = 0 ] && continue
             on_path "$d" && continue
             printf '\n  %sPATH%s\n' "$c_bold" "$c_off"
@@ -934,24 +1160,29 @@ prepare() {
         ok "Xcode command-line tools"
     fi
 
-    if [ "$os" = linux ] && { is_missing cc || is_missing fontconfig || is_missing gui_libs ||
-        is_missing git || is_missing curl || is_missing nautilus_python; }; then
+    if need_linux_packages; then
         if [ -z "$pm" ]; then
             bad "Unknown distribution; install these yourself, then run this script again:"
-            info "a C compiler, pkg-config, fontconfig headers, git, curl, nautilus-python 4.x,"
+            if [ "$prebuilt" = 1 ]; then
+                info "git, the fontconfig library, nautilus-python 4.x,"
+            else
+                info "a C compiler, pkg-config, fontconfig headers, git, curl, nautilus-python 4.x,"
+            fi
             # shellcheck disable=SC2086 # one library per word
             info "and the libraries providing" $GUI_LIBS
             die "missing system packages"
         fi
-        note "Packages: $(linux_packages)"
+        note "Packages: $(install_method_packages)"
         confirm "Install them with $pm (uses sudo)?" y || die "the system packages are required"
         if [ "$(id -u)" != 0 ]; then
             note "sudo may ask for your password."
             sudo -v || die "sudo failed"
         fi
         task "Installing system packages ($pm)" install_linux_packages
-        { have cc || have gcc || have clang; } || die "still no C compiler"
-        { have pkg-config && pkg-config --exists fontconfig; } || die "still no fontconfig headers"
+        if [ "$prebuilt" = 0 ]; then
+            { have cc || have gcc || have clang; } || die "still no C compiler"
+            { have pkg-config && pkg-config --exists fontconfig; } || die "still no fontconfig headers"
+        fi
         libs=$(missing_gui_libs)
         [ -z "$libs" ] || warn "still missing $libs; the dialogs may not open a window"
         if is_missing nautilus_python && ! nautilus_python_lib >/dev/null; then
@@ -959,6 +1190,7 @@ prepare() {
         fi
     fi
     have git || die "git is still not installed"
+    [ "$prebuilt" = 1 ] && return 0
 
     if is_missing rust || { is_missing rust_old && ! have rustup; }; then
         note "Rust is installed per user with rustup (https://rustup.rs) into ~/.cargo."
@@ -981,7 +1213,7 @@ prepare() {
 
 # Only update the checkout this script cloned, never a developer's own.
 update_source() {
-    if [ "$src" = "$default_src" ] && [ -d "$src/.git" ] && ! is_missing source; then
+    if [ "$prebuilt" = 0 ] && [ "$src" = "$default_src" ] && [ -d "$src/.git" ] && ! is_missing source; then
         task "Updating the source (git pull)" git -C "$src" pull --ff-only
     fi
     return 0
@@ -1003,25 +1235,84 @@ cargo_install_all() {
 install_macos() {
     mkdir -p "$apps_dir"
     [ -w "$apps_dir" ] || die "$apps_dir is not writable; choose another install location, e.g. ~/Applications"
-    task "Building KoopaGit.app and registering the Finder extension" \
-        env KOOPAGIT_BIN_DIR="$bin_dir" "$src/integrations/macos/install.sh" "$apps_dir"
+    if [ "$prebuilt" = 1 ]; then
+        task "Installing KoopaGit.app and registering the Finder extension" \
+            env KOOPAGIT_BIN_DIR="$bin_dir" KOOPAGIT_PREBUILT_APP="$here/KoopaGit.app" \
+            "$here/integrations/macos/install.sh" "$apps_dir"
+    else
+        task "Building KoopaGit.app and registering the Finder extension" \
+            env KOOPAGIT_BIN_DIR="$bin_dir" "$src/integrations/macos/install.sh" "$apps_dir"
+    fi
     for d in $fix_path; do add_to_path "$d"; done
     return 0
 }
 
+# Removes the programs a build from source put into ~/.cargo/bin.
+remove_cargo_programs() {
+    if have cargo; then
+        for c in $CRATES; do
+            if cargo install --list | grep -q "^$c "; then
+                cargo uninstall "$c" >>"$log" 2>&1
+                ok "Removed $c from $(tilde "$cargo_bin")"
+            fi
+        done
+    else
+        for c in $CRATES; do
+            if [ -e "$cargo_bin/$c" ]; then
+                rm -f "$cargo_bin/$c"
+                ok "Removed $(tilde "$cargo_bin/$c")"
+            fi
+        done
+    fi
+    return 0
+}
+
+# Removes prebuilt programs from $1: regular files only, never a link.
+remove_prebuilt_programs() {
+    for c in $CRATES; do
+        if [ -f "$1/$c" ] && [ ! -L "$1/$c" ]; then
+            rm -f "$1/$c"
+            ok "Removed $(tilde "$1/$c")"
+        fi
+    done
+    return 0
+}
+
+# Copies the prebuilt programs into $bin_dir. Each goes to <name>.new first and
+# is then moved over the old one, so a running program is not overwritten.
+install_linux_programs() {
+    mkdir -p "$bin_dir"
+    [ -w "$bin_dir" ] || die "$bin_dir is not writable; choose another install location, e.g. ~/.local/bin"
+    for c in $CRATES; do
+        cp "$here/bin/$c" "$bin_dir/$c.new"
+        chmod 755 "$bin_dir/$c.new"
+        mv -f "$bin_dir/$c.new" "$bin_dir/$c"
+    done
+    ok "Installed koopagit-shell, koopagit-proc, koopagit-merge and koopagit-askpass into $(tilde "$bin_dir")"
+    # An earlier build from source's copies would come first on PATH.
+    remove_cargo_programs
+}
+
 install_linux() {
+    if [ "$prebuilt" = 1 ]; then
+        install_linux_programs
+        programs=$bin_dir
+    else
+        remove_prebuilt_programs "$bin_dir"
+        programs=$cargo_bin
+    fi
     if [ "$with_nautilus" = 1 ]; then
-        task "Installing the Nautilus extension and emblems" "$src/integrations/nautilus/install.sh"
+        task "Installing the Nautilus extension and emblems" "$(files_root)/integrations/nautilus/install.sh"
     fi
     if [ "$link_cmd" = 1 ]; then
         mkdir -p "$bin_dir"
-        ln -sf "$cargo_bin/koopagit-proc" "$bin_dir/koopagit"
+        ln -sf "$programs/koopagit-proc" "$bin_dir/koopagit"
         ok "Linked $(tilde "$bin_dir")/koopagit"
     fi
     if [ "$env_d" = 1 ]; then
         conf=${XDG_CONFIG_HOME:-$HOME/.config}/environment.d/koopagit.conf
         mkdir -p "$(dirname "$conf")"
-        echo "KOOPAGIT_SHELL=$cargo_bin/koopagit-shell" >"$conf"
+        echo "KOOPAGIT_SHELL=$programs/koopagit-shell" >"$conf"
         ok "Wrote $(tilde "$conf")"
     fi
     for d in $fix_path; do add_to_path "$d"; done
@@ -1037,6 +1328,9 @@ verify() {
     if [ "$os" = macos ]; then
         proc=$apps_dir/KoopaGit.app/Contents/MacOS/koopagit-proc
         shell=$apps_dir/KoopaGit.app/Contents/MacOS/koopagit-shell
+    elif [ "$prebuilt" = 1 ]; then
+        proc=$bin_dir/koopagit-proc
+        shell=$bin_dir/koopagit-shell
     else
         proc=$cargo_bin/koopagit-proc
         shell=$cargo_bin/koopagit-shell
@@ -1045,7 +1339,13 @@ verify() {
         bad "$proc does not run"
         failed=1
     fi
-    if "$shell" status "$src" >/dev/null 2>&1; then ok "koopagit-shell reads repository status"; else
+    if [ "$prebuilt" = 1 ]; then
+        # No checkout to read: this only proves that the helper runs.
+        if "$shell" status "$HOME" >/dev/null 2>&1; then ok "koopagit-shell runs"; else
+            bad "koopagit-shell status failed"
+            failed=1
+        fi
+    elif "$shell" status "$src" >/dev/null 2>&1; then ok "koopagit-shell reads repository status"; else
         bad "koopagit-shell status failed"
         failed=1
     fi
@@ -1113,6 +1413,7 @@ uninstall_linux() {
             fi
         done
     fi
+    remove_prebuilt_programs "${KOOPAGIT_BIN_DIR:-$HOME/.local/bin}"
     data=${XDG_DATA_HOME:-$HOME/.local/share}
     for f in "$data/nautilus-python/extensions/koopagit_nautilus.py" \
         "${XDG_CONFIG_HOME:-$HOME/.config}/environment.d/koopagit.conf"; do
@@ -1151,6 +1452,8 @@ uninstall() {
         done
     else
         [ -x "$cargo_bin/koopagit-proc" ] && info "$(tilde "$cargo_bin")/koopagit-{shell,proc,merge,askpass}" && found=1
+        programs=${KOOPAGIT_BIN_DIR:-$HOME/.local/bin}
+        is_prebuilt_proc "$programs" && info "$(tilde "$programs")/koopagit-{shell,proc,merge,askpass}" && found=1
         [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/koopagit_nautilus.py" ] &&
             info "The Nautilus extension and emblems" && found=1
     fi
@@ -1199,8 +1502,11 @@ uninstall() {
 
 # ---------------------------------------------------------------- main
 
+[ "$mode" = uninstall ] || pick_method
+
 if [ "$mode" = check ]; then
     printf '%sKoopaGit setup%s (%s): checking\n\n' "$c_bold" "$c_off" "$platform_label"
+    method_line
     run_checks
     # Nautilus, the git identity and the checkout are optional or fetched later.
     blocking=
@@ -1211,8 +1517,27 @@ if [ "$mode" = check ]; then
         printf '\nMissing:%s\nRun ./install.sh to install them.\n' "$blocking"
         exit 1
     fi
-    printf '\nEverything needed to build and install KoopaGit is present.\n'
+    if [ "$prebuilt" = 1 ]; then
+        printf '\nEverything needed to install KoopaGit is present.\n'
+    else
+        printf '\nEverything needed to build and install KoopaGit is present.\n'
+    fi
     exit 0
+fi
+
+# --update of a prebuilt installation: nothing to do when the installed
+# version is the one this would install. Checked before any download or copy.
+if [ "$mode" = install ] && [ "$update" = 1 ] && [ "$prebuilt" = 1 ] && proc=$(installed_proc) &&
+    installed=$("$proc" --version 2>/dev/null) && [ "${installed##* }" = "$release" ]; then
+    echo "KoopaGit is already up to date ($release)."
+    exit 0
+fi
+
+if [ "$mode" = install ] && [ "$method" = prebuilt ]; then
+    install_downloaded "$@"
+fi
+if [ "$mode" = install ] && [ -n "$fallback" ]; then
+    echo "$fallback; building from source."
 fi
 
 { interactive || [ "$assume_yes" = 1 ]; } || die "no terminal to ask questions on; rerun with --yes"
@@ -1222,6 +1547,14 @@ mkdir -p "$log_dir"
 if [ "$mode" = uninstall ]; then
     uninstall
     exit 0
+fi
+
+# The steps' numbers: a prebuilt install has no Build step.
+if [ "$prebuilt" = 1 ]; then
+    STEPS="Check Setup Prepare Install Finish"
+    step_install=4 step_finish=5
+else
+    step_install=5 step_finish=6
 fi
 
 # 1. Check
@@ -1264,24 +1597,26 @@ screen 3 "Preparing"
 prepare
 update_source
 
-# 4. Build
-screen 4 "Building KoopaGit"
-note "The first build takes a few minutes; later updates are much faster."
-printf '\n'
-pkgs=
-for c in $CRATES; do pkgs="$pkgs -p $c"; done
-if [ "$os" = macos ]; then
-    build "Compiling" cargo_build
-else
-    build "Compiling and installing into $(tilde "$cargo_bin")" cargo_install_all
+# 4. Build (a build from source only)
+if [ "$prebuilt" = 0 ]; then
+    screen 4 "Building KoopaGit"
+    note "The first build takes a few minutes; later updates are much faster."
+    printf '\n'
+    pkgs=
+    for c in $CRATES; do pkgs="$pkgs -p $c"; done
+    if [ "$os" = macos ]; then
+        build "Compiling" cargo_build
+    else
+        build "Compiling and installing into $(tilde "$cargo_bin")" cargo_install_all
+    fi
 fi
 
 # 5. Install
-screen 5 "Installing"
+screen "$step_install" "Installing"
 if [ "$os" = macos ]; then install_macos; else install_linux; fi
 
 # 6. Finish
-screen 6 "Checking the installation"
+screen "$step_finish" "Checking the installation"
 if verify; then next_steps; else
     die "the installation finished with problems (see above); rerun with --check for details"
 fi
