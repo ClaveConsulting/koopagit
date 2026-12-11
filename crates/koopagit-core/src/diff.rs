@@ -623,6 +623,7 @@ mod tests {
                 whitespace,
                 ignore_case: true,
                 ignore_eol: true,
+                ..DiffOptions::default()
             };
             assert!(normalize("A b \n", &o).ends_with('\n'), "{whitespace:?}");
             assert_eq!(
