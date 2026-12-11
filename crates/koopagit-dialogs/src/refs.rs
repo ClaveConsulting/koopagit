@@ -401,6 +401,7 @@ pub fn switch_job(facts: &SwitchFacts, opts: &SwitchOptions) -> ProgressJob {
                 .merge
                 .then_some((Check::Conflicts, "Has merge conflict")),
             notice: None,
+            ..EndRules::default()
         },
     }
 }
@@ -1021,6 +1022,7 @@ pub fn merge_job(facts: &MergeFacts, opts: &MergeOptions) -> ProgressJob {
                 text: MERGE_CONFLICTS_HINT.to_owned(),
                 hide_key: "MergeConflictsNeedsCommit",
             }),
+            ..EndRules::default()
         },
     }
 }

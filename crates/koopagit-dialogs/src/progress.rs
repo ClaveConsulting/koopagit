@@ -174,6 +174,12 @@ pub fn ends_ok(ok: bool, fail_if: bool) -> bool {
 /// What happens when the job's commands have ended.
 #[derive(Debug, Clone, Default)]
 pub struct EndRules {
+    /// Runs every command even after one fails, and ends with one result line
+    /// instead of one per command (`LFSSetLockedProgressCommand`).
+    pub keep_going: bool,
+    /// Started on the UI thread when the job succeeds and was not aborted,
+    /// before the window can close on its own.
+    pub launch_on_success: Option<Invocation>,
     /// On success, when this check holds, the job ends as a failure and this line is added.
     pub fail_if: Option<(Check, &'static str)>,
     /// Shown in a message box when the job ends and the rule's `When` holds.
@@ -343,7 +349,8 @@ fn post_caption(label: &str) -> String {
 pub struct ProgressJob {
     pub title: String,
     pub git: Git,
-    /// Command lines (arguments after `git`), run in order; stops at the first failure.
+    /// Command lines (arguments after `git`), run in order; stops at the first failure
+    /// unless `keep_going`.
     pub commands: Vec<Vec<String>>,
     pub post_actions: Vec<PostAction>,
     pub close_on_end: CloseOnEnd,
@@ -674,12 +681,15 @@ fn start_inner(
         {
             let (runner, success) = (thread_runner.clone(), thread_success.clone());
             let text = text.clone();
+            let launch = job.end.launch_on_success.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 // Read again here: an abort requested after git exited, but before
                 // this end is shown, runs on this thread too and must not be lost.
                 let ok = ok && !runner.is_aborted();
                 if !ok {
                     *success.lock().unwrap() = false;
+                } else if let Some(inv) = &launch {
+                    spawn_launcher(inv);
                 }
                 if let Some(cb) = ON_DONE.with(|m| m.borrow_mut().remove(&id)) {
                     cb(ok, text);
@@ -846,6 +856,8 @@ fn run_commands(
             return fail();
         }
     };
+    let batch_started = std::time::Instant::now();
+    let mut failed = 0usize;
     for args in &commands {
         if runner.is_aborted() {
             return fail();
@@ -859,6 +871,10 @@ fn run_commands(
             Ok(cmd) => cmd,
             Err(e) => {
                 output.lock().unwrap().push_line(&format!("error: {e}"));
+                if job.end.keep_going {
+                    failed += 1;
+                    continue;
+                }
                 return fail();
             }
         };
@@ -868,10 +884,18 @@ fn run_commands(
             RunResult::NotStarted => return fail(),
             RunResult::SpawnFailed(e) => {
                 output.lock().unwrap().push_line(&format!("error: {e}"));
+                if job.end.keep_going {
+                    failed += 1;
+                    continue;
+                }
                 return fail();
             }
         };
         let ok = code == Some(0);
+        if job.end.keep_going {
+            failed += usize::from(!ok);
+            continue;
+        }
         let result = if ok {
             "Success".to_owned()
         } else {
@@ -887,6 +911,17 @@ fn run_commands(
             return (false, result);
         }
     }
+    if job.end.keep_going {
+        output
+            .lock()
+            .unwrap()
+            .push_line(&batch_line(failed, commands.len(), batch_started));
+        return if failed == 0 {
+            (true, String::new())
+        } else {
+            fail()
+        };
+    }
     (true, String::new())
 }
 
@@ -896,6 +931,16 @@ pub(crate) fn exit_text(code: Option<i32>) -> String {
         "git did not exit cleanly (exit code {})",
         code.map_or_else(|| "?".to_owned(), |c| c.to_string())
     )
+}
+
+/// The one result line of a `keep_going` job.
+fn batch_line(failed: usize, total: usize, started: std::time::Instant) -> String {
+    let (ms, time) = (started.elapsed().as_millis(), crate::format::now_hms());
+    if failed == 0 {
+        format!("Success ({ms} ms @ {time})")
+    } else {
+        format!("Fail: {failed} of {total} commands did not exit cleanly ({ms} ms @ {time})")
+    }
 }
 
 #[cfg(test)]
@@ -942,6 +987,55 @@ mod tests {
             job.prepare.clone().unwrap(),
         );
         assert!(post.git.is_empty() && post.prepare.is_some());
+    }
+
+    fn keep_going_job(commands: &[&[&str]]) -> ProgressJob {
+        ProgressJob {
+            title: String::new(),
+            git: Git::new("."),
+            commands: commands
+                .iter()
+                .map(|c| c.iter().map(|a| (*a).to_owned()).collect())
+                .collect(),
+            post_actions: vec![],
+            close_on_end: CloseOnEnd::Manual,
+            end: EndRules {
+                keep_going: true,
+                ..EndRules::default()
+            },
+            prepare: None,
+        }
+    }
+
+    fn run_text(job: &ProgressJob) -> (bool, String) {
+        let output = Arc::new(Mutex::new(OutputBuffer::new(1 << 20)));
+        let (ok, _) = run_commands(job, &output, &Runner::new());
+        let text = output.lock().unwrap().text();
+        (ok, text)
+    }
+
+    #[test]
+    fn keep_going_runs_every_command_and_prints_one_result_line() {
+        let job = keep_going_job(&[
+            &["--version"],
+            &["rev-parse", "--verify", "no-such-ref-xyz"],
+            &["--version"],
+        ]);
+        let (ok, text) = run_text(&job);
+        assert!(!ok);
+        assert_eq!(text.matches("git --version").count(), 2, "{text}");
+        assert!(text.contains("git rev-parse"), "{text}");
+        let results: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("Fail: ") || l.starts_with("Success ("))
+            .collect();
+        assert_eq!(results.len(), 1, "{text}");
+        assert!(results[0].starts_with("Fail: 1 of 3"), "{text}");
+        assert!(!text.contains("git did not exit cleanly"), "{text}");
+
+        let (ok, text) = run_text(&keep_going_job(&[&["--version"], &["--version"]]));
+        assert!(ok);
+        assert_eq!(text.matches("Success (").count(), 1, "{text}");
     }
 
     #[test]

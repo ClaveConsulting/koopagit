@@ -91,6 +91,7 @@ pub mod names {
     pub const REFLOG: &str = "RefLogDlg";
     pub const REV_GRAPH: &str = "RevisionGraphDlg";
     pub const WORKING_TREE: &str = "WorkingTreeDlg";
+    pub const LFS_LOCKS: &str = "LFSLocksDlg";
     pub const PROGRESS: &str = "GITProgressDlg";
     pub const LIST_PROGRESS: &str = "GitProgressListDlg";
     pub const MERGE_DIFF: &str = "KoopaGitMergeDiff";

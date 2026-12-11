@@ -419,3 +419,89 @@ fn file_diff_keys() {
     press(dlg.window(), K::Escape);
     assert_eq!(close.get(), 1);
 }
+
+#[test]
+fn lfs_locks_keys() {
+    init();
+    let dlg = LfsLocksDialog::new().unwrap();
+    enable_access_keys!(dlg);
+    let (unlock, on_unlock) = counter();
+    dlg.on_unlock(on_unlock);
+    let (cancel, on_cancel) = counter();
+    dlg.on_cancel(on_cancel);
+    let (refresh, on_refresh) = counter();
+    dlg.on_refresh(on_refresh);
+    let (all, on_all) = recorder();
+    dlg.on_select_all(on_all);
+    dlg.show().unwrap();
+    press(dlg.window(), K::F5);
+    assert_eq!(refresh.get(), 1);
+    // F5 does nothing while a load or an unlock job runs.
+    dlg.set_loading(true);
+    press(dlg.window(), K::F5);
+    dlg.set_loading(false);
+    dlg.set_unlocking(true);
+    press(dlg.window(), K::F5);
+    dlg.set_unlocking(false);
+    assert_eq!(refresh.get(), 1);
+    alt(dlg.window(), "a");
+    alt(dlg.window(), "a");
+    assert_eq!(*all.borrow(), [true, false]);
+    assert!(!dlg.get_force());
+    alt(dlg.window(), "f");
+    assert!(dlg.get_force());
+    // Unlock needs a checked row.
+    alt(dlg.window(), "u");
+    assert_eq!(unlock.get(), 0);
+    dlg.set_any_checked(true);
+    alt(dlg.window(), "u");
+    assert_eq!(unlock.get(), 1);
+    // Enter and Ctrl+Enter do not press Unlock: there is no default button.
+    press(dlg.window(), K::Return);
+    ctrl(dlg.window(), K::Return);
+    assert_eq!(unlock.get(), 1);
+    press(dlg.window(), K::Escape);
+    assert_eq!(cancel.get(), 1);
+}
+
+/// Double-clicks every few pixels down the list's first rows.
+fn double_click_rows(win: &slint::Window) {
+    win.set_size(slint::LogicalSize::new(640.0, 440.0));
+    for y in (20..120).step_by(6) {
+        for _ in 0..2 {
+            click(
+                win,
+                120.0,
+                y as f32,
+                slint::platform::PointerEventButton::Left,
+            );
+        }
+    }
+}
+
+#[test]
+fn lfs_locks_double_click_does_nothing() {
+    init();
+    let row = to_row(&item("a.bin", Action::Modified), &HashMap::new());
+    // The file-list dialogs diff a double-clicked row, which shows the clicks reach a row.
+    let files = FileListDialog::new().unwrap();
+    files.set_rows(ModelRc::new(VecModel::from(vec![row.clone()])));
+    let (diffs, on_diff) = counter();
+    files.on_row_activated(move |_| on_diff());
+    files.show().unwrap();
+    double_click_rows(files.window());
+    assert!(diffs.get() > 0);
+    files.hide().unwrap();
+
+    let dlg = LfsLocksDialog::new().unwrap();
+    dlg.set_rows(ModelRc::new(VecModel::from(vec![row])));
+    let (diffs, on_diff) = counter();
+    dlg.on_row_activated(move |_| on_diff());
+    dlg.show().unwrap();
+    double_click_rows(dlg.window());
+    assert_eq!(
+        diffs.get(),
+        0,
+        "double-click does nothing (m_bEnableDblClick)"
+    );
+}

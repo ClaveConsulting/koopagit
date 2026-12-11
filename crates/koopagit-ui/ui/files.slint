@@ -141,6 +141,138 @@ export component FileListDialog inherits KoopaWindow {
     }
 }
 
+// IDD_LFS_LOCKS "LFS Locks" (CLFSLocksDlg): the repository's LFS locks, with Unlock
+// of the checked rows. There is no OK button and no default button.
+export component LfsLocksDialog inherits KoopaWindow {
+    in property <string> dialog-title;
+    in-out property <[FileRow]> rows;
+    in property <string> empty-text;
+    // A load runs (`LocksThread`): the list shows "Please wait...".
+    in property <bool> loading;
+    // An unlock job runs.
+    in property <bool> unlocking;
+    // At least one row is checked (`SetConfirmButton`).
+    in property <bool> any-checked;
+    in-out property <bool> all-checked;
+    in-out property <bool> force;
+    callback select-all(bool);
+    callback row-toggled(int, bool);
+    callback row-activated(int);
+    // F5 and file-list menu actions reload the list.
+    callback refresh();
+    callback unlock();
+    callback cancel();
+    title: root.dialog-title;
+    preferred-width: 640px;
+    preferred-height: 440px;
+    min-width: 420px;
+    min-height: 280px;
+    forward-focus: list;
+    keys := DialogKeys {
+        // Enter does not press Unlock: upstream has no default button here.
+        ok-enabled: false;
+        cancel => { root.cancel(); }
+        // "Select/deselect &all", "&Force", "&Unlock".
+        access-key(k) => {
+            if (root.loading) {
+                return false;
+            }
+            if (k == "a") {
+                root.all-checked = !root.all-checked;
+                root.select-all(root.all-checked);
+                all-check.focus();
+                return true;
+            }
+            if (k == "f") {
+                root.force = !root.force;
+                force-check.focus();
+                return true;
+            }
+            if (k == "u") {
+                if (root.any-checked && !root.unlocking) {
+                    root.unlock();
+                }
+                return true;
+            }
+            false
+        }
+        FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(e) => {
+                if (e.text == Key.F5 && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) {
+                    if (!root.loading && !root.unlocking) {
+                        root.refresh();
+                    }
+                    return accept;
+                }
+                reject
+            }
+            VerticalBox {
+                list := FileList {
+                    vertical-stretch: 1;
+                    rows <=> root.rows;
+                    checkable: true;
+                    columns: [
+                        { id: 0, title: "Path", visible: true },
+                        { id: 2, title: "Extension", width: 70px, visible: true },
+                        { id: 8, title: "LFS Lock Owner", width: 140px, visible: true },
+                    ];
+                    busy: root.loading;
+                    list-id: 0;
+                    menu-enabled: true;
+                    toggled(i, c) => {
+                        root.row-toggled(i, c);
+                    }
+                    // Double-click does nothing (`m_bEnableDblClick = false`). Enter
+                    // reaches `row-activated` through the file-list menu.
+                    if root.rows.length == 0 && !root.loading: Text {
+                        text: root.empty-text;
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        color: Theme.faint;
+                    }
+                }
+                HorizontalBox {
+                    padding: 0;
+                    all-check := CheckBox {
+                        text: "Select/deselect all";
+                        enabled: !root.loading;
+                        checked <=> root.all-checked;
+                        toggled => {
+                            root.select-all(self.checked);
+                        }
+                    }
+                    force-check := CheckBox {
+                        text: "Force";
+                        enabled: !root.loading;
+                        checked <=> root.force;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Unlock";
+                        enabled: root.any-checked && !root.loading && !root.unlocking;
+                        clicked => {
+                            root.unlock();
+                        }
+                    }
+                    Button {
+                        text: "Cancel";
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // IDD_CLEAN "Clean".
 export component CleanDialog inherits KoopaWindow {
     in property <string> dialog-title: "Clean";

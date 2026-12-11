@@ -82,24 +82,19 @@ pub fn bisect(ctx: &mut Context) -> DialogResult<i32> {
     run_job(ctx, &format!("Bisect {verb}"), vec![cmd], post)
 }
 
-/// `/command:lfslock` / `/command:lfsunlock`.
+/// `/command:lfslock` / `/command:lfsunlock [/force]`.
 pub fn lfs(ctx: &mut Context, lock: bool) -> DialogResult<i32> {
-    let commands = ctx
-        .rel_paths()?
-        .into_iter()
-        .map(|p| vec![s("lfs"), s(if lock { "lock" } else { "unlock" }), p])
-        .collect();
-    run_job(
-        ctx,
-        if lock { "LFS Lock" } else { "LFS Unlock" },
-        commands,
-        vec![],
-    )
-}
-
-/// `/command:lfslocks`: `git lfs locks`.
-pub fn lfs_locks(ctx: &mut Context) -> DialogResult<i32> {
-    run_job(ctx, "LFS Locks", vec![vec![s("lfs"), s("locks")]], vec![])
+    let close_on_end = crate::lfs::close_on_end(ctx);
+    let job = crate::lfs::lock_job(
+        ctx.repo.git(),
+        ctx.window_title(if lock { "LFS Lock" } else { "LFS Unlock" }),
+        ctx.repo.workdir(),
+        lock,
+        !lock && ctx.invocation.has("force"),
+        &ctx.rel_paths()?,
+        close_on_end,
+    );
+    Ok(if crate::progress::run(job)? { 0 } else { 1 })
 }
 
 /// `/command:cat /path:<file> /savepath:<out> [/revision:<rev>]`: writes a file

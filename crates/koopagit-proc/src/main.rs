@@ -501,7 +501,7 @@ fn dispatch(name: &str, ctx: Option<&mut Context>, inv: &Invocation) -> DialogRe
         ("bisect", Some(ctx)) => d::misc::bisect(ctx),
         ("lfslock", Some(ctx)) => d::misc::lfs(ctx, true),
         ("lfsunlock", Some(ctx)) => d::misc::lfs(ctx, false),
-        ("lfslocks", Some(ctx)) => d::misc::lfs_locks(ctx),
+        ("lfslocks", Some(ctx)) => d::lfs::locks(ctx),
         ("cat", Some(ctx)) => d::misc::cat(ctx),
         ("help" | "rtfm", _) => d::misc::help(),
         ("export", Some(ctx)) => d::export::export(ctx),
